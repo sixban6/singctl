@@ -75,31 +75,84 @@ configure_gateway_mode "$@"
 		return loaded, string(out)
 	}
 
+	t.Run("ambiguous_gateway_prompts_mode_and_adopts_reachable_gateway", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "singctl.yaml")
+		_ = os.WriteFile(cfgPath, configs.ClientConfigYAML, 0600)
+		ttyFile := filepath.Join(dir, "mock_tty")
+		_ = os.WriteFile(ttyFile, []byte("2\n"), 0600)
+		harness := filepath.Join(dir, "run.sh")
+		script := `#!/bin/sh
+set -e
+export SINGCTL_INSTALL_LIB_ONLY=1
+export SINGCTL_MOCK_GW_TOPOLOGY="main"
+export SINGCTL_MOCK_GW_CONFIDENCE="ambiguous"
+. "` + installSh + `"
+CONFIG_FILE="` + cfgPath + `"
+SINGCTL_TTY_PATH="` + ttyFile + `"
+detect_lan_ip_and_iface() {
+    DETECTED_LAN_IP="192.168.100.2"
+    DETECTED_LAN_IFACE="eth0"
+    DETECTED_MAIN_GW="192.168.100.1"
+}
+probe_gateway_reachable() { return 0; }
+configure_gateway_mode "$@"
+`
+		_ = os.WriteFile(harness, []byte(script), 0755)
+		out, runErr := exec.CommandContext(t.Context(), "sh", harness).CombinedOutput()
+		if runErr != nil {
+			t.Fatalf("ambiguous side select failed: %v\n%s", runErr, string(out))
+		}
+		if strings.Contains(string(out), "请确认上级主路由(网关) IP") {
+			t.Fatalf("reachable gateway must be auto-adopted without prompting again, got:\n%s", string(out))
+		}
+		loaded, _ := config.Load(cfgPath)
+		if loaded.Gateway.EffectiveMode() != "side" || loaded.Gateway.MainRouterIP != "192.168.100.1" {
+			t.Fatalf("expected side mode + auto-adopted reachable 192.168.100.1, got %+v", loaded.Gateway)
+		}
+	})
+
+	t.Run("unreachable_gateway_prompts_and_rejects_self_ip", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "singctl.yaml")
+		_ = os.WriteFile(cfgPath, configs.ClientConfigYAML, 0600)
+		ttyFile := filepath.Join(dir, "mock_tty")
+		// 选 2 (side) -> 先输入本机 IP 192.168.100.2 触发防自环拦截 -> 再输入真实主路由 192.168.100.254
+		_ = os.WriteFile(ttyFile, []byte("2\n192.168.100.2\n192.168.100.254\n"), 0600)
+		harness := filepath.Join(dir, "run.sh")
+		script := `#!/bin/sh
+set -e
+export SINGCTL_INSTALL_LIB_ONLY=1
+export SINGCTL_MOCK_GW_CONFIDENCE="ambiguous"
+. "` + installSh + `"
+CONFIG_FILE="` + cfgPath + `"
+SINGCTL_TTY_PATH="` + ttyFile + `"
+detect_lan_ip_and_iface() {
+    DETECTED_LAN_IP="192.168.100.2"
+    DETECTED_LAN_IFACE="eth0"
+    DETECTED_MAIN_GW="192.168.100.1"
+}
+probe_gateway_reachable() { return 1; }
+configure_gateway_mode "$@"
+`
+		_ = os.WriteFile(harness, []byte(script), 0755)
+		out, runErr := exec.CommandContext(t.Context(), "sh", harness).CombinedOutput()
+		if runErr != nil {
+			t.Fatalf("unreachable gateway prompt failed: %v\n%s", runErr, string(out))
+		}
+		if !strings.Contains(string(out), "不能等于") && !strings.Contains(string(out), "死循环") {
+			t.Fatalf("expected self-loop warning in output, got:\n%s", string(out))
+		}
+		loaded, _ := config.Load(cfgPath)
+		if loaded.Gateway.EffectiveMode() != "side" || loaded.Gateway.MainRouterIP != "192.168.100.254" {
+			t.Fatalf("expected mode=side & MainRouterIP=192.168.100.254, got %+v", loaded.Gateway)
+		}
+	})
+
 	t.Run("default_enter_keeps_main_router_mode", func(t *testing.T) {
 		cfg, _ := runInstallGatewayFunc(t, "\n")
 		if cfg.Gateway.EffectiveMode() != "main" {
 			t.Fatalf("expected default mode=main, got %q", cfg.Gateway.EffectiveMode())
-		}
-	})
-
-	t.Run("select_side_router_and_press_enter_accepts_detected_gateway", func(t *testing.T) {
-		cfg, out := runInstallGatewayFunc(t, "2\n\n")
-		if cfg.Gateway.EffectiveMode() != "side" {
-			t.Fatalf("expected mode=side, got %q (out=%s)", cfg.Gateway.EffectiveMode(), out)
-		}
-		if cfg.Gateway.MainRouterIP != "192.168.100.1" {
-			t.Fatalf("expected confirmed MainRouterIP=192.168.100.1, got %q", cfg.Gateway.MainRouterIP)
-		}
-	})
-
-	t.Run("select_side_router_rejects_self_ip_then_accepts_modified_ip", func(t *testing.T) {
-		// 先故意输入旁路由本机 IP 192.168.100.2 触发防自环拦截，再输入真实主路由 192.168.100.254
-		cfg, out := runInstallGatewayFunc(t, "2\n192.168.100.2\n192.168.100.254\n")
-		if !strings.Contains(out, "不能等于") && !strings.Contains(out, "死循环") {
-			t.Fatalf("expected self-loop warning in output, got:\n%s", out)
-		}
-		if cfg.Gateway.EffectiveMode() != "side" || cfg.Gateway.MainRouterIP != "192.168.100.254" {
-			t.Fatalf("expected mode=side & MainRouterIP=192.168.100.254, got %+v", cfg.Gateway)
 		}
 	})
 
@@ -427,21 +480,18 @@ printf "SELECTED=%s YES=%s\n" "$SELECTED_INSTALL_MODE" "$AUTO_YES"
 			return string(out)
 		}
 
-		// Enter keeps auto-detected role
+		// High-confidence public IPv4 server auto-adopts zero-prompt EVEN WITH EMPTY TTY!
+		if out := runResolve(t, "203.0.113.10", ""); !strings.Contains(out, "SELECTED=server ") || !strings.Contains(out, "自动识别角色") {
+			t.Fatalf("expected high-confidence public IP to auto-select server with empty TTY, got:\n%s", out)
+		}
+		// Ambiguous generic private LAN Linux prompts user and respects Enter(client) / s(server)
 		if out := runResolve(t, "192.168.100.2", "\n"); !strings.Contains(out, "SELECTED=client ") {
-			t.Fatalf("expected Enter on LAN IP to keep client, got:\n%s", out)
+			t.Fatalf("expected Enter on ambiguous LAN IP to keep client, got:\n%s", out)
 		}
-		if out := runResolve(t, "203.0.113.10", "\n"); !strings.Contains(out, "SELECTED=server ") {
-			t.Fatalf("expected Enter on public IP to keep server, got:\n%s", out)
-		}
-		// Single-key escape switches role cleanly
 		if out := runResolve(t, "192.168.100.2", "s\n"); !strings.Contains(out, "SELECTED=server ") {
-			t.Fatalf("expected 's' on client to switch to server, got:\n%s", out)
+			t.Fatalf("expected 's' on ambiguous LAN IP to switch to server, got:\n%s", out)
 		}
-		if out := runResolve(t, "203.0.113.10", "c\n"); !strings.Contains(out, "SELECTED=client ") {
-			t.Fatalf("expected 'c' on server to switch to client, got:\n%s", out)
-		}
-		// Explicit flags & -y bypass TTY
+		// Explicit flags & -y bypass TTY regardless of confidence
 		if out := runResolve(t, "192.168.100.2", "", "--server"); !strings.Contains(out, "SELECTED=server ") {
 			t.Fatalf("expected --server flag override, got:\n%s", out)
 		}
@@ -453,8 +503,8 @@ printf "SELECTED=%s YES=%s\n" "$SELECTED_INSTALL_MODE" "$AUTO_YES"
 		}
 	})
 
-	t.Run("smart_gateway_side_router_enter_only_and_yes_flag", func(t *testing.T) {
-		runGW := func(t *testing.T, ttyInput string, args ...string) *config.Config {
+	t.Run("smart_gateway_high_confidence_zero_prompt_and_yes_flag", func(t *testing.T) {
+		runGW := func(t *testing.T, ttyInput string, args ...string) (*config.Config, string) {
 			t.Helper()
 			dir := t.TempDir()
 			cfgPath := filepath.Join(dir, "singctl.yaml")
@@ -493,19 +543,39 @@ configure_gateway_mode "$@"
 			if err != nil {
 				t.Fatal(err)
 			}
-			return cfg
+			return cfg, string(out)
 		}
 
-		// Recommended side-router: user only presses Enter twice!
-		cfgTTY := runGW(t, "\n\n")
-		if cfgTTY.Gateway.EffectiveMode() != "side" || cfgTTY.Gateway.MainRouterIP != "192.168.100.1" {
-			t.Fatalf("expected Enter-only recommended side mode with 192.168.100.1, got %+v", cfgTTY.Gateway)
+		// High-confidence side-router + reachable gateway: ZERO prompts needed even with empty TTY!
+		cfgZeroPrompt, outZero := runGW(t, "")
+		if cfgZeroPrompt.Gateway.EffectiveMode() != "side" || cfgZeroPrompt.Gateway.MainRouterIP != "192.168.100.1" {
+			t.Fatalf("expected zero-prompt side mode with 192.168.100.1, got %+v", cfgZeroPrompt.Gateway)
+		}
+		if strings.Contains(outZero, "按 [回车] 确认") || strings.Contains(outZero, "请确认上级主路由(网关) IP") {
+			t.Fatalf("high-confidence side-router + reachable gateway must not print confirmation prompts:\n%s", outZero)
 		}
 
 		// Non-interactive -y auto-applies recommended side mode & detected main gateway
-		cfgYes := runGW(t, "", "-y")
+		cfgYes, _ := runGW(t, "", "-y")
 		if cfgYes.Gateway.EffectiveMode() != "side" || cfgYes.Gateway.MainRouterIP != "192.168.100.1" {
 			t.Fatalf("expected -y recommended side mode with 192.168.100.1, got %+v", cfgYes.Gateway)
+		}
+	})
+
+	t.Run("server_install_handoff_uses_sr_init_deploy_and_posix_syntax_valid", func(t *testing.T) {
+		raw, err := os.ReadFile(installSh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(raw)
+		if !strings.Contains(text, "sr init") || !strings.Contains(text, "--deploy") {
+			t.Fatalf("install.sh must hand off server installation directly to singctl sr init --deploy")
+		}
+		if strings.Contains(text, "是否立即执行四核组件全量部署") {
+			t.Fatalf("install.sh must remove duplicate bash deploy confirmation prompt")
+		}
+		if out, runErr := exec.CommandContext(t.Context(), "sh", "-n", installSh).CombinedOutput(); runErr != nil {
+			t.Fatalf("sh -n install.sh failed: %v\n%s", runErr, string(out))
 		}
 	})
 }

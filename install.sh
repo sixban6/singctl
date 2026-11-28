@@ -78,6 +78,31 @@ echo_error() {
     fi
 }
 
+# Clack 风格现代终端步骤导轨输出（POSIX 兼容，非 TTY 自动退化）
+ui_step() {
+    if supports_color; then
+        printf "\033[0;36m◇\033[0m \033[1m%s\033[0m\n" "$1"
+    else
+        printf "◇ %s\n" "$1"
+    fi
+}
+
+ui_done() {
+    if supports_color; then
+        printf "\033[0;32m◆\033[0m %s\n" "$1"
+    else
+        printf "◆ %s\n" "$1"
+    fi
+}
+
+ui_warn() {
+    if supports_color; then
+        printf "\033[0;33m▲ %s\033[0m\n" "$1"
+    else
+        printf "▲ %s\n" "$1"
+    fi
+}
+
 # 错误处理
 error_exit() {
     echo_error "$1"
@@ -863,26 +888,31 @@ detect_cloud_vendor() {
 }
 
 # 五层零延迟环境角色自动识别（P1 历史继承 -> P2 客户端固件/桌面 -> P3 公网IP/云厂商VPC -> P4 私有局域网网关）
+# 同步输出 DETECTED_ROLE_CONFIDENCE=high|ambiguous：高置信场景免打断直接采纳，仅歧义场景询问
 detect_runtime_role() {
     local root_prefix="${SINGCTL_ROOT_PREFIX:-}"
     DETECTED_ROLE=""
     DETECTED_ROLE_REASON=""
+    DETECTED_ROLE_CONFIDENCE="ambiguous"
 
     if [ -n "${PRE_EXISTING_ROLE:-}" ]; then
         DETECTED_ROLE="$PRE_EXISTING_ROLE"
         DETECTED_ROLE_REASON="继承已有 SingCtl 配置角色"
+        DETECTED_ROLE_CONFIDENCE="high"
         return 0
     fi
 
     if [ "$OS" = "darwin" ]; then
         DETECTED_ROLE="client"
         DETECTED_ROLE_REASON="macOS 客户端环境"
+        DETECTED_ROLE_CONFIDENCE="high"
         return 0
     fi
 
     if [ "$IS_OPENWRT" = "true" ] || [ -f "${root_prefix}/etc/openwrt_release" ] || [ -f "${root_prefix}/etc/openwrt_version" ]; then
         DETECTED_ROLE="client"
         DETECTED_ROLE_REASON="OpenWrt / 软路由固件环境"
+        DETECTED_ROLE_CONFIDENCE="high"
         return 0
     fi
 
@@ -890,6 +920,7 @@ detect_runtime_role() {
        { [ -r "${root_prefix}/proc/device-tree/model" ] && grep -Eiq 'Raspberry Pi|Orange Pi|NanoPi|FriendlyElec|Banana Pi|Rockchip' "${root_prefix}/proc/device-tree/model" 2>/dev/null; }; then
         DETECTED_ROLE="client"
         DETECTED_ROLE_REASON="Armbian / 开发板网关环境"
+        DETECTED_ROLE_CONFIDENCE="high"
         return 0
     fi
 
@@ -897,6 +928,7 @@ detect_runtime_role() {
        { [ -d "${root_prefix}/usr/share/xsessions" ] && [ -n "$(ls "${root_prefix}/usr/share/xsessions" 2>/dev/null | head -n 1)" ]; }; then
         DETECTED_ROLE="client"
         DETECTED_ROLE_REASON="Linux 桌面图形环境"
+        DETECTED_ROLE_CONFIDENCE="high"
         return 0
     fi
 
@@ -905,6 +937,7 @@ detect_runtime_role() {
         if is_public_unicast_ipv4 "$ip_addr"; then
             DETECTED_ROLE="server"
             DETECTED_ROLE_REASON="公网 IPv4 环境 (${ip_addr})"
+            DETECTED_ROLE_CONFIDENCE="high"
             return 0
         fi
     done
@@ -914,37 +947,50 @@ detect_runtime_role() {
     if [ -n "$cloud_vendor" ]; then
         DETECTED_ROLE="server"
         DETECTED_ROLE_REASON="云主机 VPC 环境 ($cloud_vendor)"
+        DETECTED_ROLE_CONFIDENCE="high"
         return 0
     fi
 
     if [ -n "$(list_global_ipv4_addrs | head -n 1)" ]; then
         DETECTED_ROLE="client"
-        DETECTED_ROLE_REASON="局域网内网环境 (无公网 IP 且非云主机，判定为本地软路由/网关)"
+        DETECTED_ROLE_REASON="局域网内网环境 (无公网 IP 且非云主机，可能为本地软路由或 NAT 映射 VPS)"
+        DETECTED_ROLE_CONFIDENCE="ambiguous"
         return 0
     fi
 
     DETECTED_ROLE="server"
     DETECTED_ROLE_REASON="标准 Linux 服务端环境"
+    DETECTED_ROLE_CONFIDENCE="ambiguous"
     return 0
 }
 
-# 智能推荐客户端网关拓扑模式（main 主路由 vs side 单臂旁路由）
+# 智能推荐客户端网关拓扑模式（main 主路由 vs side 单臂旁路由）并评估置信度 (high / ambiguous)
 detect_recommended_gateway_mode() {
+    RECOMMENDED_GW_MODE="main"
+    DETECTED_GW_CONFIDENCE="ambiguous"
+
     if [ -n "${SINGCTL_MOCK_GW_TOPOLOGY:-}" ]; then
-        echo "$SINGCTL_MOCK_GW_TOPOLOGY"
+        RECOMMENDED_GW_MODE="$SINGCTL_MOCK_GW_TOPOLOGY"
+        DETECTED_GW_CONFIDENCE="${SINGCTL_MOCK_GW_CONFIDENCE:-high}"
         return 0
     fi
-    if [ -z "${OS:-}" ] || [ "$OS" = "darwin" ]; then
-        echo "main"
+    if [ -n "${SINGCTL_MOCK_GW_CONFIDENCE:-}" ]; then
+        DETECTED_GW_CONFIDENCE="$SINGCTL_MOCK_GW_CONFIDENCE"
+    fi
+    if [ "$OS" = "darwin" ]; then
+        RECOMMENDED_GW_MODE="main"
+        DETECTED_GW_CONFIDENCE="${SINGCTL_MOCK_GW_CONFIDENCE:-high}"
         return 0
     fi
     if [ "$IS_OPENWRT" = "true" ] && command -v uci >/dev/null 2>&1; then
         if uci -q get network.wan >/dev/null 2>&1; then
-            echo "main"
+            RECOMMENDED_GW_MODE="main"
+            DETECTED_GW_CONFIDENCE="${SINGCTL_MOCK_GW_CONFIDENCE:-high}"
             return 0
         fi
         if [ -n "$(uci -q get network.lan.gateway 2>/dev/null || true)" ]; then
-            echo "side"
+            RECOMMENDED_GW_MODE="side"
+            DETECTED_GW_CONFIDENCE="${SINGCTL_MOCK_GW_CONFIDENCE:-high}"
             return 0
         fi
     fi
@@ -958,15 +1004,16 @@ detect_recommended_gateway_mode() {
             ip_prefix=$(echo "$DETECTED_LAN_IP" | awk -F. '{print $1"."$2"."$3}')
             gw_prefix=$(echo "$DETECTED_MAIN_GW" | awk -F. '{print $1"."$2"."$3}')
             if [ "$ip_prefix" = "$gw_prefix" ] && ! is_public_unicast_ipv4 "$DETECTED_LAN_IP"; then
-                echo "side"
+                RECOMMENDED_GW_MODE="side"
+                DETECTED_GW_CONFIDENCE="${SINGCTL_MOCK_GW_CONFIDENCE:-high}"
                 return 0
             fi
         fi
     fi
-    echo "main"
+    return 0
 }
 
-# 客户端网关部署角色选择（自动识别主路由/旁路由并支持全程回车确认）
+# 客户端网关部署角色选择（确定场景零确认直接采纳，仅二义性/缺失场景弹窗发问）
 configure_gateway_mode() {
     SELECTED_GW_MODE="main"
     SELECTED_MAIN_ROUTER_IP=""
@@ -997,8 +1044,8 @@ configure_gateway_mode() {
     done
 
     detect_lan_ip_and_iface
-    local recommended_gw_mode
-    recommended_gw_mode=$(detect_recommended_gateway_mode)
+    detect_recommended_gateway_mode
+    local recommended_gw_mode="$RECOMMENDED_GW_MODE"
 
     local tty_path="${SINGCTL_TTY_PATH:-/dev/tty}"
     local has_tty="false"
@@ -1008,62 +1055,48 @@ configure_gateway_mode() {
         has_tty="true"
     fi
 
+    local tty_fd_open="false"
     if [ -n "$cli_gw_mode" ]; then
         SELECTED_GW_MODE="$cli_gw_mode"
-    elif [ "$gw_auto_yes" = "true" ] || [ "$has_tty" != "true" ] || [ "$OS" = "darwin" ]; then
+        ui_done "使用命令行指定网关模式: ${SELECTED_GW_MODE}"
+    elif [ "$gw_auto_yes" = "true" ] || [ "$has_tty" != "true" ] || [ "$OS" = "darwin" ] || [ "$DETECTED_GW_CONFIDENCE" = "high" ]; then
         SELECTED_GW_MODE="$recommended_gw_mode"
+        ui_done "自动识别网关拓扑: ${SELECTED_GW_MODE} (可通过 --side-router / --main-router 覆盖)"
     else
         exec 3< "$tty_path"
+        tty_fd_open="true"
         printf "\n"
-        if [ "$recommended_gw_mode" = "side" ]; then
-            echo_info "网关拓扑识别: 旁路由/单臂模式 (检测到单网口且存在上级主路由 ${DETECTED_MAIN_GW:-同网段网关})"
-            if supports_color; then
-                printf "\033[0;33m➜ 按 [回车] 确认使用旁路由模式 (输入 1 或 main 切换为主路由模式): \033[0m"
-            else
-                printf "➜ 按 [回车] 确认使用旁路由模式 (输入 1 或 main 切换为主路由模式): "
-            fi
-            local gw_choice=""
-            read -r gw_choice <&3 || gw_choice=""
-            case "$gw_choice" in
-                1|main|Main|MAIN)
-                    SELECTED_GW_MODE="main"
-                    ;;
-                *)
-                    SELECTED_GW_MODE="side"
-                    ;;
-            esac
+        ui_step "网关拓扑存在多种可能，请选择当前设备部署定位:"
+        printf "│  [1] 主路由模式 (Main Router) — 设备接管拨号或处于网络出口\n"
+        printf "│  [2] 旁路由模式 (Side Router) — 单臂接入现有主路由局域网 (${DETECTED_MAIN_GW:-自动探测})\n"
+        if supports_color; then
+            printf "\033[0;33m│  ➜ 请选择 [1=主路由 / 2=旁路由，回车默认 1]: \033[0m"
         else
-            echo_info "网关拓扑识别: 主路由模式 (Main Router)"
-            if supports_color; then
-                printf "\033[0;33m➜ 按 [回车] 确认使用主路由模式 (输入 2 或 side 切换为旁路由模式): \033[0m"
-            else
-                printf "➜ 按 [回车] 确认使用主路由模式 (输入 2 或 side 切换为旁路由模式): "
-            fi
-            local gw_choice=""
-            read -r gw_choice <&3 || gw_choice=""
-            case "$gw_choice" in
-                2|side|Side|SIDE)
-                    SELECTED_GW_MODE="side"
-                    ;;
-                *)
-                    SELECTED_GW_MODE="main"
-                    ;;
-            esac
+            printf "│  ➜ 请选择 [1=主路由 / 2=旁路由，回车默认 1]: "
         fi
+        local gw_choice=""
+        read -r gw_choice <&3 || gw_choice=""
+        case "$gw_choice" in
+            2|side|Side|SIDE)
+                SELECTED_GW_MODE="side"
+                ;;
+            *)
+                SELECTED_GW_MODE="main"
+                ;;
+        esac
     fi
 
     if [ "$SELECTED_GW_MODE" = "main" ]; then
-        if [ "$has_tty" = "true" ] && [ -z "$cli_gw_mode" ] && [ "$gw_auto_yes" != "true" ] && [ "$OS" != "darwin" ]; then
+        if [ "$tty_fd_open" = "true" ]; then
             exec 3<&- 2>/dev/null || true
         fi
         write_gateway_config "main" ""
-        echo_info "已启用【主路由模式 (main)】"
+        ui_done "已配置【主路由模式 (main)】"
         return 0
     fi
 
-    echo_info "已启用【旁路由模式 (side)】"
     if [ -n "$DETECTED_LAN_IP" ]; then
-        echo_info "检测到本机局域网地址: $DETECTED_LAN_IP (网卡: ${DETECTED_LAN_IFACE:-未知})"
+        ui_done "旁路由本机局域网地址: $DETECTED_LAN_IP (网卡: ${DETECTED_LAN_IFACE:-未知})"
     fi
 
     if [ -n "$cli_main_ip" ]; then
@@ -1074,15 +1107,19 @@ configure_gateway_mode() {
             error_exit "上级主路由 IP 不能等于旁路由本机 IP ($DETECTED_LAN_IP)，否则会导致路由死循环"
         fi
         SELECTED_MAIN_ROUTER_IP="$cli_main_ip"
+    elif [ -n "$DETECTED_MAIN_GW" ] && is_valid_unicast_ipv4 "$DETECTED_MAIN_GW" && [ "$DETECTED_MAIN_GW" != "$DETECTED_LAN_IP" ] && probe_gateway_reachable "$DETECTED_MAIN_GW"; then
+        SELECTED_MAIN_ROUTER_IP="$DETECTED_MAIN_GW"
+        ui_done "已自动确认可达上级主路由网关: $SELECTED_MAIN_ROUTER_IP"
     elif [ "$gw_auto_yes" != "true" ] && [ "$has_tty" = "true" ]; then
-        if [ -n "$cli_gw_mode" ]; then
+        if [ "$tty_fd_open" != "true" ]; then
             exec 3< "$tty_path"
+            tty_fd_open="true"
         fi
         while :; do
             if [ -n "$DETECTED_MAIN_GW" ]; then
-                printf "➜ 请确认上级主路由(网关) IP [回车确认: %s / 输入新 IP 修改]: " "$DETECTED_MAIN_GW"
+                printf "➜ 暂未探测到主路由 ICMP 响应，请确认上级主路由(网关) IP [回车使用: %s / 输入新 IP 修改]: " "$DETECTED_MAIN_GW"
             else
-                printf "➜ 请输入上级主路由(网关) IP (如 192.168.1.1): "
+                printf "➜ 未探测到默认网关，请输入上级主路由(网关) IP (如 192.168.1.1): "
             fi
             local input_gw=""
             if ! read -r input_gw <&3; then
@@ -1105,12 +1142,11 @@ configure_gateway_mode() {
                 continue
             fi
             if ! probe_gateway_reachable "$input_gw"; then
-                echo_warning "暂未收到主路由 $input_gw 的 Ping 响应（若主路由开启了禁 Ping 可忽略）"
+                ui_warn "暂未收到主路由 $input_gw 的 Ping 响应（若主路由开启了禁 Ping 可忽略）"
             fi
             SELECTED_MAIN_ROUTER_IP="$input_gw"
             break
         done
-        exec 3<&- 2>/dev/null || true
     else
         if [ -z "$DETECTED_MAIN_GW" ]; then
             error_exit "非交互旁路由安装未能自动探测到默认网关，请通过 --main-router-ip <IP> 指定主路由地址"
@@ -1118,8 +1154,12 @@ configure_gateway_mode() {
         SELECTED_MAIN_ROUTER_IP="$DETECTED_MAIN_GW"
     fi
 
+    if [ "$tty_fd_open" = "true" ]; then
+        exec 3<&- 2>/dev/null || true
+    fi
+
     write_gateway_config "side" "$SELECTED_MAIN_ROUTER_IP"
-    echo_success "旁路由模式已写入配置 (上级主路由网关: $SELECTED_MAIN_ROUTER_IP)"
+    ui_done "旁路由模式已写入配置 (上级主路由: $SELECTED_MAIN_ROUTER_IP)"
 }
 
 # 打印旁路由专属终端/主路由 DHCP 接入指引
@@ -1156,16 +1196,9 @@ configure_subscription() {
         return 0
     fi
 
-    echo_info "配置订阅连接..."
+    ui_step "配置客户端订阅链接（直接回车跳过，安装后可在 :8090 WebUI 直接填写）"
 
-    # 强制从终端读取输入，即使在管道中运行
-    if supports_color; then
-        printf "\033[0;33m请输入您的订阅连接 (直接回车跳过，稍后可在 :8090 WebUI 配置):\033[0m\n"
-    else
-        printf "请输入您的订阅连接 (直接回车跳过，稍后可在 :8090 WebUI 配置):\n"
-    fi
-
-    printf "订阅URL: "
+    printf "│  订阅URL: "
 
     # 直接从 /dev/tty 读取，绕过管道限制
     if [ -c /dev/tty ]; then
@@ -1208,41 +1241,26 @@ verify_installation() {
     echo_success "安装验证通过"
 }
 
-# 显示完成信息
+# 显示完成信息（Clack 摘要卡风格）
 show_completion_info() {
     printf "\n"
-    if supports_color; then
-        printf "\033[0;32m========================================\033[0m\n"
-        printf "\033[0;32m  SingCtl 安装完成！\033[0m\n"
-        printf "\033[0;32m========================================\033[0m\n"
-    else
-        printf "========================================\n"
-        printf "  SingCtl 安装完成！\n"
-        printf "========================================\n"
-    fi
+    printf "╭─ SingCtl 客户端安装总览 ─────────────────────────────╮\n"
+    printf "│  二进制位置 : %-38s │\n" "$INSTALL_DIR/singctl"
+    printf "│  配置文件   : %-38s │\n" "$CONFIG_FILE"
+    printf "│  网关拓扑   : %-38s │\n" "${SELECTED_GW_MODE:-auto}"
+    printf "╰──────────────────────────────────────────────────────╯\n"
     printf "\n"
-    echo_info "安装位置: $INSTALL_DIR/singctl"
-    echo_info "配置文件: $CONFIG_FILE"
-    printf "\n"
-    echo_info "常用命令:"
-    echo " singctl version          - 查看版本信息"
-    echo " singctl dns status       - 查看本地 AdGuard Home 状态与管理面板密码"
-    echo " singctl sb gen           - 生成配置到默认位置，并备份原始配置"
-    echo " singctl sb start         - 启动 sing-box 与看门狗守护进程"
-    echo " singctl sb stop          - 停止 sing-box 与看门狗守护进程"
-    echo " singctl sb install       - 安装 sing-box"
+    ui_done "常用运维命令"
+    echo "│  singctl version          - 查看版本信息"
+    echo "│  singctl dns status       - 查看本地 AdGuard Home 状态与管理密码"
+    echo "│  singctl sb gen           - 生成配置到默认位置，并备份原始配置"
+    echo "│  singctl sb start         - 启动 sing-box 与看门狗守护进程"
+    echo "│  singctl sb stop          - 停止 sing-box 与看门狗守护进程"
+    echo "│  singctl sb install       - 安装 sing-box"
 
-    printf "\n"
-    
-    if [ -f "$CONFIG_FILE" ]; then
-        echo_info "下一步操作:"
-        echo "1. 编辑配置文件 (如需要): vim $CONFIG_FILE"
-        echo "2. 安装 sing-box:singctl sb install"
-        echo "3. 启动服务:  singctl sb start"
-    else
-        echo_warning "请手动创建并配置 $CONFIG_FILE"
+    if [ ! -f "$CONFIG_FILE" ]; then
+        ui_warn "请手动创建并配置 $CONFIG_FILE"
     fi
-    
     printf "\n"
 }
 
@@ -1436,7 +1454,7 @@ init_singbox_config() {
   echo_info "已创建 /etc/sing-box 目录，配置文件将在首次启动时生成"
 }
 
-# 根据运行环境自动判定安装角色，交互场景仅需按回车确认（支持 1 键切换角色或 CLI 显式指定）
+# 根据运行环境自动判定安装角色；高置信直接采纳，仅二义性环境询问用户
 resolve_install_mode() {
     SELECTED_INSTALL_MODE=""
     AUTO_YES="false"
@@ -1458,7 +1476,7 @@ resolve_install_mode() {
 
     if [ -n "$explicit_mode" ]; then
         SELECTED_INSTALL_MODE="$explicit_mode"
-        echo_info "使用命令行指定模式: $SELECTED_INSTALL_MODE"
+        ui_done "使用命令行指定角色: $SELECTED_INSTALL_MODE"
         return 0
     fi
 
@@ -1472,9 +1490,6 @@ resolve_install_mode() {
         switch_hint="如需切换服务端请输入 s"
     fi
 
-    printf "\n"
-    echo_info "环境自动识别: ${role_label} — ${DETECTED_ROLE_REASON}"
-
     local tty_path="${SINGCTL_TTY_PATH:-/dev/tty}"
     local has_tty="false"
     if [ -n "${SINGCTL_TTY_PATH:-}" ] && [ -f "$SINGCTL_TTY_PATH" ]; then
@@ -1483,15 +1498,19 @@ resolve_install_mode() {
         has_tty="true"
     fi
 
-    if [ "$AUTO_YES" = "true" ] || [ "$has_tty" != "true" ]; then
+    if [ "$AUTO_YES" = "true" ] || [ "$has_tty" != "true" ] || [ "$DETECTED_ROLE_CONFIDENCE" = "high" ]; then
+        ui_done "自动识别角色: ${role_label} — ${DETECTED_ROLE_REASON} (可传 --client / --server 覆盖)"
         return 0
     fi
 
+    printf "\n"
+    ui_step "环境自动识别 (存在二义性): ${role_label} — ${DETECTED_ROLE_REASON}"
+
     exec 3< "$tty_path"
     if supports_color; then
-        printf "\033[0;33m➜ 按 [回车] 继续安装 (${switch_hint}): \033[0m"
+        printf "\033[0;33m│  ➜ 按 [回车] 确认 (${switch_hint}): \033[0m"
     else
-        printf "➜ 按 [回车] 继续安装 (%s): " "$switch_hint"
+        printf "│  ➜ 按 [回车] 确认 (%s): " "$switch_hint"
     fi
 
     local choice=""
@@ -1512,6 +1531,7 @@ resolve_install_mode() {
                 ;;
         esac
     fi
+    ui_done "已确认安装角色: ${SELECTED_INSTALL_MODE}"
 }
 
 # 模式选择与后续引导
@@ -1520,50 +1540,18 @@ select_mode_and_setup() {
     local mode="$SELECTED_INSTALL_MODE"
 
     if [ "$mode" = "server" ]; then
-        echo_info "进入【服务端模式】部署流程"
-        echo_info "正在启动 SingCtl 服务端初始化向导..."
+        ui_step "进入【服务端模式】，正在交由 SingCtl 向导完成自动配置与四核部署..."
         printf "\n"
-        if [ -c /dev/tty ] && [ "$AUTO_YES" != "true" ]; then
-            "$INSTALL_DIR/singctl" sr init < /dev/tty
+        if [ "$AUTO_YES" = "true" ]; then
+            exec "$INSTALL_DIR/singctl" sr init --deploy -y
+        elif [ -c /dev/tty ]; then
+            exec "$INSTALL_DIR/singctl" sr init --deploy < /dev/tty
         else
-            "$INSTALL_DIR/singctl" sr init
+            exec "$INSTALL_DIR/singctl" sr init --deploy
         fi
-
-        deploy_now="y"
-        if [ "$AUTO_YES" != "true" ] && [ -c /dev/tty ]; then
-            printf "\n"
-            if supports_color; then
-                printf "\033[0;33m是否立即执行四核组件全量部署 (singctl sr install)？[Y/n] (回车默认立即部署): \033[0m"
-            else
-                printf "是否立即执行四核组件全量部署 (singctl sr install)？[Y/n] (回车默认立即部署): "
-            fi
-            read -r deploy_choice < /dev/tty || deploy_choice="y"
-            case "$deploy_choice" in
-                n|N|no|NO|No)
-                    deploy_now="n"
-                    ;;
-                *)
-                    deploy_now="y"
-                    ;;
-            esac
-        fi
-
-        if [ "$deploy_now" = "y" ]; then
-            echo_info "正在启动四核组件全量部署..."
-            printf "\n"
-            if [ -c /dev/tty ] && [ "$AUTO_YES" != "true" ]; then
-                exec "$INSTALL_DIR/singctl" sr install < /dev/tty
-            else
-                exec "$INSTALL_DIR/singctl" sr install
-            fi
-        else
-            echo_info "已保留配置文件: $CONFIG_FILE"
-            echo_info "确认无误后可随时运行: singctl sr install"
-        fi
-        exit 0
     fi
 
-    echo_info "进入【客户端模式】部署流程"
+    ui_step "进入【客户端模式】部署流程"
     configure_gateway_mode "$@"
     configure_subscription "$@"
     verify_installation

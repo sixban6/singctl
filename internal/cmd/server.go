@@ -17,11 +17,16 @@ import (
 )
 
 func newInstallServerCmd(configPath, version string) *cobra.Command {
+	_ = version
 	cmd := &cobra.Command{
 		Use:   "install",
 		Short: "安装服务端组件 / Install server components (common|caddy|singbox|substore)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			resolvedPath := resolveConfigPath(cmd, configPath)
+			if len(args) == 0 {
+				return runFullServerInstall(resolvedPath)
+			}
+
 			cfg, err := config.Load(resolvedPath)
 			if err != nil || cfg == nil {
 				return fmt.Errorf("加载配置文件失败: %w", err)
@@ -31,58 +36,6 @@ func newInstallServerCmd(configPath, version string) *cobra.Command {
 			cf := strings.TrimSpace(cfg.Server.CFDNSKey)
 			if nd == "" || nd == "node.example.com" || cf == "" || cf == "your_cloudflare_api_token" {
 				return fmt.Errorf("缺少有效的服务端域名或 Cloudflare API Token（server.node_domain / server.cf_dns_key）：请先运行「singctl sr init」完成向导初始化（或运行「singctl sr cf-token <token>」设置 Token）")
-			}
-
-			if len(args) == 0 {
-				if cfg.Server.EnsureWebAdminCredentials() {
-					_ = config.Save(resolvedPath, cfg)
-				}
-
-				if _, err := deploy.RunPreflight(cfg, true); err != nil {
-					logger.Warn("预检发现警告: %v", err)
-				}
-				if err := deploy.DeployCommonWithConfig(cfg); err != nil {
-					return err
-				}
-				if err := deploy.DeployWarp(); err != nil {
-					return err
-				}
-				if cfg.Server.WebTerminal.Enabled {
-					logger.Info("检测到配置已启用 Web 终端，正在前置准备 mTLS 证书与终端服务...")
-					if _, tErr := terminal.Install(cfg, resolvedPath, terminal.InstallOptions{SkipCaddyDeploy: true}); tErr != nil {
-						logger.Warn("前置恢复 Web 终端警告 (Caddy 将自动安全降级保护网关): %v", tErr)
-					} else if refreshed, lErr := config.Load(resolvedPath); lErr == nil && refreshed != nil {
-						cfg = refreshed
-					}
-				}
-				if err := deploy.DeployCaddy(cfg); err != nil {
-					return err
-				}
-				sbs, err := deploy.NewSingBoxServer(cfg)
-				if err != nil {
-					return err
-				}
-				_ = sbs.LoadExistingCredentials()
-				if err := sbs.DeploySingbox(); err != nil {
-					return err
-				}
-
-				sbt := deploy.NewSubstore(cfg, "")
-				sbt.ConfigPath = resolvedPath
-				if err := sbt.DeploySubstore(); err != nil {
-					return err
-				}
-
-				if err := sbt.UpdateSubstoreConfig(sbs); err != nil {
-					logger.Warn("SubHub config update failed!")
-					return err
-				}
-
-				if err := installServerUIService(resolvedPath); err != nil {
-					logger.Warn("安装服务端管理面板服务警告: %v", err)
-				}
-				showUnifiedInstallSummary(cfg, sbs, sbt)
-				return nil
 			}
 
 			if args[0] == "common" {
@@ -101,6 +54,69 @@ func newInstallServerCmd(configPath, version string) *cobra.Command {
 	}
 
 	return cmd
+}
+
+func runFullServerInstall(resolvedPath string) error {
+	cfg, err := config.Load(resolvedPath)
+	if err != nil || cfg == nil {
+		return fmt.Errorf("加载配置文件失败: %w", err)
+	}
+
+	nd := strings.TrimSpace(cfg.Server.GetNodeDomain())
+	cf := strings.TrimSpace(cfg.Server.CFDNSKey)
+	if nd == "" || nd == "node.example.com" || cf == "" || cf == "your_cloudflare_api_token" {
+		return fmt.Errorf("缺少有效的服务端域名或 Cloudflare API Token（server.node_domain / server.cf_dns_key）：请先运行「singctl sr init」完成向导初始化（或运行「singctl sr cf-token <token>」设置 Token）")
+	}
+
+	if cfg.Server.EnsureWebAdminCredentials() {
+		_ = config.Save(resolvedPath, cfg)
+	}
+
+	if _, err := deploy.RunPreflight(cfg, true); err != nil {
+		logger.Warn("预检发现警告: %v", err)
+	}
+	if err := deploy.DeployCommonWithConfig(cfg); err != nil {
+		return err
+	}
+	if err := deploy.DeployWarp(); err != nil {
+		return err
+	}
+	if cfg.Server.WebTerminal.Enabled {
+		logger.Info("检测到配置已启用 Web 终端，正在前置准备 mTLS 证书与终端服务...")
+		if _, tErr := terminal.Install(cfg, resolvedPath, terminal.InstallOptions{SkipCaddyDeploy: true}); tErr != nil {
+			logger.Warn("前置恢复 Web 终端警告 (Caddy 将自动安全降级保护网关): %v", tErr)
+		} else if refreshed, lErr := config.Load(resolvedPath); lErr == nil && refreshed != nil {
+			cfg = refreshed
+		}
+	}
+	if err := deploy.DeployCaddy(cfg); err != nil {
+		return err
+	}
+	sbs, err := deploy.NewSingBoxServer(cfg)
+	if err != nil {
+		return err
+	}
+	_ = sbs.LoadExistingCredentials()
+	if err := sbs.DeploySingbox(); err != nil {
+		return err
+	}
+
+	sbt := deploy.NewSubstore(cfg, "")
+	sbt.ConfigPath = resolvedPath
+	if err := sbt.DeploySubstore(); err != nil {
+		return err
+	}
+
+	if err := sbt.UpdateSubstoreConfig(sbs); err != nil {
+		logger.Warn("SubHub config update failed!")
+		return err
+	}
+
+	if err := installServerUIService(resolvedPath); err != nil {
+		logger.Warn("安装服务端管理面板服务警告: %v", err)
+	}
+	showUnifiedInstallSummary(cfg, sbs, sbt)
+	return nil
 }
 
 func newUninstallServerCmd() *cobra.Command {

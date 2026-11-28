@@ -22,7 +22,11 @@ func newInitServerCmd(configPath string) *cobra.Command {
 支持仅提供 cf-token 后自动识别根域名并分配灰云 DNS 解析，同时保留完整手动与非交互式参数支持。`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			resolvedPath := resolveConfigPath(cmd, configPath)
-			return RunServerInitWizard(cmd.Context(), resolvedPath, flags, ServerInitDeps{})
+			return RunServerInitWizard(cmd.Context(), resolvedPath, flags, ServerInitDeps{
+				DeployFunc: func() error {
+					return runFullServerInstall(resolvedPath)
+				},
+			})
 		},
 	}
 
@@ -33,6 +37,7 @@ func newInitServerCmd(configPath string) *cobra.Command {
 	cmd.Flags().StringVar(&flags.SubstoreDomain, "substore-domain", "", "Sub-Store 独立域名 (可选)")
 	cmd.Flags().StringVar(&flags.AdminUser, "admin-user", "", "服务端 Web 管理员用户名 (拒绝默认 admin)")
 	cmd.Flags().BoolVarP(&flags.AutoYes, "yes", "y", false, "自动使用默认值，跳过可选询问")
+	cmd.Flags().BoolVar(&flags.Deploy, "deploy", false, "初始化完成后自动衔接执行四核组件全量部署 (singctl sr install)")
 
 	return cmd
 }
