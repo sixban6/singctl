@@ -15,6 +15,11 @@
         "pan.mediy.cn",
         "tdos.vip"
       ]
+    },
+    {
+      "domain_regex": [
+        "^derp.*\\.tailscale\\.com$"
+      ]
     }
   ]
 }

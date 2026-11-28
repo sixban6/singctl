@@ -159,10 +159,10 @@
       "url": "https://github.com/sixban6/singctl/releases/download/rulesets-latest/direct_cn.srs",
       "format": "binary",
       "file": "geosite-ctm_cn.srs.gz",
-      "sha256": "a84abb24bba3bce205ba151421e10c682128100ed1a38aa3132a3c31b00427d6",
-      "size": 156,
+      "sha256": "3069b725cd6410c7d88189048ce9f86f4f857309a89c1601aea7798de35bae79",
+      "size": 182,
       "via": "direct",
-      "updated_at": "2026-11-28T13:01:00Z"
+      "updated_at": "2026-11-28T15:48:23Z"
     },
     "geosite-ctrip": {
       "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/ctrip.srs",

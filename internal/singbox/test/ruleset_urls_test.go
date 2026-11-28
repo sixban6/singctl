@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -318,16 +319,56 @@ func TestRepoCustomRuleSets_SourceJSONAndSnapshotIntegrity(t *testing.T) {
 	}
 
 	directRaw, directParsed := loadRuleSet("direct_cn.json")
-	if strings.Contains(directRaw, "tailscale.com") {
-		t.Fatalf("rules/direct_cn.json must NOT contain tailscale.com:\n%s", directRaw)
+	if len(directParsed.Rules) != 2 {
+		t.Fatalf("expected 2 separate rule objects in rules/direct_cn.json (domain_suffix OR domain_regex), got %d:\n%s",
+			len(directParsed.Rules), directRaw)
+	}
+	if _, hasRegex := directParsed.Rules[0]["domain_regex"]; hasRegex {
+		t.Fatalf("rules/direct_cn.json Rules[0] must not mix domain_regex with domain_suffix:\n%s", directRaw)
 	}
 	suffixesRaw, _ := directParsed.Rules[0]["domain_suffix"].([]any)
 	if len(suffixesRaw) != 11 {
 		t.Fatalf("expected 11 domain_suffix entries in rules/direct_cn.json, got %d (%v)", len(suffixesRaw), suffixesRaw)
 	}
+	for _, entry := range suffixesRaw {
+		s, _ := entry.(string)
+		if strings.Contains(s, "tailscale.com") {
+			t.Fatalf("rules/direct_cn.json domain_suffix must NOT contain tailscale.com (%q) so controlplane stays proxied", s)
+		}
+	}
 	for _, must := range []string{"ghfast.top", "gh-proxy.com", "anti-ad.net", "tdos.vip", "ax1x.com"} {
 		if !strings.Contains(directRaw, must) {
 			t.Fatalf("expected rules/direct_cn.json to include %q:\n%s", must, directRaw)
+		}
+	}
+
+	if _, hasSuffix := directParsed.Rules[1]["domain_suffix"]; hasSuffix {
+		t.Fatalf("rules/direct_cn.json Rules[1] must not mix domain_suffix with domain_regex:\n%s", directRaw)
+	}
+	regexesRaw, _ := directParsed.Rules[1]["domain_regex"].([]any)
+	const wantDERPRegex = `^derp.*\.tailscale\.com$`
+	if len(regexesRaw) != 1 || regexesRaw[0] != wantDERPRegex {
+		t.Fatalf("expected rules/direct_cn.json Rules[1] domain_regex == [%q], got %v", wantDERPRegex, regexesRaw)
+	}
+	derpRE := regexp.MustCompile(wantDERPRegex)
+	derpCases := []struct {
+		domain string
+		want   bool
+	}{
+		{domain: "derp2.tailscale.com", want: true},
+		{domain: "derp2c.tailscale.com", want: true},
+		{domain: "derp20b.tailscale.com", want: true},
+		{domain: "derp-nyc.tailscale.com", want: true},
+		{domain: "tailscale.com", want: false},
+		{domain: "controlplane.tailscale.com", want: false},
+		{domain: "login.tailscale.com", want: false},
+		{domain: "log.tailscale.com", want: false},
+		{domain: "derp2.tailscale.com.evil.com", want: false},
+		{domain: "xderp2.tailscale.com", want: false},
+	}
+	for _, tc := range derpCases {
+		if got := derpRE.MatchString(tc.domain); got != tc.want {
+			t.Fatalf("derp regex MatchString(%q) = %v, want %v", tc.domain, got, tc.want)
 		}
 	}
 
