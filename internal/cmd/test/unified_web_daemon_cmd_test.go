@@ -163,3 +163,83 @@ func TestBuildUnifiedDaemon_SharesConfigStoreAndInjectsEmbeddedWebUI(t *testing.
 		t.Fatalf("expected web.embedded updated with actual bound addr %q, got ok=%v st=%+v", actualAddr, ok, embSt)
 	}
 }
+
+func TestRestartClientServicesAfterSelfUpdate_TableDriven(t *testing.T) {
+	cases := []struct {
+		name              string
+		fromWebUI         bool
+		daemonRunning     bool
+		embedded          bool
+		webRunning        bool
+		wantDaemonRestart int
+		wantWebRestart    int
+	}{
+		{
+			name:              "webui_trigger_in_embedded_unified_mode_defers_to_detached_restart",
+			fromWebUI:         true,
+			daemonRunning:     true,
+			embedded:          true,
+			webRunning:        true,
+			wantDaemonRestart: 0,
+			wantWebRestart:    0,
+		},
+		{
+			name:              "webui_trigger_in_split_mode_restarts_daemon_only",
+			fromWebUI:         true,
+			daemonRunning:     true,
+			embedded:          false,
+			webRunning:        true,
+			wantDaemonRestart: 1,
+			wantWebRestart:    0,
+		},
+		{
+			name:              "cli_trigger_in_embedded_unified_mode_restarts_daemon_once",
+			fromWebUI:         false,
+			daemonRunning:     true,
+			embedded:          true,
+			webRunning:        true,
+			wantDaemonRestart: 1,
+			wantWebRestart:    0,
+		},
+		{
+			name:              "cli_trigger_in_split_mode_restarts_both_daemon_and_web",
+			fromWebUI:         false,
+			daemonRunning:     true,
+			embedded:          false,
+			webRunning:        true,
+			wantDaemonRestart: 1,
+			wantWebRestart:    1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var dmCalls, webCalls int
+			deps := cmd.SelfUpdateRestartDeps{
+				IsDaemonRunning: func() bool { return tc.daemonRunning },
+				IsEmbeddedWeb:   func() bool { return tc.embedded },
+				IsWebRunning:    func() bool { return tc.webRunning },
+				RestartDaemon: func(cfgPath string) error {
+					if cfgPath != "/etc/singctl/singctl.yaml" {
+						t.Fatalf("unexpected cfgPath=%q", cfgPath)
+					}
+					dmCalls++
+					return nil
+				},
+				RestartWeb: func(cfgPath string) error {
+					if cfgPath != "/etc/singctl/singctl.yaml" {
+						t.Fatalf("unexpected cfgPath=%q", cfgPath)
+					}
+					webCalls++
+					return nil
+				},
+			}
+
+			cmd.RestartClientServicesAfterSelfUpdate("/etc/singctl/singctl.yaml", tc.fromWebUI, deps)
+			if dmCalls != tc.wantDaemonRestart || webCalls != tc.wantWebRestart {
+				t.Fatalf("got (daemonRestarts=%d, webRestarts=%d), want (%d, %d)",
+					dmCalls, webCalls, tc.wantDaemonRestart, tc.wantWebRestart)
+			}
+		})
+	}
+}

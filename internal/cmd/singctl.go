@@ -253,6 +253,67 @@ func NewDoctorCmdWithDeps(configPath string, deps DoctorCmdDeps) *cobra.Command 
 	return cmd
 }
 
+// SelfUpdateRestartDeps 封装 `singctl u s` 完成后重启客户端常驻进程的可注入依赖，便于单元测试验证合体/分体重启分支。
+type SelfUpdateRestartDeps struct {
+	IsDaemonRunning func() bool
+	IsEmbeddedWeb   func() bool
+	IsWebRunning    func() bool
+	RestartDaemon   func(string) error
+	RestartWeb      func(string) error
+}
+
+// RestartClientServicesAfterSelfUpdate 在自更新成功后协调守护进程与客户端 WebUI 重启：
+// 合体模式（WebUI 内嵌于守护进程）由 WebUI 触发时，延迟交由父进程异步脱离重启（ScheduleDetachedRestart），
+// 避免子进程同步 StopDaemon 自杀切断自身与浏览器之间的 HTTP/NDJSON 会话；CLI 触发则仅重启一次守护进程。
+func RestartClientServicesAfterSelfUpdate(resolvedPath string, fromWebUI bool, deps SelfUpdateRestartDeps) {
+	if deps.IsDaemonRunning == nil {
+		deps.IsDaemonRunning = daemon.IsDaemonRunning
+	}
+	if deps.IsEmbeddedWeb == nil {
+		deps.IsEmbeddedWeb = func() bool {
+			_, ok := daemon.ReadWebEmbeddedState()
+			return ok
+		}
+	}
+	if deps.IsWebRunning == nil {
+		deps.IsWebRunning = webui.IsWebRunningOrManaged
+	}
+	if deps.RestartDaemon == nil {
+		deps.RestartDaemon = daemon.RestartDaemon
+	}
+	if deps.RestartWeb == nil {
+		deps.RestartWeb = webui.RestartWeb
+	}
+
+	embedded := deps.IsEmbeddedWeb()
+	if embedded {
+		if fromWebUI {
+			// WebUI runner 在读取到自更新成功退出事件后，会拉起脱离父进程会话的异步热重启
+			return
+		}
+		if deps.IsDaemonRunning() {
+			logger.Info("Restarting unified watchdog & embedded WebUI daemon to apply new version...")
+			if rErr := deps.RestartDaemon(resolvedPath); rErr != nil {
+				logger.Warn("Failed to restart unified daemon: %v", rErr)
+			}
+		}
+		return
+	}
+
+	if deps.IsDaemonRunning() {
+		logger.Info("Restarting watchdog daemon to apply new version...")
+		if rErr := deps.RestartDaemon(resolvedPath); rErr != nil {
+			logger.Warn("Failed to restart watchdog daemon: %v", rErr)
+		}
+	}
+	if !fromWebUI && deps.IsWebRunning() {
+		logger.Info("Restarting client WebUI daemon to apply new version...")
+		if rErr := deps.RestartWeb(resolvedPath); rErr != nil {
+			logger.Warn("Failed to restart client WebUI daemon: %v", rErr)
+		}
+	}
+}
+
 func NewUpdateCmd(configPath string, version string) *cobra.Command {
 	return &cobra.Command{
 		Use:     "update <target> or u <target>",
@@ -272,20 +333,7 @@ func NewUpdateCmd(configPath string, version string) *cobra.Command {
 					return err
 				}
 				restartServerServicesAfterSelfUpdate(resolvedPath)
-				if daemon.IsDaemonRunning() {
-					logger.Info("Restarting watchdog daemon to apply new version...")
-					if rErr := daemon.RestartDaemon(resolvedPath); rErr != nil {
-						logger.Warn("Failed to restart watchdog daemon: %v", rErr)
-					}
-				}
-				if os.Getenv("SINGCTL_FROM_WEBUI") != "1" {
-					if webui.IsWebRunningOrManaged() {
-						logger.Info("Restarting client WebUI daemon to apply new version...")
-						if rErr := webui.RestartWeb(resolvedPath); rErr != nil {
-							logger.Warn("Failed to restart client WebUI daemon: %v", rErr)
-						}
-					}
-				}
+				RestartClientServicesAfterSelfUpdate(resolvedPath, os.Getenv("SINGCTL_FROM_WEBUI") == "1", SelfUpdateRestartDeps{})
 				return nil
 			default:
 				return fmt.Errorf("unknown target: %s", args[0])
