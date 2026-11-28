@@ -306,3 +306,77 @@ gateway:
 		t.Fatalf("migrated delegated gateway fields lost: %+v", migrated.Gateway)
 	}
 }
+
+func TestGatewayConfig_SingBoxEnabledDesiredState(t *testing.T) {
+	// Default empty config enables sing-box in both audit (no subs) and proxy (with subs) modes.
+	emptyCfg := &config.Config{}
+	if !emptyCfg.Gateway.IsSingBoxEnabled() || !emptyCfg.NeedsSingBox() {
+		t.Fatalf("expected default IsSingBoxEnabled=true and NeedsSingBox=true in audit mode")
+	}
+
+	proxyCfg := &config.Config{
+		Subs: []config.Subscription{{Name: "main", URL: "https://example.com/sub"}},
+	}
+	if !proxyCfg.Gateway.IsSingBoxEnabled() || !proxyCfg.NeedsSingBox() {
+		t.Fatalf("expected default IsSingBoxEnabled=true and NeedsSingBox=true in proxy mode")
+	}
+
+	// Explicit singbox_enabled=false disables sing-box in BOTH audit and proxy modes.
+	emptyCfg.Gateway.SetSingBoxEnabled(false)
+	proxyCfg.Gateway.SetSingBoxEnabled(false)
+	if emptyCfg.Gateway.IsSingBoxEnabled() || emptyCfg.NeedsSingBox() {
+		t.Fatalf("expected NeedsSingBox=false when SingBoxEnabled=false in audit mode")
+	}
+	if proxyCfg.Gateway.IsSingBoxEnabled() || proxyCfg.NeedsSingBox() {
+		t.Fatalf("expected NeedsSingBox=false when SingBoxEnabled=false in proxy mode")
+	}
+	if emptyCfg.Gateway.IsEmpty() {
+		t.Fatalf("expected Gateway.IsEmpty=false when SingBoxEnabled=false")
+	}
+
+	// Clone must isolate SingBoxEnabled pointer mutation.
+	cloned := proxyCfg.Clone()
+	cloned.Gateway.SetSingBoxEnabled(true)
+	if !cloned.Gateway.IsSingBoxEnabled() || proxyCfg.Gateway.IsSingBoxEnabled() {
+		t.Fatalf("expected Clone to isolate Gateway.SingBoxEnabled")
+	}
+
+	// Re-enabling resets pointer to nil (clean YAML omission when back to default).
+	emptyCfg.Gateway.SetSingBoxEnabled(true)
+	if !emptyCfg.Gateway.IsSingBoxEnabled() || !emptyCfg.Gateway.IsEmpty() {
+		t.Fatalf("expected SetSingBoxEnabled(true) to reset default nil state")
+	}
+
+	// Save / Load round-trip + knownYAMLKeys colon-space fix + 0600 permission.
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "singctl.yaml")
+	if err := config.Save(cfgPath, proxyCfg); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	st, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("Stat saved config failed: %v", err)
+	}
+	if st.Mode().Perm() != 0600 {
+		t.Fatalf("expected saved config mode 0600, got %04o", st.Mode().Perm())
+	}
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load saved config failed: %v", err)
+	}
+	if reloaded.Gateway.IsSingBoxEnabled() || reloaded.NeedsSingBox() {
+		t.Fatalf("expected reloaded SingBoxEnabled=false and NeedsSingBox=false, got %+v", reloaded.Gateway)
+	}
+
+	colonMissingPath := filepath.Join(dir, "colon.yaml")
+	if err := os.WriteFile(colonMissingPath, []byte("subs: []\ngateway:\n  singbox_enabled:false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	colonLoaded, err := config.Load(colonMissingPath)
+	if err != nil {
+		t.Fatalf("Load colon-missing config failed: %v", err)
+	}
+	if colonLoaded.Gateway.IsSingBoxEnabled() || colonLoaded.NeedsSingBox() {
+		t.Fatalf("expected knownYAMLKeys colon fix for singbox_enabled:false, got %+v", colonLoaded.Gateway)
+	}
+}

@@ -46,6 +46,7 @@ func TestGatewayAPI_GetPutAndSelfLoopReject(t *testing.T) {
 
 	srv := webui.New(webui.Options{
 		ConfigPath:        cfgPath,
+		SingBoxConfigPath: filepath.Join(dir, "singbox.json"),
 		AdGuardConfigPath: aghPath,
 		Version:           "v1.14.122-test",
 		GatewayProberForTest: func() gateway.TopologyInfo {
@@ -272,6 +273,7 @@ func TestGatewayIPv6Mode_AutoSyncsSmartDNSBlockAAAA(t *testing.T) {
 
 	srv := webui.New(webui.Options{
 		ConfigPath:              cfgPath,
+		SingBoxConfigPath:       filepath.Join(dir, "singbox.json"),
 		AdGuardBinPath:          filepath.Join(dir, "missing-agh"),
 		AdGuardConfigPath:       filepath.Join(dir, "missing-agh.yaml"),
 		SmartDNSBinPath:         smartBin,

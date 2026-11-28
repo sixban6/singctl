@@ -74,7 +74,22 @@ func CopyGeneratedConfigToClipboard(targetPath string) (bool, error) {
 	})
 }
 
+// ClearSingBoxStoppedState 在用户显式启动或重启 sing-box 时恢复期望运行状态（清除 singbox_enabled: false）。
+func ClearSingBoxStoppedState(cfg *config.Config, configPath string) bool {
+	if cfg == nil || cfg.Gateway.IsSingBoxEnabled() {
+		return false
+	}
+	cfg.Gateway.SetSingBoxEnabled(true)
+	if strings.TrimSpace(configPath) != "" {
+		if err := config.Save(configPath, cfg); err != nil {
+			logger.Warn("恢复 singbox_enabled=true 失败: %v", err)
+		}
+	}
+	return true
+}
+
 func runStartSingbox(cfg *config.Config, configPath string) error {
+	ClearSingBoxStoppedState(cfg, configPath)
 	if runtime.GOOS == "linux" && cfg != nil && cfg.DNS.IsEnabled() {
 		reg := localdns.NewRegistry(cfg, localdns.EngineDeps{ConfigPath: configPath})
 		if active := reg.ActiveEngine(); active != nil && active.IsInstalled() {
@@ -108,12 +123,12 @@ func runStartSingbox(cfg *config.Config, configPath string) error {
 		return err
 	}
 
-	// 看门狗跟随 sing-box 一起启动(幂等, 已在运行则跳过):
-	// sb stop 会先停看门狗, sb restart 走 stop+start 也就一并重启了看门狗。
+	// 看门狗跟随 sing-box 一起启动(幂等, 已在运行则重载最新配置):
 	// 通过子命令 `dm start` 拉起 —— 复用其成熟的后台化 fork 链路
 	// (不能直接调 NewDaemon().Start(): spawn 会复制当前 os.Args,
 	//  子进程将重放 "sb start" 而非进入守护循环)。失败仅告警不影响 sing-box。
 	if daemon.IsDaemonRunning() {
+		daemon.NotifyReload()
 		logger.Info("Watchdog daemon already running")
 	} else {
 		logger.Info("Starting watchdog daemon...")
@@ -191,21 +206,51 @@ func PruneConfigBackups(targetPath string, keep int) {
 	}
 }
 
-func runStopSingbox(cfg *config.Config) error {
-	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+// StopSingboxDeps 封装 `singctl sb stop` 的可注入依赖（保留守护进程与内嵌 WebUI，不中断会话）。
+type StopSingboxDeps struct {
+	GOOS            string
+	IsDaemonRunning func() bool
+	StopDaemon      func() error
+	NotifyReload    func() bool
+	StopSingBox     func(cfg *config.Config) error
+}
+
+// RunStopSingboxWithDeps 停用 sing-box 内核并持久化 singbox_enabled=false：
+// 仅向运行中的守护进程发送 SIGHUP 热重载以摘除 sing-box 巡检，绝不杀死内嵌 WebUI 或中断 Tailscale 守护。
+func RunStopSingboxWithDeps(cfg *config.Config, configPath string, deps StopSingboxDeps) error {
+	goos := cmp.Or(strings.TrimSpace(deps.GOOS), runtime.GOOS)
+	if goos == "darwin" || goos == "windows" {
 		logger.Warn("Stop command is not supported/needed for GUI clients on this platform.")
 		return nil
 	}
-	if daemon.IsDaemonRunning() {
-		logger.Info("Stopping daemon...")
-		if err := daemon.StopDaemon(); err != nil {
-			logger.Warn("Failed to stop daemon: %v", err)
-		} else {
-			logger.Success("Daemon stopped")
+	if cfg != nil && cfg.Gateway.IsSingBoxEnabled() {
+		cfg.Gateway.SetSingBoxEnabled(false)
+		if strings.TrimSpace(configPath) != "" {
+			if err := config.Save(configPath, cfg); err != nil {
+				logger.Warn("持久化 singbox_enabled=false 失败: %v", err)
+			}
 		}
 	}
-	sb := singbox.New(cfg)
-	return sb.Stop()
+
+	isDMRunning := deps.IsDaemonRunning
+	if isDMRunning == nil {
+		isDMRunning = daemon.IsDaemonRunning
+	}
+	notifyReload := deps.NotifyReload
+	if notifyReload == nil {
+		notifyReload = daemon.NotifyReload
+	}
+	if isDMRunning() {
+		if notifyReload() {
+			logger.Info("已通知守护进程停用 sing-box 巡检（WebUI 与 Tailscale 守护保持在线）")
+		}
+	}
+
+	stopSB := deps.StopSingBox
+	if stopSB == nil {
+		stopSB = func(c *config.Config) error { return singbox.New(c).Stop() }
+	}
+	return stopSB(cfg)
 }
 
 // StartSingboxDeps 封装 `singctl sb start` 与 `--safe-commit` 集成的可注入依赖（零值回退生产默认）。
@@ -254,9 +299,11 @@ func newStopCmd(defaultConfigPath string) *cobra.Command {
 	// 2. sb stop
 	cmd := &cobra.Command{
 		Use:   "stop",
-		Short: "停止 sing-box 和守护进程 / Stop sing-box and daemon",
+		Short: "停止 sing-box 内核（保持 WebUI 与守护在线） / Stop sing-box core",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runStopSingbox(loadCmdConfigOrDefault(cmd, defaultConfigPath))
+			resolvedPath := resolveCmdConfigPath(cmd, defaultConfigPath)
+			cfg := loadCmdConfigOrDefault(cmd, defaultConfigPath)
+			return RunStopSingboxWithDeps(cfg, resolvedPath, StopSingboxDeps{})
 		},
 	}
 	return cmd
@@ -273,8 +320,11 @@ func newRestartCmd(defaultConfigPath string) *cobra.Command {
 				return err
 			}
 			logger.Info("Restarting sing-box...")
-			if err := runStopSingbox(cfg); err != nil {
-				return err
+			ClearSingBoxStoppedState(cfg, resolvedPath)
+			if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+				if err := singbox.New(cfg).Stop(); err != nil {
+					return err
+				}
 			}
 			return runStartSingbox(cfg, resolvedPath)
 		},

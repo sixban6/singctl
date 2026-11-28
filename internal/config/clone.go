@@ -87,6 +87,7 @@ func (c *Config) Clone() *Config {
 
 	out := *c
 	out.Gateway.SideRouterFailover = cloneBoolPtr(c.Gateway.SideRouterFailover)
+	out.Gateway.SingBoxEnabled = cloneBoolPtr(c.Gateway.SingBoxEnabled)
 
 	if c.Subs != nil {
 		out.Subs = make([]Subscription, len(c.Subs))

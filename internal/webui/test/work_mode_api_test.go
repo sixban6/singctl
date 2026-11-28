@@ -26,7 +26,8 @@ func TestGatewayWorkModeAPI_ZeroSubsBasicAuditAndProxyGuard(t *testing.T) {
 
 	var appliedModes []string
 	srv := webui.New(webui.Options{
-		ConfigPath: cfgPath,
+		ConfigPath:        cfgPath,
+		SingBoxConfigPath: filepath.Join(tmpDir, "singbox.json"),
 		GatewayProberForTest: func() gateway.TopologyInfo {
 			return gateway.TopologyInfo{LANIP: "192.168.1.1", LANIface: "br-lan"}
 		},
@@ -157,7 +158,8 @@ func TestGatewayWorkModeAPI_ZeroSubsBasicAuditAndProxyGuard(t *testing.T) {
 				}
 				var called []string
 				s := webui.New(webui.Options{
-					ConfigPath: cPath,
+					ConfigPath:        cPath,
+					SingBoxConfigPath: filepath.Join(d, "singbox.json"),
 					GatewayProberForTest: func() gateway.TopologyInfo {
 						return gateway.TopologyInfo{LANIP: "192.168.1.1", LANIface: "br-lan"}
 					},
@@ -199,7 +201,8 @@ func TestGatewayPutDelegatedModeAndSideRouter(t *testing.T) {
 	var appliedModes []string
 	sbRunning := true
 	srv := webui.New(webui.Options{
-		ConfigPath: cfgPath,
+		ConfigPath:        cfgPath,
+		SingBoxConfigPath: filepath.Join(tmpDir, "singbox.json"),
 		GatewayProberForTest: func() gateway.TopologyInfo {
 			return gateway.TopologyInfo{LANIP: "192.168.55.1", LANIface: "br-lan"}
 		},
@@ -291,7 +294,8 @@ func TestGatewayAutoDerivation_BindUnbindSideRouterAndSubsTransition(t *testing.
 	var appliedModes []string
 	sbRunning := true
 	srv := webui.New(webui.Options{
-		ConfigPath: cfgPath,
+		ConfigPath:        cfgPath,
+		SingBoxConfigPath: filepath.Join(tmpDir, "singbox.json"),
 		GatewayProberForTest: func() gateway.TopologyInfo {
 			return gateway.TopologyInfo{LANIP: "192.168.55.1", LANIface: "br-lan"}
 		},

@@ -243,3 +243,112 @@ func TestRestartClientServicesAfterSelfUpdate_TableDriven(t *testing.T) {
 		})
 	}
 }
+
+func TestRunStopSingboxWithDeps_PreservesEmbeddedWebUIAndPersistsStop(t *testing.T) {
+	cases := []struct {
+		name             string
+		goos             string
+		daemonRunning    bool
+		wantStopDaemon   int
+		wantNotifyReload int
+		wantStopSingBox  int
+		wantNeedsSingBox bool
+	}{
+		{
+			name:             "linux_unified_embedded_webui_never_kills_daemon_and_persists_stop",
+			goos:             "linux",
+			daemonRunning:    true,
+			wantStopDaemon:   0,
+			wantNotifyReload: 1,
+			wantStopSingBox:  1,
+			wantNeedsSingBox: false,
+		},
+		{
+			name:             "linux_daemon_not_running_still_persists_stop_without_reload",
+			goos:             "linux",
+			daemonRunning:    false,
+			wantStopDaemon:   0,
+			wantNotifyReload: 0,
+			wantStopSingBox:  1,
+			wantNeedsSingBox: false,
+		},
+		{
+			name:             "darwin_gui_noop_preserves_config",
+			goos:             "darwin",
+			daemonRunning:    false,
+			wantStopDaemon:   0,
+			wantNotifyReload: 0,
+			wantStopSingBox:  0,
+			wantNeedsSingBox: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			cfgPath := filepath.Join(tmpDir, "singctl.yaml")
+			initialCfg := &config.Config{
+				Subs: []config.Subscription{{Name: "main", URL: "https://example.com/sub"}},
+			}
+			if err := config.Save(cfgPath, initialCfg); err != nil {
+				t.Fatalf("save initial config: %v", err)
+			}
+			loaded, err := config.Load(cfgPath)
+			if err != nil {
+				t.Fatalf("load initial config: %v", err)
+			}
+
+			var stopDaemonCalls, reloadCalls, stopSBCalls int
+			deps := cmd.StopSingboxDeps{
+				GOOS:            tc.goos,
+				IsDaemonRunning: func() bool { return tc.daemonRunning },
+				StopDaemon:      func() error { stopDaemonCalls++; return nil },
+				NotifyReload:    func() bool { reloadCalls++; return true },
+				StopSingBox:     func(*config.Config) error { stopSBCalls++; return nil },
+			}
+
+			if err := cmd.RunStopSingboxWithDeps(loaded, cfgPath, deps); err != nil {
+				t.Fatalf("RunStopSingboxWithDeps failed: %v", err)
+			}
+			if stopDaemonCalls != tc.wantStopDaemon {
+				t.Fatalf("StopDaemon called %d times, want %d (must NEVER kill embedded WebUI daemon)", stopDaemonCalls, tc.wantStopDaemon)
+			}
+			if reloadCalls != tc.wantNotifyReload {
+				t.Fatalf("NotifyReload called %d times, want %d", reloadCalls, tc.wantNotifyReload)
+			}
+			if stopSBCalls != tc.wantStopSingBox {
+				t.Fatalf("StopSingBox called %d times, want %d", stopSBCalls, tc.wantStopSingBox)
+			}
+
+			st, err := os.Stat(cfgPath)
+			if err != nil {
+				t.Fatalf("stat config: %v", err)
+			}
+			if st.Mode().Perm() != 0600 {
+				t.Fatalf("expected config perm 0600, got %04o", st.Mode().Perm())
+			}
+
+			after, err := config.Load(cfgPath)
+			if err != nil {
+				t.Fatalf("reload config after stop: %v", err)
+			}
+			if after.NeedsSingBox() != tc.wantNeedsSingBox {
+				t.Fatalf("after stop NeedsSingBox()=%v, want %v (SingBoxEnabled=%v)",
+					after.NeedsSingBox(), tc.wantNeedsSingBox, after.Gateway.IsSingBoxEnabled())
+			}
+
+			if tc.goos == "linux" {
+				if !cmd.ClearSingBoxStoppedState(after, cfgPath) {
+					t.Fatalf("expected ClearSingBoxStoppedState to restore enabled state")
+				}
+				restarted, err := config.Load(cfgPath)
+				if err != nil {
+					t.Fatalf("reload config after clear: %v", err)
+				}
+				if !restarted.Gateway.IsSingBoxEnabled() || !restarted.NeedsSingBox() {
+					t.Fatalf("expected re-enabled sing-box after ClearSingBoxStoppedState")
+				}
+			}
+		})
+	}
+}

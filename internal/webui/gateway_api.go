@@ -217,6 +217,7 @@ func (s *Server) handleGatewayPut(w http.ResponseWriter, r *http.Request) {
 		MainRouterIP:       strings.TrimSpace(body.MainRouterIP),
 		SideRouterIP:       nextSideIP,
 		SideRouterFailover: cfg.Gateway.SideRouterFailover,
+		SingBoxEnabled:     cfg.Gateway.SingBoxEnabled,
 		ModemIP:            cfg.Gateway.ModemIP,
 		LANIface:           strings.TrimSpace(body.LANIface),
 		IPv6Mode:           desiredIPv6,
@@ -253,6 +254,9 @@ func (s *Server) handleGatewayPut(w http.ResponseWriter, r *http.Request) {
 		nextGw.SideRouterIP = ""
 		nextGw.SideRouterFailover = nil
 		nextGw.WorkMode = ""
+	}
+	if workModeRequested && (desiredWorkMode == config.WorkModeAudit || desiredWorkMode == config.WorkModeProxy) {
+		nextGw.SetSingBoxEnabled(true)
 	}
 	if nextGw.EffectiveIPv6Mode() == config.GatewayIPv6Off {
 		nextGw.IPv6Mode = config.GatewayIPv6Off

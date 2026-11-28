@@ -64,9 +64,31 @@ type GatewayConfig struct {
 	MainRouterIP       string `yaml:"main_router_ip,omitempty" json:"main_router_ip,omitempty"`
 	SideRouterIP       string `yaml:"side_router_ip,omitempty" json:"side_router_ip,omitempty"`
 	SideRouterFailover *bool  `yaml:"side_router_failover,omitempty" json:"side_router_failover,omitempty"`
+	SingBoxEnabled     *bool  `yaml:"singbox_enabled,omitempty" json:"singbox_enabled,omitempty"`
 	ModemIP            string `yaml:"modem_ip,omitempty" json:"modemIP,omitempty"`
 	LANIface           string `yaml:"lan_iface,omitempty" json:"lan_iface,omitempty"`
 	IPv6Mode           string `yaml:"ipv6_mode,omitempty" json:"ipv6_mode,omitempty"`
+}
+
+// IsSingBoxEnabled 返回用户期望是否启用本机 sing-box 内核（默认 nil 时为 true；显式 sb stop 后置为 false）。
+func (g GatewayConfig) IsSingBoxEnabled() bool {
+	if g.SingBoxEnabled == nil {
+		return true
+	}
+	return *g.SingBoxEnabled
+}
+
+// SetSingBoxEnabled 设置本机 sing-box 内核的期望启用状态（true 时置 nil 回归默认省略态）。
+func (g *GatewayConfig) SetSingBoxEnabled(enabled bool) {
+	if g == nil {
+		return
+	}
+	if enabled {
+		g.SingBoxEnabled = nil
+		return
+	}
+	v := false
+	g.SingBoxEnabled = &v
 }
 
 // IsSideRouterFailoverEnabled 返回旁路由离线时是否自动摘除策略路由回退主路由直连（默认 true）。
@@ -126,6 +148,7 @@ func (g GatewayConfig) IsEmpty() bool {
 		strings.TrimSpace(g.MainRouterIP) == "" &&
 		strings.TrimSpace(g.SideRouterIP) == "" &&
 		g.SideRouterFailover == nil &&
+		g.SingBoxEnabled == nil &&
 		strings.TrimSpace(g.ModemIP) == "" &&
 		strings.TrimSpace(g.LANIface) == "" &&
 		strings.TrimSpace(g.IPv6Mode) == ""
@@ -166,8 +189,11 @@ func (c *Config) IsDirectAuditMode() bool {
 	return c.EffectiveWorkMode() == WorkModeAudit
 }
 
-// NeedsSingBox 判断当前工作模式是否需要运行 sing-box 内核（审计模式恒为 true；代理模式需配置有效订阅；旁路由托管模式为 false）。
+// NeedsSingBox 判断当前工作模式与期望开关是否需要运行 sing-box 内核（显式停用或旁路由托管为 false；审计模式为 true；代理模式需有效订阅）。
 func (c *Config) NeedsSingBox() bool {
+	if c != nil && !c.Gateway.IsSingBoxEnabled() {
+		return false
+	}
 	switch c.EffectiveWorkMode() {
 	case WorkModeAudit:
 		return true

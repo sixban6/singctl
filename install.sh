@@ -53,8 +53,24 @@ can_open_tty() {
     [ -n "$p" ] && ( exec < "$p" ) 2>/dev/null
 }
 
-# 输出函数 (POSIX兼容) - 修复颜色输出
+# 写入静默详细日志（自动创建并收口为 0600 权限）
+log_detail() {
+    local level="$1" msg="$2"
+    local log_file="${SINGCTL_INSTALL_LOG:-/tmp/singctl-install.log}"
+    [ -n "$log_file" ] || return 0
+    {
+        if [ ! -f "$log_file" ]; then
+            : > "$log_file"
+            chmod 600 "$log_file" 2>/dev/null || true
+        fi
+        printf "%s [%s] %s\n" "$(timestamp)" "$level" "$msg" >> "$log_file"
+    } 2>/dev/null || true
+}
+
+# 输出函数 (POSIX兼容) — 默认归档至 0600 日志，仅在 -v / SINGCTL_VERBOSE=1 时实时回显
 echo_info() {
+    log_detail "INFO" "$1"
+    [ "${SINGCTL_VERBOSE:-0}" = "1" ] || return 0
     if supports_color; then
         printf "\033[0;36m%s [INFO] %s\033[0m\n" "$(timestamp)" "$1"
     else
@@ -63,6 +79,8 @@ echo_info() {
 }
 
 echo_success() {
+    log_detail "SUCCESS" "$1"
+    [ "${SINGCTL_VERBOSE:-0}" = "1" ] || return 0
     if supports_color; then
         printf "\033[0;32m%s [SUCCESS] %s\033[0m\n" "$(timestamp)" "$1"
     else
@@ -71,6 +89,8 @@ echo_success() {
 }
 
 echo_warning() {
+    log_detail "WARNING" "$1"
+    [ "${SINGCTL_VERBOSE:-0}" = "1" ] || return 0
     if supports_color; then
         printf "\033[0;33m%s [WARNING] %s\033[0m\n" "$(timestamp)" "$1"
     else
@@ -79,14 +99,51 @@ echo_warning() {
 }
 
 echo_error() {
+    log_detail "ERROR" "$1"
+    if [ -t 1 ] && [ "${TERM:-}" != "dumb" ]; then
+        printf "\r\033[2K"
+    fi
     if supports_color; then
-        printf "\033[0;31m%s [ERROR] %s\033[0m\n" "$(timestamp)" "$1"
+        printf "\033[2m│\033[0m  \033[1;91m✕ %s\033[0m\n" "$1"
     else
-        printf "%s [ERROR] %s\n" "$(timestamp)" "$1"
+        printf "│  ✕ %s\n" "$1"
     fi
 }
 
 # Clack 风格现代终端步骤导轨输出（POSIX 兼容，非 TTY 自动退化）
+ui_banner() {
+    local title="$1" subtitle="${2:-}"
+    if supports_color; then
+        printf "\033[0;36m╭─\033[0m \033[1;97m%s\033[0m\n" "$title"
+        if [ -n "$subtitle" ]; then
+            printf "\033[2m│  %s\033[0m\n" "$subtitle"
+        fi
+        printf "\033[2m│\033[0m\n"
+    else
+        printf "╭─ %s\n" "$title"
+        if [ -n "$subtitle" ]; then
+            printf "│  %s\n" "$subtitle"
+        fi
+        printf "│\n"
+    fi
+}
+
+ui_rail_blank() {
+    if supports_color; then
+        printf "\033[2m│\033[0m\n"
+    else
+        printf "│\n"
+    fi
+}
+
+ui_rail_note() {
+    if supports_color; then
+        printf "\033[2m│\033[0m  \033[2m%s\033[0m\n" "$1"
+    else
+        printf "│  %s\n" "$1"
+    fi
+}
+
 ui_step() {
     if supports_color; then
         printf "\033[0;36m◇\033[0m \033[1m%s\033[0m\n" "$1"
@@ -111,7 +168,7 @@ ui_warn() {
     fi
 }
 
-# 渲染简洁步骤进度条（真实终端下同轨单行原地刷新，完成后由 ui_done 折叠）
+# 渲染简洁步骤进度条（真实终端下同轨单行原地刷新，完成后由 ui_step_done 折叠）
 ui_progress() {
     local cur="$1" total="$2" label="$3"
     [ "$total" -gt 0 ] 2>/dev/null || total=1
@@ -123,7 +180,7 @@ ui_progress() {
     while [ "$i" -lt "$filled" ]; do bar="${bar}█"; i=$((i + 1)); done
     i=0
     while [ "$i" -lt "$empty" ]; do bar="${bar}░"; i=$((i + 1)); done
-    if [ -t 1 ] && [ "${TERM:-}" != "dumb" ]; then
+    if [ -t 1 ] && [ "${TERM:-}" != "dumb" ] && [ "${SINGCTL_VERBOSE:-0}" != "1" ]; then
         if supports_color; then
             printf "\r\033[2K\033[2m│\033[0m  \033[1;96m[%d/%d]\033[0m %s  \033[0;36m[%s]\033[0m %3d%%" "$cur" "$total" "$label" "$bar" "$pct"
         else
@@ -131,6 +188,117 @@ ui_progress() {
         fi
     else
         printf "│  [%d/%d] %s  [%s] %d%%\n" "$cur" "$total" "$label" "$bar" "$pct"
+    fi
+}
+
+# 将进行中步骤折叠为干净一致的绿勾单行
+ui_step_done() {
+    local cur="$1" total="$2" label="$3"
+    if [ -t 1 ] && [ "${TERM:-}" != "dumb" ]; then
+        printf "\r\033[2K"
+    fi
+    if supports_color; then
+        printf "\033[2m│\033[0m  \033[1;92m✓\033[0m [%d/%d] %s\n" "$cur" "$total" "$label"
+    else
+        printf "│  ✓ [%d/%d] %s\n" "$cur" "$total" "$label"
+    fi
+}
+
+# 渲染阶段完成 100% 满格总进度
+ui_finish_bar() {
+    local label="$1"
+    if [ -t 1 ] && [ "${TERM:-}" != "dumb" ]; then
+        printf "\r\033[2K"
+    fi
+    if supports_color; then
+        printf "\033[1;92m◆\033[0m \033[1m%s\033[0m  \033[1;92m[████████████████████]\033[0m \033[1;92m100%%\033[0m\n" "$label"
+    else
+        printf "◆ %s  [████████████████████] 100%%\n" "$label"
+    fi
+}
+
+# 计算含东亚宽字符与全角标点的终端显示列宽（ASCII/2字节符号/U+2xxx=1，CJK/全角/Emoji=2）
+ui_display_width() {
+    printf '%s' "$1" | od -An -tu1 | awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                b = $i + 0
+                if (b < 128) {
+                    w += 1
+                } else if (b >= 192 && b <= 226) {
+                    w += 1
+                } else if (b >= 227) {
+                    w += 2
+                }
+            }
+        }
+        END { print w + 0 }
+    '
+}
+
+ui_repeat_char() {
+    local ch="$1" count="$2" out="" i=0
+    while [ "$i" -lt "$count" ]; do
+        out="${out}${ch}"
+        i=$((i + 1))
+    done
+    printf "%s" "$out"
+}
+
+# 按真实终端显示列宽绘制挂在 Clack 导轨下的封闭圆角摘要卡（参数格式: "标签|内容"）
+ui_summary_card() {
+    local title="$1"
+    shift
+
+    local title_w=0 max_key_w=0 inner_w=56
+    title_w=$(ui_display_width "$title")
+    local min_title_w=$((title_w + 5))
+    [ "$min_title_w" -gt "$inner_w" ] && inner_w="$min_title_w"
+
+    local row="" k="" v="" kw=0 vw=0
+    for row in "$@"; do
+        k="${row%%|*}"
+        kw=$(ui_display_width "$k")
+        [ "$kw" -gt "$max_key_w" ] && max_key_w="$kw"
+    done
+
+    for row in "$@"; do
+        v="${row#*|}"
+        vw=$(ui_display_width "$v")
+        local req=$((max_key_w + vw + 6))
+        [ "$req" -gt "$inner_w" ] && inner_w="$req"
+    done
+
+    local top_dashes=$((inner_w - title_w - 3))
+    local top_fill="" bot_fill=""
+    top_fill=$(ui_repeat_char "─" "$top_dashes")
+    bot_fill=$(ui_repeat_char "─" "$inner_w")
+
+    if supports_color; then
+        printf "\033[2m│\033[0m  \033[0;36m╭─\033[0m \033[1;97m%s\033[0m \033[0;36m%s╮\033[0m\n" "$title" "$top_fill"
+    else
+        printf "│  ╭─ %s %s╮\n" "$title" "$top_fill"
+    fi
+
+    for row in "$@"; do
+        k="${row%%|*}"
+        v="${row#*|}"
+        kw=$(ui_display_width "$k")
+        vw=$(ui_display_width "$v")
+        local kpad="" vpad=""
+        kpad=$(ui_repeat_char " " "$((max_key_w - kw))")
+        vpad=$(ui_repeat_char " " "$((inner_w - 6 - max_key_w - vw))")
+        if supports_color; then
+            printf "\033[2m│\033[0m  \033[0;36m│\033[0m  \033[2m%s%s\033[0m  \033[1;97m%s\033[0m%s  \033[0;36m│\033[0m\n" "$k" "$kpad" "$v" "$vpad"
+        else
+            printf "│  │  %s%s  %s%s  │\n" "$k" "$kpad" "$v" "$vpad"
+        fi
+    done
+
+    if supports_color; then
+        printf "\033[2m│\033[0m  \033[0;36m╰%s╯\033[0m\n" "$bot_fill"
+    else
+        printf "│  ╰%s╯\n" "$bot_fill"
     fi
 }
 
@@ -161,11 +329,7 @@ ui_run_quiet() {
     if "$@" > "$step_tmp" 2>&1; then
         cat "$step_tmp" >> "$log_file" 2>/dev/null || true
         rm -f "$step_tmp"
-        if supports_color; then
-            printf "\r\033[2K\033[2m│\033[0m  \033[1;92m✓\033[0m [%d/%d] %s\n" "$cur" "$total" "$label"
-        else
-            printf "│  ✓ [%d/%d] %s\n" "$cur" "$total" "$label"
-        fi
+        ui_step_done "$cur" "$total" "$label"
         return 0
     else
         local rc=$?
@@ -186,21 +350,60 @@ ui_run_quiet() {
     fi
 }
 
-# 错误处理
+# 静默执行可选步骤（失败时不阻断整体安装，转为醒目告警行并记录日志）
+ui_run_quiet_optional() {
+    local cur="$1" total="$2" label="$3" warn_msg="$4"
+    shift 4
+    local log_file="${SINGCTL_INSTALL_LOG:-/tmp/singctl-install.log}"
+    local step_tmp="${log_file}.step.$$"
+    touch "$log_file" 2>/dev/null || true
+    chmod 600 "$log_file" 2>/dev/null || true
+    ui_progress "$cur" "$total" "$label"
+    if "$@" > "$step_tmp" 2>&1; then
+        cat "$step_tmp" >> "$log_file" 2>/dev/null || true
+        rm -f "$step_tmp"
+        ui_step_done "$cur" "$total" "$label"
+    else
+        cat "$step_tmp" >> "$log_file" 2>/dev/null || true
+        rm -f "$step_tmp"
+        if [ -t 1 ] && [ "${TERM:-}" != "dumb" ]; then
+            printf "\r\033[2K"
+        fi
+        if supports_color; then
+            printf "\033[2m│\033[0m  \033[1;93m▲\033[0m [%d/%d] %s\n" "$cur" "$total" "$warn_msg"
+        else
+            printf "│  ▲ [%d/%d] %s\n" "$cur" "$total" "$warn_msg"
+        fi
+    fi
+    return 0
+}
+
+# 错误处理（失败时爆出最近 20 行详细日志诊断）
 error_exit() {
     echo_error "$1"
+    local log_file="${SINGCTL_INSTALL_LOG:-/tmp/singctl-install.log}"
+    if [ -s "$log_file" ]; then
+        if supports_color; then
+            printf "\033[1;91m│  ╭─ \033[1;41;97m[高危]\033[1;91m 安装中断 · 错误诊断 ───────────────────────────────────╮\033[0m\n"
+            printf "\033[1;91m│  │  %s (完整日志: %s)\033[0m\n" "$1" "$log_file"
+        else
+            printf "│  ╭─ [高危] 安装中断 · 错误诊断 ───────────────────────────────────────╮\n"
+            printf "│  │  %s (完整日志: %s)\n" "$1" "$log_file"
+        fi
+        tail -n 20 "$log_file" 2>/dev/null | sed 's/^/│    /' || true
+        printf "│  ╰────────────────────────────────────────────────────────────────────╯\n"
+    fi
     cleanup
     exit 1
 }
 
-# 清理函数
+# 清理函数（静默回收临时目录，不破坏 Clack 尾笔排版）
 cleanup() {
     if [ -n "${BOOTSTRAP_TMP_SCRIPT:-}" ] && [ -f "$BOOTSTRAP_TMP_SCRIPT" ]; then
         rm -f "$BOOTSTRAP_TMP_SCRIPT" 2>/dev/null || true
     fi
     if [ -d "$TEMP_DIR" ]; then
         rm -rf "$TEMP_DIR"
-        echo_info "清理临时目录: $TEMP_DIR"
     fi
 }
 
@@ -313,7 +516,7 @@ ensure_root() {
             escalator="sudo"
         else
             echo_error "当前为非 root 用户且无交互终端 (/dev/tty)，无法输入 sudo 密码"
-            echo_info "请切换 root 用户运行，或在交互终端执行: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPO/main/install.sh | sudo sh"
+            ui_rail_note "请切换 root 用户运行，或在交互终端执行: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPO/main/install.sh | sudo sh"
             exit 1
         fi
     elif [ "$has_tty" = "true" ] && command -v doas >/dev/null 2>&1; then
@@ -322,9 +525,17 @@ ensure_root() {
         escalator="su"
     else
         echo_error "此脚本需要管理员 (root) 权限运行，且当前环境未检测到可用的 sudo / doas"
-        echo_info "请切换至 root 用户后执行: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPO/main/install.sh | sh"
+        ui_rail_note "请切换至 root 用户后执行: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPO/main/install.sh | sh"
         exit 1
     fi
+
+    for _arg in "$@"; do
+        case "$_arg" in
+            -v|--verbose)
+                SINGCTL_VERBOSE=1
+                ;;
+        esac
+    done
 
     local script_path=""
     if is_reusable_script_file "$0"; then
@@ -351,7 +562,13 @@ ensure_root() {
             ;;
     esac
 
+    if [ "${SINGCTL_BANNER_SHOWN:-0}" != "1" ]; then
+        ui_banner "SingCtl 一键安装向导" "自动识别平台与拓扑 · SHA-256 强校验 · 全程零摩擦引导"
+        SINGCTL_BANNER_SHOWN="1"
+    fi
+
     set -- "SINGCTL_ESCALATED=1" \
+        ${SINGCTL_BANNER_SHOWN:+"SINGCTL_BANNER_SHOWN=$SINGCTL_BANNER_SHOWN"} \
         ${invoking_user:+"SINGCTL_INVOKING_USER=$invoking_user"} \
         ${PREFER_MIRROR:+"SINGCTL_PREFER_MIRROR=$PREFER_MIRROR"} \
         ${SINGCTL_VERBOSE:+"SINGCTL_VERBOSE=$SINGCTL_VERBOSE"} \
@@ -361,6 +578,7 @@ ensure_root() {
         ${SINGCTL_ROOT_PREFIX:+"SINGCTL_ROOT_PREFIX=$SINGCTL_ROOT_PREFIX"} \
         ${SINGCTL_INSTALL_LOG:+"SINGCTL_INSTALL_LOG=$SINGCTL_INSTALL_LOG"} \
         ${SINGCTL_BOOTSTRAP_DIR:+"SINGCTL_BOOTSTRAP_DIR=$SINGCTL_BOOTSTRAP_DIR"} \
+        ${SINGCTL_CHECKSUMS_URL:+"SINGCTL_CHECKSUMS_URL=$SINGCTL_CHECKSUMS_URL"} \
         "sh" "$script_path" "$@"
 
     local rc=0
@@ -732,7 +950,7 @@ download_archive_from_sources() {
 }
 
 download_and_extract() {
-    ui_progress 1 4 "下载 SingCtl 安装包"
+    ui_progress 2 4 "下载官方安装包 ($PACKAGE_FILENAME)"
 
     # 1. 创建临时目录
     mkdir -p "$TEMP_DIR"
@@ -753,27 +971,23 @@ download_and_extract() {
             error_exit "下载失败，所有下载源均不可达，请检查主机网络连接"
         fi
     fi
+    ui_step_done 2 4 "下载官方安装包 ($PACKAGE_FILENAME)"
 
-    # 3. sha256 校验（优先从 GitHub 直连获取校验和，不可达时回退镜像并严格比对 SHA256）
-    ui_progress 2 4 "校验 SHA-256 签名完整性"
+    # 3. sha256 校验与解压修复权限
+    ui_progress 3 4 "校验 SHA-256 签名完整性"
     verify_checksum
 
-    # 4. 解压并立即释放压缩包占用的 /tmp 内存盘空间
-    ui_progress 3 4 "解压并修复可执行权限"
     if ! tar -xzf "$tar_file" -C "$TEMP_DIR"; then
         error_exit "解压失败"
     fi
     rm -f "$tar_file"
 
-    # 5. 修复可执行权限（POSIX 写法）
+    # 修复可执行权限（POSIX 写法）
     echo_info "修复可执行权限..."
-    # 用 find 查找所有文件，再用 test -x 判断是否可执行
     find "$TEMP_DIR" -type f | while IFS= read -r binary; do
         if [ -f "$binary" ] && [ -x "$binary" ]; then
-            # 已经可执行就跳过（通常 tar 已带 x 位）
             :
         elif [ -f "$binary" ]; then
-            # 否则统一加执行位
             chmod +x "$binary"
         fi
 
@@ -786,12 +1000,13 @@ download_and_extract() {
     done
 
     echo_success "权限修复完成"
+    ui_step_done 3 4 "校验 SHA-256 签名完整性"
 }
 
 # 校验下载包的 sha256
 verify_checksum() {
     local filename="$PACKAGE_FILENAME"
-    local checksums_url="https://github.com/$GITHUB_REPO/releases/download/$LATEST_VERSION/checksums.txt"
+    local checksums_url="${SINGCTL_CHECKSUMS_URL:-https://github.com/$GITHUB_REPO/releases/download/$LATEST_VERSION/checksums.txt}"
     local expected actual
 
     if [ "$SINGCTL_SKIP_CHECKSUM" = "1" ]; then
@@ -800,22 +1015,31 @@ verify_checksum() {
     fi
 
     echo_info "获取官方 SHA256 校验和文件 (checksums.txt)..."
-    if [ "$PREFER_MIRROR" = "true" ]; then
-        if ! curl -fsSL --connect-timeout 5 --max-time 15 -o "$TEMP_DIR/checksums.txt" "https://ghfast.top/$checksums_url" && \
-           ! curl -fsSL --connect-timeout 5 --max-time 15 -o "$TEMP_DIR/checksums.txt" "https://gh-proxy.com/$checksums_url" && \
-           ! curl -fsSL --connect-timeout 5 --max-time 15 -o "$TEMP_DIR/checksums.txt" "$checksums_url"; then
-            error_exit "无法获取 checksums.txt，已中止安装。请检查网络后重试；确要跳过请设置 SINGCTL_SKIP_CHECKSUM=1"
-        fi
-    else
-        if ! curl -fsSL --connect-timeout 5 --max-time 10 -o "$TEMP_DIR/checksums.txt" "$checksums_url"; then
-            PREFER_MIRROR="true"
-            echo_warning "GitHub 直连获取 checksums.txt 超时，尝试通过加速镜像获取..."
-            if ! curl -fsSL --connect-timeout 5 --max-time 15 -o "$TEMP_DIR/checksums.txt" "https://ghfast.top/$checksums_url" && \
-               ! curl -fsSL --connect-timeout 5 --max-time 15 -o "$TEMP_DIR/checksums.txt" "https://gh-proxy.com/$checksums_url"; then
-                error_exit "无法获取 checksums.txt，已中止安装。请检查网络后重试；确要跳过请设置 SINGCTL_SKIP_CHECKSUM=1"
+    case "$checksums_url" in
+        file://*)
+            if ! curl -fsSL --connect-timeout 5 --max-time 10 -o "$TEMP_DIR/checksums.txt" "$checksums_url"; then
+                error_exit "无法读取本地校验和文件 ($checksums_url)"
             fi
-        fi
-    fi
+            ;;
+        *)
+            if [ "$PREFER_MIRROR" = "true" ]; then
+                if ! curl -fsSL --connect-timeout 5 --max-time 15 -o "$TEMP_DIR/checksums.txt" "https://ghfast.top/$checksums_url" && \
+                   ! curl -fsSL --connect-timeout 5 --max-time 15 -o "$TEMP_DIR/checksums.txt" "https://gh-proxy.com/$checksums_url" && \
+                   ! curl -fsSL --connect-timeout 5 --max-time 15 -o "$TEMP_DIR/checksums.txt" "$checksums_url"; then
+                    error_exit "无法获取 checksums.txt，已中止安装。请检查网络后重试；确要跳过请设置 SINGCTL_SKIP_CHECKSUM=1"
+                fi
+            else
+                if ! curl -fsSL --connect-timeout 5 --max-time 10 -o "$TEMP_DIR/checksums.txt" "$checksums_url"; then
+                    PREFER_MIRROR="true"
+                    echo_warning "GitHub 直连获取 checksums.txt 超时，尝试通过加速镜像获取..."
+                    if ! curl -fsSL --connect-timeout 5 --max-time 15 -o "$TEMP_DIR/checksums.txt" "https://ghfast.top/$checksums_url" && \
+                       ! curl -fsSL --connect-timeout 5 --max-time 15 -o "$TEMP_DIR/checksums.txt" "https://gh-proxy.com/$checksums_url"; then
+                        error_exit "无法获取 checksums.txt，已中止安装。请检查网络后重试；确要跳过请设置 SINGCTL_SKIP_CHECKSUM=1"
+                    fi
+                fi
+            fi
+            ;;
+    esac
 
     expected=$(awk -v f="$filename" '$2 == f || $2 == "*"f {print tolower($1)}' "$TEMP_DIR/checksums.txt")
     if [ -z "$expected" ]; then
@@ -835,6 +1059,7 @@ verify_checksum() {
 
 # 安装文件
 install_files() {
+    local log_file="${SINGCTL_INSTALL_LOG:-/tmp/singctl-install.log}"
     echo_info "开始安装..."
 
     # ----------------------------------------------------------
@@ -845,9 +1070,7 @@ install_files() {
     
     # 如果没找到，尝试查找可执行文件 (POSIX兼容写法)
     if [ ! -f "$binary_file" ]; then
-        # 使用-executable替代-perm +111，更安全
         binary_file=$(find "$TEMP_DIR" -type f -name "*singctl*" | head -1)
-        # 如果还是没找到，尝试更广泛的查找
         if [ ! -f "$binary_file" ]; then
             binary_file=$(find "$TEMP_DIR" -type f | grep singctl | head -1)
         fi
@@ -880,7 +1103,9 @@ install_files() {
             cp "$CONFIG_FILE" "$backup_file"
 
             echo_info "保留已有配置并执行配置合并迁移..."
-            "$INSTALL_DIR/singctl" internal-migrate --config "$CONFIG_FILE" --template "$configs_dir/singctl.yaml" || echo_warning "配置合并迁移失败，保留现有配置"
+            if ! "$INSTALL_DIR/singctl" internal-migrate --config "$CONFIG_FILE" --template "$configs_dir/singctl.yaml" >> "$log_file" 2>&1; then
+                echo_warning "配置合并迁移失败，保留现有配置"
+            fi
 
             # 仅复制不存在的其余默认配置文件，绝不覆盖已有文件
             for f in "$configs_dir"/*; do
@@ -1241,7 +1466,7 @@ detect_runtime_role() {
 
     if [ "$OS" = "darwin" ]; then
         DETECTED_ROLE="client"
-        DETECTED_ROLE_REASON="macOS 客户端环境"
+        DETECTED_ROLE_REASON="macOS 桌面环境"
         DETECTED_ROLE_CONFIDENCE="high"
         return 0
     fi
@@ -1384,6 +1609,14 @@ configure_gateway_mode() {
     detect_recommended_gateway_mode
     local recommended_gw_mode="$RECOMMENDED_GW_MODE"
 
+    # macOS 为个人桌面客户端，默认直落 main 模式，无需向用户展示路由器术语
+    if [ "${OS:-}" = "darwin" ] && [ -z "$cli_gw_mode" ]; then
+        SELECTED_GW_MODE="main"
+        write_gateway_config "main" ""
+        log_detail "INFO" "macOS 桌面端默认保持 main 模式"
+        return 0
+    fi
+
     local tty_path="${SINGCTL_TTY_PATH:-/dev/tty}"
     local has_tty="false"
     if can_open_tty "$tty_path"; then
@@ -1393,14 +1626,12 @@ configure_gateway_mode() {
     local tty_fd_open="false"
     if [ -n "$cli_gw_mode" ]; then
         SELECTED_GW_MODE="$cli_gw_mode"
-        ui_done "使用命令行指定网关模式: ${SELECTED_GW_MODE}"
-    elif [ "$gw_auto_yes" = "true" ] || [ "$has_tty" != "true" ] || [ "$OS" = "darwin" ] || [ "$DETECTED_GW_CONFIDENCE" = "high" ]; then
+    elif [ "$gw_auto_yes" = "true" ] || [ "$has_tty" != "true" ] || [ "$DETECTED_GW_CONFIDENCE" = "high" ]; then
         SELECTED_GW_MODE="$recommended_gw_mode"
-        ui_done "自动识别网关拓扑: ${SELECTED_GW_MODE} (可通过 --side-router / --main-router 覆盖)"
     else
         exec 3< "$tty_path"
         tty_fd_open="true"
-        printf "\n"
+        ui_rail_blank
         ui_step "网关拓扑存在多种可能，请选择当前设备部署定位:"
         printf "│  [1] 主路由模式 (Main Router) — 设备接管拨号或处于网络出口\n"
         printf "│  [2] 旁路由模式 (Side Router) — 单臂接入现有主路由局域网 (${DETECTED_MAIN_GW:-自动探测})\n"
@@ -1426,13 +1657,11 @@ configure_gateway_mode() {
             exec 3<&- 2>/dev/null || true
         fi
         write_gateway_config "main" ""
-        ui_done "已配置【主路由模式 (main)】"
+        ui_done "网关拓扑: 主路由模式 (main)"
         return 0
     fi
 
-    if [ -n "$DETECTED_LAN_IP" ]; then
-        ui_done "旁路由本机局域网地址: $DETECTED_LAN_IP (网卡: ${DETECTED_LAN_IFACE:-未知})"
-    fi
+    log_detail "INFO" "旁路由本机局域网地址: ${DETECTED_LAN_IP:-未知} (网卡: ${DETECTED_LAN_IFACE:-未知})"
 
     if [ -n "$cli_main_ip" ]; then
         if ! is_valid_unicast_ipv4 "$cli_main_ip"; then
@@ -1444,7 +1673,6 @@ configure_gateway_mode() {
         SELECTED_MAIN_ROUTER_IP="$cli_main_ip"
     elif [ -n "$DETECTED_MAIN_GW" ] && is_valid_unicast_ipv4 "$DETECTED_MAIN_GW" && [ "$DETECTED_MAIN_GW" != "$DETECTED_LAN_IP" ] && probe_gateway_reachable "$DETECTED_MAIN_GW"; then
         SELECTED_MAIN_ROUTER_IP="$DETECTED_MAIN_GW"
-        ui_done "已自动确认可达上级主路由网关: $SELECTED_MAIN_ROUTER_IP"
     elif [ "$gw_auto_yes" != "true" ] && [ "$has_tty" = "true" ]; then
         if [ "$tty_fd_open" != "true" ]; then
             exec 3< "$tty_path"
@@ -1452,9 +1680,9 @@ configure_gateway_mode() {
         fi
         while :; do
             if [ -n "$DETECTED_MAIN_GW" ]; then
-                printf "➜ 暂未探测到主路由 ICMP 响应，请确认上级主路由(网关) IP [回车使用: %s / 输入新 IP 修改]: " "$DETECTED_MAIN_GW"
+                printf "│  ➜ 暂未探测到主路由 ICMP 响应，请确认上级主路由(网关) IP [回车使用: %s / 输入新 IP 修改]: " "$DETECTED_MAIN_GW"
             else
-                printf "➜ 未探测到默认网关，请输入上级主路由(网关) IP (如 192.168.1.1): "
+                printf "│  ➜ 未探测到默认网关，请输入上级主路由(网关) IP (如 192.168.1.1): "
             fi
             local input_gw=""
             if ! read -r input_gw <&3; then
@@ -1494,19 +1722,19 @@ configure_gateway_mode() {
     fi
 
     write_gateway_config "side" "$SELECTED_MAIN_ROUTER_IP"
-    ui_done "旁路由模式已写入配置 (上级主路由: $SELECTED_MAIN_ROUTER_IP)"
+    ui_done "网关拓扑: 旁路由模式 (side · 上级主路由 $SELECTED_MAIN_ROUTER_IP)"
 }
 
-# 打印旁路由专属终端/主路由 DHCP 接入指引
+# 打印旁路由专属终端/主路由 DHCP 接入指引（封闭圆角卡）
 show_side_router_guide() {
     [ "$SELECTED_GW_MODE" = "side" ] || return 0
     local side_ip="${DETECTED_LAN_IP:-<旁路由IP>}"
     local main_ip="${SELECTED_MAIN_ROUTER_IP:-<主路由IP>}"
-    printf "\n"
-    echo_info "📌 旁路由接入配置指引 (本机旁路由: $side_ip | 上级主路由: $main_ip):"
-    echo "  • 单设备手动接入: 将手机/电脑的【默认网关】与【DNS】同时设为 $side_ip"
-    echo "  • 全屋 DHCP 自动生效: 在主路由 ($main_ip) 的【LAN / DHCP 服务器】设置中将默认网关与 DNS 设为 $side_ip（切勿修改主路由 WAN 口上游 DNS）"
-    echo "  • 重要防坑提醒: 旁路由自身建议使用静态 IP，并在主路由关闭 LAN 侧 IPv6 RA/DHCPv6 通告以防流量绕过旁路由"
+    ui_rail_blank
+    ui_summary_card "旁路由 DHCP 接入指引" \
+        "单设备接入|网关与 DNS 均设为 $side_ip" \
+        "全屋自动生效|主路由 ($main_ip) LAN DHCP 网关/DNS 指向 $side_ip" \
+        "防绕流提示|建议固定旁路由静态 IP 并关闭主路由 LAN IPv6 通告"
 }
 
 # 配置订阅
@@ -1522,29 +1750,29 @@ configure_subscription() {
 
     if [ -f "$CONFIG_FILE" ] && sed 's/#.*//' "$CONFIG_FILE" | grep -Eq 'url:[[:space:]]*["'"'"']?https?://' && \
        ! sed 's/#.*//' "$CONFIG_FILE" | grep -Eq 'url:[[:space:]]*["'"'"']?https://example\.com/subscription["'"'"']?[[:space:]]*$'; then
-        echo_info "检测到已有订阅配置，自动保留现有订阅"
+        ui_rail_note "已保留现有订阅配置 ($CONFIG_FILE)"
         return 0
     fi
 
     if [ "$sub_auto_yes" = "true" ]; then
-        echo_info "非交互模式跳过订阅输入（安装后可在 :8090 WebUI 配置）"
+        ui_rail_note "无人值守模式已跳过订阅输入 (稍后可在 :8090 Web 面板导入)"
         return 0
     fi
 
-    ui_step "配置客户端订阅链接（直接回车跳过，安装后可在 :8090 WebUI 直接填写）"
+    ui_step "配置客户端订阅链接 (直接回车跳过，稍后可在 :8090 Web 面板填写)"
 
-    printf "│  订阅URL: "
+    printf "│  ➜ 订阅 URL: "
 
     # 直接从 /dev/tty 读取，绕过管道限制
     local tty_path="${SINGCTL_TTY_PATH:-/dev/tty}"
     if can_open_tty "$tty_path"; then
         read -r sub_url < "$tty_path" || sub_url=""
     else
-        echo_warning "无法获取终端输入，请手动编辑配置文件: $CONFIG_FILE"
+        ui_rail_note "无法获取终端输入，稍后可在 :8090 Web 面板填写订阅"
         return 0
     fi
 
-    [ -z "$sub_url" ] && { echo_info "跳过订阅配置"; return 0; }
+    [ -z "$sub_url" ] && { ui_rail_note "已跳过订阅输入 (稍后可在 :8090 Web 面板填写)"; return 0; }
 
     if [ -f "$CONFIG_FILE" ]; then
         # OSX sed syntax compat
@@ -1552,7 +1780,7 @@ configure_subscription() {
         rm -f "${CONFIG_FILE}.bak"
         chmod 600 "$CONFIG_FILE" 2>/dev/null || true
         fix_macos_config_owner
-        echo_success "订阅连接已更新到 $CONFIG_FILE"
+        ui_done "订阅链接已安全写入配置 (0600)"
     else
         echo_error "配置文件不存在，无法设置订阅，请手动编辑。"
     fi
@@ -1833,11 +2061,11 @@ resolve_install_mode() {
     fi
 
     if [ "$AUTO_YES" = "true" ] || [ "$has_tty" != "true" ] || [ "$DETECTED_ROLE_CONFIDENCE" = "high" ]; then
-        ui_done "自动识别角色: ${role_label} — ${DETECTED_ROLE_REASON} (可传 --client / --server 覆盖)"
+        ui_done "自动识别角色: ${role_label} — ${DETECTED_ROLE_REASON}"
         return 0
     fi
 
-    printf "\n"
+    ui_rail_blank
     ui_step "环境自动识别 (存在二义性): ${role_label} — ${DETECTED_ROLE_REASON}"
 
     exec 3< "$tty_path"
@@ -1868,6 +2096,156 @@ resolve_install_mode() {
     ui_done "已确认安装角色: ${SELECTED_INSTALL_MODE}"
 }
 
+# 启动/重启客户端 WebUI 管理后台
+start_client_webui() {
+    run_as_client_user "$INSTALL_DIR/singctl" web stop >/dev/null 2>&1 || true
+    run_as_client_user "$INSTALL_DIR/singctl" web start --config "$CONFIG_FILE"
+}
+
+# 格式化客户端 WebUI 展示地址（macOS 突出本机直连入口并附带局域网访问地址）
+format_client_web_display() {
+    local web_url="$1"
+    if [ "${OS:-}" = "darwin" ]; then
+        if [ -n "$web_url" ] && [ "$web_url" != "http://127.0.0.1:8090" ]; then
+            printf "http://127.0.0.1:8090 (局域网: %s)" "$web_url"
+        else
+            printf "http://127.0.0.1:8090"
+        fi
+        return 0
+    fi
+    printf "%s" "$web_url"
+}
+
+# 客户端安装模式部署与服务编排
+setup_client_mode() {
+    ui_step "进入【客户端模式】部署流程"
+    configure_gateway_mode "$@"
+    configure_subscription "$@"
+    init_singbox_config
+
+    local tty_path="${SINGCTL_TTY_PATH:-/dev/tty}"
+    local web_url=""
+    web_url=$(run_as_client_user "$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || true)
+    [ -z "$web_url" ] && web_url=$(resolve_client_web_fallback_url)
+
+    local has_sub="false"
+    if [ -f "$CONFIG_FILE" ] && sed 's/#.*//' "$CONFIG_FILE" | grep -Eq 'url:[[:space:]]*["'"'"']?https?://' && \
+       ! sed 's/#.*//' "$CONFIG_FILE" | grep -Eq 'url:[[:space:]]*["'"'"']?https://example\.com/subscription["'"'"']?[[:space:]]*$'; then
+        has_sub="true"
+    fi
+
+    local step=0 total=4
+    if [ "$has_sub" = "true" ]; then
+        [ "$OS" = "linux" ] && total=5
+
+        if [ "$OS" = "linux" ]; then
+            step=$((step + 1))
+            if can_open_tty "$tty_path" && [ "$AUTO_YES" != "true" ]; then
+                ui_progress "$step" "$total" "初始化客户端防劫持 DNS (AdGuard Home)"
+                if "$INSTALL_DIR/singctl" dns install --config "$CONFIG_FILE" < "$tty_path" >> "${SINGCTL_INSTALL_LOG:-/tmp/singctl-install.log}" 2>&1; then
+                    ui_step_done "$step" "$total" "初始化客户端防劫持 DNS (AdGuard Home)"
+                else
+                    ui_warn "[$step/$total] AdGuard Home 自动安装未完成 (稍后可运行 singctl dns install)"
+                fi
+            else
+                ui_run_quiet_optional "$step" "$total" "初始化客户端防劫持 DNS (AdGuard Home)" \
+                    "AdGuard Home 自动安装未完成 (稍后可运行 singctl dns install)" \
+                    "$INSTALL_DIR/singctl" dns install --config "$CONFIG_FILE" --non-interactive
+            fi
+        fi
+
+        step=$((step + 1))
+        if check_singbox_installation; then
+            ui_run_quiet "$step" "$total" "安装/更新 sing-box 核心" "$INSTALL_DIR/singctl" sb install --config "$CONFIG_FILE"
+        else
+            local sb_ver=""
+            sb_ver=$(get_singbox_version || true)
+            ui_step_done "$step" "$total" "检查 sing-box 核心 (${sb_ver:+v${sb_ver} }已就绪)"
+        fi
+
+        step=$((step + 1))
+        ui_run_quiet "$step" "$total" "生成 sing-box 路由与 DNS 配置" run_as_client_user "$INSTALL_DIR/singctl" sb gen --config "$CONFIG_FILE"
+
+        step=$((step + 1))
+        ui_run_quiet "$step" "$total" "启动并重载代理核心服务" run_as_client_user "$INSTALL_DIR/singctl" sb restart --config "$CONFIG_FILE"
+
+        step=$((step + 1))
+        ui_run_quiet "$step" "$total" "启动客户端 WebUI 管理后台" start_client_webui
+
+        ui_finish_bar "客户端服务部署完成"
+    else
+        total=2
+        [ "$OS" = "linux" ] && total=3
+
+        if [ "$OS" = "linux" ]; then
+            step=$((step + 1))
+            if can_open_tty "$tty_path" && [ "$AUTO_YES" != "true" ]; then
+                ui_progress "$step" "$total" "初始化客户端防劫持 DNS (AdGuard Home)"
+                if "$INSTALL_DIR/singctl" dns install --config "$CONFIG_FILE" < "$tty_path" >> "${SINGCTL_INSTALL_LOG:-/tmp/singctl-install.log}" 2>&1; then
+                    ui_step_done "$step" "$total" "初始化客户端防劫持 DNS (AdGuard Home)"
+                else
+                    ui_warn "[$step/$total] AdGuard Home 自动安装未完成 (稍后可运行 singctl dns install)"
+                fi
+            else
+                ui_run_quiet_optional "$step" "$total" "初始化客户端防劫持 DNS (AdGuard Home)" \
+                    "AdGuard Home 自动安装未完成 (稍后可运行 singctl dns install)" \
+                    "$INSTALL_DIR/singctl" dns install --config "$CONFIG_FILE" --non-interactive
+            fi
+        fi
+
+        step=$((step + 1))
+        if check_singbox_installation; then
+            ui_run_quiet_optional "$step" "$total" "预安装 sing-box 核心组件" \
+                "sing-box 预安装未完成 (稍后可运行 singctl sb install)" \
+                "$INSTALL_DIR/singctl" sb install --config "$CONFIG_FILE"
+        else
+            local sb_ver=""
+            sb_ver=$(get_singbox_version || true)
+            ui_step_done "$step" "$total" "检查 sing-box 核心 (${sb_ver:+v${sb_ver} }已就绪)"
+        fi
+
+        step=$((step + 1))
+        ui_run_quiet "$step" "$total" "启动客户端 WebUI 管理后台" start_client_webui
+
+        ui_finish_bar "客户端基础环境就绪 (待导入订阅)"
+    fi
+
+    local latest_web_url=""
+    latest_web_url=$(run_as_client_user "$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || true)
+    [ -n "$latest_web_url" ] && web_url="$latest_web_url"
+    local web_display=""
+    web_display=$(format_client_web_display "$web_url")
+
+    ui_rail_blank
+    if [ "$has_sub" = "true" ]; then
+        ui_done "🎉 SingCtl 客户端部署完成！"
+    else
+        ui_done "🎉 SingCtl 客户端已安装就绪！"
+    fi
+
+    if [ "$OS" = "darwin" ]; then
+        ui_summary_card "本地管理控制台 (客户端 Web 入口)" \
+            "访问链接|$web_display" \
+            "运行形态|macOS 桌面客户端 (SFM.app + 本地控制台)" \
+            "配置文件|$CONFIG_FILE (权限 0600, 已归属当前用户)" \
+            "常用命令|singctl w status / singctl sb gen / singctl u s"
+    else
+        ui_summary_card "本地管理控制台 (客户端 Web 入口)" \
+            "访问链接|$web_display" \
+            "网关拓扑|${SELECTED_GW_MODE:-main}" \
+            "配置文件|$CONFIG_FILE (权限 0600)" \
+            "常用命令|singctl doctor / singctl dns status / singctl u s"
+    fi
+
+    show_side_router_guide
+    ui_rail_blank
+    if [ "$has_sub" = "true" ]; then
+        ui_outro "全部操作已完成，打开上方管理链接即可开始使用！"
+    else
+        ui_outro "基础环境已就绪，打开上方管理后台导入订阅即可启动！"
+    fi
+}
+
 # 模式选择与后续引导
 select_mode_and_setup() {
     resolve_install_mode "$@"
@@ -1875,8 +2253,7 @@ select_mode_and_setup() {
 
     local tty_path="${SINGCTL_TTY_PATH:-/dev/tty}"
     if [ "$mode" = "server" ]; then
-        ui_step "进入【服务端模式】，正在交由 SingCtl 向导完成自动配置与四核部署..."
-        printf "\n"
+        ui_outro "基础核心就绪，正在移交服务端部署向导..."
         if [ "$AUTO_YES" = "true" ]; then
             exec "$INSTALL_DIR/singctl" sr init --deploy -y
         elif can_open_tty "$tty_path"; then
@@ -1886,106 +2263,56 @@ select_mode_and_setup() {
         fi
     fi
 
-    ui_step "进入【客户端模式】部署流程"
-    configure_gateway_mode "$@"
-    configure_subscription "$@"
-    verify_installation
-    show_completion_info
-    init_singbox_config
-
-    # Linux / OpenWrt 客户端自动安装、免向导配置并启动本地防劫持 AdGuard Home
-    if [ "$OS" = "linux" ]; then
-        echo_info "正在安装并初始化客户端防劫持 DNS (AdGuard Home)..."
-        if can_open_tty "$tty_path" && [ "$AUTO_YES" != "true" ]; then
-            "$INSTALL_DIR/singctl" dns install --config "$CONFIG_FILE" < "$tty_path" || echo_warning "AdGuard Home 自动安装未完成 (将继续部署 sing-box，稍后可手动运行 singctl dns install)"
-        else
-            "$INSTALL_DIR/singctl" dns install --config "$CONFIG_FILE" --non-interactive || echo_warning "AdGuard Home 自动安装未完成 (将继续部署 sing-box，稍后可手动运行 singctl dns install)"
-        fi
-    fi
-
-    echo_success "安装脚本基础组件准备完成！"
-
-    # 检查配置文件是否有效订阅地址（先去掉注释行，避免示例被误判）
-    local web_url=""
-    web_url=$(run_as_client_user "$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || true)
-    [ -z "$web_url" ] && web_url=$(resolve_client_web_fallback_url)
-
-    if [ -f "$CONFIG_FILE" ] && sed 's/#.*//' "$CONFIG_FILE" | grep -Eq 'url:[[:space:]]*["'"'"']?https?://'; then
-        if check_singbox_installation; then
-            ui_run_quiet 1 4 "安装/更新 sing-box 核心" "$INSTALL_DIR/singctl" sb install --config "$CONFIG_FILE"
-        else
-            ui_done "[1/4] sing-box 内核已为最新版本"
-        fi
-
-        ui_run_quiet 2 4 "生成最新 sing-box 路由与 DNS 配置" run_as_client_user "$INSTALL_DIR/singctl" sb gen --config "$CONFIG_FILE"
-        ui_run_quiet 3 4 "启动并重载 sing-box 服务" run_as_client_user "$INSTALL_DIR/singctl" sb restart --config "$CONFIG_FILE"
-
-        run_as_client_user "$INSTALL_DIR/singctl" web stop >/dev/null 2>&1 || true
-        run_as_client_user "$INSTALL_DIR/singctl" web start --config "$CONFIG_FILE" >/dev/null 2>&1 || true
-        ui_done "[4/4] SingCtl WebUI 管理后台已就绪"
-        local latest_web_url=""
-        latest_web_url=$(run_as_client_user "$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || true)
-        [ -n "$latest_web_url" ] && web_url="$latest_web_url"
-
-        printf "│\n"
-        printf "│  ╭─ 🎉 SingCtl 客户端部署并启动完成 ──────────────────────╮\n"
-        printf "│  │  Web 管理后台 : %s\n" "$web_url"
-        printf "│  │  配置文件路径 : %s (0600)\n" "$CONFIG_FILE"
-        printf "│  │  常见诊断命令 : singctl doctor · singctl sb logs\n"
-        printf "│  ╰────────────────────────────────────────────────────────╯\n"
-
-        if [ "$OS" = "linux" ]; then
-            "$INSTALL_DIR/singctl" dns status --config "$CONFIG_FILE" 2>/dev/null || true
-        fi
-        show_side_router_guide
-        ui_outro "客户端部署完成，祝使用愉快！"
-    else
-        ui_warn "配置文件中尚未配置有效订阅"
-
-        # 预先安装好 sing-box 内核，免去用户后续手动安装步骤
-        if check_singbox_installation; then
-            ui_run_quiet 1 2 "预安装 sing-box 核心组件" "$INSTALL_DIR/singctl" sb install --config "$CONFIG_FILE" || true
-        else
-            ui_done "[1/2] sing-box 核心已就绪"
-        fi
-
-        # 自动拉起/重载 WebUI，让用户能直接在浏览器中填入订阅
-        run_as_client_user "$INSTALL_DIR/singctl" web stop >/dev/null 2>&1 || true
-        run_as_client_user "$INSTALL_DIR/singctl" web start --config "$CONFIG_FILE" >/dev/null 2>&1 || true
-        ui_done "[2/2] SingCtl WebUI 管理后台已就绪"
-        local latest_web_url=""
-        latest_web_url=$(run_as_client_user "$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || true)
-        [ -n "$latest_web_url" ] && web_url="$latest_web_url"
-
-        printf "│\n"
-        printf "│  ╭─ 🎉 SingCtl 客户端已就绪 (待导入订阅) ─────────────────╮\n"
-        printf "│  │  方式 1 (推荐) 浏览器打开 WebUI : %s\n" "$web_url"
-        printf "│  │  方式 2 手动编辑配置          : vim %s\n" "$CONFIG_FILE"
-        printf "│  │         填写订阅后执行         : singctl sb gen && singctl sb start\n"
-        printf "│  ╰────────────────────────────────────────────────────────╯\n"
-        if [ "$OS" = "linux" ]; then
-            "$INSTALL_DIR/singctl" dns status --config "$CONFIG_FILE" 2>/dev/null || true
-        fi
-        show_side_router_guide
-        ui_outro "基础组件已就绪，填写订阅即可启动！"
-    fi
+    setup_client_mode "$@"
 }
 
-# 主函数
-main() {
-    ensure_root "$@"
+# 第一阶段核心安装引导（静默进度条 + 0600 日志归档 + 失败诊断）
+run_core_bootstrap() {
+    local arg=""
+    for arg in "$@"; do
+        case "$arg" in
+            -v|--verbose)
+                SINGCTL_VERBOSE=1
+                ;;
+        esac
+    done
 
-    echo_info "开始安装 SingCtl..."
-    printf "\n"
+    local log_file="${SINGCTL_INSTALL_LOG:-/tmp/singctl-install.log}"
+    touch "$log_file" 2>/dev/null || true
+    chmod 600 "$log_file" 2>/dev/null || true
 
+    if [ "${SINGCTL_BANNER_SHOWN:-0}" != "1" ]; then
+        ui_banner "SingCtl 一键安装向导" "自动识别平台与拓扑 · SHA-256 强校验 · 全程零摩擦引导"
+        SINGCTL_BANNER_SHOWN="1"
+    else
+        ui_rail_blank
+    fi
+
+    ui_step "正在准备 SingCtl 核心组件 (详细日志: $log_file)"
+    ui_progress 1 4 "环境预检与最新版本探测"
     check_dependencies
     detect_system
     PRE_EXISTING_ROLE=$(detect_existing_installed_role)
     get_latest_version
     build_download_url "$@"
+    ui_step_done 1 4 "环境预检与版本探测 (${OS}/${ARCH} · ${LATEST_VERSION})"
+
     download_and_extract
+
+    ui_progress 4 4 "安装核心二进制与迁移配置"
     install_files
     purge_existing_singbox
+    verify_installation
+    ui_step_done 4 4 "安装核心二进制与配置就绪 ($INSTALL_DIR/singctl)"
+
+    ui_finish_bar "SingCtl 核心组件就绪"
+    ui_rail_blank
+}
+
+# 主函数
+main() {
+    ensure_root "$@"
+    run_core_bootstrap "$@"
     select_mode_and_setup "$@"
 }
 

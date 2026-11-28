@@ -49,7 +49,9 @@ func (m *Monitor) CheckHealth() HealthCheckResult {
 
 	if m != nil && m.config != nil && !m.config.NeedsSingBox() {
 		result.DNSOK = true
-		if m.config.IsDelegatedMode() {
+		if !m.config.Gateway.IsSingBoxEnabled() {
+			result.Details = "sing-box 已手动停用（守护进程与 WebUI 保持在线）"
+		} else if m.config.IsDelegatedMode() {
 			result.Details = "旁路由托管模式运行中（本机免运行 sing-box）"
 		} else {
 			result.Details = "当前模式无需运行 sing-box"

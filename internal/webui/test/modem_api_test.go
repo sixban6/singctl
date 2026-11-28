@@ -88,8 +88,9 @@ func TestModemAPI_StatusConfigBridgeAndEmbeddedConsole(t *testing.T) {
 	}
 
 	srv := webui.New(webui.Options{
-		ConfigPath:       cfgPath,
-		Version:          "v1.14.203-test",
+		ConfigPath:        cfgPath,
+		SingBoxConfigPath: filepath.Join(dir, "singbox.json"),
+		Version:           "v1.14.203-test",
 		ModemConsolePort: &ephemeralPort,
 		GatewayProberForTest: func() gateway.TopologyInfo {
 			return gateway.TopologyInfo{
