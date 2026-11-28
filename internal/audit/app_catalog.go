@@ -1,10 +1,21 @@
-// 文件职责：声明式细粒度应用与品类识别词典（优先精准匹配常见 App，未命中回退规则集与内置服务特征）。
+// 文件职责：声明式细粒度应用与品类识别词典（内置 YAML 嵌入基线 + 可选本地 YAML 热覆写 + 无锁原子快照）。
 package audit
 
 import (
 	"cmp"
+	"fmt"
 	"net"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"singctl/configs"
+	"singctl/internal/constant"
+	"singctl/internal/logger"
 )
 
 // AppCategory 定义设备画像中的应用大类枚举。
@@ -20,6 +31,13 @@ const (
 	AppCategoryOther       AppCategory = "other"
 )
 
+const (
+	catalogModeMerge         = "merge"
+	catalogModeReplace       = "replace"
+	defaultAppCatalogCheckTTL = 5 * time.Second
+	maxAppCatalogFileBytes    = 2 << 20 // 2 MiB 安全上限，防止异常超大文件拖慢路由器解析
+)
+
 // AppCatalogEntry 描述单个已识别应用的展示名、所属品类及是否属于系统/后台底座。
 type AppCatalogEntry struct {
 	Name          string
@@ -31,6 +49,68 @@ type AppCatalogEntry struct {
 type appCategoryMeta struct {
 	Category AppCategory
 	IsInfra  bool
+}
+
+// AppCatalogFile 描述声明式应用识别词典 YAML 文件结构。
+type AppCatalogFile struct {
+	Version int              `yaml:"version,omitempty"`
+	Mode    string           `yaml:"mode,omitempty"` // "" / "merge" (default) | "replace"
+	Apps    []AppCatalogItem `yaml:"apps"`
+}
+
+// AppCatalogItem 描述词典中单个应用的品类、别名与域名后缀集合。
+type AppCatalogItem struct {
+	Name     string   `yaml:"name"`
+	Category string   `yaml:"category,omitempty"`
+	Infra    *bool    `yaml:"infra,omitempty"` // 使用指针以支持 merge 模式省略时保留原有 infra 属性
+	Aliases  []string `yaml:"aliases,omitempty"`
+	Suffixes []string `yaml:"suffixes,omitempty"`
+}
+
+// AppCatalogStats 描述当前词典快照的统计与热重载状态。
+type AppCatalogStats struct {
+	AppCount     int
+	SuffixCount  int
+	AliasCount   int
+	HasOverride  bool
+	OverridePath string
+	LastErr      error
+}
+
+// AppCatalogOption 定义 AppCatalogStore 的可选构造参数。
+type AppCatalogOption func(*appCatalogStoreConfig)
+
+type appCatalogStoreConfig struct {
+	baseYAML    []byte
+	hasBaseYAML bool
+	nowFn       func() time.Time
+	checkTTL    time.Duration
+}
+
+// WithBaseYAML 指定基础词典 YAML 内容（未设置时默认使用 configs.DefaultAppCatalogYAML）。
+func WithBaseYAML(data []byte) AppCatalogOption {
+	return func(c *appCatalogStoreConfig) {
+		c.baseYAML = data
+		c.hasBaseYAML = true
+	}
+}
+
+// WithCatalogNowFunc 注入自定义时钟（便于单测确定性验证热重载 TTL 节流）。
+func WithCatalogNowFunc(fn func() time.Time) AppCatalogOption {
+	return func(c *appCatalogStoreConfig) {
+		if fn != nil {
+			c.nowFn = fn
+		}
+	}
+}
+
+// WithCatalogCheckTTL 设置覆盖文件 stat 检查节流周期（默认 5 秒）。
+func WithCatalogCheckTTL(d time.Duration) AppCatalogOption {
+	return func(c *appCatalogStoreConfig) {
+		if d > 0 {
+			c.checkTTL = d
+		}
+	}
 }
 
 var categoryDisplayLabels = map[AppCategory]string{
@@ -48,381 +128,35 @@ func CategoryDisplayLabel(cat AppCategory) string {
 	return cmp.Or(categoryDisplayLabels[cat], "其他网站")
 }
 
-// fineAppSuffixCatalog 按最具体域名后缀优先（最长后缀先命中）拆分子业务，解决单一大厂多 App 混同问题。
-var fineAppSuffixCatalog = map[string]string{
-	// 腾讯系拆分
-	"weixin.qq.com":      "微信",
-	"wx.qq.com":          "微信",
-	"weixinbridge.com":   "微信",
-	"servicewechat.com":  "微信",
-	"wechat.com":         "微信",
-	"wxgateway.com":      "微信",
-	"tenpay.com":         "微信",
-	"v.qq.com":           "腾讯视频",
-	"video.qq.com":       "腾讯视频",
-	"vv.video.qq.com":    "腾讯视频",
-	"wetvinfo.com":       "腾讯视频",
-	"y.qq.com":           "QQ音乐",
-	"qqmusic.qq.com":     "QQ音乐",
-	"game.qq.com":        "腾讯游戏",
-	"pvp.qq.com":         "腾讯游戏",
-	"iegcom.com":         "腾讯游戏",
-	"connect.qq.com":     "QQ",
-	"im.qq.com":          "QQ",
-	"qzone.qq.com":       "QQ",
-	"qpic.cn":            "QQ",
-	"qlogo.cn":           "QQ",
-	"gtimg.cn":           "QQ",
-	"qq.com":             "QQ",
-
-	// 字节跳动系拆分
-	"douyin.com":         "抖音",
-	"douyinvod.com":      "抖音",
-	"douyinpic.com":      "抖音",
-	"douyincdn.com":      "抖音",
-	"douyinliving.com":   "抖音",
-	"idouyinpic.com":    "抖音",
-	"idouyinvod.com":    "抖音",
-	"idouyinstatic.com":  "抖音",
-	"iesdouyin.com":      "抖音",
-	"amemv.com":          "抖音",
-	"byteeffecttos.com":  "抖音",
-	"wmzfylgdsz.com":     "抖音",
-	"sjxydc.com":         "抖音",
-	"tiktok.com":         "TikTok",
-	"tiktokv.com":    "TikTok",
-	"tiktokcdn.com":  "TikTok",
-	"ttwstatic.com":  "TikTok",
-	"feishu.cn":      "飞书",
-	"feishucdn.com":  "飞书",
-	"larksuite.com":  "飞书",
-	"larkoffice.com": "飞书",
-	"toutiao.com":    "今日头条",
-	"toutiaocdn.com": "今日头条",
-	"snssdk.com":     "今日头条",
-
-	// 视频娱乐
-	"youtube.com":     "YouTube",
-	"googlevideo.com": "YouTube",
-	"ytimg.com":       "YouTube",
-	"youtu.be":        "YouTube",
-	"ggpht.com":       "YouTube",
-	"bilibili.com":    "哔哩哔哩 Bilibili",
-	"bilivideo.com":   "哔哩哔哩 Bilibili",
-	"bilivideo.cn":    "哔哩哔哩 Bilibili",
-	"hdslb.com":       "哔哩哔哩 Bilibili",
-	"biliapi.net":     "哔哩哔哩 Bilibili",
-	"kuaishou.com":    "快手",
-	"yximgs.com":      "快手",
-	"gifshow.com":     "快手",
-	"kwimgs.com":      "快手",
-	"wsukwai.com":     "快手",
-	"wskwai.com":      "快手",
-	"kuaishouzt.com":  "快手",
-	"ksapisrv.com":    "快手",
-	"kwaixiaodian.com": "快手",
-	"ndcimgs.com":     "快手",
-	"iqiyi.com":       "爱奇艺",
-	"qiyipic.com":     "爱奇艺",
-	"qy.net":          "爱奇艺",
-	"youku.com":       "优酷",
-	"ykimg.com":       "优酷",
-	"netflix.com":     "Netflix",
-	"nflxvideo.net":   "Netflix",
-	"nflximg.net":     "Netflix",
-	"nflxext.com":     "Netflix",
-	"disneyplus.com":  "Disney+",
-	"bamgrid.com":     "Disney+",
-	"hbomax.com":      "HBO",
-	"max.com":         "HBO",
-	"primevideo.com":  "Prime Video",
-	"twitch.tv":       "Twitch",
-	"ttvnw.net":       "Twitch",
-
-	// 社交社区
-	"xiaohongshu.com":  "小红书",
-	"xhscdn.com":       "小红书",
-	"xhscdn.net":       "小红书",
-	"zhihu.com":        "知乎",
-	"zhimg.com":        "知乎",
-	"weibo.com":        "微博",
-	"weibo.cn":         "微博",
-	"weibocdn.com":     "微博",
-	"x.com":            "X (Twitter)",
-	"twitter.com":      "X (Twitter)",
-	"twimg.com":        "X (Twitter)",
-	"t.co":             "X (Twitter)",
-	"telegram.org":     "Telegram",
-	"t.me":             "Telegram",
-	"tdesktop.com":     "Telegram",
-	"telegra.ph":       "Telegram",
-	"discord.com":      "Discord",
-	"discordapp.com":   "Discord",
-	"discord.gg":       "Discord",
-	"discord.media":    "Discord",
-	"reddit.com":       "Reddit",
-	"redd.it":          "Reddit",
-	"redditmedia.com":  "Reddit",
-	"redditstatic.com": "Reddit",
-	"instagram.com":    "Instagram",
-	"cdninstagram.com": "Instagram",
-	"whatsapp.com":     "WhatsApp",
-	"whatsapp.net":     "WhatsApp",
-	"facebook.com":     "Meta / Facebook",
-	"fbcdn.net":        "Meta / Facebook",
-	"meta.ai":          "Meta / Facebook",
-
-	// AI 与开发
-	"openai.com":                        "OpenAI / ChatGPT",
-	"chatgpt.com":                       "OpenAI / ChatGPT",
-	"oaistatic.com":                     "OpenAI / ChatGPT",
-	"oaiusercontent.com":                "OpenAI / ChatGPT",
-	"anthropic.com":                     "Claude / Anthropic",
-	"claude.ai":                         "Claude / Anthropic",
-	"gemini.google.com":                 "Gemini",
-	"aistudio.google.com":               "Gemini",
-	"generativelanguage.googleapis.com": "Gemini",
-	"grok.com":                          "xAI / Grok",
-	"x.ai":                              "xAI / Grok",
-	"github.com":                        "GitHub",
-	"githubusercontent.com":             "GitHub",
-	"githubassets.com":                  "GitHub",
-	"github.io":                         "GitHub",
-	"dingtalk.com":                      "钉钉",
-	"notion.so":                         "Notion",
-	"notion.site":                       "Notion",
-	"notion-static.com":                 "Notion",
-	"cursor.sh":                         "Cursor",
-	"cursor.com":                        "Cursor",
-	"usemagpie.ai":                      "Magpie AI",
-	"exa.ai":                            "Exa AI",
-	"models.dev":                        "Models.dev",
-	"docker.com":                        "Docker",
-	"docker.io":                         "Docker",
-	"obsidian.md":                       "Obsidian",
-	"home-assistant.io":                 "Home Assistant",
-	"stackoverflow.com":                 "StackOverflow",
-	"sstatic.net":                       "StackOverflow",
-
-	// 购物、金融、出行与生活
-	"taobao.com":        "淘宝 / 天猫",
-	"tmall.com":         "淘宝 / 天猫",
-	"tbcdn.cn":          "淘宝 / 天猫",
-	"alipay.com":        "支付宝",
-	"alipayobjects.com": "支付宝",
-	"mashangfangxin.com": "阿里健康",
-	"jd.com":            "京东 JD",
-	"360buyimg.com":     "京东 JD",
-	"jd.hk":             "京东 JD",
-	"pinduoduo.com":     "拼多多 PDD",
-	"yangkeduo.com":     "拼多多 PDD",
-	"pddpic.com":        "拼多多 PDD",
-	"meituan.com":       "美团 Meituan",
-	"meituan.net":       "美团 Meituan",
-	"dianping.com":      "美团 Meituan",
-	"ctrip.com":         "携程 Ctrip",
-	"didiglobal.com":    "滴滴",
-	"xiaojukeji.com":    "滴滴",
-	"futunn.com":        "富途牛牛",
-	"futustatic.com":    "富途牛牛",
-	"nio.com":           "蔚来 NIO",
-	"bosszhipin.com":    "BOSS 直聘",
-
-	// 游戏与音乐
-	"honorofkings.com":           "王者荣耀国际服",
-	"hok5v5.com":                 "王者荣耀国际服",
-	"sgameglobal.com":            "王者荣耀国际服",
-	"proximabeta.com":            "王者荣耀国际服",
-	"levelinfinite.com":          "王者荣耀国际服",
-	"intlgame.com":               "王者荣耀国际服",
-	"singaporepaya.com":          "王者荣耀国际服",
-	"supercell.com":              "Supercell",
-	"supercellgame.cn":           "Supercell",
-	"yzfchat.com":                "腾讯游戏",
-	"steampowered.com":           "Steam",
-	"steamstatic.com":            "Steam",
-	"steamcontent.com":           "Steam",
-	"steamcommunity.com":           "Steam",
-	"playstation.com":            "PlayStation",
-	"playstation.net":            "PlayStation",
-	"sonyentertainmentnetwork.com": "PlayStation",
-	"nintendo.com":               "Nintendo",
-	"nintendo.net":               "Nintendo",
-	"nintendowifi.net":           "Nintendo",
-	"mihoyo.com":                 "米哈游",
-	"hoyoverse.com":              "米哈游",
-	"spotify.com":                "Spotify",
-	"scdn.co":                    "Spotify",
-	"music.apple.com":            "Apple Music",
-	"music.163.com":              "网易云音乐",
-	"music.126.net":              "网易云音乐",
-
-	// 系统与后台底座
-	"icloud.com":            "iCloud",
-	"icloud-content.com":    "iCloud",
-	"apple.com":             "Apple",
-	"apple.com.cn":          "Apple",
-	"mzstatic.com":          "Apple",
-	"aaplimg.com":           "Apple",
-	"cdn-apple.com":         "Apple",
-	"onedrive.com":          "OneDrive",
-	"sharepoint.com":        "OneDrive",
-	"1drv.ms":               "OneDrive",
-	"microsoft.com":         "Microsoft",
-	"windowsupdate.com":     "Microsoft",
-	"live.com":              "Microsoft",
-	"msn.com":               "Microsoft",
-	"trafficmanager.net":    "Microsoft",
-	"azureedge.net":         "Microsoft",
-	"google.com":            "Google",
-	"gstatic.com":           "Google",
-	"googleapis.com":        "Google",
-	"1e100.net":             "Google",
-	"cloudflare.com":        "Cloudflare",
-	"cloudflare-dns.com":    "Cloudflare",
-	"cloudflareclient.com":  "Cloudflare",
-	"tailscale.com":         "Tailscale 组网",
-	"tailscale.io":          "Tailscale 组网",
-	"alidns.com":            "阿里公共 DNS",
-	"dnspod.cn":             "腾讯 DNSPod",
-	"doh.pub":               "腾讯 DNSPod",
-	"dns.google":            "Google DNS",
-	"mi.com":                "小米 / 米家",
-	"miui.com":              "小米 / 米家",
-	"xiaomi.com":            "小米 / 米家",
-	"aliyun.com":            "阿里云",
-	"aliyuncs.com":          "阿里云",
-	"myqcloud.com":          "腾讯云",
-	"tencent-cloud.com":     "腾讯云",
-	"ghfast.top":            "GitHub 镜像",
-	"gh-proxy.com":          "GitHub 镜像",
-	"tsinghua.edu.cn":       "开源镜像站",
-	"anti-ad.net":           "广告规则源",
-	"tdos.vip":              "腾讯热更新 SDK",
-	"wikipedia.org":         "维基百科",
-	"wikimedia.org":         "维基百科",
+func isValidAppCategory(cat AppCategory) bool {
+	_, ok := categoryDisplayLabels[cat]
+	return ok
 }
 
-var catalogNameAlias = map[string]string{
-	"OpenAI":     "OpenAI / ChatGPT",
-	"AI / ChatGPT": "OpenAI / ChatGPT",
-	"Tailscale":  "Tailscale 组网",
-	"微信":         "微信",
-	"腾讯 / 微信":    "腾讯 / 微信",
+type compiledAppCatalog struct {
+	suffixToApp map[string]string
+	aliases     map[string]string
+	appMeta     map[string]appCategoryMeta
 }
 
-var catalogAppMeta = map[string]appCategoryMeta{
-	"YouTube":          {AppCategoryVideo, false},
-	"哔哩哔哩 Bilibili":    {AppCategoryVideo, false},
-	"抖音":               {AppCategoryVideo, false},
-	"TikTok":           {AppCategoryVideo, false},
-	"快手":               {AppCategoryVideo, false},
-	"腾讯视频":             {AppCategoryVideo, false},
-	"爱奇艺":              {AppCategoryVideo, false},
-	"优酷":               {AppCategoryVideo, false},
-	"Netflix":          {AppCategoryVideo, false},
-	"Disney+":          {AppCategoryVideo, false},
-	"HBO":              {AppCategoryVideo, false},
-	"Prime Video":      {AppCategoryVideo, false},
-	"Twitch":           {AppCategoryVideo, false},
-	"微信":               {AppCategorySocial, false},
-	"QQ":               {AppCategorySocial, false},
-	"腾讯 / 微信":          {AppCategorySocial, false},
-	"腾讯 Tencent":       {AppCategorySocial, false},
-	"今日头条":             {AppCategorySocial, false},
-	"字节 / 抖音":          {AppCategoryVideo, false},
-	"字节跳动 ByteDance":   {AppCategoryVideo, false},
-	"小红书":              {AppCategorySocial, false},
-	"知乎":               {AppCategorySocial, false},
-	"微博":               {AppCategorySocial, false},
-	"X (Twitter)":      {AppCategorySocial, false},
-	"Telegram":         {AppCategorySocial, false},
-	"Discord":          {AppCategorySocial, false},
-	"Reddit":           {AppCategorySocial, false},
-	"Instagram":        {AppCategorySocial, false},
-	"WhatsApp":         {AppCategorySocial, false},
-	"Meta / Facebook":  {AppCategorySocial, false},
-	"Meta":             {AppCategorySocial, false},
-	"OpenAI / ChatGPT": {AppCategoryAIDev, false},
-	"Claude / Anthropic": {AppCategoryAIDev, false},
-	"Gemini":           {AppCategoryAIDev, false},
-	"xAI / Grok":       {AppCategoryAIDev, false},
-	"GitHub":           {AppCategoryAIDev, false},
-	"飞书":               {AppCategoryAIDev, false},
-	"钉钉":               {AppCategoryAIDev, false},
-	"Notion":           {AppCategoryAIDev, false},
-	"Cursor":           {AppCategoryAIDev, false},
-	"Magpie AI":        {AppCategoryAIDev, false},
-	"Exa AI":           {AppCategoryAIDev, false},
-	"Models.dev":       {AppCategoryAIDev, false},
-	"Docker":           {AppCategoryAIDev, false},
-	"Obsidian":         {AppCategoryAIDev, false},
-	"Home Assistant":   {AppCategoryAIDev, false},
-	"StackOverflow":    {AppCategoryAIDev, false},
-	"Brave":            {AppCategoryAIDev, false},
-	"TradingView":      {AppCategoryAIDev, false},
-	"SourceHut":        {AppCategoryAIDev, false},
-	"百度 Baidu":         {AppCategoryOther, false},
-	"维基百科":             {AppCategoryOther, false},
-	"淘宝 / 天猫":          {AppCategoryShopping, false},
-	"阿里 / 淘宝":          {AppCategoryShopping, false},
-	"阿里 Alibaba":       {AppCategoryShopping, false},
-	"支付宝":              {AppCategoryShopping, false},
-	"阿里健康":             {AppCategoryShopping, false},
-	"京东 JD":            {AppCategoryShopping, false},
-	"拼多多 PDD":          {AppCategoryShopping, false},
-	"美团 Meituan":       {AppCategoryShopping, false},
-	"携程 Ctrip":         {AppCategoryShopping, false},
-	"滴滴":               {AppCategoryShopping, false},
-	"富途牛牛":             {AppCategoryShopping, false},
-	"蔚来 NIO":           {AppCategoryShopping, false},
-	"BOSS 直聘":          {AppCategoryShopping, false},
-	"PayPal":           {AppCategoryShopping, false},
-	"中国银行机构":           {AppCategoryShopping, false},
-	"加密货币 Crypto":      {AppCategoryShopping, false},
-	"Steam":            {AppCategoryGamingMusic, false},
-	"PlayStation":      {AppCategoryGamingMusic, false},
-	"Nintendo":         {AppCategoryGamingMusic, false},
-	"米哈游":              {AppCategoryGamingMusic, false},
-	"腾讯游戏":             {AppCategoryGamingMusic, false},
-	"王者荣耀国际服":          {AppCategoryGamingMusic, false},
-	"Supercell":        {AppCategoryGamingMusic, false},
-	"Spotify":          {AppCategoryGamingMusic, false},
-	"Apple Music":      {AppCategoryGamingMusic, false},
-	"网易云音乐":            {AppCategoryGamingMusic, false},
-	"QQ音乐":             {AppCategoryGamingMusic, false},
-	"Apple":            {AppCategorySystem, true},
-	"iCloud":           {AppCategorySystem, true},
-	"Google":           {AppCategorySystem, true},
-	"Microsoft":        {AppCategorySystem, true},
-	"OneDrive":         {AppCategorySystem, true},
-	"Cloudflare":       {AppCategorySystem, true},
-	"Tailscale 组网":     {AppCategorySystem, true},
-	"阿里公共 DNS":         {AppCategorySystem, true},
-	"腾讯 DNSPod":        {AppCategorySystem, true},
-	"Cloudflare DNS":   {AppCategorySystem, true},
-	"Google DNS":       {AppCategorySystem, true},
-	"114 DNS":          {AppCategorySystem, true},
-	"小米 / 米家":          {AppCategorySystem, true},
-	"涂鸦智能 Tuya":        {AppCategorySystem, true},
-	"智能家居云 (PSmart)":   {AppCategorySystem, true},
-	"内置防 PCDN 规则集":     {AppCategorySystem, true},
-	"自定义直连":            {AppCategorySystem, true},
-	"GitHub 镜像":        {AppCategorySystem, true},
-	"开源镜像站":            {AppCategorySystem, true},
-	"广告规则源":            {AppCategorySystem, true},
-	"腾讯热更新 SDK":        {AppCategorySystem, true},
-	"阿里云":              {AppCategorySystem, true},
-	"腾讯云":              {AppCategorySystem, true},
+func newEmptyCompiledCatalog() *compiledAppCatalog {
+	return &compiledAppCatalog{
+		suffixToApp: make(map[string]string),
+		aliases:     make(map[string]string),
+		appMeta:     make(map[string]appCategoryMeta),
+	}
 }
 
-func lookupFineAppSuffix(host string) string {
+func (c *compiledAppCatalog) lookupSuffix(host string) string {
+	if c == nil || len(c.suffixToApp) == 0 {
+		return ""
+	}
 	cur := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if cur == "" || net.ParseIP(cur) != nil {
 		return ""
 	}
 	for {
-		if app, ok := fineAppSuffixCatalog[cur]; ok {
+		if app, ok := c.suffixToApp[cur]; ok {
 			return app
 		}
 		dot := strings.IndexByte(cur, '.')
@@ -434,13 +168,304 @@ func lookupFineAppSuffix(host string) string {
 	return ""
 }
 
-// ClassifyApp 对连接目标执行细粒度应用与品类识别（优先具体 App，未命中时无缝回退既有规则集与内置特征）。
-func ClassifyApp(target, destIP, ruleStr string, rawHints ...string) AppCatalogEntry {
-	name := lookupFineAppSuffix(target)
+func normalizeCatalogSuffix(raw string) (string, error) {
+	s := strings.Trim(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if s == "" {
+		return "", fmt.Errorf("empty domain suffix")
+	}
+	if strings.ContainsAny(s, " \t\r\n/?:@*#\\") || strings.Contains(s, "..") {
+		return "", fmt.Errorf("invalid domain suffix %q", raw)
+	}
+	if net.ParseIP(s) != nil {
+		return "", fmt.Errorf("invalid domain suffix %q: IP address not allowed", raw)
+	}
+	return s, nil
+}
+
+func parseAppCatalogFile(data []byte) (*AppCatalogFile, error) {
+	var parsed AppCatalogFile
+	if err := yaml.Unmarshal(data, &parsed); err != nil {
+		return nil, fmt.Errorf("parse app catalog yaml: %w", err)
+	}
+	if parsed.Version != 0 && parsed.Version != 1 {
+		return nil, fmt.Errorf("unsupported app catalog version %d (expected 1)", parsed.Version)
+	}
+	mode := strings.ToLower(strings.TrimSpace(parsed.Mode))
+	switch mode {
+	case "", catalogModeMerge:
+		parsed.Mode = catalogModeMerge
+	case catalogModeReplace:
+		parsed.Mode = catalogModeReplace
+	default:
+		return nil, fmt.Errorf("unsupported app catalog mode %q (expected merge or replace)", parsed.Mode)
+	}
+
+	seenSuffixes := make(map[string]string)
+	for i := range parsed.Apps {
+		item := &parsed.Apps[i]
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			return nil, fmt.Errorf("app catalog entry #%d has empty name", i)
+		}
+		item.Name = name
+
+		cat := AppCategory(strings.ToLower(strings.TrimSpace(item.Category)))
+		if cat != "" && !isValidAppCategory(cat) {
+			return nil, fmt.Errorf("invalid category %q for app %q", item.Category, name)
+		}
+		item.Category = string(cat)
+
+		normAliases := make([]string, 0, len(item.Aliases))
+		for _, a := range item.Aliases {
+			if trimmed := strings.TrimSpace(a); trimmed != "" {
+				normAliases = append(normAliases, trimmed)
+			}
+		}
+		item.Aliases = normAliases
+
+		normSuffixes := make([]string, 0, len(item.Suffixes))
+		for _, rawSuffix := range item.Suffixes {
+			norm, err := normalizeCatalogSuffix(rawSuffix)
+			if err != nil {
+				return nil, fmt.Errorf("app %q invalid suffix: %w", name, err)
+			}
+			if prevApp, dup := seenSuffixes[norm]; dup {
+				return nil, fmt.Errorf("duplicate domain suffix %q (defined in %q and %q)", norm, prevApp, name)
+			}
+			seenSuffixes[norm] = name
+			normSuffixes = append(normSuffixes, norm)
+		}
+		item.Suffixes = normSuffixes
+	}
+	return &parsed, nil
+}
+
+func applyCatalogLayer(dst *compiledAppCatalog, layer *AppCatalogFile) {
+	if dst == nil || layer == nil {
+		return
+	}
+	for _, item := range layer.Apps {
+		meta, exists := dst.appMeta[item.Name]
+		if !exists {
+			meta = appCategoryMeta{Category: AppCategoryOther, IsInfra: false}
+		}
+		if item.Category != "" {
+			meta.Category = AppCategory(item.Category)
+		}
+		if item.Infra != nil {
+			meta.IsInfra = *item.Infra
+		}
+		dst.appMeta[item.Name] = meta
+
+		for _, alias := range item.Aliases {
+			if alias != "" && alias != item.Name {
+				dst.aliases[alias] = item.Name
+			}
+		}
+		for _, suffix := range item.Suffixes {
+			dst.suffixToApp[suffix] = item.Name
+		}
+	}
+}
+
+func compileAppCatalog(base, override *AppCatalogFile) *compiledAppCatalog {
+	out := newEmptyCompiledCatalog()
+	if override == nil || override.Mode != catalogModeReplace {
+		applyCatalogLayer(out, base)
+	}
+	if override != nil {
+		applyCatalogLayer(out, override)
+	}
+	return out
+}
+
+// ValidateAppCatalogYAML 校验声明式应用词典 YAML 的语法、版本、模式、品类及后缀唯一性。
+func ValidateAppCatalogYAML(data []byte) error {
+	_, err := parseAppCatalogFile(data)
+	return err
+}
+
+// AppCatalogStore 维护内置声明式词典与可选本地覆盖文件编译后的只读原子快照。
+// 热路径 ClassifyApp 完全无锁且不进行 YAML 解析；覆盖文件按 mtime+size 指纹与节流周期自动热重载。
+type AppCatalogStore struct {
+	baseFile     *AppCatalogFile
+	baseSnap     *compiledAppCatalog
+	overridePath string
+	checkTTL     time.Duration
+	nowFn        func() time.Time
+
+	snap              atomic.Pointer[compiledAppCatalog]
+	lastCheckUnixNano atomic.Int64
+
+	mu          sync.Mutex
+	hasOverride bool
+	hasStat     bool
+	modTime     time.Time
+	size        int64
+	lastErr     error
+}
+
+// NewAppCatalogStore 构建词典存储实例并加载内置基线及可选本地覆盖文件。
+func NewAppCatalogStore(overridePath string, opts ...AppCatalogOption) *AppCatalogStore {
+	cfg := appCatalogStoreConfig{
+		nowFn:    time.Now,
+		checkTTL: defaultAppCatalogCheckTTL,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	baseData := configs.DefaultAppCatalogYAML
+	if cfg.hasBaseYAML {
+		baseData = cfg.baseYAML
+	}
+
+	s := &AppCatalogStore{
+		overridePath: strings.TrimSpace(overridePath),
+		checkTTL:     cfg.checkTTL,
+		nowFn:        cfg.nowFn,
+		baseSnap:     newEmptyCompiledCatalog(),
+	}
+
+	if baseFile, err := parseAppCatalogFile(baseData); err != nil {
+		s.lastErr = err
+		logger.Warn("内置应用词典 YAML 解析失败: %v", err)
+	} else {
+		s.baseFile = baseFile
+		s.baseSnap = compileAppCatalog(baseFile, nil)
+	}
+	s.snap.Store(s.baseSnap)
+
+	if s.overridePath != "" {
+		_, _ = s.ReloadIfChanged(true)
+	}
+	return s
+}
+
+func (s *AppCatalogStore) maybeRefresh() {
+	if s == nil || s.overridePath == "" {
+		return
+	}
+	nowNano := s.nowFn().UnixNano()
+	if last := s.lastCheckUnixNano.Load(); last > 0 && nowNano-last < int64(s.checkTTL) {
+		return
+	}
+	_, _ = s.ReloadIfChanged(false)
+}
+
+// ReloadIfChanged 按 mtime+size 指纹按需热重载本地覆盖文件（force=true 强制重新读取解析）。
+// 覆盖文件格式错误或异常超大时自动保留上一份已知有效快照，确保审计识别不中断。
+func (s *AppCatalogStore) ReloadIfChanged(force bool) (bool, error) {
+	if s == nil {
+		return false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.lastCheckUnixNano.Store(s.nowFn().UnixNano())
+	if s.overridePath == "" {
+		return false, s.lastErr
+	}
+
+	fi, statErr := os.Stat(s.overridePath)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			hadOverride := s.hasOverride
+			if s.hasOverride || s.hasStat || s.lastErr != nil {
+				s.snap.Store(s.baseSnap)
+				s.hasOverride = false
+				s.hasStat = false
+				s.modTime = time.Time{}
+				s.size = 0
+				s.lastErr = nil
+			}
+			return hadOverride, nil
+		}
+		s.lastErr = fmt.Errorf("stat override catalog: %w", statErr)
+		return false, s.lastErr
+	}
+
+	if !force && s.hasStat && fi.ModTime().Equal(s.modTime) && fi.Size() == s.size {
+		return false, s.lastErr
+	}
+
+	if fi.Size() > maxAppCatalogFileBytes {
+		err := fmt.Errorf("override catalog %s size %d exceeds limit %d bytes", s.overridePath, fi.Size(), maxAppCatalogFileBytes)
+		s.modTime = fi.ModTime()
+		s.size = fi.Size()
+		s.hasStat = true
+		s.lastErr = err
+		logger.Warn("应用词典覆盖文件过大，已保留上次有效快照: %v", err)
+		return false, err
+	}
+
+	data, readErr := os.ReadFile(s.overridePath)
+	if readErr != nil {
+		s.lastErr = fmt.Errorf("read override catalog: %w", readErr)
+		return false, s.lastErr
+	}
+
+	overrideFile, parseErr := parseAppCatalogFile(data)
+	if parseErr != nil {
+		s.modTime = fi.ModTime()
+		s.size = fi.Size()
+		s.hasStat = true
+		s.lastErr = parseErr
+		logger.Warn("应用词典覆盖文件 %s 解析失败，已保留上次有效快照: %v", s.overridePath, parseErr)
+		return false, parseErr
+	}
+
+	compiled := compileAppCatalog(s.baseFile, overrideFile)
+	s.snap.Store(compiled)
+	s.modTime = fi.ModTime()
+	s.size = fi.Size()
+	s.hasStat = true
+	s.hasOverride = true
+	s.lastErr = nil
+	return true, nil
+}
+
+// Stats 返回当前词典快照条目统计及覆盖文件状态。
+func (s *AppCatalogStore) Stats() AppCatalogStats {
+	if s == nil {
+		return AppCatalogStats{}
+	}
+	snap := s.snap.Load()
+	if snap == nil {
+		snap = newEmptyCompiledCatalog()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return AppCatalogStats{
+		AppCount:     len(snap.appMeta),
+		SuffixCount:  len(snap.suffixToApp),
+		AliasCount:   len(snap.aliases),
+		HasOverride:  s.hasOverride,
+		OverridePath: s.overridePath,
+		LastErr:      s.lastErr,
+	}
+}
+
+// ClassifyApp 使用当前词典快照对连接目标执行细粒度应用与品类识别。
+func (s *AppCatalogStore) ClassifyApp(target, destIP, ruleStr string, rawHints ...string) AppCatalogEntry {
+	if s == nil {
+		return AppCatalogEntry{
+			Category:      AppCategoryOther,
+			CategoryLabel: CategoryDisplayLabel(AppCategoryOther),
+		}
+	}
+	s.maybeRefresh()
+	snap := s.snap.Load()
+	if snap == nil {
+		snap = newEmptyCompiledCatalog()
+	}
+
+	name := snap.lookupSuffix(target)
 	if name == "" {
 		name = IdentifyApp(target, destIP, ruleStr, rawHints...)
 	}
-	if canonical, aliased := catalogNameAlias[name]; aliased {
+	if canonical, aliased := snap.aliases[name]; aliased {
 		name = canonical
 	}
 	if name == "" {
@@ -451,7 +476,7 @@ func ClassifyApp(target, destIP, ruleStr string, rawHints ...string) AppCatalogE
 			IsInfra:       false,
 		}
 	}
-	meta, ok := catalogAppMeta[name]
+	meta, ok := snap.appMeta[name]
 	if !ok {
 		meta = appCategoryMeta{Category: AppCategoryOther, IsInfra: false}
 	}
@@ -461,4 +486,13 @@ func ClassifyApp(target, destIP, ruleStr string, rawHints ...string) AppCatalogE
 		CategoryLabel: CategoryDisplayLabel(meta.Category),
 		IsInfra:       meta.IsInfra,
 	}
+}
+
+var defaultAppCatalogStore = sync.OnceValue(func() *AppCatalogStore {
+	return NewAppCatalogStore(constant.AppCatalogOverrideFile)
+})
+
+// ClassifyApp 对连接目标执行细粒度应用与品类识别（优先具体 App，未命中时无缝回退既有规则集与内置特征）。
+func ClassifyApp(target, destIP, ruleStr string, rawHints ...string) AppCatalogEntry {
+	return defaultAppCatalogStore().ClassifyApp(target, destIP, ruleStr, rawHints...)
 }

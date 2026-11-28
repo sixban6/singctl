@@ -61,6 +61,9 @@ const (
 
 	// VLANSideRoutesFile 为主机与 VLAN 子网交由旁路由策略路由分流的权威落盘路径（0600）。
 	VLANSideRoutesFile = "/etc/singctl/vlan-side-routes.list"
+
+	// AppCatalogOverrideFile 为审计细粒度应用识别词典的可选本地热覆写 YAML 路径（默认 merge 叠加，按 mtime+size 热重载）。
+	AppCatalogOverrideFile = "/etc/singctl/app-catalog.yaml"
 )
 
 // DefaultAdBlockSafeDomains 定义内置极小去广告防误杀安全域名基线（微信搜一搜表情原图 CDN、闪萌、SOOGIF、微信 HTTPDNS）。

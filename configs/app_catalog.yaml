@@ -1,0 +1,669 @@
+# SingCtl 审计细粒度应用与品类识别词典（内置基线）
+#
+# 本地热覆写说明：
+# 可在路由器端新建 /etc/singctl/app-catalog.yaml 按本格式增量补充或调整条目（支持自动热重载，无需重启或重编译）：
+#   - mode: "merge"（默认）保留内置词典，按 suffix 增量叠加或覆盖同类/新建应用；省略 category/infra 时自动继承内置同名应用属性
+#   - mode: "replace" 完全替换内置词典（仅当需要彻底接管词典时使用）
+#   - 个人私有域名/内网服务请仅写入本机 /etc/singctl/app-catalog.yaml，勿提交到公共代码库
+
+version: 1
+
+apps:
+  # ==================== 视频娱乐 (video) ====================
+  - name: 腾讯视频
+    category: video
+    suffixes:
+      - v.qq.com
+      - video.qq.com
+      - vv.video.qq.com
+      - wetvinfo.com
+
+  - name: 抖音
+    category: video
+    suffixes:
+      - douyin.com
+      - douyinvod.com
+      - douyinpic.com
+      - douyincdn.com
+      - douyinliving.com
+      - idouyinpic.com
+      - idouyinvod.com
+      - idouyinstatic.com
+      - iesdouyin.com
+      - amemv.com
+      - byteeffecttos.com
+      - wmzfylgdsz.com
+      - sjxydc.com
+
+  - name: TikTok
+    category: video
+    suffixes:
+      - tiktok.com
+      - tiktokv.com
+      - tiktokcdn.com
+      - ttwstatic.com
+
+  - name: YouTube
+    category: video
+    suffixes:
+      - youtube.com
+      - googlevideo.com
+      - ytimg.com
+      - youtu.be
+      - ggpht.com
+
+  - name: 哔哩哔哩 Bilibili
+    category: video
+    suffixes:
+      - bilibili.com
+      - bilivideo.com
+      - bilivideo.cn
+      - hdslb.com
+      - biliapi.net
+
+  - name: 快手
+    category: video
+    suffixes:
+      - kuaishou.com
+      - yximgs.com
+      - gifshow.com
+      - kwimgs.com
+      - wsukwai.com
+      - wskwai.com
+      - kuaishouzt.com
+      - ksapisrv.com
+      - kwaixiaodian.com
+      - ndcimgs.com
+
+  - name: 爱奇艺
+    category: video
+    suffixes:
+      - iqiyi.com
+      - qiyipic.com
+      - qy.net
+
+  - name: 优酷
+    category: video
+    suffixes:
+      - youku.com
+      - ykimg.com
+
+  - name: Netflix
+    category: video
+    suffixes:
+      - netflix.com
+      - nflxvideo.net
+      - nflximg.net
+      - nflxext.com
+
+  - name: Disney+
+    category: video
+    suffixes:
+      - disneyplus.com
+      - bamgrid.com
+
+  - name: HBO
+    category: video
+    suffixes:
+      - hbomax.com
+      - max.com
+
+  - name: Prime Video
+    category: video
+    suffixes:
+      - primevideo.com
+
+  - name: Twitch
+    category: video
+    suffixes:
+      - twitch.tv
+      - ttvnw.net
+
+  - name: 字节 / 抖音
+    category: video
+
+  - name: 字节跳动 ByteDance
+    category: video
+
+  # ==================== 社交社区 (social) ====================
+  - name: 微信
+    category: social
+    suffixes:
+      - weixin.qq.com
+      - wx.qq.com
+      - weixinbridge.com
+      - servicewechat.com
+      - wechat.com
+      - wxgateway.com
+      - tenpay.com
+
+  - name: QQ
+    category: social
+    suffixes:
+      - connect.qq.com
+      - im.qq.com
+      - qzone.qq.com
+      - qpic.cn
+      - qlogo.cn
+      - gtimg.cn
+      - qq.com
+
+  - name: 今日头条
+    category: social
+    suffixes:
+      - toutiao.com
+      - toutiaocdn.com
+      - snssdk.com
+
+  - name: 小红书
+    category: social
+    suffixes:
+      - xiaohongshu.com
+      - xhscdn.com
+      - xhscdn.net
+
+  - name: 知乎
+    category: social
+    suffixes:
+      - zhihu.com
+      - zhimg.com
+
+  - name: 微博
+    category: social
+    suffixes:
+      - weibo.com
+      - weibo.cn
+      - weibocdn.com
+
+  - name: X (Twitter)
+    category: social
+    suffixes:
+      - x.com
+      - twitter.com
+      - twimg.com
+      - t.co
+
+  - name: Telegram
+    category: social
+    suffixes:
+      - telegram.org
+      - t.me
+      - tdesktop.com
+      - telegra.ph
+
+  - name: Discord
+    category: social
+    suffixes:
+      - discord.com
+      - discordapp.com
+      - discord.gg
+      - discord.media
+
+  - name: Reddit
+    category: social
+    suffixes:
+      - reddit.com
+      - redd.it
+      - redditmedia.com
+      - redditstatic.com
+
+  - name: Instagram
+    category: social
+    suffixes:
+      - instagram.com
+      - cdninstagram.com
+
+  - name: WhatsApp
+    category: social
+    suffixes:
+      - whatsapp.com
+      - whatsapp.net
+
+  - name: Meta / Facebook
+    category: social
+    suffixes:
+      - facebook.com
+      - fbcdn.net
+      - meta.ai
+
+  - name: Meta
+    category: social
+
+  - name: 腾讯 / 微信
+    category: social
+
+  - name: 腾讯 Tencent
+    category: social
+
+  # ==================== AI 与开发 (ai_dev) ====================
+  - name: 飞书
+    category: ai_dev
+    suffixes:
+      - feishu.cn
+      - feishucdn.com
+      - larksuite.com
+      - larkoffice.com
+
+  - name: OpenAI / ChatGPT
+    category: ai_dev
+    aliases:
+      - OpenAI
+      - AI / ChatGPT
+    suffixes:
+      - openai.com
+      - chatgpt.com
+      - oaistatic.com
+      - oaiusercontent.com
+
+  - name: Claude / Anthropic
+    category: ai_dev
+    suffixes:
+      - anthropic.com
+      - claude.ai
+
+  - name: Gemini
+    category: ai_dev
+    suffixes:
+      - gemini.google.com
+      - aistudio.google.com
+      - generativelanguage.googleapis.com
+
+  - name: xAI / Grok
+    category: ai_dev
+    suffixes:
+      - grok.com
+      - x.ai
+
+  - name: GitHub
+    category: ai_dev
+    suffixes:
+      - github.com
+      - githubusercontent.com
+      - githubassets.com
+      - github.io
+
+  - name: 钉钉
+    category: ai_dev
+    suffixes:
+      - dingtalk.com
+
+  - name: Notion
+    category: ai_dev
+    suffixes:
+      - notion.so
+      - notion.site
+      - notion-static.com
+
+  - name: Cursor
+    category: ai_dev
+    suffixes:
+      - cursor.sh
+      - cursor.com
+
+  - name: Magpie AI
+    category: ai_dev
+    suffixes:
+      - usemagpie.ai
+
+  - name: Exa AI
+    category: ai_dev
+    suffixes:
+      - exa.ai
+
+  - name: Models.dev
+    category: ai_dev
+    suffixes:
+      - models.dev
+
+  - name: Docker
+    category: ai_dev
+    suffixes:
+      - docker.com
+      - docker.io
+
+  - name: Obsidian
+    category: ai_dev
+    suffixes:
+      - obsidian.md
+
+  - name: Home Assistant
+    category: ai_dev
+    suffixes:
+      - home-assistant.io
+
+  - name: StackOverflow
+    category: ai_dev
+    suffixes:
+      - stackoverflow.com
+      - sstatic.net
+
+  - name: Brave
+    category: ai_dev
+
+  - name: TradingView
+    category: ai_dev
+
+  - name: SourceHut
+    category: ai_dev
+
+  # ==================== 购物、金融、出行与生活 (shopping) ====================
+  - name: 淘宝 / 天猫
+    category: shopping
+    suffixes:
+      - taobao.com
+      - tmall.com
+      - tbcdn.cn
+
+  - name: 支付宝
+    category: shopping
+    suffixes:
+      - alipay.com
+      - alipayobjects.com
+
+  - name: 阿里健康
+    category: shopping
+    suffixes:
+      - mashangfangxin.com
+
+  - name: 京东 JD
+    category: shopping
+    suffixes:
+      - jd.com
+      - 360buyimg.com
+      - jd.hk
+
+  - name: 拼多多 PDD
+    category: shopping
+    suffixes:
+      - pinduoduo.com
+      - yangkeduo.com
+      - pddpic.com
+
+  - name: 美团 Meituan
+    category: shopping
+    suffixes:
+      - meituan.com
+      - meituan.net
+      - dianping.com
+
+  - name: 携程 Ctrip
+    category: shopping
+    suffixes:
+      - ctrip.com
+
+  - name: 滴滴
+    category: shopping
+    suffixes:
+      - didiglobal.com
+      - xiaojukeji.com
+
+  - name: 富途牛牛
+    category: shopping
+    suffixes:
+      - futunn.com
+      - futustatic.com
+
+  - name: 蔚来 NIO
+    category: shopping
+    suffixes:
+      - nio.com
+
+  - name: BOSS 直聘
+    category: shopping
+    suffixes:
+      - bosszhipin.com
+
+  - name: 阿里 / 淘宝
+    category: shopping
+
+  - name: 阿里 Alibaba
+    category: shopping
+
+  - name: PayPal
+    category: shopping
+
+  - name: 中国银行机构
+    category: shopping
+
+  - name: 加密货币 Crypto
+    category: shopping
+
+  # ==================== 游戏与音乐 (gaming_music) ====================
+  - name: 王者荣耀国际服
+    category: gaming_music
+    suffixes:
+      - honorofkings.com
+      - hok5v5.com
+      - sgameglobal.com
+      - proximabeta.com
+      - levelinfinite.com
+      - intlgame.com
+      - singaporepaya.com
+
+  - name: Supercell
+    category: gaming_music
+    suffixes:
+      - supercell.com
+      - supercellgame.cn
+
+  - name: 腾讯游戏
+    category: gaming_music
+    suffixes:
+      - game.qq.com
+      - pvp.qq.com
+      - iegcom.com
+      - yzfchat.com
+
+  - name: Steam
+    category: gaming_music
+    suffixes:
+      - steampowered.com
+      - steamstatic.com
+      - steamcontent.com
+      - steamcommunity.com
+
+  - name: PlayStation
+    category: gaming_music
+    suffixes:
+      - playstation.com
+      - playstation.net
+      - sonyentertainmentnetwork.com
+
+  - name: Nintendo
+    category: gaming_music
+    suffixes:
+      - nintendo.com
+      - nintendo.net
+      - nintendowifi.net
+
+  - name: 米哈游
+    category: gaming_music
+    suffixes:
+      - mihoyo.com
+      - hoyoverse.com
+
+  - name: Spotify
+    category: gaming_music
+    suffixes:
+      - spotify.com
+      - scdn.co
+
+  - name: Apple Music
+    category: gaming_music
+    suffixes:
+      - music.apple.com
+
+  - name: 网易云音乐
+    category: gaming_music
+    suffixes:
+      - music.163.com
+      - music.126.net
+
+  - name: QQ音乐
+    category: gaming_music
+    suffixes:
+      - y.qq.com
+      - qqmusic.qq.com
+
+  # ==================== 其他网站 (other) ====================
+  - name: 维基百科
+    category: other
+    suffixes:
+      - wikipedia.org
+      - wikimedia.org
+
+  - name: 百度 Baidu
+    category: other
+
+  # ==================== 系统与后台底座 (system, infra=true) ====================
+  - name: iCloud
+    category: system
+    infra: true
+    suffixes:
+      - icloud.com
+      - icloud-content.com
+
+  - name: Apple
+    category: system
+    infra: true
+    suffixes:
+      - apple.com
+      - apple.com.cn
+      - mzstatic.com
+      - aaplimg.com
+      - cdn-apple.com
+
+  - name: OneDrive
+    category: system
+    infra: true
+    suffixes:
+      - onedrive.com
+      - sharepoint.com
+      - 1drv.ms
+
+  - name: Microsoft
+    category: system
+    infra: true
+    suffixes:
+      - microsoft.com
+      - windowsupdate.com
+      - live.com
+      - msn.com
+      - trafficmanager.net
+      - azureedge.net
+
+  - name: Google
+    category: system
+    infra: true
+    suffixes:
+      - google.com
+      - gstatic.com
+      - googleapis.com
+      - 1e100.net
+
+  - name: Cloudflare
+    category: system
+    infra: true
+    suffixes:
+      - cloudflare.com
+      - cloudflare-dns.com
+      - cloudflareclient.com
+
+  - name: Tailscale 组网
+    category: system
+    infra: true
+    aliases:
+      - Tailscale
+    suffixes:
+      - tailscale.com
+      - tailscale.io
+
+  - name: 阿里公共 DNS
+    category: system
+    infra: true
+    suffixes:
+      - alidns.com
+
+  - name: 腾讯 DNSPod
+    category: system
+    infra: true
+    suffixes:
+      - dnspod.cn
+      - doh.pub
+
+  - name: Google DNS
+    category: system
+    infra: true
+    suffixes:
+      - dns.google
+
+  - name: 小米 / 米家
+    category: system
+    infra: true
+    suffixes:
+      - mi.com
+      - miui.com
+      - xiaomi.com
+
+  - name: 阿里云
+    category: system
+    infra: true
+    suffixes:
+      - aliyun.com
+      - aliyuncs.com
+
+  - name: 腾讯云
+    category: system
+    infra: true
+    suffixes:
+      - myqcloud.com
+      - tencent-cloud.com
+
+  - name: GitHub 镜像
+    category: system
+    infra: true
+    suffixes:
+      - ghfast.top
+      - gh-proxy.com
+
+  - name: 开源镜像站
+    category: system
+    infra: true
+    suffixes:
+      - tsinghua.edu.cn
+
+  - name: 广告规则源
+    category: system
+    infra: true
+    suffixes:
+      - anti-ad.net
+
+  - name: 腾讯热更新 SDK
+    category: system
+    infra: true
+    suffixes:
+      - tdos.vip
+
+  - name: Cloudflare DNS
+    category: system
+    infra: true
+
+  - name: 114 DNS
+    category: system
+    infra: true
+
+  - name: 涂鸦智能 Tuya
+    category: system
+    infra: true
+
+  - name: 智能家居云 (PSmart)
+    category: system
+    infra: true
+
+  - name: 内置防 PCDN 规则集
+    category: system
+    infra: true
+
+  - name: 自定义直连
+    category: system
+    infra: true

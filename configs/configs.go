@@ -12,6 +12,11 @@ var DefaultConfigYAML []byte
 //go:embed groups.yaml
 var DefaultGroupsYAML []byte
 
+// DefaultAppCatalogYAML embeds the built-in declarative audit app classification catalog.
+//
+//go:embed app_catalog.yaml
+var DefaultAppCatalogYAML []byte
+
 // ClientConfigYAML is the concise client-only singctl.yaml template (without server section).
 var ClientConfigYAML = []byte(`subs:
   - name: "main"                              # 订阅名称 (多订阅时必填)
