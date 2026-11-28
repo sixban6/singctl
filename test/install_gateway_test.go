@@ -37,6 +37,8 @@ func TestInstallScript_GatewayModeSelectionAndValidation(t *testing.T) {
 		script := `#!/bin/sh
 set -e
 export SINGCTL_INSTALL_LIB_ONLY=1
+export SINGCTL_MOCK_GW_TOPOLOGY="main"
+export SINGCTL_MOCK_GW_CONFIDENCE="ambiguous"
 . "` + installSh + `"
 CONFIG_FILE="` + cfgPath + `"
 SINGCTL_TTY_PATH="` + ttyFile + `"
@@ -578,4 +580,62 @@ configure_gateway_mode "$@"
 			t.Fatalf("sh -n install.sh failed: %v\n%s", runErr, string(out))
 		}
 	})
+}
+
+func TestInstallScript_CanOpenTTYHelper(t *testing.T) {
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	installSh := filepath.Join(repoRoot, "install.sh")
+	dir := t.TempDir()
+
+	readableTTY := filepath.Join(dir, "readable_tty")
+	if err := os.WriteFile(readableTTY, []byte(""), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mockBinDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(mockBinDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	mockSingctl := filepath.Join(mockBinDir, "singctl")
+	if err := os.WriteFile(mockSingctl, []byte("#!/bin/sh\necho \"MOCK_SINGCTL:$*\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	harness := filepath.Join(dir, "tty_helper_test.sh")
+	script := `#!/bin/sh
+set -e
+export SINGCTL_INSTALL_LIB_ONLY=1
+. "` + installSh + `"
+
+if ! can_open_tty "` + readableTTY + `"; then
+    echo "EXPECTED_READABLE_TTY_OPEN_OK" >&2
+    exit 1
+fi
+if can_open_tty "/nonexistent_tty_path_singctl_test"; then
+    echo "EXPECTED_MISSING_TTY_OPEN_FAIL" >&2
+    exit 1
+fi
+
+INSTALL_DIR="` + mockBinDir + `"
+AUTO_YES="false"
+SINGCTL_TTY_PATH="/nonexistent_tty_path_singctl_test"
+detect_runtime_role() {
+    DETECTED_ROLE="server"
+    DETECTED_ROLE_REASON="mock public IPv4"
+    DETECTED_ROLE_CONFIDENCE="high"
+}
+select_mode_and_setup --server
+`
+	if err := os.WriteFile(harness, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.CommandContext(t.Context(), "sh", harness).CombinedOutput()
+	if err != nil {
+		t.Fatalf("can_open_tty helper harness failed: %v\nOutput:\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "MOCK_SINGCTL:sr init --deploy") {
+		t.Fatalf("expected fallback exec singctl sr init --deploy without tty redirection error, got:\n%s", string(out))
+	}
 }

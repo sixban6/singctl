@@ -45,6 +45,12 @@ supports_color() {
     [ -t 1 ] && [ -n "$TERM" ] && [ "$TERM" != "dumb" ]
 }
 
+# 检测目标 TTY 路径当前是否真正可打开读取（排除无控制终端的 Docker / cron / systemd 等场景）
+can_open_tty() {
+    local p="${1:-/dev/tty}"
+    [ -n "$p" ] && ( exec < "$p" ) 2>/dev/null
+}
+
 # 输出函数 (POSIX兼容) - 修复颜色输出
 echo_info() {
     if supports_color; then
@@ -1049,9 +1055,7 @@ configure_gateway_mode() {
 
     local tty_path="${SINGCTL_TTY_PATH:-/dev/tty}"
     local has_tty="false"
-    if [ -n "${SINGCTL_TTY_PATH:-}" ] && [ -f "$SINGCTL_TTY_PATH" ]; then
-        has_tty="true"
-    elif [ -c "$tty_path" ]; then
+    if can_open_tty "$tty_path"; then
         has_tty="true"
     fi
 
@@ -1201,15 +1205,12 @@ configure_subscription() {
     printf "│  订阅URL: "
 
     # 直接从 /dev/tty 读取，绕过管道限制
-    if [ -c /dev/tty ]; then
-        read -r sub_url < /dev/tty || sub_url=""
+    local tty_path="${SINGCTL_TTY_PATH:-/dev/tty}"
+    if can_open_tty "$tty_path"; then
+        read -r sub_url < "$tty_path" || sub_url=""
     else
-        # 如果没有 /dev/tty，尝试其他方法
-        exec < /dev/tty 2>/dev/null || {
-            echo_warning "无法获取终端输入，请手动编辑配置文件: $CONFIG_FILE"
-            return 0
-        }
-        read -r sub_url || sub_url=""
+        echo_warning "无法获取终端输入，请手动编辑配置文件: $CONFIG_FILE"
+        return 0
     fi
 
     [ -z "$sub_url" ] && { echo_info "跳过订阅配置"; return 0; }
@@ -1492,9 +1493,7 @@ resolve_install_mode() {
 
     local tty_path="${SINGCTL_TTY_PATH:-/dev/tty}"
     local has_tty="false"
-    if [ -n "${SINGCTL_TTY_PATH:-}" ] && [ -f "$SINGCTL_TTY_PATH" ]; then
-        has_tty="true"
-    elif [ -c "$tty_path" ]; then
+    if can_open_tty "$tty_path"; then
         has_tty="true"
     fi
 
@@ -1539,13 +1538,14 @@ select_mode_and_setup() {
     resolve_install_mode "$@"
     local mode="$SELECTED_INSTALL_MODE"
 
+    local tty_path="${SINGCTL_TTY_PATH:-/dev/tty}"
     if [ "$mode" = "server" ]; then
         ui_step "进入【服务端模式】，正在交由 SingCtl 向导完成自动配置与四核部署..."
         printf "\n"
         if [ "$AUTO_YES" = "true" ]; then
             exec "$INSTALL_DIR/singctl" sr init --deploy -y
-        elif [ -c /dev/tty ]; then
-            exec "$INSTALL_DIR/singctl" sr init --deploy < /dev/tty
+        elif can_open_tty "$tty_path"; then
+            exec "$INSTALL_DIR/singctl" sr init --deploy < "$tty_path"
         else
             exec "$INSTALL_DIR/singctl" sr init --deploy
         fi
@@ -1561,8 +1561,8 @@ select_mode_and_setup() {
     # Linux / OpenWrt 客户端自动安装、免向导配置并启动本地防劫持 AdGuard Home
     if [ "$OS" = "linux" ]; then
         echo_info "正在安装并初始化客户端防劫持 DNS (AdGuard Home)..."
-        if [ -c /dev/tty ] && [ "$AUTO_YES" != "true" ]; then
-            "$INSTALL_DIR/singctl" dns install --config "$CONFIG_FILE" < /dev/tty || echo_warning "AdGuard Home 自动安装未完成 (将继续部署 sing-box，稍后可手动运行 singctl dns install)"
+        if can_open_tty "$tty_path" && [ "$AUTO_YES" != "true" ]; then
+            "$INSTALL_DIR/singctl" dns install --config "$CONFIG_FILE" < "$tty_path" || echo_warning "AdGuard Home 自动安装未完成 (将继续部署 sing-box，稍后可手动运行 singctl dns install)"
         else
             "$INSTALL_DIR/singctl" dns install --config "$CONFIG_FILE" --non-interactive || echo_warning "AdGuard Home 自动安装未完成 (将继续部署 sing-box，稍后可手动运行 singctl dns install)"
         fi
