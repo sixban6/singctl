@@ -36,6 +36,7 @@ export interface WatchdogFailoverCardProps {
   onRestoreDefaultGroups: () => void;
   onSaveFailover: () => void;
   onResetAllFailover: () => void;
+  defaultOpen?: boolean;
 }
 
 export const WatchdogFailoverCard: React.FC<WatchdogFailoverCardProps> = ({
@@ -70,6 +71,7 @@ export const WatchdogFailoverCard: React.FC<WatchdogFailoverCardProps> = ({
   onRestoreDefaultGroups,
   onSaveFailover,
   onResetAllFailover,
+  defaultOpen,
 }) => {
   const [customGroupInput, setCustomGroupInput] = useState('');
   const [showAdvURLs, setShowAdvURLs] = useState(false);
@@ -100,8 +102,10 @@ export const WatchdogFailoverCard: React.FC<WatchdogFailoverCardProps> = ({
 
   return (
     <SectionCard
-      title="策略组自动故障切换（容灾自愈）"
+      title="策略组自动故障切换 · 高级参数"
       icon={<GitBranch className="w-4 h-4" />}
+      collapsible
+      defaultOpen={defaultOpen ?? activeFO.length > 0}
       badge={
         <Badge tone={!foEnabled ? 'neutral' : activeFO.length > 0 ? 'warn' : 'ok'}>
           {!foEnabled ? '已关闭' : activeFO.length > 0 ? `${activeFO.length} 组接管中` : '默认开启'}
@@ -385,7 +389,6 @@ export interface WatchdogBasicConfigCardProps {
   wdMaxRestarts: string;
   setWdMaxRestarts: (v: string) => void;
   wdSubSyncEnabled: boolean;
-  setWdSubSyncEnabled: (v: boolean) => void;
   wdSubSyncInterval: string;
   setWdSubSyncInterval: (v: string) => void;
   savingBasic: boolean;
@@ -401,16 +404,15 @@ export const WatchdogBasicConfigCard: React.FC<WatchdogBasicConfigCardProps> = (
   wdMaxRestarts,
   setWdMaxRestarts,
   wdSubSyncEnabled,
-  setWdSubSyncEnabled,
   wdSubSyncInterval,
   setWdSubSyncInterval,
   savingBasic,
   onMarkDirty,
   onSaveBasic,
 }) => (
-  <SectionCard title="基础守护与订阅热同步参数" icon={<Settings2 className="w-4 h-4" />} collapsible defaultOpen={false}>
+  <SectionCard title="基础守护与周期参数" icon={<Settings2 className="w-4 h-4" />} collapsible defaultOpen={false}>
     <div className="space-y-4">
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 text-xs">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 text-xs">
         <label className="block space-y-1">
           <span className="text-secondary">健康检查间隔（秒，默认 180）</span>
           <input
@@ -457,26 +459,12 @@ export const WatchdogBasicConfigCard: React.FC<WatchdogBasicConfigCardProps> = (
           />
         </label>
         <label className="block space-y-1">
-          <span className="text-secondary">订阅无感热同步</span>
-          <div className="h-9 px-3 rounded-xl bg-surface2 border border-subtle flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={wdSubSyncEnabled}
-              onChange={(e) => {
-                setWdSubSyncEnabled(e.target.checked);
-                onMarkDirty();
-              }}
-              className="accent-[var(--accent)]"
-            />
-            <span className="text-primary">后台比对并热重载节点</span>
-          </div>
-        </label>
-        <label className="block space-y-1">
-          <span className="text-secondary">订阅同步间隔（秒，默认 600）</span>
+          <span className="text-secondary">
+            订阅同步间隔（秒，默认 600{!wdSubSyncEnabled ? ' · 上方开关已暂停' : ''}）
+          </span>
           <input
             type="text"
             inputMode="numeric"
-            disabled={!wdSubSyncEnabled}
             value={wdSubSyncInterval}
             onChange={(e) => {
               setWdSubSyncInterval(sanitizeDigits(e.target.value));
@@ -484,7 +472,7 @@ export const WatchdogBasicConfigCard: React.FC<WatchdogBasicConfigCardProps> = (
             }}
             onBlur={() => setWdSubSyncInterval(String(parseClampedInt(wdSubSyncInterval, 600, 60, 86400)))}
             placeholder="600"
-            className="w-full h-9 px-3 rounded-xl bg-surface2 border border-subtle text-primary font-mono tnum disabled:opacity-50"
+            className="w-full h-9 px-3 rounded-xl bg-surface2 border border-subtle text-primary font-mono tnum"
           />
         </label>
       </div>

@@ -1,16 +1,17 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { RefreshCw, Zap } from 'lucide-react';
-import { Badge, Button, PageHeader, Skeleton, useToast } from '../../ui';
+import { Badge, Button, ConfirmDialog, PageHeader, Skeleton, useToast } from '../../ui';
 import { clientApi } from '../api';
 import { CacheResponse, ClientHealthResponse, WatchdogReport } from '../types';
 import {
   WatchdogBasicConfigCard,
   WatchdogFailoverCard,
 } from './watchdog/WatchdogFailoverCard';
+import { WatchdogGuardsCard } from './watchdog/WatchdogGuardsCard';
 import { DEFAULT_FO_GROUPS, DEFAULT_FO_URLS, parseClampedInt } from './watchdog/watchdogHelpers';
 import {
+  WatchdogControlBarCard,
   WatchdogEventsTimelineCard,
-  WatchdogTopCards,
 } from './watchdog/WatchdogOverviewCards';
 
 export interface WatchdogPageProps {
@@ -32,9 +33,16 @@ export const WatchdogPage: React.FC<WatchdogPageProps> = ({
   const [patrolling, setPatrolling] = useState(false);
   const [savingFO, setSavingFO] = useState(false);
   const [savingBasic, setSavingBasic] = useState(false);
+  const [savingGuardKey, setSavingGuardKey] = useState<string | null>(null);
+  const [pauseAllConfirmOpen, setPauseAllConfirmOpen] = useState(false);
   const [healthChecking, setHealthChecking] = useState(false);
   const [healthRes, setHealthRes] = useState<ClientHealthResponse | null>(null);
   const [cacheSummary, setCacheSummary] = useState<CacheResponse | null>(null);
+  const [foExpandState, setFoExpandState] = useState<{ open: boolean; key: number }>({
+    open: false,
+    key: 0,
+  });
+  const failoverSectionRef = useRef<HTMLDivElement | null>(null);
 
   // Failover form state
   const [foEnabled, setFoEnabled] = useState(true);
@@ -66,8 +74,9 @@ export const WatchdogPage: React.FC<WatchdogPageProps> = ({
       setReport(data);
       const cfg = data.config;
       const fo = cfg.failover;
+      setFoEnabled(fo.enabled !== false);
+      setWdSubSyncEnabled(cfg.sub_sync_enabled !== false);
       if (!preserveForm || !dirtyRef.current) {
-        setFoEnabled(fo.enabled !== false);
         setSelectedGroups(fo.groups?.length ? [...fo.groups] : [...DEFAULT_FO_GROUPS]);
         setPatrolInterval(String(fo.patrol_interval || 300));
         setProbeTimeoutMs(String(fo.probe_timeout_ms || 5000));
@@ -80,7 +89,6 @@ export const WatchdogPage: React.FC<WatchdogPageProps> = ({
         setWdInterval(String(cfg.interval || 180));
         setWdConfirmWait(String(cfg.confirm_wait || 30));
         setWdMaxRestarts(String(cfg.max_restarts || 3));
-        setWdSubSyncEnabled(cfg.sub_sync_enabled !== false);
         setWdSubSyncInterval(String(cfg.sub_sync_interval || 600));
         markDirty(false);
       }
@@ -159,26 +167,81 @@ export const WatchdogPage: React.FC<WatchdogPageProps> = ({
     }
   };
 
-  const handleToggleFailover = async (next: boolean) => {
-    setFoEnabled(next);
+  const handleToggleGuard = async (id: string, next: boolean) => {
+    const prevReport = report;
+    const itemTitle = report?.guardItems?.find((g) => g.id === id)?.title || id;
+    setSavingGuardKey(id);
+    if (report) {
+      setReport({
+        ...report,
+        config: {
+          ...report.config,
+          guards: { ...(report.config.guards || {}), [id]: next },
+        },
+        guardItems: (report.guardItems || []).map((it) =>
+          it.id === id
+            ? {
+                ...it,
+                enabled: next,
+                statusLabel: next ? '保存中…' : '已关闭',
+                statusTone: next ? 'ok' : 'neutral',
+              }
+            : it,
+        ),
+      });
+    }
     try {
-      const res = await clientApi.updateWatchdogConfig({ failover: { enabled: next } });
-      success(res.message || (next ? '已开启策略组自动故障切换（已热生效）' : '已关闭策略组自动故障切换（已热生效）'));
+      const res = await clientApi.updateWatchdogConfig({ guards: { [id]: next } });
       if (res.daemon || res.config) {
         applyReport((res.report || res) as WatchdogReport, true);
       }
       onRefreshStatus();
+      success(`${next ? '已开启' : '已关闭'}「${itemTitle}」（已热生效）`);
     } catch (err: unknown) {
-      setFoEnabled(!next);
-      error(`切换失败：${err instanceof Error ? err.message : '未知错误'}`);
+      if (prevReport) setReport(prevReport);
+      error(`切换「${itemTitle}」失败：${err instanceof Error ? err.message : '未知错误'}`);
+    } finally {
+      setSavingGuardKey(null);
     }
+  };
+
+  const handleSetAllGuards = async (next: boolean) => {
+    setSavingGuardKey(next ? '__all_on__' : '__all_off__');
+    try {
+      const res = await clientApi.updateWatchdogConfig({ all_guards: next });
+      if (res.daemon || res.config) {
+        applyReport((res.report || res) as WatchdogReport, true);
+      }
+      onRefreshStatus();
+      success(
+        next
+          ? '已恢复全部看门狗守护项开启（已热生效）'
+          : '已暂停全部后台看门狗巡检（守护进程与面板保持在线）',
+      );
+    } catch (err: unknown) {
+      error(`批量操作失败：${err instanceof Error ? err.message : '未知错误'}`);
+    } finally {
+      setSavingGuardKey(null);
+      setPauseAllConfirmOpen(false);
+    }
+  };
+
+  const handleToggleFailover = async (next: boolean) => {
+    await handleToggleGuard('failover', next);
+  };
+
+  const openFailoverParams = () => {
+    setFoExpandState((prev) => ({ open: true, key: prev.key + 1 }));
+    window.requestAnimationFrame(() => {
+      failoverSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
   };
 
   const toggleGroupChip = (name: string) => {
     setSelectedGroups((prev) => {
       if (prev.includes(name)) {
         if (prev.length === 1) {
-          toast('至少保留 1 个受保护策略组；如需停用请关闭右上角总开关', 'warn');
+          toast('至少保留 1 个受保护策略组；如需停用请关闭右上角或守护矩阵开关', 'warn');
           return prev;
         }
         markDirty(true);
@@ -285,7 +348,6 @@ export const WatchdogPage: React.FC<WatchdogPageProps> = ({
         interval: nextInterval,
         confirm_wait: nextConfirm,
         max_restarts: nextMaxRestarts,
-        sub_sync_enabled: wdSubSyncEnabled,
         sub_sync_interval: nextSubSync,
       });
       markDirty(false);
@@ -317,12 +379,13 @@ export const WatchdogPage: React.FC<WatchdogPageProps> = ({
   const events = [...(rt?.recentEvents || [])].reverse().slice(0, 15);
   const liveSelectors = report?.selectorGroups || [];
   const liveGroupSet = new Set(liveSelectors.map((g) => g.name));
+  const guardItems = report?.guardItems || [];
 
   return (
     <div className="space-y-5">
       <PageHeader
         title="看门狗与容灾自愈"
-        description="7×24 进程保活、策略组无缝切备、订阅静默热同步"
+        description="全项默认开启保护 · 按需细粒度开关每项巡检与 WebUI 保活"
         badge={
           <Badge tone={dm?.running ? 'ok' : 'neutral'} dot={dm?.running} pulse={dm?.running}>
             {dm?.running ? `守护运行中${dm.pid ? ` · PID ${dm.pid}` : ''}` : '守护未运行'}
@@ -380,52 +443,64 @@ export const WatchdogPage: React.FC<WatchdogPageProps> = ({
         </div>
       )}
 
-      <WatchdogTopCards
-        report={report}
-        cacheSummary={cacheSummary}
+      <WatchdogControlBarCard report={report} busy={busy} onAction={onAction} />
+
+      <WatchdogGuardsCard
+        items={guardItems}
+        daemonRunning={Boolean(dm?.running)}
         busy={busy}
+        savingKey={savingGuardKey}
+        cacheSummary={cacheSummary}
+        onToggleGuard={(id, next) => void handleToggleGuard(id, next)}
+        onEnableAll={() => void handleSetAllGuards(true)}
+        onRequestPauseAll={() => setPauseAllConfirmOpen(true)}
+        onOpenFailoverParams={openFailoverParams}
         onAction={onAction}
       />
 
-      <WatchdogFailoverCard
-        foEnabled={foEnabled}
-        activeFO={activeFO}
-        patrolling={patrolling}
-        savingFO={savingFO}
-        dirty={dirty}
-        selectedGroups={selectedGroups}
-        defaultGroupList={defaultGroupList}
-        liveSelectors={liveSelectors}
-        patrolInterval={patrolInterval}
-        setPatrolInterval={setPatrolInterval}
-        probeTimeoutMs={probeTimeoutMs}
-        setProbeTimeoutMs={setProbeTimeoutMs}
-        confirmRetries={confirmRetries}
-        setConfirmRetries={setConfirmRetries}
-        autoFailback={autoFailback}
-        setAutoFailback={setAutoFailback}
-        cooldownSec={cooldownSec}
-        setCooldownSec={setCooldownSec}
-        maxFailbackDelayMs={maxFailbackDelayMs}
-        setMaxFailbackDelayMs={setMaxFailbackDelayMs}
-        probeUrlsText={probeUrlsText}
-        setProbeUrlsText={setProbeUrlsText}
-        onMarkDirty={() => markDirty(true)}
-        onToggleFailover={(next) => void handleToggleFailover(next)}
-        onImmediatePatrol={() => void handleImmediatePatrol()}
-        onToggleGroupChip={toggleGroupChip}
-        onAddCustomGroup={addCustomGroup}
-        onClearStaleGroups={() => {
-          setSelectedGroups((prev) => prev.filter((g) => liveGroupSet.has(g)));
-          markDirty(true);
-        }}
-        onRestoreDefaultGroups={() => {
-          setSelectedGroups([...defaultGroupList]);
-          markDirty(true);
-        }}
-        onSaveFailover={() => void saveFailover()}
-        onResetAllFailover={() => void resetAllFailover()}
-      />
+      <div ref={failoverSectionRef}>
+        <WatchdogFailoverCard
+          key={`fo-${foExpandState.key}`}
+          defaultOpen={foExpandState.open || activeFO.length > 0}
+          foEnabled={foEnabled}
+          activeFO={activeFO}
+          patrolling={patrolling}
+          savingFO={savingFO}
+          dirty={dirty}
+          selectedGroups={selectedGroups}
+          defaultGroupList={defaultGroupList}
+          liveSelectors={liveSelectors}
+          patrolInterval={patrolInterval}
+          setPatrolInterval={setPatrolInterval}
+          probeTimeoutMs={probeTimeoutMs}
+          setProbeTimeoutMs={setProbeTimeoutMs}
+          confirmRetries={confirmRetries}
+          setConfirmRetries={setConfirmRetries}
+          autoFailback={autoFailback}
+          setAutoFailback={setAutoFailback}
+          cooldownSec={cooldownSec}
+          setCooldownSec={setCooldownSec}
+          maxFailbackDelayMs={maxFailbackDelayMs}
+          setMaxFailbackDelayMs={setMaxFailbackDelayMs}
+          probeUrlsText={probeUrlsText}
+          setProbeUrlsText={setProbeUrlsText}
+          onMarkDirty={() => markDirty(true)}
+          onToggleFailover={(next) => void handleToggleFailover(next)}
+          onImmediatePatrol={() => void handleImmediatePatrol()}
+          onToggleGroupChip={toggleGroupChip}
+          onAddCustomGroup={addCustomGroup}
+          onClearStaleGroups={() => {
+            setSelectedGroups((prev) => prev.filter((g) => liveGroupSet.has(g)));
+            markDirty(true);
+          }}
+          onRestoreDefaultGroups={() => {
+            setSelectedGroups([...defaultGroupList]);
+            markDirty(true);
+          }}
+          onSaveFailover={() => void saveFailover()}
+          onResetAllFailover={() => void resetAllFailover()}
+        />
+      </div>
 
       <WatchdogBasicConfigCard
         wdInterval={wdInterval}
@@ -435,7 +510,6 @@ export const WatchdogPage: React.FC<WatchdogPageProps> = ({
         wdMaxRestarts={wdMaxRestarts}
         setWdMaxRestarts={setWdMaxRestarts}
         wdSubSyncEnabled={wdSubSyncEnabled}
-        setWdSubSyncEnabled={setWdSubSyncEnabled}
         wdSubSyncInterval={wdSubSyncInterval}
         setWdSubSyncInterval={setWdSubSyncInterval}
         savingBasic={savingBasic}
@@ -444,6 +518,16 @@ export const WatchdogPage: React.FC<WatchdogPageProps> = ({
       />
 
       <WatchdogEventsTimelineCard events={events} onOpenEventsLog={onOpenEventsLog} />
+
+      <ConfirmDialog
+        open={pauseAllConfirmOpen}
+        title="全部暂停看门狗守护？"
+        description="将关闭全部后台自动巡检、自愈重启与热同步开关；守护进程与内嵌 WebUI 会继续保持在线不断连，随时可一键恢复。"
+        confirmText="确认全部暂停"
+        loading={savingGuardKey === '__all_off__'}
+        onConfirm={() => void handleSetAllGuards(false)}
+        onCancel={() => setPauseAllConfirmOpen(false)}
+      />
     </div>
   );
 };

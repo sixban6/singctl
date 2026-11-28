@@ -113,6 +113,9 @@ func (d *Daemon) GuardLocalDNSOnce(ctx context.Context) {
 	}
 
 	// 3. 守护当前活跃外部引擎（AdGuard Home 或 SmartDNS），失活时临时降级至安全公网运营商 DNS，恢复后自动回切
+	if !cfg.Watchdog.Guards.IsLocalDNSEnabled() {
+		return
+	}
 	switch active.ID() {
 	case constant.DNSEngineAdGuard, constant.DNSEngineSmartDNS:
 		d.guardExternalDNSEngine(ctx, cfg, active)

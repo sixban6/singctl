@@ -15,12 +15,17 @@ import (
 	"singctl/internal/singbox"
 )
 
+// ShouldRunSubSync 判断当前配置是否允许执行后台订阅节点自动同步。
+func (d *Daemon) ShouldRunSubSync(cfg *config.Config) bool {
+	if cfg == nil || !cfg.Watchdog.IsSubSyncEnabled() || !cfg.HasRealSubs() || cfg.EffectiveWorkMode() != config.WorkModeProxy {
+		return false
+	}
+	return !doctor.IsServerEnvironment(cfg)
+}
+
 func (d *Daemon) maybeSyncSubscriptionsAsync() {
 	cfg := d.currentConfig()
-	if cfg == nil || cfg.Watchdog.SubSyncInterval < 0 || !cfg.HasRealSubs() || cfg.EffectiveWorkMode() != config.WorkModeProxy {
-		return
-	}
-	if doctor.IsServerEnvironment(cfg) {
+	if !d.ShouldRunSubSync(cfg) {
 		return
 	}
 	if d.subSyncRunning.Load() {
@@ -62,7 +67,7 @@ type subSyncCandidate struct {
 
 func (d *Daemon) syncSubscriptionsIfChanged() {
 	cfg := d.currentConfig()
-	if cfg == nil || cfg.Watchdog.SubSyncInterval < 0 || !cfg.HasRealSubs() || cfg.EffectiveWorkMode() != config.WorkModeProxy {
+	if !d.ShouldRunSubSync(cfg) {
 		return
 	}
 

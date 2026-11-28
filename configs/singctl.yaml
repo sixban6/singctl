@@ -112,6 +112,14 @@ watchdog:                                      # (可选) 看门狗守护进程�
   #   confirm_retries: 2                        # 切备前阶梯复测确认次数, 默认 2 (5s -> 8s 退避防瞬时丢包误切)
   #   failback_cooldown: 180                    # 切备后自动回切冷却期(秒), 默认 180 (设为 -1 关闭自动回切)
   #   max_failback_delay_ms: 600                # 原主选恢复回切允许最高延迟(毫秒), 默认 600
+  # guards:                                     # (可选) 看门狗各守护项独立开关 (默认全部开启 true，可在 WebUI 看门狗页一键开关)
+  #   singbox_process: true                     # sing-box 进程崩溃拉起
+  #   singbox_dns: true                         # sing-box 内部 DNS 假死自愈
+  #   sub_sync: true                            # 订阅节点无感热同步 (保留自定义同步间隔)
+  #   ruleset_refresh: true                     # 规则集 (.srs) 静默刷新
+  #   local_dns: true                           # 本地防劫持 DNS (AdGuard Home / SmartDNS) 自愈与降级
+  #   webui_guard: true                         # WebUI 面板保活与自愈 (合体协程退避重启 + 独立后台探活拉起)
+  #   resource_guard: true                      # 宿主机可用内存与闪存空间预警
 
 # custom_rules:                                 # (可选) 自定义黑名单阻断、策略组、路由与 DNS 规则注入扩展
 #   block:                                      # 设备行为审计一键拉黑列表 (singctl sb block 自动维护)

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"runtime"
 	"singctl/internal/audit"
+	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/logger"
 	"singctl/internal/singbox"
@@ -142,7 +143,19 @@ func (d *Daemon) maybeReconcileTailscaleP2PAsync(force bool) {
 	}()
 }
 
+// ShouldRunRuleSetRefresh 判断是否允许执行后台规则集 (.srs) 静默刷新。
+func (d *Daemon) ShouldRunRuleSetRefresh(cfg *config.Config) bool {
+	if cfg == nil {
+		return true
+	}
+	return cfg.Watchdog.Guards.IsRuleSetRefreshEnabled()
+}
+
 func (d *Daemon) maybeRefreshRuleSetsAsync() {
+	cfg := d.currentConfig()
+	if !d.ShouldRunRuleSetRefresh(cfg) {
+		return
+	}
 	if d.ruleSetRefreshing.Load() {
 		return
 	}
@@ -154,7 +167,6 @@ func (d *Daemon) maybeRefreshRuleSetsAsync() {
 	}
 	d.ruleSetMu.Unlock()
 
-	cfg := d.currentConfig()
 	mirrorURL := ""
 	if cfg != nil {
 		mirrorURL = cfg.GitHub.MirrorURL
@@ -234,7 +246,7 @@ func (d *Daemon) maybePatrolSideRouterFailoverAsync() {
 	}()
 }
 
-// runWatchdogCheck 健康检查：先维护 tailscaled OOM 免疫与宿主机资源预警，再守护本地 DNS 与 sing-box，不健康则二次确认后重启。
+// runWatchdogCheck 健康检查：先维护 tailscaled OOM 免疫、宿主机资源预警、本地 DNS 与独立 WebUI 保活，再按细分开关守护 sing-box 进程与内部 DNS。
 func (d *Daemon) runWatchdogCheck() {
 	if d.reloading.Load() {
 		return
@@ -242,16 +254,24 @@ func (d *Daemon) runWatchdogCheck() {
 	d.GuardTailscaleOOMOnce()
 	d.CheckHostResourcesOnce()
 	d.GuardLocalDNSOnce(d.ctx)
+	d.GuardStandaloneWebUIOnce(d.ctx)
 	cfg := d.currentConfig()
 
+	checkProc := cfg == nil || cfg.Watchdog.Guards.IsSingBoxProcessEnabled()
+	checkDNS := cfg == nil || cfg.Watchdog.Guards.IsSingBoxDNSEnabled()
+	checkOpts := MonitorCheckOptions{
+		CheckProcess: checkProc,
+		CheckDNS:     checkDNS,
+	}
+
 	mon := NewMonitor(cfg)
-	result1 := mon.CheckHealth()
+	result1 := mon.CheckHealthWithOptions(checkOpts)
 	d.recordHealthResult(result1)
 	if result1.Healthy {
 		if d.watchdogUnhealthy.Swap(false) {
 			d.RecordWatchdogHealEvent(true, "recovered", result1.Details)
 		}
-		if cfg == nil || cfg.NeedsSingBox() {
+		if (cfg == nil || cfg.NeedsSingBox()) && IsSingBoxRunning() {
 			d.maybeRefreshRuleSetsAsync()
 			d.maybeSyncSubscriptionsAsync()
 		}
@@ -282,7 +302,12 @@ func (d *Daemon) runWatchdogCheck() {
 		return
 	}
 
-	result2 := NewMonitor(d.currentConfig()).CheckHealth()
+	latestCfg := d.currentConfig()
+	latestOpts := MonitorCheckOptions{
+		CheckProcess: latestCfg == nil || latestCfg.Watchdog.Guards.IsSingBoxProcessEnabled(),
+		CheckDNS:     latestCfg == nil || latestCfg.Watchdog.Guards.IsSingBoxDNSEnabled(),
+	}
+	result2 := NewMonitor(latestCfg).CheckHealthWithOptions(latestOpts)
 	d.recordHealthResult(result2)
 	if result2.Healthy {
 		logger.Info("[Watchdog] Health recovered on confirmation check, no action needed")

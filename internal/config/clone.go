@@ -131,6 +131,7 @@ func (c *Config) Clone() *Config {
 	out.Watchdog.Failover.Enabled = cloneBoolPtr(c.Watchdog.Failover.Enabled)
 	out.Watchdog.Failover.Groups = slices.Clone(c.Watchdog.Failover.Groups)
 	out.Watchdog.Failover.ProbeURLs = slices.Clone(c.Watchdog.Failover.ProbeURLs)
+	out.Watchdog.Guards = c.Watchdog.Guards.Clone()
 
 	out.Firewall.Whitelist = slices.Clone(c.Firewall.Whitelist)
 	out.Firewall.ExtraForeverBan = slices.Clone(c.Firewall.ExtraForeverBan)

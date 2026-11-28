@@ -348,6 +348,13 @@ func newDaemonStatusCommand() *cobra.Command {
 				logger.Info("├─ WebUI: Embedded ✓ (%s, 低内存单进程合体模式)", cmp.Or(snap.WebEmbeddedListen, ":8090"))
 			}
 
+			enGuards, totGuards, offGuards := cfg.WatchdogGuardCounts()
+			if len(offGuards) > 0 {
+				logger.Info("├─ Guards: %d/%d enabled (off: %s)", enGuards, totGuards, strings.Join(offGuards, ", "))
+			} else {
+				logger.Info("├─ Guards: %d/%d enabled", enGuards, totGuards)
+			}
+
 			foCfg := cfg.Watchdog.Failover
 			if foCfg.IsEnabled() {
 				if len(snap.ActiveFailovers) > 0 {

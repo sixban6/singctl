@@ -11,6 +11,29 @@ export interface ClientDaemonStatus {
   lastHealthOK?: boolean;
   failoverEnabled?: boolean;
   activeFailoverCount?: number;
+  enabledGuards?: number;
+  totalGuards?: number;
+}
+
+export type WatchdogGuardCategory = 'proxy' | 'sync' | 'system';
+
+export interface WatchdogGuardItem {
+  id: string;
+  category: WatchdogGuardCategory;
+  title: string;
+  description: string;
+  enabled: boolean;
+  conditional?: boolean;
+  statusLabel: string;
+  statusTone: 'ok' | 'warn' | 'danger' | 'accent' | 'neutral';
+  detail?: string;
+}
+
+export interface WatchdogWebUIStatus {
+  running: boolean;
+  embedded: boolean;
+  listen?: string;
+  managedBy?: string;
 }
 
 export interface WatchdogActiveFailover {
@@ -49,6 +72,7 @@ export interface WatchdogConfigDTO {
   max_restarts: number;
   sub_sync_enabled: boolean;
   sub_sync_interval: number;
+  guards?: Record<string, boolean>;
   failover: WatchdogFailoverConfig;
 }
 
@@ -73,8 +97,12 @@ export interface WatchdogReport {
     logPath: string;
     logSizeBytes: number;
     logMaxBytes: number;
+    webEmbedded?: boolean;
+    webEmbeddedListen?: string;
   };
   config: WatchdogConfigDTO;
+  guardItems?: WatchdogGuardItem[];
+  webui?: WatchdogWebUIStatus;
   runtime: {
     lastHealthAt?: string;
     lastHealthOK?: boolean;

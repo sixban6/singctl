@@ -16,17 +16,41 @@ var defaultClashClient = clashapi.NewClient(clashapi.Options{
 	RequestTimeout: 5 * time.Second,
 })
 
+// MonitorOptions 允许显式注入 Monitor 探测依赖（进程存活检查函数与 Clash API 端点，便于离线单测）。
+type MonitorOptions struct {
+	ProcessRunningFn func() bool
+	ClashEndpoints   []string
+	ClashSecret      string
+}
+
+// MonitorCheckOptions 控制单次健康检查执行的细分项目开关。
+type MonitorCheckOptions struct {
+	CheckProcess bool
+	CheckDNS     bool
+}
+
 // Monitor 监控器
 type Monitor struct {
-	config *config.Config
-	clash  *clashapi.Client
+	config           *config.Config
+	clash            *clashapi.Client
+	processRunningFn func() bool
+	clashEndpoints   []string
+	clashSecret      string
 }
 
 // NewMonitor 创建监控器
 func NewMonitor(cfg *config.Config) *Monitor {
+	return NewMonitorWithOptions(cfg, MonitorOptions{})
+}
+
+// NewMonitorWithOptions 创建带显式探测选项的监控器。
+func NewMonitorWithOptions(cfg *config.Config, opts MonitorOptions) *Monitor {
 	return &Monitor{
-		config: cfg,
-		clash:  defaultClashClient,
+		config:           cfg,
+		clash:            defaultClashClient,
+		processRunningFn: opts.ProcessRunningFn,
+		clashEndpoints:   opts.ClashEndpoints,
+		clashSecret:      opts.ClashSecret,
 	}
 }
 
@@ -40,8 +64,23 @@ type HealthCheckResult struct {
 	Details      string    // 详细信息
 }
 
+func (m *Monitor) isProcessRunning() bool {
+	if m != nil && m.processRunningFn != nil {
+		return m.processRunningFn()
+	}
+	return IsSingBoxRunning()
+}
+
 // CheckHealth 综合健康检测（进程存活 + Clash API 内部 DNS 解析探活；旁路由托管模式免运行 sing-box）。
 func (m *Monitor) CheckHealth() HealthCheckResult {
+	return m.CheckHealthWithOptions(MonitorCheckOptions{
+		CheckProcess: true,
+		CheckDNS:     true,
+	})
+}
+
+// CheckHealthWithOptions 按细粒度守护开关执行 sing-box 进程存活与内部 DNS 解析探测。
+func (m *Monitor) CheckHealthWithOptions(opts MonitorCheckOptions) HealthCheckResult {
 	result := HealthCheckResult{
 		Healthy:   true,
 		CheckTime: time.Now(),
@@ -59,10 +98,29 @@ func (m *Monitor) CheckHealth() HealthCheckResult {
 		return result
 	}
 
-	if !IsSingBoxRunning() {
+	if !opts.CheckProcess && !opts.CheckDNS {
+		result.DNSOK = true
+		result.Details = "sing-box 进程与内部 DNS 自动守护已关闭"
+		return result
+	}
+
+	procRunning := m.isProcessRunning()
+	if opts.CheckProcess && !procRunning {
 		result.Healthy = false
 		result.FailedReason = "sing-box process not running"
 		result.Details = "sing-box 进程未运行"
+		return result
+	}
+
+	if !opts.CheckDNS {
+		result.DNSOK = true
+		result.Details = "sing-box 进程运行正常（内部 DNS 假死自愈已关闭）"
+		return result
+	}
+
+	if !opts.CheckProcess && !procRunning {
+		result.DNSOK = true
+		result.Details = "sing-box 未运行（进程崩溃拉起已关闭，跳过内部 DNS 探测）"
 		return result
 	}
 
@@ -83,10 +141,20 @@ func (m *Monitor) CheckHealth() HealthCheckResult {
 // CheckDNSHealthWithLatency 通过 sing-box 的 Clash API 检测 DNS 是否正常并返回耗时毫秒。
 func (m *Monitor) CheckDNSHealthWithLatency() (ok bool, latencyMs int, detail string) {
 	cli := defaultClashClient
-	if m != nil && m.clash != nil {
-		cli = m.clash
+	endpoints := singbox.ClashAPIEndpoints()
+	secret := singbox.ClashAPISecret()
+	if m != nil {
+		if m.clash != nil {
+			cli = m.clash
+		}
+		if len(m.clashEndpoints) > 0 {
+			endpoints = m.clashEndpoints
+		}
+		if m.clashSecret != "" {
+			secret = m.clashSecret
+		}
 	}
-	return cli.QueryDNSAcross(context.Background(), singbox.ClashAPIEndpoints(), singbox.ClashAPISecret(), nil)
+	return cli.QueryDNSAcross(context.Background(), endpoints, secret, nil)
 }
 
 // CheckDNSHealthAgainstEndpoints 对给定 Clash API 地址池与可选 Bearer Secret 执行内部 DNS 查询探测。

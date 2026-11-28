@@ -431,7 +431,13 @@ export const DashPage: React.FC<DashPageProps> = ({
             <div className="text-sm font-semibold text-primary">看门狗守护</div>
             <div className="text-xs text-secondary mt-1 tnum">
               {dm.running
-                ? `${dm.failoverEnabled !== false ? '容灾已开启' : '容灾已关闭'} · 1h 重启 ${dm.restarts}/${dm.maxRestarts}`
+                ? `${
+                    typeof dm.totalGuards === 'number' && dm.totalGuards > 0
+                      ? `守护 ${dm.enabledGuards ?? dm.totalGuards}/${dm.totalGuards} 项`
+                      : dm.failoverEnabled !== false
+                        ? '容灾已开启'
+                        : '容灾已关闭'
+                  } · 1h 重启 ${dm.restarts}/${dm.maxRestarts}`
                 : '异常或断流时不会自动自愈切换'}
             </div>
           </div>

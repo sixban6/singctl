@@ -184,3 +184,165 @@ func TestHandleSbConfigPreserve_ToggleAndInitialBaseSnapshot(t *testing.T) {
 		t.Fatalf("expected initial base snapshot %q, got %q (err=%v)", origJSON, baseSnap, err)
 	}
 }
+
+func TestHandleWatchdogGuards_GetPutBatchAndStatusSummary(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "singctl.yaml")
+	if err := os.WriteFile(cfgPath, []byte("gateway:\n  mode: main\n  side_router_ip: 192.168.1.2\nwatchdog:\n  interval: 180\n  sub_sync_interval: 1800\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := webui.New(webui.Options{
+		ConfigPath:              cfgPath,
+		Listen:                  "127.0.0.1:0",
+		Password:                "test-pass-123",
+		Version:                 "v1.14.165",
+		SkipAdGuardProbeForTest: true,
+	})
+	token := srv.SessionToken()
+
+	doReq := func(method, path string, body any) *httptest.ResponseRecorder {
+		var rdr *bytes.Reader
+		if body != nil {
+			raw, _ := json.Marshal(body)
+			rdr = bytes.NewReader(raw)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.Mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. GET /api/watchdog returns 10 guardItems (delegated mode) & all true
+	getRec := doReq(http.MethodGet, "/api/watchdog", nil)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/watchdog failed: %d %s", getRec.Code, getRec.Body.String())
+	}
+	var report struct {
+		Config struct {
+			SubSyncEnabled  bool            `json:"sub_sync_enabled"`
+			SubSyncInterval int             `json:"sub_sync_interval"`
+			Guards          map[string]bool `json:"guards"`
+			Failover        struct {
+				Enabled bool `json:"enabled"`
+			} `json:"failover"`
+		} `json:"config"`
+		GuardItems []struct {
+			ID         string `json:"id"`
+			Category   string `json:"category"`
+			Enabled    bool   `json:"enabled"`
+			Applicable bool   `json:"applicable"`
+		} `json:"guardItems"`
+		WebUI struct {
+			Running  bool   `json:"running"`
+			Embedded bool   `json:"embedded"`
+			Listen   string `json:"listen"`
+		} `json:"webui"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &report); err != nil {
+		t.Fatalf("decode GET /api/watchdog: %v", err)
+	}
+	if len(report.GuardItems) != 10 {
+		t.Fatalf("expected 10 guardItems in delegated mode, got %d", len(report.GuardItems))
+	}
+	for k, v := range report.Config.Guards {
+		if !v {
+			t.Fatalf("expected default guard %q to be true", k)
+		}
+	}
+
+	// 2. Unknown guard ID returns 400
+	badRec := doReq(http.MethodPut, "/api/watchdog/config", map[string]any{
+		"guards": map[string]bool{"unknown_guard_xyz": false},
+	})
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on unknown guard ID, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+
+	// 3. Individual toggle: disable singbox_dns, webui_guard, sub_sync, failover, tailscale_oom, side_router_failover
+	putRec := doReq(http.MethodPut, "/api/watchdog/config", map[string]any{
+		"guards": map[string]bool{
+			config.GuardSingBoxDNS:         false,
+			config.GuardWebUIGuard:         false,
+			config.GuardSubSync:            false,
+			config.GuardFailover:           false,
+			config.GuardTailscaleOOM:       false,
+			config.GuardSideRouterFailover: false,
+		},
+	})
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/watchdog/config guards failed: %d %s", putRec.Code, putRec.Body.String())
+	}
+
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Watchdog.Guards.IsSingBoxDNSEnabled() ||
+		loaded.Watchdog.Guards.IsWebUIGuardEnabled() ||
+		loaded.Watchdog.IsSubSyncEnabled() ||
+		loaded.Watchdog.Failover.IsEnabled() ||
+		loaded.SafeCommit.IsProtectTailscaleOOM() ||
+		loaded.Gateway.IsSideRouterFailoverEnabled() {
+		t.Fatalf("expected toggled guards to persist as false, got %+v", loaded.WatchdogGuardStates())
+	}
+	if loaded.Watchdog.SubSyncInterval != 1800 {
+		t.Fatalf("expected custom sub_sync_interval=1800 preserved when disabling sub_sync, got %d", loaded.Watchdog.SubSyncInterval)
+	}
+
+	// Re-enable sub_sync -> sub_sync_enabled=true and interval=1800 preserved
+	reRec := doReq(http.MethodPut, "/api/watchdog/config", map[string]any{
+		"guards": map[string]bool{config.GuardSubSync: true},
+	})
+	if reRec.Code != http.StatusOK {
+		t.Fatalf("re-enable sub_sync failed: %d", reRec.Code)
+	}
+	loaded2, _ := config.Load(cfgPath)
+	if !loaded2.Watchdog.IsSubSyncEnabled() || loaded2.Watchdog.SubSyncInterval != 1800 {
+		t.Fatalf("expected sub_sync re-enabled with preserved 1800s, got enabled=%v interval=%d",
+			loaded2.Watchdog.IsSubSyncEnabled(), loaded2.Watchdog.SubSyncInterval)
+	}
+
+	// 4. GET /api/status reports enabledGuards and totalGuards
+	stRec := doReq(http.MethodGet, "/api/status?fresh=1", nil)
+	if stRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status failed: %d", stRec.Code)
+	}
+	var statusResp struct {
+		Daemon struct {
+			EnabledGuards int `json:"enabledGuards"`
+			TotalGuards   int `json:"totalGuards"`
+		} `json:"daemon"`
+	}
+	if err := json.Unmarshal(stRec.Body.Bytes(), &statusResp); err != nil {
+		t.Fatal(err)
+	}
+	if statusResp.Daemon.TotalGuards != 10 || statusResp.Daemon.EnabledGuards != 5 {
+		t.Fatalf("expected daemon status enabledGuards=5 totalGuards=10, got %+v", statusResp.Daemon)
+	}
+
+	// 5. Batch all_guards=false then all_guards=true restores clean state
+	batchOff := doReq(http.MethodPut, "/api/watchdog/config", map[string]any{"all_guards": false})
+	if batchOff.Code != http.StatusOK {
+		t.Fatalf("batch all_guards=false failed: %d", batchOff.Code)
+	}
+	loadedOff, _ := config.Load(cfgPath)
+	if en, tot, _ := loadedOff.WatchdogGuardCounts(); en != 0 || tot != 10 {
+		t.Fatalf("expected 0/10 after all_guards=false, got %d/%d", en, tot)
+	}
+
+	batchOn := doReq(http.MethodPut, "/api/watchdog/config", map[string]any{"all_guards": true})
+	if batchOn.Code != http.StatusOK {
+		t.Fatalf("batch all_guards=true failed: %d", batchOn.Code)
+	}
+	loadedOn, _ := config.Load(cfgPath)
+	if en, tot, _ := loadedOn.WatchdogGuardCounts(); en != 10 || tot != 10 || !loadedOn.Watchdog.Guards.IsEmpty() {
+		t.Fatalf("expected 10/10 and clean Guards after all_guards=true, got %d/%d (%+v)", en, tot, loadedOn.Watchdog.Guards)
+	}
+}

@@ -102,10 +102,13 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) daemonStatusSummary() map[string]any {
 	maxRestartsCfg := 0
 	failoverEnabled := true
+	var cfgSnap *config.Config
 	if loaded, err := s.loadConfigSnapshot(); err == nil && loaded != nil {
+		cfgSnap = loaded
 		maxRestartsCfg = loaded.Watchdog.MaxRestarts
 		failoverEnabled = loaded.Watchdog.Failover.IsEnabled()
 	}
+	enabledGuards, totalGuards, _ := cfgSnap.WatchdogGuardCounts()
 	running := daemon.IsDaemonRunning()
 	limiter := daemon.NewRestartLimiterFromState(maxRestartsCfg)
 	snap := daemon.LoadRuntimeSnapshot()
@@ -127,6 +130,8 @@ func (s *Server) daemonStatusSummary() map[string]any {
 		"lastHealthOK":        snap.LastHealthOK,
 		"failoverEnabled":     failoverEnabled,
 		"activeFailoverCount": len(snap.ActiveFailovers),
+		"enabledGuards":       enabledGuards,
+		"totalGuards":         totalGuards,
 	}
 }
 

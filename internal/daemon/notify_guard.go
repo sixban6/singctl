@@ -128,7 +128,10 @@ func (d *Daemon) CheckHostResourcesOnce() {
 	if d == nil || d.resourceGuard == nil {
 		return
 	}
-	_ = d.currentConfig()
+	cfg := d.currentConfig()
+	if cfg != nil && !cfg.Watchdog.Guards.IsResourceGuardEnabled() {
+		return
+	}
 
 	var tel sysinfo.HostTelemetry
 	if d.telemetryDeps != nil {

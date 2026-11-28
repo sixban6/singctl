@@ -36,6 +36,19 @@ type WatchdogFailoverDTO struct {
 	IsDefaultProbeURLs bool     `json:"is_default_probe_urls"`
 }
 
+// WatchdogGuardItemDTO 描述单项看门狗守护开关的前端展示与实时运行状态。
+type WatchdogGuardItemDTO struct {
+	ID          string `json:"id"`
+	Category    string `json:"category"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Enabled     bool   `json:"enabled"`
+	Conditional bool   `json:"conditional,omitempty"`
+	StatusLabel string `json:"statusLabel"`
+	StatusTone  string `json:"statusTone"`
+	Detail      string `json:"detail,omitempty"`
+}
+
 // WatchdogConfigDTO 描述看门狗守护参数前端视图。
 type WatchdogConfigDTO struct {
 	Interval        int                 `json:"interval"`
@@ -43,6 +56,7 @@ type WatchdogConfigDTO struct {
 	MaxRestarts     int                 `json:"max_restarts"`
 	SubSyncEnabled  bool                `json:"sub_sync_enabled"`
 	SubSyncInterval int                 `json:"sub_sync_interval"`
+	Guards          map[string]bool     `json:"guards"`
 	Failover        WatchdogFailoverDTO `json:"failover"`
 }
 
@@ -64,7 +78,7 @@ func BuildWatchdogConfigDTO(cfg *config.Config) WatchdogConfigDTO {
 	if maxRestarts <= 0 {
 		maxRestarts = 3
 	}
-	subSyncEnabled := wd.SubSyncInterval >= 0
+	subSyncEnabled := wd.IsSubSyncEnabled()
 	subSyncInterval := wd.SubSyncInterval
 	if subSyncInterval <= 0 {
 		subSyncInterval = 600
@@ -84,6 +98,7 @@ func BuildWatchdogConfigDTO(cfg *config.Config) WatchdogConfigDTO {
 		MaxRestarts:     maxRestarts,
 		SubSyncEnabled:  subSyncEnabled,
 		SubSyncInterval: subSyncInterval,
+		Guards:          cfg.WatchdogGuardStates(),
 		Failover: WatchdogFailoverDTO{
 			Enabled:            fo.IsEnabled(),
 			Groups:             effGroups,
@@ -194,6 +209,22 @@ func (s *Server) buildWatchdogReport(cfg *config.Config) map[string]any {
 		maxLogBytes = daemon.MaxLowMemDaemonLogBytes
 	}
 
+	webRunning := s.opts.EmbeddedInDaemon
+	webEmbedded := s.opts.EmbeddedInDaemon || snap.WebEmbedded
+	webListen := strings.TrimSpace(s.opts.Listen)
+	webManagedBy := ""
+	if st, ok := WebStatus(); ok {
+		webRunning = true
+		webEmbedded = st.Embedded
+		webListen = cmp.Or(strings.TrimSpace(st.Listen), webListen)
+		webManagedBy = st.ManagedBy
+	} else if snap.WebEmbedded && running {
+		webRunning = true
+		webListen = cmp.Or(strings.TrimSpace(snap.WebEmbeddedListen), webListen, ":8090")
+	}
+
+	guardItems := buildWatchdogGuardItems(cfg, dto, snap, running, aghInfo, webRunning, webEmbedded, webListen)
+
 	return map[string]any{
 		"daemon": map[string]any{
 			"running":           running,
@@ -213,9 +244,194 @@ func (s *Server) buildWatchdogReport(cfg *config.Config) map[string]any {
 			"webEmbeddedListen": snap.WebEmbeddedListen,
 		},
 		"config":         dto,
+		"guardItems":     guardItems,
+		"webui": map[string]any{
+			"running":   webRunning,
+			"embedded":  webEmbedded,
+			"listen":    webListen,
+			"managedBy": webManagedBy,
+		},
 		"runtime":        snap,
 		"selectorGroups": selectorGroups,
 		"adguard":        aghInfo,
+	}
+}
+
+func buildWatchdogGuardItems(
+	cfg *config.Config,
+	dto WatchdogConfigDTO,
+	snap daemon.DaemonRuntimeSnapshot,
+	daemonRunning bool,
+	aghInfo map[string]any,
+	webRunning, webEmbedded bool,
+	webListen string,
+) []WatchdogGuardItemDTO {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	needsSingBox := cfg.NeedsSingBox()
+	specs := config.WatchdogGuardSpecs()
+	items := make([]WatchdogGuardItemDTO, 0, len(specs))
+
+	for _, spec := range specs {
+		if !spec.Applicable(cfg) {
+			continue
+		}
+		enabled := spec.Get(cfg)
+		item := WatchdogGuardItemDTO{
+			ID:          spec.ID,
+			Category:    spec.Category,
+			Title:       spec.Title,
+			Description: spec.Description,
+			Enabled:     enabled,
+			Conditional: spec.Conditional,
+		}
+
+		if !enabled {
+			item.StatusLabel = "已关闭"
+			item.StatusTone = "neutral"
+			item.Detail = buildGuardDisabledDetail(spec.ID, dto)
+			items = append(items, item)
+			continue
+		}
+
+		item.StatusLabel, item.StatusTone, item.Detail = buildGuardEnabledStatus(
+			spec.ID, cfg, dto, snap, daemonRunning, needsSingBox, aghInfo, webRunning, webEmbedded, webListen,
+		)
+		items = append(items, item)
+	}
+	return items
+}
+
+func buildGuardDisabledDetail(id string, dto WatchdogConfigDTO) string {
+	switch id {
+	case config.GuardSingBoxProcess:
+		return "sing-box 意外退出后不再自动拉起（便于手动调试）"
+	case config.GuardSingBoxDNS:
+		return "跳过 Clash API 内部 DNS 假死探测与重启"
+	case config.GuardFailover:
+		return "已暂停策略组切备，完全保留当前手动选点"
+	case config.GuardSubSync:
+		return fmt.Sprintf("已暂停后台同步（已保留 %d 分钟周期设置）", max(1, dto.SubSyncInterval/60))
+	case config.GuardRuleSetRefresh:
+		return "已暂停后台自动更新，仍可随时点击「立即更新」"
+	case config.GuardLocalDNS:
+		return "已暂停本地 DNS 自动重启与 dns_local 应急降级"
+	case config.GuardWebUIGuard:
+		return "已暂停 WebUI 崩溃退避自愈与独立进程探活拉起"
+	case config.GuardResourceGuard:
+		return "已暂停宿主机内存与闪存告警阈值巡检"
+	case config.GuardTailscaleOOM:
+		return "不再主动锁定 tailscaled 的 oom_score_adj=-1000"
+	case config.GuardSideRouterFailover:
+		return "旁路由失联时不再自动摘除托管子网策略路由"
+	default:
+		return "已手动关闭"
+	}
+}
+
+func buildGuardEnabledStatus(
+	id string,
+	cfg *config.Config,
+	dto WatchdogConfigDTO,
+	snap daemon.DaemonRuntimeSnapshot,
+	daemonRunning, needsSingBox bool,
+	aghInfo map[string]any,
+	webRunning, webEmbedded bool,
+	webListen string,
+) (label, tone, detail string) {
+	waitLabel := "待启动"
+	if daemonRunning {
+		waitLabel = "守护中"
+	}
+	okOrNeutral := func() string {
+		if daemonRunning {
+			return "ok"
+		}
+		return "neutral"
+	}
+
+	switch id {
+	case config.GuardSingBoxProcess:
+		if !needsSingBox {
+			return "当前模式免运行", "neutral", "旁路由托管或已手动停用 sing-box，本轮免拉起"
+		}
+		return waitLabel, okOrNeutral(), fmt.Sprintf("每 %ds 检测存活，异常等待 %ds 复核", dto.Interval, dto.ConfirmWait)
+	case config.GuardSingBoxDNS:
+		if !needsSingBox {
+			return "当前模式免运行", "neutral", "当前未启用本机 sing-box 内核"
+		}
+		if daemonRunning && snap.LastHealthAt != "" {
+			if snap.LastHealthOK && snap.LastHealthDelayMs > 0 {
+				return fmt.Sprintf("%dms", snap.LastHealthDelayMs), "ok", fmt.Sprintf("最近检测正常 (%s)", snap.LastHealthAt)
+			}
+			if !snap.LastHealthOK {
+				return "异常复核中", "warn", cmp.Or(snap.LastHealthDetail, "内部 DNS 响应异常")
+			}
+		}
+		return waitLabel, okOrNeutral(), fmt.Sprintf("每 %ds 经 Clash API 探活内部 DNS", dto.Interval)
+	case config.GuardFailover:
+		if len(snap.ActiveFailovers) > 0 {
+			return fmt.Sprintf("%d 组容灾中", len(snap.ActiveFailovers)), "warn", fmt.Sprintf("正由备选健康节点接管，冷却 %ds 自动回切", dto.Failover.FailbackCooldown)
+		}
+		if daemonRunning {
+			return "巡检中", "ok", fmt.Sprintf("每 %ds 巡检 %d 组 · 复测 %d 次", dto.Failover.PatrolInterval, len(dto.Failover.Groups), dto.Failover.ConfirmRetries)
+		}
+		return "待启动", "neutral", fmt.Sprintf("已配置守护 %d 组", len(dto.Failover.Groups))
+	case config.GuardSubSync:
+		if !cfg.HasRealSubs() {
+			return "待配置订阅", "neutral", "尚未配置有效订阅，配置后自动生效"
+		}
+		detail = fmt.Sprintf("每 %d 分钟静默比对并无感热重载", max(1, dto.SubSyncInterval/60))
+		if snap.LastSubSyncAt != "" && snap.LastSubSyncResult != "" {
+			detail = fmt.Sprintf("%s · %s", snap.LastSubSyncResult, snap.LastSubSyncAt)
+		}
+		return cmp.Or(ternaryStr(daemonRunning, "已启用", "待启动"), "已启用"), okOrNeutral(), detail
+	case config.GuardRuleSetRefresh:
+		detail = "每 24 小时自动校准分流规则集缓存"
+		if snap.LastRuleSetAt != "" && snap.LastRuleSetResult != "" {
+			detail = fmt.Sprintf("%s · %s", snap.LastRuleSetResult, snap.LastRuleSetAt)
+		}
+		return cmp.Or(ternaryStr(daemonRunning, "定时守护", "待启动"), "定时守护"), okOrNeutral(), detail
+	case config.GuardLocalDNS:
+		supported, _ := aghInfo["supported"].(bool)
+		installed, _ := aghInfo["installed"].(bool)
+		dnsEnabled, _ := aghInfo["enabled"].(bool)
+		healthy, _ := aghInfo["healthy"].(bool)
+		engineLabel, _ := aghInfo["activeEngineLabel"].(string)
+		if !supported {
+			return "仅 Linux", "neutral", "当前非 Linux 网关，自动跳过"
+		}
+		if !installed {
+			return "内置 DoH 兜底", "accent", "未安装外部 DNS 引擎，由底层内置 DoH 兜底防劫持"
+		}
+		if !dnsEnabled {
+			return "引擎已停用", "neutral", fmt.Sprintf("%s 当前在 DNS 设置中处于禁用状态", cmp.Or(engineLabel, "本地 DNS"))
+		}
+		if healthy {
+			return "健康", "ok", fmt.Sprintf("正在守护 %s，失活时自动应急降级", cmp.Or(engineLabel, "本地 DNS"))
+		}
+		return "待自愈", "warn", fmt.Sprintf("%s 状态异常，下轮巡检将尝试自愈或降级", cmp.Or(engineLabel, "本地 DNS"))
+	case config.GuardWebUIGuard:
+		if webEmbedded {
+			return "合体自愈中", "ok", fmt.Sprintf("单进程合体模式 (%s)，异常/panic 自动退避拉起", cmp.Or(webListen, ":8090"))
+		}
+		if webRunning {
+			return "独立守护中", okOrNeutral(), fmt.Sprintf("独立后台 (%s)，意外退出或假死自动恢复", cmp.Or(webListen, ":8090"))
+		}
+		return "未启动面板", "neutral", "仅在 WebUI 后台运行期间负责保活，主动 web stop 不干扰"
+	case config.GuardResourceGuard:
+		return waitLabel, okOrNeutral(), "根分区/闪存 ≥88% 或可用内存 <48 MiB 时推送告警"
+	case config.GuardTailscaleOOM:
+		if runtime.GOOS != "linux" {
+			return "仅 Linux", "neutral", "当前非 Linux 平台，自动跳过"
+		}
+		return waitLabel, okOrNeutral(), "持续锁定 tailscaled oom_score_adj=-1000"
+	case config.GuardSideRouterFailover:
+		ip := strings.TrimSpace(cfg.Gateway.SideRouterIP)
+		return waitLabel, okOrNeutral(), fmt.Sprintf("持续探活旁路由 %s，连续失联自动直连逃生", ip)
+	default:
+		return waitLabel, okOrNeutral(), ""
 	}
 }
 
@@ -225,11 +441,13 @@ func (s *Server) handleWatchdogGet(w http.ResponseWriter, r *http.Request) {
 }
 
 type watchdogConfigUpdateReq struct {
-	Interval        *int  `json:"interval"`
-	ConfirmWait     *int  `json:"confirm_wait"`
-	MaxRestarts     *int  `json:"max_restarts"`
-	SubSyncEnabled  *bool `json:"sub_sync_enabled"`
-	SubSyncInterval *int  `json:"sub_sync_interval"`
+	Interval        *int            `json:"interval"`
+	ConfirmWait     *int            `json:"confirm_wait"`
+	MaxRestarts     *int            `json:"max_restarts"`
+	SubSyncEnabled  *bool           `json:"sub_sync_enabled"`
+	SubSyncInterval *int            `json:"sub_sync_interval"`
+	Guards          map[string]bool `json:"guards"`
+	AllGuards       *bool           `json:"all_guards"`
 	Failover        *struct {
 		Enabled            *bool    `json:"enabled"`
 		Groups             []string `json:"groups"`
@@ -283,6 +501,7 @@ func (s *Server) handleWatchdogConfigPut(w http.ResponseWriter, r *http.Request)
 	if req.SubSyncEnabled != nil {
 		if !*req.SubSyncEnabled {
 			cfg.Watchdog.SubSyncInterval = -1
+			cfg.Watchdog.Guards.SetSubSync(true)
 		} else {
 			iv := 600
 			if req.SubSyncInterval != nil && *req.SubSyncInterval > 0 {
@@ -291,12 +510,23 @@ func (s *Server) handleWatchdogConfigPut(w http.ResponseWriter, r *http.Request)
 				iv = cfg.Watchdog.SubSyncInterval
 			}
 			cfg.Watchdog.SubSyncInterval = iv
+			cfg.Watchdog.SetSubSyncEnabled(true)
 		}
 	} else if req.SubSyncInterval != nil {
 		if *req.SubSyncInterval < 0 {
 			cfg.Watchdog.SubSyncInterval = -1
+			cfg.Watchdog.Guards.SetSubSync(true)
 		} else {
 			cfg.Watchdog.SubSyncInterval = min(max(60, *req.SubSyncInterval), 86400)
+		}
+	}
+	if req.AllGuards != nil {
+		cfg.SetAllWatchdogGuards(*req.AllGuards)
+	}
+	for k, v := range req.Guards {
+		if !cfg.SetWatchdogGuard(k, v) {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("未知的看门狗守护项 %q", k))
+			return
 		}
 	}
 

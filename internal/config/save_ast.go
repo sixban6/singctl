@@ -150,6 +150,21 @@ var defaultSaveCleanupRules = []ASTSubtreeCleanupRule{
 		DropChild: dropChildKey("auto_update"),
 	},
 	{
+		// 当 watchdog.guards 全部回归默认开启时，从 srcDoc 与 dstDoc 清理 guards 子块；单项开关变化时先清理 dstDoc 旧键防止 false 残留
+		Name:      "watchdog_guards_src",
+		When:      func(cfg *Config, _, _ bool) bool { return cfg != nil && cfg.Watchdog.Guards.IsEmpty() },
+		TargetDoc: "src",
+		ParentKey: "watchdog",
+		DropChild: dropChildKey("guards"),
+	},
+	{
+		Name:      "watchdog_guards_dst",
+		When:      func(cfg *Config, _, _ bool) bool { return cfg != nil },
+		TargetDoc: "dst",
+		ParentKey: "watchdog",
+		DropChild: dropChildKey("guards"),
+	},
+	{
 		// 当 tailscale.p2p_assist 被修改或清空时，清理 dstDoc 与 srcDoc 中旧的 p2p_assist 子节点以保证置空字段和删除 peer 真实生效
 		Name:      "tailscale_p2p_assist_src",
 		When:      func(cfg *Config, _, _ bool) bool { return cfg != nil && cfg.Tailscale.P2PAssist.IsZero() },

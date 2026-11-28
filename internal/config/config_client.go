@@ -863,6 +863,7 @@ type WatchdogConfig struct {
 	AutoStart            *bool                     `yaml:"auto_start,omitempty"`             // 是否启用路由器开机自启动与掉电恢复（nil 默认 true）
 	AutoUpdate           ComponentAutoUpdateConfig `yaml:"auto_update,omitempty"`            // 核心组件定时自动更新开关（默认全关）
 	Failover             WatchdogFailoverConfig    `yaml:"failover,omitempty"`               // 策略组自动故障切换配置(默认开启)
+	Guards               WatchdogGuardsConfig      `yaml:"guards,omitempty" json:"guards,omitzero"` // 各细分守护项独立开关（默认全开）
 }
 
 func (w WatchdogConfig) ShouldPreserveManualConfig() bool {
@@ -900,14 +901,15 @@ func (w *WatchdogConfig) SetAutoStart(enabled bool) {
 
 func (w *WatchdogConfig) UnmarshalYAML(node *yaml.Node) error {
 	var a struct {
-		Interval             any                    `yaml:"interval"`
-		ConfirmWait          any                    `yaml:"confirm_wait"`
-		MaxRestarts          any                    `yaml:"max_restarts"`
-		SubSyncInterval      any                    `yaml:"sub_sync_interval"`
+		Interval             any                       `yaml:"interval"`
+		ConfirmWait          any                       `yaml:"confirm_wait"`
+		MaxRestarts          any                       `yaml:"max_restarts"`
+		SubSyncInterval      any                       `yaml:"sub_sync_interval"`
 		PreserveManualConfig *bool                     `yaml:"preserve_manual_config"`
 		AutoStart            *bool                     `yaml:"auto_start"`
 		AutoUpdate           ComponentAutoUpdateConfig `yaml:"auto_update"`
 		Failover             WatchdogFailoverConfig    `yaml:"failover"`
+		Guards               WatchdogGuardsConfig      `yaml:"guards"`
 	}
 	if err := node.Decode(&a); err != nil {
 		return err
@@ -936,5 +938,6 @@ func (w *WatchdogConfig) UnmarshalYAML(node *yaml.Node) error {
 	w.AutoStart = a.AutoStart
 	w.AutoUpdate = a.AutoUpdate
 	w.Failover = a.Failover
+	w.Guards = a.Guards
 	return nil
 }

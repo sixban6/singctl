@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/signal"
 	"strings"
@@ -96,6 +97,7 @@ type DaemonOptions struct {
 	OOMProcRoot         string
 	ProtectOOMFunc      func(procRoot string) (safecommit.OOMShieldStatus, error)
 	AutoUpdater         *ComponentAutoUpdater
+	WebUIGuardDeps      *WebUIGuardDeps
 }
 
 // Daemon 守护进程。
@@ -157,11 +159,15 @@ type Daemon struct {
 	resourceGuard       *resourceGuardState
 	auditGuard          *auditNotifyGuard
 	watchdogUnhealthy   atomic.Bool
-	oomProcRoot         string
-	protectOOMFn        func(procRoot string) (safecommit.OOMShieldStatus, error)
-	oomGuardMu          sync.Mutex
-	lastOOMProtectedPID int
-	autoUpdater         *ComponentAutoUpdater
+	oomProcRoot           string
+	protectOOMFn          func(procRoot string) (safecommit.OOMShieldStatus, error)
+	oomGuardMu            sync.Mutex
+	lastOOMProtectedPID   int
+	autoUpdater           *ComponentAutoUpdater
+	webuiGuardDeps        *WebUIGuardDeps
+	webuiLimiter          *webuiHourlyLimiter
+	webuiUnhealthy        atomic.Bool
+	webuiRecoveredPending atomic.Bool
 }
 
 // NewDaemonWithMeta 创建带配置文件路径（支持热重载）与版本号标识的守护进程。
@@ -316,6 +322,8 @@ func NewDaemonWithOptions(cfg *config.Config, opts DaemonOptions) *Daemon {
 		auditGuard:          newAuditNotifyGuard(),
 		oomProcRoot:         strings.TrimSpace(opts.OOMProcRoot),
 		protectOOMFn:        opts.ProtectOOMFunc,
+		webuiGuardDeps:      opts.WebUIGuardDeps,
+		webuiLimiter:        newWebUIHourlyLimiter(cfg.Watchdog.MaxRestarts),
 	}
 	failover.OnNotify = d.emitNotify
 	d.autoUpdater = opts.AutoUpdater
@@ -409,6 +417,23 @@ func (d *Daemon) RecordWebEmbeddedListen(listen string) {
 		snap.WebEmbedded = true
 		snap.WebEmbeddedListen = clean
 	})
+	if d.webuiRecoveredPending.Swap(false) {
+		msg := fmt.Sprintf("内嵌 WebUI (%s) 已自动重启恢复在线", clean)
+		logger.Success("[WebUI-Guard] %s", msg)
+		d.effectiveStateStore().AppendEvent(WatchdogEventRecord{
+			Action:  "WEBUI_RECOVERED",
+			Healthy: true,
+			Summary: msg,
+		})
+		d.emitNotify(notify.Event{
+			Type:     notify.EventWatchdogHeal,
+			Severity: notify.SeverityInfo,
+			DedupKey: "webui:health",
+			Title:    "内嵌 WebUI 已自动恢复在线",
+			Body:     msg,
+			Resolved: true,
+		})
+	}
 }
 
 func (d *Daemon) clearWebEmbeddedState() {
@@ -449,6 +474,9 @@ func (d *Daemon) reloadConfigIfChanged(force bool) (bool, *config.Config) {
 	}
 	if d.limiter != nil {
 		d.limiter.SetMaxRestarts(freshCfg.Watchdog.MaxRestarts)
+	}
+	if d.webuiLimiter != nil {
+		d.webuiLimiter.setMax(freshCfg.Watchdog.MaxRestarts)
 	}
 	if d.failover != nil {
 		d.failover.ApplyConfig(freshCfg.EffectiveFailoverConfig())
@@ -582,10 +610,7 @@ func (d *Daemon) BuildForegroundLifecycle() *lifecycle.Group {
 				store := d.cfgStore
 				go func() {
 					defer close(embDone)
-					if err := svcFn(svcCtx, store); err != nil && svcCtx.Err() == nil {
-						logger.Warn("[Daemon] Embedded service exited with error: %v", err)
-						d.clearWebEmbeddedState()
-					}
+					d.runEmbeddedWebSupervisor(svcCtx, svcFn, store)
 				}()
 				return nil
 			},
@@ -754,15 +779,28 @@ func shouldRunAutoUpdateTicker(cfg *config.Config) bool {
 }
 
 type optionalTickerState struct {
+	failoverTicker    *time.Ticker
+	failoverInterval  time.Duration
 	p2pTicker         *time.Ticker
 	throttleTicker    *time.Ticker
 	autoUpdateTicker  *time.Ticker
+	failoverRunning   bool
 	p2pRunning        bool
 	throtRunning      bool
 	autoUpdateRunning bool
 }
 
-func (ts *optionalTickerState) sync(cfg *config.Config, p2pLastActive bool) {
+func (ts *optionalTickerState) sync(cfg *config.Config, foInterval time.Duration, p2pLastActive bool) {
+	wantFailover := cfg == nil || cfg.Watchdog.Failover.IsEnabled()
+	if wantFailover && (!ts.failoverRunning || ts.failoverInterval != foInterval) {
+		ts.failoverTicker.Reset(foInterval)
+		ts.failoverInterval = foInterval
+		ts.failoverRunning = true
+	} else if !wantFailover && ts.failoverRunning {
+		ts.failoverTicker.Stop()
+		ts.failoverRunning = false
+	}
+
 	wantP2P := shouldRunP2PAssistTicker(cfg, p2pLastActive)
 	if wantP2P && !ts.p2pRunning {
 		ts.p2pTicker.Reset(3 * time.Second)
@@ -806,14 +844,17 @@ func (d *Daemon) monitorLoop() error {
 	initRefreshTimer := time.NewTimer(30 * time.Second)
 
 	optTickers := &optionalTickerState{
+		failoverTicker:    failoverTicker,
+		failoverInterval:  curFOInterval,
 		p2pTicker:         p2pAssistTicker,
 		throttleTicker:    throttleReconcileTicker,
 		autoUpdateTicker:  autoUpdateTicker,
+		failoverRunning:   true,
 		p2pRunning:        true,
 		throtRunning:      true,
 		autoUpdateRunning: true,
 	}
-	optTickers.sync(cfg, d.p2pLastActive.Load())
+	optTickers.sync(cfg, curFOInterval, d.p2pLastActive.Load())
 
 	defer func() {
 		if d.auditCollector != nil {
@@ -845,16 +886,16 @@ func (d *Daemon) monitorLoop() error {
 		}
 		if newFO != curFOInterval {
 			curFOInterval = newFO
-			failoverTicker.Reset(curFOInterval)
 		}
 		if !latest.Watchdog.Failover.IsEnabled() {
 			UpdateRuntimeState(func(snap *DaemonRuntimeSnapshot) {
 				snap.ActiveFailovers = nil
 			})
 		}
-		optTickers.sync(latest, d.p2pLastActive.Load())
-		logger.Info("[Watchdog] Config hot-reloaded (interval=%s, failover=%v/%s, sub_sync=%ds)",
-			curWDInterval, latest.Watchdog.Failover.IsEnabled(), curFOInterval, latest.Watchdog.SubSyncInterval)
+		optTickers.sync(latest, curFOInterval, d.p2pLastActive.Load())
+		enGuards, totGuards, _ := latest.WatchdogGuardCounts()
+		logger.Info("[Watchdog] Config hot-reloaded (interval=%s, failover=%v/%s, sub_sync=%v/%ds, guards=%d/%d)",
+			curWDInterval, latest.Watchdog.Failover.IsEnabled(), curFOInterval, latest.Watchdog.IsSubSyncEnabled(), latest.Watchdog.SubSyncInterval, enGuards, totGuards)
 	}
 
 	for {
@@ -878,7 +919,7 @@ func (d *Daemon) monitorLoop() error {
 			d.maybeReconcileAuditThrottlesAsync(true)
 		case <-p2pAssistTicker.C:
 			d.maybeReconcileTailscaleP2PAsync(false)
-			optTickers.sync(d.currentConfig(), d.p2pLastActive.Load())
+			optTickers.sync(d.currentConfig(), curFOInterval, d.p2pLastActive.Load())
 		case <-auditSampleTicker.C:
 			d.maybeSampleDeviceAuditAsync()
 			d.maybeTickLocalDNSAuditAndExpiryAsync()
@@ -894,8 +935,8 @@ func (d *Daemon) monitorLoop() error {
 			applyHotReload(false)
 			d.maybePatrolGroupFailoverAsync()
 		case <-initRefreshTimer.C:
-			if curCfg := d.currentConfig(); curCfg == nil || curCfg.NeedsSingBox() {
-				if NewMonitor(curCfg).CheckHealth().Healthy {
+			if curCfg := d.currentConfig(); d.ShouldRunRuleSetRefresh(curCfg) && (curCfg == nil || curCfg.NeedsSingBox()) {
+				if IsSingBoxRunning() {
 					d.maybeRefreshRuleSetsAsync()
 				}
 			}
