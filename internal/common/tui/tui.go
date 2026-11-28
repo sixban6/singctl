@@ -277,7 +277,7 @@ func (u *UI) DangerCallout(title string, lines ...string) {
 	u.renderBoxStyled(u.style(ansiDim, "│")+"  ", ansiBrightRed, "[高危]", ansiBgRedWhite, ansiBrightRed, title, lines)
 }
 
-// SummaryCard 绘制东亚宽字符严格对齐的方案总览/交付凭证卡片。
+// SummaryCard 绘制挂在 Clack 导轨下、东亚宽字符严格对齐的方案总览/交付凭证卡片。
 func (u *UI) SummaryCard(title string, rows [][2]string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -292,20 +292,21 @@ func (u *UI) SummaryCard(title string, rows [][2]string) {
 		k := table.PadString(r[0], keyW, table.AlignLeft)
 		lines = append(lines, k+"  "+r[1])
 	}
-	fmt.Fprintln(u.Out)
-	u.renderBoxStyled("", ansiCyan, "", "", ansiBold, title, lines)
+	u.renderBoxStyled(u.style(ansiDim, "│")+"  ", ansiCyan, "", "", ansiBold, title, lines)
+	fmt.Fprintln(u.Out, u.style(ansiDim, "│"))
 }
 
-// CopyableBlock 绘制无右侧边框墙的分享链接区块，确保超长链接三击整行复制绝不被截断。
+// CopyableBlock 绘制无竖边框的独立分享链接区块，确保长链接三击整行复制绝不带走边框或前缀字符。
 func (u *UI) CopyableBlock(title string, rows [][2]string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	fmt.Fprintf(u.Out, "\n%s %s\n", u.style(ansiCyan, "◆"), u.style(ansiBold, title))
+	fmt.Fprintf(u.Out, "%s %s\n", u.style(ansiCyan, "◆"), u.style(ansiBold, title))
 	for _, r := range rows {
 		if strings.TrimSpace(r[1]) == "" {
 			continue
 		}
-		fmt.Fprintf(u.Out, "%s  %s: %s\n", u.style(ansiDim, "│"), u.style(ansiBold, r[0]), r[1])
+		fmt.Fprintf(u.Out, "%s  %s\n", u.style(ansiDim, "│"), u.style(ansiBold, "• "+r[0]))
+		fmt.Fprintf(u.Out, "     %s\n", r[1])
 	}
 	fmt.Fprintln(u.Out, u.style(ansiDim, "│"))
 }

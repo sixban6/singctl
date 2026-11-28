@@ -310,10 +310,16 @@ func showServerInfo(configPath string) error {
 }
 
 func showUnifiedInstallSummary(cfg *config.Config, sbs *deploy.SingBoxServer, sbt *deploy.Substore) {
-	ShowUnifiedServerPanel(cfg, sbs, sbt, "🎉 SingCtl 服务端全组件部署成功！")
+	ShowUnifiedServerPanelInRail(cfg, sbs, sbt, "🎉 SingCtl 服务端全组件部署成功！", true)
 }
 
 func ShowUnifiedServerPanel(cfg *config.Config, sbs *deploy.SingBoxServer, sbt *deploy.Substore, title string) {
+	ShowUnifiedServerPanelInRail(cfg, sbs, sbt, title, false)
+}
+
+// ShowUnifiedServerPanelInRail 使用统一 Clack 导轨展示服务端运行状态与连接凭证；
+// inRail=true 时承接前置向导/进度导轨，避免重复起笔 ╭─。
+func ShowUnifiedServerPanelInRail(cfg *config.Config, sbs *deploy.SingBoxServer, sbt *deploy.Substore, title string, inRail bool) {
 	domain := cfg.Server.GetSubstoreDomain()
 	if domain == "" {
 		domain = cfg.Server.GetNodeDomain()
@@ -361,7 +367,11 @@ func ShowUnifiedServerPanel(cfg *config.Config, sbs *deploy.SingBoxServer, sbt *
 	}
 
 	ui := tui.New(nil, os.Stdout)
-	ui.Banner(title, "四核服务端与专属 Web 控制台已就绪")
+	if inRail {
+		ui.Done(title, "四核服务端与专属 Web 控制台已就绪")
+	} else {
+		ui.Banner(title, "四核服务端与专属 Web 控制台已就绪")
+	}
 
 	ui.SummaryCard("核心组件运行状态", [][2]string{
 		{"Caddy " + caddyVer, "TLS 证书申请成功，443 端口反代已就绪"},

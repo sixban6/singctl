@@ -70,16 +70,16 @@ func TestUI_CardsAndAlignment(t *testing.T) {
 		}
 	}
 
-	// 验证所有 SummaryCard 边框行东亚宽字符对齐宽度严格一致
+	// 验证所有 SummaryCard 边框行（挂在 │ 导轨下）东亚宽字符对齐宽度严格一致
 	var cardLines []string
 	inCard := false
 	for line := range strings.SplitSeq(rendered, "\n") {
-		if strings.HasPrefix(line, "╭─ 部署方案总览") {
+		if strings.Contains(line, "╭─ 部署方案总览") {
 			inCard = true
 		}
 		if inCard {
 			cardLines = append(cardLines, line)
-			if strings.HasPrefix(line, "╰") {
+			if strings.Contains(line, "╰") {
 				break
 			}
 		}
@@ -219,11 +219,18 @@ func TestUI_HighContrastCalloutsAndCopyableBlock(t *testing.T) {
 		}
 	}
 
-	// CopyableBlock 中的长链接行绝不能被右侧边框字符切断
+	// CopyableBlock 中的长链接行应独立成行且无前后竖边框，确保三击只复制纯链接
+	foundShareLine := false
 	for line := range strings.SplitSeq(got, "\n") {
-		if strings.Contains(line, longShare) && strings.HasSuffix(strings.TrimSpace(line), "│") {
-			t.Fatalf("share link line must not have a trailing right border wall: %q", line)
+		if strings.Contains(line, longShare) {
+			foundShareLine = true
+			if strings.Contains(line, "│") || strings.TrimSpace(line) != longShare {
+				t.Fatalf("share link line must contain only indentation + pure link, got %q", line)
+			}
 		}
+	}
+	if !foundShareLine {
+		t.Fatalf("missing longShare line in output:\n%s", got)
 	}
 
 	// 验证含 OSC 8 超链接的 WarnCallout 各框行显示宽度完全一致
@@ -262,7 +269,7 @@ func TestStepProgress_SuccessAndFailureBurst(t *testing.T) {
 		sp := tui.NewStepProgress(ui, 2, logPath, false)
 		defer sp.Close()
 
-		if err := sp.RunStep(t.Context(), "安装基础环境", func(w *tui.CaptureBuffer) error {
+		if err := sp.RunStep(t.Context(), "环境预检与 BBR 内核调优", func(w *tui.CaptureBuffer) error {
 			var wg sync.WaitGroup
 			for range 4 {
 				wg.Go(func() {
@@ -274,22 +281,40 @@ func TestStepProgress_SuccessAndFailureBurst(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("step 1 failed: %v", err)
 		}
-		if err := sp.RunStep(t.Context(), "启动核心服务", func(w *tui.CaptureBuffer) error {
+		if err := sp.RunStep(t.Context(), "部署 Caddy 网关与 TLS 证书", func(w *tui.CaptureBuffer) error {
 			_, _ = fmt.Fprintln(w, "NOISY_SYSTEMD_LINE")
 			return nil
 		}); err != nil {
 			t.Fatalf("step 2 failed: %v", err)
 		}
+		sp.Finish("全组件自动部署完成")
 		_ = sp.Close()
 
 		termStr := termOut.String()
 		if strings.Contains(termStr, "NOISY_APT_TRACE_LINE") || strings.Contains(termStr, "NOISY_SYSTEMD_LINE") {
 			t.Fatalf("quiet mode leaked noisy command output to terminal:\n%s", termStr)
 		}
-		for _, want := range []string{"[1/2]", "[2/2]", "安装基础环境", "启动核心服务", "◆"} {
+		for _, want := range []string{"[1/2]", "[2/2]", "环境预检与 BBR 内核调优", "部署 Caddy 网关与 TLS 证书", "✓", "◆", "100%"} {
 			if !strings.Contains(termStr, want) {
 				t.Fatalf("progress terminal output missing %q:\n%s", want, termStr)
 			}
+		}
+
+		// 验证已完成步骤折叠进度条、耗时固定 1 位小数秒、且混排中英文显示宽度严格齐平
+		var stepLines []string
+		for line := range strings.SplitSeq(strings.TrimSpace(termStr), "\n") {
+			if strings.Contains(line, "│  ✓") {
+				stepLines = append(stepLines, line)
+				if strings.Contains(line, "50%") || strings.Contains(line, "█") || strings.Contains(line, "ms") {
+					t.Fatalf("completed step line should fold bar and use uniform seconds format: %q", line)
+				}
+			}
+		}
+		if len(stepLines) != 2 {
+			t.Fatalf("expected 2 folded completed step lines, got %d:\n%s", len(stepLines), termStr)
+		}
+		if w0, w1 := table.StringDisplayWidth(stepLines[0]), table.StringDisplayWidth(stepLines[1]); w0 != w1 {
+			t.Fatalf("CJK/ASCII step lines misaligned: w0=%d w1=%d\nline0=%q\nline1=%q", w0, w1, stepLines[0], stepLines[1])
 		}
 
 		st, err := os.Stat(logPath)

@@ -109,7 +109,7 @@ ui_warn() {
     fi
 }
 
-# 渲染简洁步骤进度条 ([████████░░░░] 50%)
+# 渲染简洁步骤进度条（真实终端下同轨单行原地刷新，完成后由 ui_done 折叠）
 ui_progress() {
     local cur="$1" total="$2" label="$3"
     [ "$total" -gt 0 ] 2>/dev/null || total=1
@@ -121,10 +121,14 @@ ui_progress() {
     while [ "$i" -lt "$filled" ]; do bar="${bar}█"; i=$((i + 1)); done
     i=0
     while [ "$i" -lt "$empty" ]; do bar="${bar}░"; i=$((i + 1)); done
-    if supports_color; then
-        printf "\033[1;96m[%d/%d]\033[0m %s  \033[0;36m[%s]\033[0m %d%%\n" "$cur" "$total" "$label" "$bar" "$pct"
+    if [ -t 1 ] && [ "${TERM:-}" != "dumb" ]; then
+        if supports_color; then
+            printf "\r\033[2K\033[2m│\033[0m  \033[1;96m[%d/%d]\033[0m %s  \033[0;36m[%s]\033[0m %3d%%" "$cur" "$total" "$label" "$bar" "$pct"
+        else
+            printf "\r\033[2K│  [%d/%d] %s  [%s] %3d%%" "$cur" "$total" "$label" "$bar" "$pct"
+        fi
     else
-        printf "[%d/%d] %s  [%s] %d%%\n" "$cur" "$total" "$label" "$bar" "$pct"
+        printf "│  [%d/%d] %s  [%s] %d%%\n" "$cur" "$total" "$label" "$bar" "$pct"
     fi
 }
 
@@ -137,7 +141,7 @@ ui_outro() {
     fi
 }
 
-# 静默执行步骤命令（输出归档至 0600 日志，失败时当场爆出最后 25 行错误明细）
+# 静默执行步骤命令（输出归档至 0600 日志；成功后折叠进度条为简洁勾号，失败时当场爆出最后 25 行错误明细）
 ui_run_quiet() {
     local cur="$1" total="$2" label="$3"
     shift 3
@@ -155,17 +159,21 @@ ui_run_quiet() {
     if "$@" > "$step_tmp" 2>&1; then
         cat "$step_tmp" >> "$log_file" 2>/dev/null || true
         rm -f "$step_tmp"
-        ui_done "[$cur/$total] $label"
+        if supports_color; then
+            printf "\r\033[2K\033[2m│\033[0m  \033[1;92m✓\033[0m [%d/%d] %s\n" "$cur" "$total" "$label"
+        else
+            printf "│  ✓ [%d/%d] %s\n" "$cur" "$total" "$label"
+        fi
         return 0
     else
         local rc=$?
         cat "$step_tmp" >> "$log_file" 2>/dev/null || true
         if supports_color; then
-            printf "\033[1;91m✕ [%d/%d] %s 失败 (退出码: %d)\033[0m\n" "$cur" "$total" "$label" "$rc"
+            printf "\r\033[2K\033[1;91m│  ✕ [%d/%d] %s 失败 (退出码: %d)\033[0m\n" "$cur" "$total" "$label" "$rc"
             printf "\033[1;91m│  ╭─ \033[1;41;97m[高危]\033[1;91m 安装失败 · 错误诊断 ───────────────────────────────────╮\033[0m\n"
             printf "\033[1;91m│  │  以下为失败前最后 25 行原始输出 (完整日志: %s)\033[0m\n" "$log_file"
         else
-            printf "✕ [%d/%d] %s 失败 (退出码: %d)\n" "$cur" "$total" "$label" "$rc"
+            printf "│  ✕ [%d/%d] %s 失败 (退出码: %d)\n" "$cur" "$total" "$label" "$rc"
             printf "│  ╭─ [高危] 安装失败 · 错误诊断 ───────────────────────────────────────╮\n"
             printf "│  │  以下为失败前最后 25 行原始输出 (完整日志: %s)\n" "$log_file"
         fi
@@ -1659,12 +1667,12 @@ select_mode_and_setup() {
         ui_done "[4/4] SingCtl WebUI 管理后台已就绪"
         web_url=$("$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || echo "$web_url")
 
-        printf "\n"
-        printf "╭─ 🎉 SingCtl 客户端部署并启动完成 ──────────────────────────╮\n"
-        printf "│  Web 管理后台 : %s\n" "$web_url"
-        printf "│  配置文件路径 : %s (0600)\n" "$CONFIG_FILE"
-        printf "│  常见诊断命令 : singctl doctor · singctl sb logs\n"
-        printf "╰────────────────────────────────────────────────────────────╯\n"
+        printf "│\n"
+        printf "│  ╭─ 🎉 SingCtl 客户端部署并启动完成 ──────────────────────╮\n"
+        printf "│  │  Web 管理后台 : %s\n" "$web_url"
+        printf "│  │  配置文件路径 : %s (0600)\n" "$CONFIG_FILE"
+        printf "│  │  常见诊断命令 : singctl doctor · singctl sb logs\n"
+        printf "│  ╰────────────────────────────────────────────────────────╯\n"
 
         if [ "$OS" = "linux" ]; then
             "$INSTALL_DIR/singctl" dns status --config "$CONFIG_FILE" 2>/dev/null || true
@@ -1687,12 +1695,12 @@ select_mode_and_setup() {
         ui_done "[2/2] SingCtl WebUI 管理后台已就绪"
         web_url=$("$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || echo "$web_url")
 
-        printf "\n"
-        printf "╭─ 🎉 SingCtl 客户端已就绪 (待导入订阅) ─────────────────────╮\n"
-        printf "│  方式 1 (推荐) 浏览器打开 WebUI : %s\n" "$web_url"
-        printf "│  方式 2 手动编辑配置          : vim %s\n" "$CONFIG_FILE"
-        printf "│         填写订阅后执行         : singctl sb gen && singctl sb start\n"
-        printf "╰────────────────────────────────────────────────────────────╯\n"
+        printf "│\n"
+        printf "│  ╭─ 🎉 SingCtl 客户端已就绪 (待导入订阅) ─────────────────╮\n"
+        printf "│  │  方式 1 (推荐) 浏览器打开 WebUI : %s\n" "$web_url"
+        printf "│  │  方式 2 手动编辑配置          : vim %s\n" "$CONFIG_FILE"
+        printf "│  │         填写订阅后执行         : singctl sb gen && singctl sb start\n"
+        printf "│  ╰────────────────────────────────────────────────────────╯\n"
         if [ "$OS" = "linux" ]; then
             "$INSTALL_DIR/singctl" dns status --config "$CONFIG_FILE" 2>/dev/null || true
         fi

@@ -25,7 +25,7 @@ func newInitServerCmd(configPath string) *cobra.Command {
 			resolvedPath := resolveConfigPath(cmd, configPath)
 			return RunServerInitWizard(cmd.Context(), resolvedPath, flags, ServerInitDeps{
 				DeployFunc: func() error {
-					return runFullServerInstallWithOptions(resolvedPath, flags.Verbose || os.Getenv("SINGCTL_VERBOSE") == "1")
+					return runFullServerInstallWithOptions(resolvedPath, flags.Verbose || os.Getenv("SINGCTL_VERBOSE") == "1", true)
 				},
 			})
 		},

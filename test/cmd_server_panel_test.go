@@ -91,8 +91,25 @@ func TestShowUnifiedServerPanel(t *testing.T) {
 		}
 	}
 	for line := range strings.SplitSeq(output, "\n") {
-		if strings.Contains(line, "hysteria2://test-hy2-link") && strings.HasSuffix(strings.TrimSpace(line), "│") {
-			t.Errorf("share link line must stay free of trailing right box wall for intact copy: %q", line)
+		if strings.Contains(line, "hysteria2://test-hy2-link") && (strings.Contains(line, "│") || strings.TrimSpace(line) != "hysteria2://test-hy2-link") {
+			t.Errorf("share link line must be pure link + indentation without any vertical box rail for clean triple-click copy: %q", line)
 		}
+	}
+
+	// 7. Verify in-rail mode suppresses duplicate top Banner (╭─) so the vertical rail stays unbroken
+	oldStdout2 := os.Stdout
+	r2, w2, _ := os.Pipe()
+	os.Stdout = w2
+	cmd.ShowUnifiedServerPanelInRail(cfg, sbs, nil, "📌 SingCtl 服务端核心配置与连接信息", true)
+	_ = w2.Close()
+	os.Stdout = oldStdout2
+	var buf2 bytes.Buffer
+	_, _ = io.Copy(&buf2, r2)
+	railOut := buf2.String()
+	if strings.Contains(railOut, "╭─ 📌 SingCtl") {
+		t.Errorf("in-rail mode must not start a duplicate top banner:\n%s", railOut)
+	}
+	if !strings.Contains(railOut, "◆ 📌 SingCtl") || !strings.Contains(railOut, "╰─") {
+		t.Errorf("in-rail mode should continue rail with ◆ node and close with ╰─:\n%s", railOut)
 	}
 }

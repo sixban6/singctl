@@ -114,13 +114,14 @@ func (cb *CaptureBuffer) Tail(n int) []string {
 
 // StepProgress 编排多步骤静默部署的实时进度条、耗时显示与失败诊断爆出。
 type StepProgress struct {
-	ui      *UI
-	total   int
-	current int
-	verbose bool
-	logPath string
-	logFile *os.File
-	mu      sync.Mutex
+	ui        *UI
+	total     int
+	current   int
+	verbose   bool
+	logPath   string
+	logFile   *os.File
+	startedAt time.Time
+	mu        sync.Mutex
 }
 
 // NewStepProgress 初始化多步骤进度控制器（非 verbose 模式下自动创建 0600 部署日志）。
@@ -129,10 +130,11 @@ func NewStepProgress(ui *UI, total int, logPath string, verbose bool) *StepProgr
 		total = 1
 	}
 	sp := &StepProgress{
-		ui:      ui,
-		total:   total,
-		verbose: verbose,
-		logPath: strings.TrimSpace(logPath),
+		ui:        ui,
+		total:     total,
+		verbose:   verbose,
+		logPath:   strings.TrimSpace(logPath),
+		startedAt: time.Now(),
 	}
 	if sp.logPath != "" {
 		if err := os.MkdirAll(filepath.Dir(sp.logPath), 0700); err == nil {
@@ -155,6 +157,11 @@ func (sp *StepProgress) Close() error {
 		return err
 	}
 	return nil
+}
+
+func formatElapsed(d time.Duration) string {
+	sec := max(d.Seconds(), 0)
+	return fmt.Sprintf("%.1fs", sec)
 }
 
 func renderBar(cur, total int) (string, int) {
@@ -213,24 +220,26 @@ func (sp *StepProgress) RunStep(ctx context.Context, label string, fn func(out *
 			ticker := time.NewTicker(90 * time.Millisecond)
 			defer ticker.Stop()
 			render := func() {
-				elapsed := time.Since(started).Round(100 * time.Millisecond)
-				line := fmt.Sprintf("%s [%d/%d] %s  %s %d%% (%s)",
+				elapsedStr := formatElapsed(time.Since(started))
+				line := fmt.Sprintf("%s  %s [%d/%d] %s  %s %3d%% %s",
+					sp.ui.style(ansiDim, "│"),
 					sp.ui.style(ansiBrightCyan, frames[fi%len(frames)]), idx, sp.total, label,
-					sp.ui.style(ansiCyan, bar), pct, elapsed)
+					sp.ui.style(ansiCyan, bar), pct, sp.ui.style(ansiDim, elapsedStr))
 				if last := capBuf.LastLine(); last != "" {
 					line += "  " + sp.ui.style(ansiDim, last)
 				}
 				maxW := max(sp.ui.Width-2, 48)
 				if w := table.StringDisplayWidth(line); w > maxW {
 					// 先剥离尾部摘要按可见宽度安全裁切，保证单行刷新绝不折行残影
-					base := fmt.Sprintf("%s [%d/%d] %s  %s %d%% (%s)",
-						frames[fi%len(frames)], idx, sp.total, label, bar, pct, elapsed)
+					base := fmt.Sprintf("│  %s [%d/%d] %s  %s %3d%% %s",
+						frames[fi%len(frames)], idx, sp.total, label, bar, pct, elapsedStr)
 					rem := maxW - table.StringDisplayWidth(base) - 2
 					if rem > 8 {
 						if last := capBuf.LastLine(); last != "" {
-							line = fmt.Sprintf("%s [%d/%d] %s  %s %d%% (%s)  %s",
+							line = fmt.Sprintf("%s  %s [%d/%d] %s  %s %3d%% %s  %s",
+								sp.ui.style(ansiDim, "│"),
 								sp.ui.style(ansiBrightCyan, frames[fi%len(frames)]), idx, sp.total, label,
-								sp.ui.style(ansiCyan, bar), pct, elapsed,
+								sp.ui.style(ansiCyan, bar), pct, sp.ui.style(ansiDim, elapsedStr),
 								sp.ui.style(ansiDim, table.TruncateWidth(last, rem)))
 						}
 					} else {
@@ -268,14 +277,14 @@ func (sp *StepProgress) RunStep(ctx context.Context, label string, fn func(out *
 		wg.Wait()
 	}
 
-	elapsed := time.Since(started).Round(100 * time.Millisecond)
-	barDone, pctDone := renderBar(idx, sp.total)
+	elapsedStr := formatElapsed(time.Since(started))
 
 	if err != nil {
 		sp.ui.mu.Lock()
-		fmt.Fprintf(sp.ui.Out, "%s %s\n",
+		fmt.Fprintf(sp.ui.Out, "%s  %s %s\n",
+			sp.ui.style(ansiBrightRed, "│"),
 			sp.ui.style(ansiBrightRed, "✕"),
-			sp.ui.style(ansiBrightRed, fmt.Sprintf("[%d/%d] %s 失败 (%s)", idx, sp.total, label, elapsed)))
+			sp.ui.style(ansiBrightRed, fmt.Sprintf("[%d/%d] %s 失败 (%s)", idx, sp.total, label, elapsedStr)))
 		sp.ui.mu.Unlock()
 
 		diag := []string{
@@ -300,10 +309,30 @@ func (sp *StepProgress) RunStep(ctx context.Context, label string, fn func(out *
 		return err
 	}
 
+	tagLabel := fmt.Sprintf("[%d/%d] %s", idx, sp.total, label)
+	paddedLabel := table.PadString(tagLabel, 36, table.AlignLeft)
+	durCol := fmt.Sprintf("%6s", elapsedStr)
+
 	sp.ui.mu.Lock()
-	fmt.Fprintf(sp.ui.Out, "%s [%d/%d] %-32s  %s %3d%% %s\n",
-		sp.ui.style(ansiBrightGreen, "◆"), idx, sp.total, label,
-		sp.ui.style(ansiGreen, barDone), pctDone, sp.ui.style(ansiDim, fmt.Sprintf("(%s)", elapsed)))
+	fmt.Fprintf(sp.ui.Out, "%s  %s %s  %s\n",
+		sp.ui.style(ansiDim, "│"),
+		sp.ui.style(ansiBrightGreen, "✓"),
+		paddedLabel,
+		sp.ui.style(ansiDim, durCol))
 	sp.ui.mu.Unlock()
 	return nil
+}
+
+// Finish 输出全部阶段完成的总进度汇总节点并维持左侧 Clack 导轨连续不断。
+func (sp *StepProgress) Finish(summaryLabel string) {
+	totalBar, _ := renderBar(sp.total, sp.total)
+	totalDur := formatElapsed(time.Since(sp.startedAt))
+	sp.ui.mu.Lock()
+	fmt.Fprintf(sp.ui.Out, "%s %s  %s 100%% %s\n",
+		sp.ui.style(ansiBrightGreen, "◆"),
+		sp.ui.style(ansiBold, summaryLabel),
+		sp.ui.style(ansiGreen, totalBar),
+		sp.ui.style(ansiDim, fmt.Sprintf("(共耗时 %s)", totalDur)))
+	fmt.Fprintln(sp.ui.Out, sp.ui.style(ansiDim, "│"))
+	sp.ui.mu.Unlock()
 }

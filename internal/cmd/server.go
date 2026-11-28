@@ -29,7 +29,7 @@ func newInstallServerCmd(configPath, version string) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			resolvedPath := resolveConfigPath(cmd, configPath)
 			if len(args) == 0 {
-				return runFullServerInstallWithOptions(resolvedPath, verbose || os.Getenv("SINGCTL_VERBOSE") == "1")
+				return runFullServerInstallWithOptions(resolvedPath, verbose || os.Getenv("SINGCTL_VERBOSE") == "1", false)
 			}
 
 			cfg, err := config.Load(resolvedPath)
@@ -62,7 +62,7 @@ func newInstallServerCmd(configPath, version string) *cobra.Command {
 	return cmd
 }
 
-func runFullServerInstallWithOptions(resolvedPath string, verbose bool) error {
+func runFullServerInstallWithOptions(resolvedPath string, verbose bool, inRail bool) error {
 	cfg, err := config.Load(resolvedPath)
 	if err != nil || cfg == nil {
 		return fmt.Errorf("加载配置文件失败: %w", err)
@@ -80,6 +80,9 @@ func runFullServerInstallWithOptions(resolvedPath string, verbose bool) error {
 
 	ui := tui.New(os.Stdin, os.Stdout)
 	logPath := fmt.Sprintf("/tmp/singctl-deploy-%s.log", time.Now().Format("20060102-150405"))
+	if !inRail {
+		ui.Banner("SingCtl 服务端全组件部署", "自动校验并安装核心服务 · 失败自动爆出诊断")
+	}
 	ui.Step(fmt.Sprintf("开始全组件自动部署 (详细日志: %s)", logPath))
 
 	var (
@@ -193,6 +196,7 @@ func runFullServerInstallWithOptions(resolvedPath string, verbose bool) error {
 		}
 	}
 
+	sp.Finish("全组件自动部署完成")
 	logger.ResetOutput()
 	_ = sp.Close()
 	showUnifiedInstallSummary(cfg, sbs, sbt)
