@@ -177,9 +177,10 @@ func TestDispatcherPolicyChecksAndResolvedPairing(t *testing.T) {
 	// Total accepted: 1 (Nov23 crit) + 5 (Nov24) + 1 (Nov25) = 7
 	waitUntil(t, 2*time.Second, func() bool {
 		mu.Lock()
-		defer mu.Unlock()
-		return len(received) == 7
-	}, "all 7 queued alerts delivered")
+		recvCount := len(received)
+		mu.Unlock()
+		return recvCount == 7 && len(d.RecentHistory()) == 7
+	}, "all 7 queued alerts delivered and recorded")
 
 	hist := d.RecentHistory()
 	if len(hist) != 7 {
