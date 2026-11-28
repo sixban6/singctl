@@ -34,6 +34,8 @@ if [ ! -f "$INSTALL_DIR/singctl" ] && [ ! -f "$CONFIG_FILE" ]; then
 fi
 # 镜像亲和状态：任一联网步骤直连受阻并回退至镜像后自动记忆，避免后续步骤重复撞墙等待
 PREFER_MIRROR="${SINGCTL_PREFER_MIRROR:-false}"
+BOOTSTRAP_TMP_SCRIPT=""
+SINGCTL_INSTALL_SCRIPT_URL="${SINGCTL_INSTALL_SCRIPT_URL:-https://raw.githubusercontent.com/$GITHUB_REPO/main/install.sh}"
 
 # 获取当前时间
 timestamp() {
@@ -193,6 +195,9 @@ error_exit() {
 
 # 清理函数
 cleanup() {
+    if [ -n "${BOOTSTRAP_TMP_SCRIPT:-}" ] && [ -f "$BOOTSTRAP_TMP_SCRIPT" ]; then
+        rm -f "$BOOTSTRAP_TMP_SCRIPT" 2>/dev/null || true
+    fi
     if [ -d "$TEMP_DIR" ]; then
         rm -rf "$TEMP_DIR"
         echo_info "清理临时目录: $TEMP_DIR"
@@ -204,13 +209,256 @@ if [ "${SINGCTL_INSTALL_LIB_ONLY:-0}" != "1" ]; then
     trap cleanup EXIT
 fi
 
-# 检查权限
-check_permissions() {
-    if [ "$(id -u)" -ne 0 ]; then
-        echo_error "此脚本需要 root 权限运行"
-        echo_info "请使用: sudo sh $0"
+# 获取当前有效 UID（支持单测通过 SINGCTL_MOCK_UID 注入）
+current_uid() {
+    if [ -n "${SINGCTL_MOCK_UID+x}" ]; then
+        printf "%s" "$SINGCTL_MOCK_UID"
+        return 0
+    fi
+    id -u
+}
+
+# POSIX 单引号安全转义，供 su -c 拼接子命令时防参数注入
+sh_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# 判定 $0 是否为可读且带 shebang (#!) 的真实脚本文件（严防 curl | sh 下把 sh / /bin/sh 二进制传入 sudo sh）
+is_reusable_script_file() {
+    local candidate="${1:-}"
+    [ -n "$candidate" ] || return 1
+    case "$candidate" in
+        /dev/*|/proc/*)
+            return 1
+            ;;
+    esac
+    local base=""
+    base=$(basename "$candidate" 2>/dev/null || printf "%s" "$candidate")
+    case "$base" in
+        sh|-sh|dash|bash|ash|zsh|ksh)
+            return 1
+            ;;
+    esac
+    [ -f "$candidate" ] && [ -r "$candidate" ] || return 1
+    local magic=""
+    magic=$(dd if="$candidate" bs=2 count=1 2>/dev/null | tr -d '\0' || true)
+    [ "$magic" = "#!" ]
+}
+
+# 管道模式 (curl | sh) 下物化 0600 临时引导脚本并校验 #! 头，官方源受阻时自动回退镜像
+materialize_bootstrap_script() {
+    local boot_dir="${SINGCTL_BOOTSTRAP_DIR:-/tmp}"
+    mkdir -p "$boot_dir" 2>/dev/null || true
+    local tmp_script=""
+    local old_umask=""
+    old_umask=$(umask)
+    umask 077
+    tmp_script=$(mktemp "$boot_dir/singctl-bootstrap.XXXXXX" 2>/dev/null || printf "%s/singctl-bootstrap.%s" "$boot_dir" "$$")
+    : > "$tmp_script"
+    chmod 600 "$tmp_script" 2>/dev/null || true
+    umask "$old_umask"
+    BOOTSTRAP_TMP_SCRIPT="$tmp_script"
+
+    local fetched="false"
+    if curl -fsSL --connect-timeout 6 --max-time 15 -o "$tmp_script" "$SINGCTL_INSTALL_SCRIPT_URL" 2>/dev/null; then
+        fetched="true"
+    else
+        case "$SINGCTL_INSTALL_SCRIPT_URL" in
+            https://*)
+                local mp=""
+                for mp in "https://ghfast.top" "https://gh-proxy.com"; do
+                    if curl -fsSL --connect-timeout 6 --max-time 15 -o "$tmp_script" "${mp}/${SINGCTL_INSTALL_SCRIPT_URL}" 2>/dev/null; then
+                        PREFER_MIRROR="true"
+                        fetched="true"
+                        break
+                    fi
+                done
+                ;;
+        esac
+    fi
+
+    local magic=""
+    if [ "$fetched" = "true" ] && [ -s "$tmp_script" ]; then
+        magic=$(dd if="$tmp_script" bs=2 count=1 2>/dev/null | tr -d '\0' || true)
+    fi
+    if [ "$fetched" != "true" ] || [ "$magic" != "#!" ]; then
+        rm -f "$tmp_script" 2>/dev/null || true
+        BOOTSTRAP_TMP_SCRIPT=""
+        error_exit "下载安装引导脚本失败或内容校验异常，请检查网络连接"
+    fi
+}
+
+# 按需原地自提权：root (OpenWrt/VPS) 0ms 直通；非 root (macOS/普通 Linux) 自动绑定 /dev/tty 并安全透传参数与变量
+ensure_root() {
+    local uid=""
+    uid=$(current_uid)
+    if [ "$uid" -eq 0 ] 2>/dev/null; then
+        return 0
+    fi
+    if [ "${SINGCTL_ESCALATED:-0}" = "1" ]; then
+        error_exit "提权后仍非 root 权限 (UID=${uid})，已中止运行"
+    fi
+
+    local tty_path="${SINGCTL_TTY_PATH:-/dev/tty}"
+    local has_tty="false"
+    if can_open_tty "$tty_path"; then
+        has_tty="true"
+    fi
+
+    local escalator=""
+    if command -v sudo >/dev/null 2>&1; then
+        if sudo -n true >/dev/null 2>&1; then
+            escalator="sudo-nopass"
+        elif [ "$has_tty" = "true" ]; then
+            escalator="sudo"
+        else
+            echo_error "当前为非 root 用户且无交互终端 (/dev/tty)，无法输入 sudo 密码"
+            echo_info "请切换 root 用户运行，或在交互终端执行: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPO/main/install.sh | sudo sh"
+            exit 1
+        fi
+    elif [ "$has_tty" = "true" ] && command -v doas >/dev/null 2>&1; then
+        escalator="doas"
+    elif [ "$has_tty" = "true" ] && command -v su >/dev/null 2>&1; then
+        escalator="su"
+    else
+        echo_error "此脚本需要管理员 (root) 权限运行，且当前环境未检测到可用的 sudo / doas"
+        echo_info "请切换至 root 用户后执行: curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPO/main/install.sh | sh"
         exit 1
     fi
+
+    local script_path=""
+    if is_reusable_script_file "$0"; then
+        case "$0" in
+            /*)
+                script_path="$0"
+                ;;
+            *)
+                script_path="$(pwd)/$0"
+                ;;
+        esac
+    else
+        materialize_bootstrap_script
+        script_path="$BOOTSTRAP_TMP_SCRIPT"
+    fi
+
+    local invoking_user="${SINGCTL_INVOKING_USER:-}"
+    if [ -z "$invoking_user" ]; then
+        invoking_user=$(id -un 2>/dev/null || printf "%s" "${USER:-}")
+    fi
+    case "$invoking_user" in
+        *[!A-Za-z0-9._-]*)
+            invoking_user=""
+            ;;
+    esac
+
+    set -- "SINGCTL_ESCALATED=1" \
+        ${invoking_user:+"SINGCTL_INVOKING_USER=$invoking_user"} \
+        ${PREFER_MIRROR:+"SINGCTL_PREFER_MIRROR=$PREFER_MIRROR"} \
+        ${SINGCTL_VERBOSE:+"SINGCTL_VERBOSE=$SINGCTL_VERBOSE"} \
+        ${SINGCTL_SKIP_CHECKSUM:+"SINGCTL_SKIP_CHECKSUM=$SINGCTL_SKIP_CHECKSUM"} \
+        ${SINGCTL_FORCE_LITE:+"SINGCTL_FORCE_LITE=$SINGCTL_FORCE_LITE"} \
+        ${SINGCTL_TTY_PATH:+"SINGCTL_TTY_PATH=$SINGCTL_TTY_PATH"} \
+        ${SINGCTL_ROOT_PREFIX:+"SINGCTL_ROOT_PREFIX=$SINGCTL_ROOT_PREFIX"} \
+        ${SINGCTL_INSTALL_LOG:+"SINGCTL_INSTALL_LOG=$SINGCTL_INSTALL_LOG"} \
+        ${SINGCTL_BOOTSTRAP_DIR:+"SINGCTL_BOOTSTRAP_DIR=$SINGCTL_BOOTSTRAP_DIR"} \
+        "sh" "$script_path" "$@"
+
+    local rc=0
+    case "$escalator" in
+        sudo-nopass)
+            ui_step "检测到当前为非 root 用户，已通过免密 sudo 自动提权继续安装..."
+            if [ "$has_tty" = "true" ]; then
+                sudo env "$@" < "$tty_path" || rc=$?
+            else
+                sudo env "$@" || rc=$?
+            fi
+            ;;
+        sudo)
+            ui_step "检测到当前为非 root 用户，正在请求管理员权限 (sudo)..."
+            sudo env "$@" < "$tty_path" || rc=$?
+            ;;
+        doas)
+            ui_step "检测到当前为非 root 用户，正在请求管理员权限 (doas)..."
+            doas env "$@" < "$tty_path" || rc=$?
+            ;;
+        su)
+            ui_step "检测到当前为非 root 用户，正在请求 root 密码 (su)..."
+            local cmd_str="env" q_item="" item=""
+            for item in "$@"; do
+                q_item=$(sh_quote "$item")
+                cmd_str="${cmd_str} ${q_item}"
+            done
+            su root -c "$cmd_str" < "$tty_path" || rc=$?
+            ;;
+    esac
+
+    if [ -n "${BOOTSTRAP_TMP_SCRIPT:-}" ] && [ -f "$BOOTSTRAP_TMP_SCRIPT" ]; then
+        rm -f "$BOOTSTRAP_TMP_SCRIPT" 2>/dev/null || true
+        BOOTSTRAP_TMP_SCRIPT=""
+    fi
+    exit "$rc"
+}
+
+# 向后兼容旧函数名
+check_permissions() {
+    ensure_root "$@"
+}
+
+# 解析 macOS 桌面归属用户名（提权场景回溯到实际登录桌面账号）
+resolve_macos_owner() {
+    [ "${OS:-}" = "darwin" ] || return 1
+    local owner="${SINGCTL_INVOKING_USER:-${SUDO_USER:-${DOAS_USER:-}}}"
+    [ -n "$owner" ] && [ "$owner" != "root" ] || return 1
+    case "$owner" in
+        *[!A-Za-z0-9._-]*)
+            return 1
+            ;;
+    esac
+    id "$owner" >/dev/null 2>&1 || return 1
+    printf "%s" "$owner"
+}
+
+# 在 macOS 提权安装后恢复配置目录归属权，保障日常免 sudo 使用并严守 0700/0600 权限
+fix_macos_config_owner() {
+    local owner=""
+    owner=$(resolve_macos_owner) || return 0
+    chown -R "$owner" "$CONFIG_DIR" 2>/dev/null || true
+    chmod 700 "$CONFIG_DIR" 2>/dev/null || true
+    [ -f "$CONFIG_FILE" ] && chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+}
+
+# 在 macOS 下以桌面登录用户身份执行客户端生成/WebUI 命令，避免配置或 HOME 落到 /var/root
+run_as_client_user() {
+    local owner=""
+    if owner=$(resolve_macos_owner) && [ "$(current_uid)" -eq 0 ] 2>/dev/null && command -v sudo >/dev/null 2>&1; then
+        local owner_home=""
+        owner_home=$(eval echo "~$owner" 2>/dev/null || true)
+        case "$owner_home" in
+            ""|~*|*[\"\'\`\$]*)
+                owner_home=""
+                ;;
+        esac
+        if [ -n "$owner_home" ] && [ -d "$owner_home" ]; then
+            sudo -u "$owner" env "HOME=$owner_home" "$@"
+            return $?
+        fi
+        sudo -u "$owner" "$@"
+        return $?
+    fi
+    "$@"
+}
+
+# 解析客户端 WebUI 兜底展示地址（兼容 macOS BSD hostname 无 -I 参数）
+resolve_client_web_fallback_url() {
+    local host="${DETECTED_LAN_IP:-}"
+    if [ -z "$host" ] && command -v uci >/dev/null 2>&1; then
+        host=$(uci -q get network.lan.ipaddr 2>/dev/null || true)
+    fi
+    if [ -z "$host" ] && command -v hostname >/dev/null 2>&1; then
+        host=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+    fi
+    [ -n "$host" ] || host="127.0.0.1"
+    printf "http://%s:8090" "$host"
 }
 
 # 检查系统依赖
@@ -611,13 +859,16 @@ install_files() {
     # 2) 原子安装二进制（不提前停止现有 sing-box，避免软路由网关升级时断网导致后续无法拉取组件与订阅）
     # ----------------------------------------------------------
     echo_info "安装二进制文件到 $INSTALL_DIR..."
+    mkdir -p "$INSTALL_DIR"
+    chmod 755 "$INSTALL_DIR" 2>/dev/null || true
     cp "$binary_file" "$INSTALL_DIR/singctl.new"
     chmod +x "$INSTALL_DIR/singctl.new"
     mv -f "$INSTALL_DIR/singctl.new" "$INSTALL_DIR/singctl"
 
-    # 创建配置目录
+    # 创建配置目录（严格收口 0700）
     echo_info "创建配置目录: $CONFIG_DIR"
     mkdir -p "$CONFIG_DIR"
+    chmod 700 "$CONFIG_DIR" 2>/dev/null || true
 
     # 查找并安装配置目录
     configs_dir=$(find "$TEMP_DIR" -type d -name "configs" | head -1)
@@ -646,8 +897,10 @@ install_files() {
         # 600：主配置含订阅地址/tailscale auth_key/cloudflare token 等敏感信息
         find "$CONFIG_DIR" -type f -name "*.yaml" -exec chmod 600 {} \;
         find "$CONFIG_DIR" -type f ! -name "*.yaml" -exec chmod 644 {} \;
+        fix_macos_config_owner
         echo_success "配置文件检查与安装完成"
     else
+        fix_macos_config_owner
         echo_warning "未找到配置目录，请手动配置"
     fi
 
@@ -842,6 +1095,7 @@ write_gateway_config() {
     fi
     chmod 600 "$tmp_cfg"
     mv -f "$tmp_cfg" "$CONFIG_FILE"
+    fix_macos_config_owner
 }
 
 # 记录安装前是否已存在有效配置或系统服务（避免覆盖/模板拷贝后无法继承原角色）
@@ -1296,6 +1550,8 @@ configure_subscription() {
         # OSX sed syntax compat
         sed -i.bak "s|url: \"\"|url: \"$sub_url\"|g" "$CONFIG_FILE"
         rm -f "${CONFIG_FILE}.bak"
+        chmod 600 "$CONFIG_FILE" 2>/dev/null || true
+        fix_macos_config_owner
         echo_success "订阅连接已更新到 $CONFIG_FILE"
     else
         echo_error "配置文件不存在，无法设置订阅，请手动编辑。"
@@ -1526,10 +1782,12 @@ check_singbox_installation() {
 }
 
 init_singbox_config() {
-  # === 创建 /etc/sing-box 目录，但不创建空配置文件 ===
-  # 脚本开头已强制校验 root 权限，避免 OpenWrt 无 sudo 命令报错
-  mkdir -p /etc/sing-box
-  echo_info "已创建 /etc/sing-box 目录，配置文件将在首次启动时生成"
+  # === 仅 Linux/OpenWrt 创建 /etc/sing-box 目录，但不创建空配置文件 ===
+  # 脚本开头已确保 root 权限，避免 OpenWrt 无 sudo 命令报错
+  if [ "${OS:-}" = "linux" ]; then
+    mkdir -p /etc/sing-box
+    echo_info "已创建 /etc/sing-box 目录，配置文件将在首次启动时生成"
+  fi
 }
 
 # 根据运行环境自动判定安装角色；高置信直接采纳，仅二义性环境询问用户
@@ -1649,8 +1907,8 @@ select_mode_and_setup() {
 
     # 检查配置文件是否有效订阅地址（先去掉注释行，避免示例被误判）
     local web_url=""
-    web_url=$("$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || true)
-    [ -z "$web_url" ] && web_url="http://$(uci get network.lan.ipaddr 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1'):8090"
+    web_url=$(run_as_client_user "$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || true)
+    [ -z "$web_url" ] && web_url=$(resolve_client_web_fallback_url)
 
     if [ -f "$CONFIG_FILE" ] && sed 's/#.*//' "$CONFIG_FILE" | grep -Eq 'url:[[:space:]]*["'"'"']?https?://'; then
         if check_singbox_installation; then
@@ -1659,13 +1917,15 @@ select_mode_and_setup() {
             ui_done "[1/4] sing-box 内核已为最新版本"
         fi
 
-        ui_run_quiet 2 4 "生成最新 sing-box 路由与 DNS 配置" "$INSTALL_DIR/singctl" sb gen --config "$CONFIG_FILE"
-        ui_run_quiet 3 4 "启动并重载 sing-box 服务" "$INSTALL_DIR/singctl" sb restart --config "$CONFIG_FILE"
+        ui_run_quiet 2 4 "生成最新 sing-box 路由与 DNS 配置" run_as_client_user "$INSTALL_DIR/singctl" sb gen --config "$CONFIG_FILE"
+        ui_run_quiet 3 4 "启动并重载 sing-box 服务" run_as_client_user "$INSTALL_DIR/singctl" sb restart --config "$CONFIG_FILE"
 
-        "$INSTALL_DIR/singctl" web stop >/dev/null 2>&1 || true
-        "$INSTALL_DIR/singctl" web start --config "$CONFIG_FILE" >/dev/null 2>&1 || true
+        run_as_client_user "$INSTALL_DIR/singctl" web stop >/dev/null 2>&1 || true
+        run_as_client_user "$INSTALL_DIR/singctl" web start --config "$CONFIG_FILE" >/dev/null 2>&1 || true
         ui_done "[4/4] SingCtl WebUI 管理后台已就绪"
-        web_url=$("$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || echo "$web_url")
+        local latest_web_url=""
+        latest_web_url=$(run_as_client_user "$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || true)
+        [ -n "$latest_web_url" ] && web_url="$latest_web_url"
 
         printf "│\n"
         printf "│  ╭─ 🎉 SingCtl 客户端部署并启动完成 ──────────────────────╮\n"
@@ -1690,10 +1950,12 @@ select_mode_and_setup() {
         fi
 
         # 自动拉起/重载 WebUI，让用户能直接在浏览器中填入订阅
-        "$INSTALL_DIR/singctl" web stop >/dev/null 2>&1 || true
-        "$INSTALL_DIR/singctl" web start --config "$CONFIG_FILE" >/dev/null 2>&1 || true
+        run_as_client_user "$INSTALL_DIR/singctl" web stop >/dev/null 2>&1 || true
+        run_as_client_user "$INSTALL_DIR/singctl" web start --config "$CONFIG_FILE" >/dev/null 2>&1 || true
         ui_done "[2/2] SingCtl WebUI 管理后台已就绪"
-        web_url=$("$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || echo "$web_url")
+        local latest_web_url=""
+        latest_web_url=$(run_as_client_user "$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || true)
+        [ -n "$latest_web_url" ] && web_url="$latest_web_url"
 
         printf "│\n"
         printf "│  ╭─ 🎉 SingCtl 客户端已就绪 (待导入订阅) ─────────────────╮\n"
@@ -1711,10 +1973,11 @@ select_mode_and_setup() {
 
 # 主函数
 main() {
+    ensure_root "$@"
+
     echo_info "开始安装 SingCtl..."
     printf "\n"
 
-    check_permissions
     check_dependencies
     detect_system
     PRE_EXISTING_ROLE=$(detect_existing_installed_role)

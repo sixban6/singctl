@@ -8,11 +8,11 @@
 
 ## 各平台安装方式
 
-- **OpenWrt / Linux 软路由（推荐）**：一键命令自动识别客户端与主/旁路由拓扑，全程按回车即可完成安装（附 `-y` 支持无人值守）：
+- **OpenWrt / Linux / macOS 全平台统一命令（推荐）**：一键命令自动识别环境权限（OpenWrt/`root` 直接执行；macOS 与普通 Linux 用户自动通过 `/dev/tty` 调用 `sudo` 提权续跑）与主/旁路由拓扑，全程按回车即可完成安装（附 `-y` 支持无人值守）：
   ```bash
   curl -fsSL https://raw.githubusercontent.com/sixban6/singctl/main/install.sh | sh
   ```
-- **macOS 客户端（Homebrew）**：
+- **macOS Homebrew 可选安装**：
   ```bash
   brew tap sixban6/singctl && brew install sixban6/singctl/singctl
   ```

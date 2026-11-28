@@ -25,11 +25,13 @@
 
 ## 🚀 快速安装
 
-**客户端与服务端共用同一条安装命令**，脚本自动探测当前环境与网络拓扑（路由器/桌面 → 客户端；云端服务器 → 服务端），首次安装全程按 **回车** 即可：
+**OpenWrt、Linux（`root` 或普通用户自动按需 `sudo` 提权）与 macOS、服务端与客户端均共用同一条安装命令**，脚本自动探测权限、系统平台与网络拓扑，首次安装全程按 **回车** 即可：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/sixban6/singctl/main/install.sh | sh
 ```
+
+> 原生 Windows PowerShell 安装方式见 [客户端指南 · 各平台安装方式](docs/client.md#各平台安装方式)。
 
 <details>
 <summary><strong>🎬 安装体验预览（零摩擦引导 + 进度条 + 统一 TUI 交付面板，点击展开）</strong></summary>
