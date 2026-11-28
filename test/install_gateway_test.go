@@ -639,3 +639,56 @@ select_mode_and_setup --server
 		t.Fatalf("expected fallback exec singctl sr init --deploy without tty redirection error, got:\n%s", string(out))
 	}
 }
+
+func TestInstallScript_ProgressAndQuietFailureBurst(t *testing.T) {
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	installSh := filepath.Join(repoRoot, "install.sh")
+	rawSh, err := os.ReadFile(installSh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawSh), "========================================================") {
+		t.Fatalf("install.sh must replace legacy '=' banners with unified Clack TUI cards")
+	}
+
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "install.log")
+	harness := filepath.Join(dir, "progress_test.sh")
+	script := `#!/bin/sh
+set -e
+export SINGCTL_INSTALL_LIB_ONLY=1
+export SINGCTL_INSTALL_LOG="` + logFile + `"
+. "` + installSh + `"
+
+ui_progress 2 5 "校验下载包"
+ui_run_quiet 1 2 "静默成功步骤" sh -c 'echo "QUIET_NOISY_OK_LINE"'
+if ui_run_quiet 2 2 "静默失败步骤" sh -c 'echo "TRACE_PRELUDE"; echo "ROOT_CAUSE_BOOM_ERR" >&2; exit 42'; then
+    echo "EXPECTED_UI_RUN_QUIET_FAILURE" >&2
+    exit 1
+fi
+`
+	if err := os.WriteFile(harness, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.CommandContext(t.Context(), "sh", harness).CombinedOutput()
+	if err != nil {
+		t.Fatalf("progress harness failed: %v\nOutput:\n%s", err, string(out))
+	}
+	outStr := string(out)
+	if !strings.Contains(outStr, "40%") {
+		t.Fatalf("expected ui_progress percentage in output:\n%s", outStr)
+	}
+	if strings.Contains(outStr, "QUIET_NOISY_OK_LINE") {
+		t.Fatalf("ui_run_quiet leaked successful noisy command line to stdout:\n%s", outStr)
+	}
+	if !strings.Contains(outStr, "ROOT_CAUSE_BOOM_ERR") {
+		t.Fatalf("ui_run_quiet failure must burst captured error output to terminal:\n%s", outStr)
+	}
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil || !strings.Contains(string(rawLog), "QUIET_NOISY_OK_LINE") {
+		t.Fatalf("install log should retain quiet step output (err=%v):\n%s", err, string(rawLog))
+	}
+}

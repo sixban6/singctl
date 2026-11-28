@@ -103,9 +103,76 @@ ui_done() {
 
 ui_warn() {
     if supports_color; then
-        printf "\033[0;33m▲ %s\033[0m\n" "$1"
+        printf "\033[1;93m▲ %s\033[0m\n" "$1"
     else
         printf "▲ %s\n" "$1"
+    fi
+}
+
+# 渲染简洁步骤进度条 ([████████░░░░] 50%)
+ui_progress() {
+    local cur="$1" total="$2" label="$3"
+    [ "$total" -gt 0 ] 2>/dev/null || total=1
+    local pct=$((cur * 100 / total))
+    local width=20
+    local filled=$((cur * width / total))
+    local empty=$((width - filled))
+    local bar="" i=0
+    while [ "$i" -lt "$filled" ]; do bar="${bar}█"; i=$((i + 1)); done
+    i=0
+    while [ "$i" -lt "$empty" ]; do bar="${bar}░"; i=$((i + 1)); done
+    if supports_color; then
+        printf "\033[1;96m[%d/%d]\033[0m %s  \033[0;36m[%s]\033[0m %d%%\n" "$cur" "$total" "$label" "$bar" "$pct"
+    else
+        printf "[%d/%d] %s  [%s] %d%%\n" "$cur" "$total" "$label" "$bar" "$pct"
+    fi
+}
+
+# 闭合 Clack 导轨尾笔
+ui_outro() {
+    if supports_color; then
+        printf "\033[1;92m╰─ %s\033[0m\n\n" "$1"
+    else
+        printf "╰─ %s\n\n" "$1"
+    fi
+}
+
+# 静默执行步骤命令（输出归档至 0600 日志，失败时当场爆出最后 25 行错误明细）
+ui_run_quiet() {
+    local cur="$1" total="$2" label="$3"
+    shift 3
+    local log_file="${SINGCTL_INSTALL_LOG:-/tmp/singctl-install.log}"
+    if [ "${SINGCTL_VERBOSE:-0}" = "1" ]; then
+        ui_step "[$cur/$total] $label"
+        "$@"
+        return $?
+    fi
+
+    local step_tmp="${log_file}.step.$$"
+    touch "$log_file" 2>/dev/null || true
+    chmod 600 "$log_file" 2>/dev/null || true
+    ui_progress "$cur" "$total" "$label"
+    if "$@" > "$step_tmp" 2>&1; then
+        cat "$step_tmp" >> "$log_file" 2>/dev/null || true
+        rm -f "$step_tmp"
+        ui_done "[$cur/$total] $label"
+        return 0
+    else
+        local rc=$?
+        cat "$step_tmp" >> "$log_file" 2>/dev/null || true
+        if supports_color; then
+            printf "\033[1;91m✕ [%d/%d] %s 失败 (退出码: %d)\033[0m\n" "$cur" "$total" "$label" "$rc"
+            printf "\033[1;91m│  ╭─ \033[1;41;97m[高危]\033[1;91m 安装失败 · 错误诊断 ───────────────────────────────────╮\033[0m\n"
+            printf "\033[1;91m│  │  以下为失败前最后 25 行原始输出 (完整日志: %s)\033[0m\n" "$log_file"
+        else
+            printf "✕ [%d/%d] %s 失败 (退出码: %d)\n" "$cur" "$total" "$label" "$rc"
+            printf "│  ╭─ [高危] 安装失败 · 错误诊断 ───────────────────────────────────────╮\n"
+            printf "│  │  以下为失败前最后 25 行原始输出 (完整日志: %s)\n" "$log_file"
+        fi
+        tail -n 25 "$step_tmp" 2>/dev/null | sed 's/^/│    /' || true
+        printf "│  ╰────────────────────────────────────────────────────────────────────╯\n"
+        rm -f "$step_tmp"
+        return "$rc"
     fi
 }
 
@@ -375,10 +442,12 @@ compute_sha256() {
 
 download_archive_from_sources() {
     local out_file="$1"
+    local curl_quiet="-sS"
+    [ "${SINGCTL_VERBOSE:-0}" = "1" ] && curl_quiet=""
     local started_with_mirror="${PREFER_MIRROR:-false}"
     if [ "$started_with_mirror" != "true" ]; then
         echo_info "尝试从 GitHub 官方源直连下载: $DIRECT_URL"
-        if curl -fL --connect-timeout 5 --speed-limit 102400 --speed-time 5 -o "$out_file" "$DIRECT_URL"; then
+        if curl -fL $curl_quiet --connect-timeout 5 --speed-limit 102400 --speed-time 5 -o "$out_file" "$DIRECT_URL"; then
             echo_success "GitHub 官方源直连下载完成"
             return 0
         fi
@@ -387,18 +456,18 @@ download_archive_from_sources() {
     else
         echo_info "已启用镜像加速优先策略，直接从镜像 1 下载: $MIRROR_URL_1"
     fi
-    if curl -fL --connect-timeout 8 --speed-limit 51200 --speed-time 10 --retry 2 -o "$out_file" "$MIRROR_URL_1"; then
+    if curl -fL $curl_quiet --connect-timeout 8 --speed-limit 51200 --speed-time 10 --retry 2 -o "$out_file" "$MIRROR_URL_1"; then
         echo_success "镜像 1 (ghfast.top) 加速下载完成"
         return 0
     fi
     echo_warning "镜像 1 下载未成功，自动切换镜像 2 加速下载: $MIRROR_URL_2"
-    if curl -fL --connect-timeout 8 --speed-limit 51200 --speed-time 10 --retry 2 -o "$out_file" "$MIRROR_URL_2"; then
+    if curl -fL $curl_quiet --connect-timeout 8 --speed-limit 51200 --speed-time 10 --retry 2 -o "$out_file" "$MIRROR_URL_2"; then
         echo_success "镜像 2 (gh-proxy.com) 加速下载完成"
         return 0
     fi
     if [ "$started_with_mirror" = "true" ]; then
         echo_warning "加速镜像暂不可用，回退尝试 GitHub 官方源直连: $DIRECT_URL"
-        if curl -fL --connect-timeout 8 --speed-limit 51200 --speed-time 10 -o "$out_file" "$DIRECT_URL"; then
+        if curl -fL $curl_quiet --connect-timeout 8 --speed-limit 51200 --speed-time 10 -o "$out_file" "$DIRECT_URL"; then
             echo_success "GitHub 官方源直连下载完成"
             return 0
         fi
@@ -407,7 +476,7 @@ download_archive_from_sources() {
 }
 
 download_and_extract() {
-    echo_info "开始下载安装包..."
+    ui_progress 1 4 "下载 SingCtl 安装包"
 
     # 1. 创建临时目录
     mkdir -p "$TEMP_DIR"
@@ -430,15 +499,15 @@ download_and_extract() {
     fi
 
     # 3. sha256 校验（优先从 GitHub 直连获取校验和，不可达时回退镜像并严格比对 SHA256）
+    ui_progress 2 4 "校验 SHA-256 签名完整性"
     verify_checksum
 
     # 4. 解压并立即释放压缩包占用的 /tmp 内存盘空间
-    echo_info "解压安装包..."
+    ui_progress 3 4 "解压并修复可执行权限"
     if ! tar -xzf "$tar_file" -C "$TEMP_DIR"; then
         error_exit "解压失败"
     fi
     rm -f "$tar_file"
-    echo_success "解压完成"
 
     # 5. 修复可执行权限（POSIX 写法）
     echo_info "修复可执行权限..."
@@ -1074,9 +1143,9 @@ configure_gateway_mode() {
         printf "│  [1] 主路由模式 (Main Router) — 设备接管拨号或处于网络出口\n"
         printf "│  [2] 旁路由模式 (Side Router) — 单臂接入现有主路由局域网 (${DETECTED_MAIN_GW:-自动探测})\n"
         if supports_color; then
-            printf "\033[0;33m│  ➜ 请选择 [1=主路由 / 2=旁路由，回车默认 1]: \033[0m"
+            printf "\033[1;93m│  ➜ [必确认] 请选择 [1=主路由 / 2=旁路由，回车默认 1]: \033[0m"
         else
-            printf "│  ➜ 请选择 [1=主路由 / 2=旁路由，回车默认 1]: "
+            printf "│  ➜ [必确认] 请选择 [1=主路由 / 2=旁路由，回车默认 1]: "
         fi
         local gw_choice=""
         read -r gw_choice <&3 || gw_choice=""
@@ -1507,9 +1576,9 @@ resolve_install_mode() {
 
     exec 3< "$tty_path"
     if supports_color; then
-        printf "\033[0;33m│  ➜ 按 [回车] 确认 (${switch_hint}): \033[0m"
+        printf "\033[1;93m│  ➜ [必确认] 按 [回车] 确认 (%s): \033[0m" "$switch_hint"
     else
-        printf "│  ➜ 按 [回车] 确认 (%s): " "$switch_hint"
+        printf "│  ➜ [必确认] 按 [回车] 确认 (%s): " "$switch_hint"
     fi
 
     local choice=""
@@ -1571,66 +1640,64 @@ select_mode_and_setup() {
     echo_success "安装脚本基础组件准备完成！"
 
     # 检查配置文件是否有效订阅地址（先去掉注释行，避免示例被误判）
+    local web_url=""
+    web_url=$("$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || true)
+    [ -z "$web_url" ] && web_url="http://$(uci get network.lan.ipaddr 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1'):8090"
+
     if [ -f "$CONFIG_FILE" ] && sed 's/#.*//' "$CONFIG_FILE" | grep -Eq 'url:[[:space:]]*["'"'"']?https?://'; then
-        echo_info "检测到有效订阅，检查 sing-box 安装状态..."
-        
-        # 检查是否需要安装或更新 sing-box
         if check_singbox_installation; then
-            echo_info "开始安装/更新 sing-box..."
-            "$INSTALL_DIR/singctl" sb install --config "$CONFIG_FILE"
-            echo_success "安装/更新 sing-box 成功"
+            ui_run_quiet 1 4 "安装/更新 sing-box 核心" "$INSTALL_DIR/singctl" sb install --config "$CONFIG_FILE"
+        else
+            ui_done "[1/4] sing-box 内核已为最新版本"
         fi
-        
-        echo_info "正在生成最新 sing-box 配置文件 (自动对接本地防劫持 DNS)..."
-        "$INSTALL_DIR/singctl" sb gen --config "$CONFIG_FILE"
-        echo_success "sing-box 配置文件生成完成"
 
-        echo_info "正在启动/重载 sing-box 服务..."
-        "$INSTALL_DIR/singctl" sb restart --config "$CONFIG_FILE"
-        echo_success "sing-box 启动完成"
+        ui_run_quiet 2 4 "生成最新 sing-box 路由与 DNS 配置" "$INSTALL_DIR/singctl" sb gen --config "$CONFIG_FILE"
+        ui_run_quiet 3 4 "启动并重载 sing-box 服务" "$INSTALL_DIR/singctl" sb restart --config "$CONFIG_FILE"
 
-        # 无论是否已填订阅，统一启动/热重启客户端 WebUI 管理后台 (:8090)
-        echo_info "正在启动/重载 SingCtl WebUI 图形管理后台..."
         "$INSTALL_DIR/singctl" web stop >/dev/null 2>&1 || true
         "$INSTALL_DIR/singctl" web start --config "$CONFIG_FILE" >/dev/null 2>&1 || true
+        ui_done "[4/4] SingCtl WebUI 管理后台已就绪"
+        web_url=$("$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || echo "$web_url")
 
-        echo_success "========================================================"
-        echo_success "🎉 SingCtl 客户端部署并启动完成！"
-        echo_info "🌐 Web 图形管理后台 (设备审计 / 黑名单 / 节点面板):"
-        "$INSTALL_DIR/singctl" web status 2>/dev/null | grep -E "http://" || echo "  ➜ http://$(uci get network.lan.ipaddr 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1'):8090"
-        echo_success "========================================================"
+        printf "\n"
+        printf "╭─ 🎉 SingCtl 客户端部署并启动完成 ──────────────────────────╮\n"
+        printf "│  Web 管理后台 : %s\n" "$web_url"
+        printf "│  配置文件路径 : %s (0600)\n" "$CONFIG_FILE"
+        printf "│  常见诊断命令 : singctl doctor · singctl sb logs\n"
+        printf "╰────────────────────────────────────────────────────────────╯\n"
 
         if [ "$OS" = "linux" ]; then
             "$INSTALL_DIR/singctl" dns status --config "$CONFIG_FILE" 2>/dev/null || true
         fi
         show_side_router_guide
+        ui_outro "客户端部署完成，祝使用愉快！"
     else
-        echo_warning "配置文件中尚未配置有效订阅"
-        
+        ui_warn "配置文件中尚未配置有效订阅"
+
         # 预先安装好 sing-box 内核，免去用户后续手动安装步骤
         if check_singbox_installation; then
-            echo_info "正在自动预安装 sing-box 核心组件..."
-            "$INSTALL_DIR/singctl" sb install --config "$CONFIG_FILE" || true
+            ui_run_quiet 1 2 "预安装 sing-box 核心组件" "$INSTALL_DIR/singctl" sb install --config "$CONFIG_FILE" || true
+        else
+            ui_done "[1/2] sing-box 核心已就绪"
         fi
 
         # 自动拉起/重载 WebUI，让用户能直接在浏览器中填入订阅
-        echo_info "正在自动启动 SingCtl WebUI 图形管理后台..."
         "$INSTALL_DIR/singctl" web stop >/dev/null 2>&1 || true
         "$INSTALL_DIR/singctl" web start --config "$CONFIG_FILE" >/dev/null 2>&1 || true
+        ui_done "[2/2] SingCtl WebUI 管理后台已就绪"
+        web_url=$("$INSTALL_DIR/singctl" web status 2>/dev/null | grep -oE 'https?://[^[:space:]]+' | head -n 1 || echo "$web_url")
 
-        echo_success "========================================================"
-        echo_success "🎉 SingCtl 客户端已就绪！"
-        echo_info "你可以选择以下任一方式完成订阅配置:"
-        echo_info "【方式 1】在手机或电脑浏览器中打开 Web 管理页面 (推荐):"
-        "$INSTALL_DIR/singctl" web status 2>/dev/null | grep -E "http://" || echo "  ➜ http://$(uci get network.lan.ipaddr 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1'):8090"
-        echo_info "【方式 2】在终端手动编辑配置文件:"
-        echo_info "  vim $CONFIG_FILE"
-        echo_info "  配置完成后运行: singctl sb gen && singctl sb start"
-        echo_success "========================================================"
+        printf "\n"
+        printf "╭─ 🎉 SingCtl 客户端已就绪 (待导入订阅) ─────────────────────╮\n"
+        printf "│  方式 1 (推荐) 浏览器打开 WebUI : %s\n" "$web_url"
+        printf "│  方式 2 手动编辑配置          : vim %s\n" "$CONFIG_FILE"
+        printf "│         填写订阅后执行         : singctl sb gen && singctl sb start\n"
+        printf "╰────────────────────────────────────────────────────────────╯\n"
         if [ "$OS" = "linux" ]; then
             "$INSTALL_DIR/singctl" dns status --config "$CONFIG_FILE" 2>/dev/null || true
         fi
         show_side_router_guide
+        ui_outro "基础组件已就绪，填写订阅即可启动！"
     fi
 }
 

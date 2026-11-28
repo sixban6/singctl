@@ -35,3 +35,23 @@ func TestTableRender_AnsiWidth_And_TruncateWidth(t *testing.T) {
 		t.Fatalf("TruncateWidth modified short string: %q", got)
 	}
 }
+
+func TestStringDisplayWidth_StripsOSC8Hyperlinks(t *testing.T) {
+	osc8BEL := "\x1b]8;;https://dash.cloudflare.com/profile/api-tokens\x07dash.cloudflare.com\x1b]8;;\x07"
+	if got, want := table.StringDisplayWidth(osc8BEL), len("dash.cloudflare.com"); got != want {
+		t.Fatalf("StringDisplayWidth(OSC8 BEL) = %d, want %d", got, want)
+	}
+
+	osc8ST := "\x1b]8;;https://example.com/very/long/path\x1b\\panel\x1b]8;;\x1b\\"
+	if got, want := table.StringDisplayWidth(osc8ST), len("panel"); got != want {
+		t.Fatalf("StringDisplayWidth(OSC8 ST) = %d, want %d", got, want)
+	}
+
+	padded := table.PadString(osc8BEL, 24, table.AlignLeft)
+	if got := table.StringDisplayWidth(padded); got != 24 {
+		t.Fatalf("PadString(OSC8) width = %d, want 24", got)
+	}
+	if trunc := table.TruncateWidth(osc8BEL, 20); trunc != osc8BEL {
+		t.Fatalf("TruncateWidth should preserve complete OSC8 sequence when clean width <= limit, got %q", trunc)
+	}
+}

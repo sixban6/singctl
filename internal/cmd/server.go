@@ -3,9 +3,13 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
+	"os"
 	"strings"
+	"time"
 
+	"singctl/internal/common/tui"
 	"singctl/internal/component"
 	"singctl/internal/config"
 	"singctl/internal/deploy"
@@ -18,13 +22,14 @@ import (
 
 func newInstallServerCmd(configPath, version string) *cobra.Command {
 	_ = version
+	var verbose bool
 	cmd := &cobra.Command{
 		Use:   "install",
 		Short: "安装服务端组件 / Install server components (common|caddy|singbox|substore)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			resolvedPath := resolveConfigPath(cmd, configPath)
 			if len(args) == 0 {
-				return runFullServerInstall(resolvedPath)
+				return runFullServerInstallWithOptions(resolvedPath, verbose || os.Getenv("SINGCTL_VERBOSE") == "1")
 			}
 
 			cfg, err := config.Load(resolvedPath)
@@ -53,10 +58,11 @@ func newInstallServerCmd(configPath, version string) *cobra.Command {
 		},
 	}
 
+	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "安装部署时实时打印完整原始命令日志")
 	return cmd
 }
 
-func runFullServerInstall(resolvedPath string) error {
+func runFullServerInstallWithOptions(resolvedPath string, verbose bool) error {
 	cfg, err := config.Load(resolvedPath)
 	if err != nil || cfg == nil {
 		return fmt.Errorf("加载配置文件失败: %w", err)
@@ -72,49 +78,123 @@ func runFullServerInstall(resolvedPath string) error {
 		_ = config.Save(resolvedPath, cfg)
 	}
 
-	if _, err := deploy.RunPreflight(cfg, true); err != nil {
-		logger.Warn("预检发现警告: %v", err)
+	ui := tui.New(os.Stdin, os.Stdout)
+	logPath := fmt.Sprintf("/tmp/singctl-deploy-%s.log", time.Now().Format("20060102-150405"))
+	ui.Step(fmt.Sprintf("开始全组件自动部署 (详细日志: %s)", logPath))
+
+	var (
+		sbs *deploy.SingBoxServer
+		sbt *deploy.Substore
+	)
+
+	type deployStage struct {
+		label string
+		run   func(capOut *tui.CaptureBuffer) error
 	}
-	if err := deploy.DeployCommonWithConfig(cfg); err != nil {
-		return err
+
+	stages := []deployStage{
+		{
+			label: "环境预检与 BBR 内核调优",
+			run: func(_ *tui.CaptureBuffer) error {
+				if _, pErr := deploy.RunPreflight(cfg, true); pErr != nil {
+					logger.Warn("预检发现警告: %v", pErr)
+				}
+				return nil
+			},
+		},
+		{
+			label: "系统安全加固与防火墙放行",
+			run: func(capOut *tui.CaptureBuffer) error {
+				return deploy.DeployCommonWithOutput(cfg, capOut)
+			},
+		},
+		{
+			label: "部署 WARP 本地分流出口",
+			run: func(_ *tui.CaptureBuffer) error {
+				return deploy.DeployWarp()
+			},
+		},
 	}
-	if err := deploy.DeployWarp(); err != nil {
-		return err
-	}
+
 	if cfg.Server.WebTerminal.Enabled {
-		logger.Info("检测到配置已启用 Web 终端，正在前置准备 mTLS 证书与终端服务...")
-		if _, tErr := terminal.Install(cfg, resolvedPath, terminal.InstallOptions{SkipCaddyDeploy: true}); tErr != nil {
-			logger.Warn("前置恢复 Web 终端警告 (Caddy 将自动安全降级保护网关): %v", tErr)
-		} else if refreshed, lErr := config.Load(resolvedPath); lErr == nil && refreshed != nil {
-			cfg = refreshed
+		stages = append(stages, deployStage{
+			label: "准备 Web 终端与 mTLS 证书",
+			run: func(_ *tui.CaptureBuffer) error {
+				if _, tErr := terminal.Install(cfg, resolvedPath, terminal.InstallOptions{SkipCaddyDeploy: true}); tErr != nil {
+					logger.Warn("前置恢复 Web 终端警告 (Caddy 将自动安全降级保护网关): %v", tErr)
+				} else if refreshed, lErr := config.Load(resolvedPath); lErr == nil && refreshed != nil {
+					cfg = refreshed
+				}
+				return nil
+			},
+		})
+	}
+
+	stages = append(stages,
+		deployStage{
+			label: "部署 Caddy 网关与 TLS 证书",
+			run: func(capOut *tui.CaptureBuffer) error {
+				return deploy.DeployCaddyWithOutput(cfg, capOut)
+			},
+		},
+		deployStage{
+			label: "部署 sing-box 双协议核心",
+			run: func(_ *tui.CaptureBuffer) error {
+				var sErr error
+				sbs, sErr = deploy.NewSingBoxServer(cfg)
+				if sErr != nil {
+					return sErr
+				}
+				sbs.SkipLoginBanner = true
+				_ = sbs.LoadExistingCredentials()
+				return sbs.DeploySingbox()
+			},
+		},
+		deployStage{
+			label: "部署 SubHub 聚合订阅服务",
+			run: func(_ *tui.CaptureBuffer) error {
+				sbt = deploy.NewSubstore(cfg, "")
+				sbt.ConfigPath = resolvedPath
+				if dErr := sbt.DeploySubstore(); dErr != nil {
+					return dErr
+				}
+				return sbt.UpdateSubstoreConfig(sbs)
+			},
+		},
+		deployStage{
+			label: "安装并启动服务端 Web 管理后台",
+			run: func(_ *tui.CaptureBuffer) error {
+				if uErr := installServerUIService(resolvedPath); uErr != nil {
+					logger.Warn("安装服务端管理面板服务警告: %v", uErr)
+				}
+				return nil
+			},
+		},
+	)
+
+	sp := tui.NewStepProgress(ui, len(stages), logPath, verbose)
+	defer func() {
+		logger.ResetOutput()
+		_ = sp.Close()
+	}()
+
+	ctx := context.Background()
+	for _, st := range stages {
+		err := sp.RunStep(ctx, st.label, func(capOut *tui.CaptureBuffer) error {
+			if !verbose {
+				logger.SetOutput(capOut)
+				logger.SetColor(false)
+				defer logger.ResetOutput()
+			}
+			return st.run(capOut)
+		})
+		if err != nil {
+			return err
 		}
 	}
-	if err := deploy.DeployCaddy(cfg); err != nil {
-		return err
-	}
-	sbs, err := deploy.NewSingBoxServer(cfg)
-	if err != nil {
-		return err
-	}
-	_ = sbs.LoadExistingCredentials()
-	if err := sbs.DeploySingbox(); err != nil {
-		return err
-	}
 
-	sbt := deploy.NewSubstore(cfg, "")
-	sbt.ConfigPath = resolvedPath
-	if err := sbt.DeploySubstore(); err != nil {
-		return err
-	}
-
-	if err := sbt.UpdateSubstoreConfig(sbs); err != nil {
-		logger.Warn("SubHub config update failed!")
-		return err
-	}
-
-	if err := installServerUIService(resolvedPath); err != nil {
-		logger.Warn("安装服务端管理面板服务警告: %v", err)
-	}
+	logger.ResetOutput()
+	_ = sp.Close()
 	showUnifiedInstallSummary(cfg, sbs, sbt)
 	return nil
 }

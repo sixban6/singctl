@@ -4,6 +4,7 @@ package cmd
 
 import (
 	"fmt"
+	"os"
 
 	"singctl/internal/config"
 	"singctl/internal/deploy"
@@ -24,7 +25,7 @@ func newInitServerCmd(configPath string) *cobra.Command {
 			resolvedPath := resolveConfigPath(cmd, configPath)
 			return RunServerInitWizard(cmd.Context(), resolvedPath, flags, ServerInitDeps{
 				DeployFunc: func() error {
-					return runFullServerInstall(resolvedPath)
+					return runFullServerInstallWithOptions(resolvedPath, flags.Verbose || os.Getenv("SINGCTL_VERBOSE") == "1")
 				},
 			})
 		},
@@ -38,6 +39,7 @@ func newInitServerCmd(configPath string) *cobra.Command {
 	cmd.Flags().StringVar(&flags.AdminUser, "admin-user", "", "服务端 Web 管理员用户名 (拒绝默认 admin)")
 	cmd.Flags().BoolVarP(&flags.AutoYes, "yes", "y", false, "自动使用默认值，跳过可选询问")
 	cmd.Flags().BoolVar(&flags.Deploy, "deploy", false, "初始化完成后自动衔接执行四核组件全量部署 (singctl sr install)")
+	cmd.Flags().BoolVarP(&flags.Verbose, "verbose", "v", false, "安装部署时实时打印完整原始命令日志")
 
 	return cmd
 }

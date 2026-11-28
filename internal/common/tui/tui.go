@@ -18,13 +18,18 @@ import (
 )
 
 const (
-	ansiReset  = "\x1b[0m"
-	ansiBold   = "\x1b[1m"
-	ansiDim    = "\x1b[2m"
-	ansiRed    = "\x1b[31m"
-	ansiGreen  = "\x1b[32m"
-	ansiYellow = "\x1b[33m"
-	ansiCyan   = "\x1b[36m"
+	ansiReset        = "\x1b[0m"
+	ansiBold         = "\x1b[1m"
+	ansiDim          = "\x1b[2m"
+	ansiRed          = "\x1b[31m"
+	ansiGreen        = "\x1b[32m"
+	ansiYellow       = "\x1b[33m"
+	ansiCyan         = "\x1b[36m"
+	ansiBrightRed    = "\x1b[1;91m"
+	ansiBrightGreen  = "\x1b[1;92m"
+	ansiBrightYellow = "\x1b[1;93m"
+	ansiBrightCyan   = "\x1b[1;96m"
+	ansiBgRedWhite   = "\x1b[1;41;97m"
 )
 
 // SelectOption 描述单选控件中的一项候选。
@@ -102,10 +107,27 @@ func MaskSecret(s string) string {
 }
 
 func (u *UI) style(code, text string) string {
-	if !u.Color || text == "" {
+	if !u.Color || text == "" || code == "" {
 		return text
 	}
 	return code + text + ansiReset
+}
+
+// Highlight 使用高对比度亮黄粗体强调需要重点关注的凭证或选项。
+func (u *UI) Highlight(text string) string {
+	return u.style(ansiBrightYellow, text)
+}
+
+// Danger 使用高对比度亮红粗体强调高风险或不可逆操作提示。
+func (u *UI) Danger(text string) string {
+	return u.style(ansiBrightRed, text)
+}
+
+// NoticeStep 输出醒目的亮黄色决策节点，提醒用户此处需要仔细核对或选择。
+func (u *UI) NoticeStep(title string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	fmt.Fprintf(u.Out, "%s %s\n", u.style(ansiBrightYellow, "◆"), u.style(ansiBrightYellow, title))
 }
 
 func (u *UI) readLine() (string, bool) {
@@ -190,9 +212,16 @@ func (u *UI) Error(msg string) {
 	fmt.Fprintf(u.Out, "%s  %s\n", u.style(ansiDim, "│"), u.style(ansiRed, "✕ "+msg))
 }
 
-func (u *UI) renderBox(linePrefix, title string, contents []string) {
+func (u *UI) renderBoxStyled(linePrefix, borderColor, badge, badgeColor, titleColor, title string, contents []string) {
+	plainHeader := title
+	styledHeader := u.style(titleColor, title)
+	if strings.TrimSpace(badge) != "" {
+		plainHeader = badge + " " + title
+		styledHeader = u.style(badgeColor, badge) + " " + u.style(titleColor, title)
+	}
+
 	maxContentW := 44
-	titleW := table.StringDisplayWidth(title)
+	titleW := table.StringDisplayWidth(plainHeader)
 	if tw := titleW + 6; tw > maxContentW {
 		maxContentW = tw
 	}
@@ -205,19 +234,24 @@ func (u *UI) renderBox(linePrefix, title string, contents []string) {
 	if !u.RawTTY && maxCap < 100 {
 		maxCap = 100
 	}
+	if maxCap < titleW+6 {
+		maxCap = titleW + 6
+	}
 	if maxContentW > maxCap {
 		maxContentW = maxCap
 	}
 
 	dashCount := max(maxContentW-titleW-3, 2)
-	top := "╭─ " + u.style(ansiBold, title) + " " + strings.Repeat("─", dashCount) + "╮"
-	bottom := "╰" + strings.Repeat("─", maxContentW) + "╯"
+	top := u.style(borderColor, "╭─ ") + styledHeader + u.style(borderColor, " "+strings.Repeat("─", dashCount)+"╮")
+	bottom := u.style(borderColor, "╰"+strings.Repeat("─", maxContentW)+"╯")
+	leftWall := u.style(borderColor, "│")
+	rightWall := u.style(borderColor, "│")
 
 	fmt.Fprintln(u.Out, linePrefix+top)
 	for _, c := range contents {
 		clipped := table.TruncateWidth(c, maxContentW-4)
 		padded := table.PadString("  "+clipped, maxContentW, table.AlignLeft)
-		fmt.Fprintln(u.Out, linePrefix+"│"+padded+"│")
+		fmt.Fprintln(u.Out, linePrefix+leftWall+padded+rightWall)
 	}
 	fmt.Fprintln(u.Out, linePrefix+bottom)
 }
@@ -226,7 +260,21 @@ func (u *UI) renderBox(linePrefix, title string, contents []string) {
 func (u *UI) Callout(title string, lines ...string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.renderBox(u.style(ansiDim, "│")+"  ", title, lines)
+	u.renderBoxStyled(u.style(ansiDim, "│")+"  ", ansiDim, "", "", ansiBold, title, lines)
+}
+
+// WarnCallout 绘制高对比度亮黄边框「必核对」提示卡片。
+func (u *UI) WarnCallout(title string, lines ...string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.renderBoxStyled(u.style(ansiDim, "│")+"  ", ansiBrightYellow, "[必核对]", ansiBrightYellow, ansiBrightYellow, title, lines)
+}
+
+// DangerCallout 绘制高对比度红底白字徽标 + 亮红边框「高危/错误诊断」卡片。
+func (u *UI) DangerCallout(title string, lines ...string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.renderBoxStyled(u.style(ansiDim, "│")+"  ", ansiBrightRed, "[高危]", ansiBgRedWhite, ansiBrightRed, title, lines)
 }
 
 // SummaryCard 绘制东亚宽字符严格对齐的方案总览/交付凭证卡片。
@@ -245,7 +293,28 @@ func (u *UI) SummaryCard(title string, rows [][2]string) {
 		lines = append(lines, k+"  "+r[1])
 	}
 	fmt.Fprintln(u.Out)
-	u.renderBox("", title, lines)
+	u.renderBoxStyled("", ansiCyan, "", "", ansiBold, title, lines)
+}
+
+// CopyableBlock 绘制无右侧边框墙的分享链接区块，确保超长链接三击整行复制绝不被截断。
+func (u *UI) CopyableBlock(title string, rows [][2]string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	fmt.Fprintf(u.Out, "\n%s %s\n", u.style(ansiCyan, "◆"), u.style(ansiBold, title))
+	for _, r := range rows {
+		if strings.TrimSpace(r[1]) == "" {
+			continue
+		}
+		fmt.Fprintf(u.Out, "%s  %s: %s\n", u.style(ansiDim, "│"), u.style(ansiBold, r[0]), r[1])
+	}
+	fmt.Fprintln(u.Out, u.style(ansiDim, "│"))
+}
+
+// Outro 输出 Clack 导轨结束尾笔。
+func (u *UI) Outro(msg string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	fmt.Fprintf(u.Out, "%s\n\n", u.style(ansiBrightGreen, "╰─ "+msg))
 }
 
 // Spin 执行耗时检查并在 TTY 终端上原地展示 Braille 旋转动画。
@@ -519,9 +588,13 @@ func (u *UI) CountdownConfirm(ctx context.Context, seconds int, promptLabel stri
 				}
 				if rem != lastRem {
 					lastRem = rem
-					fmt.Fprintf(u.Out, "\r\x1b[2K%s %ds 后%s  %s",
-						u.style(ansiCyan, "▶"), rem, promptLabel,
-						u.style(ansiDim, "[Enter] 立即开始 · [e] 自定义高级项 · [q] 仅保存退出"))
+					fmt.Fprintf(u.Out, "\r\x1b[2K%s %s后%s  %s · %s · %s",
+						u.style(ansiCyan, "▶"),
+						u.style(ansiBrightYellow, fmt.Sprintf("%ds ", rem)),
+						promptLabel,
+						u.style(ansiBrightGreen, "[Enter] 立即开始"),
+						u.style(ansiBrightCyan, "[e] 自定义高级项"),
+						u.style(ansiBrightRed, "[q] 仅保存退出"))
 				}
 				select {
 				case <-ctx.Done():

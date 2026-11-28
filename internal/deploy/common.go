@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 
@@ -23,6 +24,11 @@ func servicemgrUnitSpec(name, unitPath string) servicemgr.UnitSpec {
 
 // DeployCommonWithConfig initializes base environment with SSH port from config if provided
 func DeployCommonWithConfig(cfg *config.Config) error {
+	return DeployCommonWithOutput(cfg, nil)
+}
+
+// DeployCommonWithOutput initializes base environment and routes script output to out when non-nil.
+func DeployCommonWithOutput(cfg *config.Config, out io.Writer) error {
 	logger.Info("Running common deployment script (Firewall, Sysctl BBR, SSH hardening)...")
 	var env []string
 	if cfg != nil {
@@ -42,7 +48,7 @@ func DeployCommonWithConfig(cfg *config.Config) error {
 			env = append(env, fmt.Sprintf("VLESS_PORT=%d", vlessPort))
 		}
 	}
-	if err := runEmbeddedScriptWithEnv("deploy_common.sh", env); err != nil {
+	if err := runEmbeddedScriptWithIO("deploy_common.sh", env, out); err != nil {
 		return err
 	}
 	logger.Success("Common deployment script finished.")

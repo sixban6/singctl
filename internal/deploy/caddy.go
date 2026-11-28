@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -132,10 +133,15 @@ func StripIPBrackets(ip string) string {
 
 // DeployCaddy handles the installation and configuration of Caddy + Cloudflare DNS plugin
 func DeployCaddy(cfg *config.Config) error {
+	return DeployCaddyWithOutput(cfg, nil)
+}
+
+// DeployCaddyWithOutput installs and configures Caddy, routing install script output to out when non-nil.
+func DeployCaddyWithOutput(cfg *config.Config, out io.Writer) error {
 	logger.Info("Starting Caddy deployment...")
 
 	// 1. Install Caddy & Cloudflare plugin via script
-	if err := installCaddy(); err != nil {
+	if err := installCaddyWithOutput(out); err != nil {
 		return fmt.Errorf("caddy installation failed: %w", err)
 	}
 
@@ -201,8 +207,8 @@ func DeployCaddy(cfg *config.Config) error {
 	return nil
 }
 
-func installCaddy() error {
-	return runEmbeddedScript("install_caddy.sh")
+func installCaddyWithOutput(out io.Writer) error {
+	return runEmbeddedScriptWithIO("install_caddy.sh", nil, out)
 }
 
 // PreviewCaddyfile renders the Caddyfile template with cfg and returns the result as a string.

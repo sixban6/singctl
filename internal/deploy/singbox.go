@@ -30,8 +30,9 @@ type SingBoxServer struct {
 	privateKey string
 	publicKey  string
 	shortID    string
-	cfg        *config.Config
-	ConfigFile string
+	cfg             *config.Config
+	ConfigFile      string
+	SkipLoginBanner bool
 
 	hy2Tag         string
 	vrTag          string
@@ -373,7 +374,9 @@ func (sbs *SingBoxServer) DeploySingbox() error {
 		return fmt.Errorf("failed to restart sing-box service: %w", err)
 	}
 	sbs.updateShareLinks()
-	sbs.ShowLoginInfo()
+	if !sbs.SkipLoginBanner {
+		sbs.ShowLoginInfo()
+	}
 	return nil
 }
 

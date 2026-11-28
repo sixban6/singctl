@@ -80,4 +80,19 @@ func TestShowUnifiedServerPanel(t *testing.T) {
 	if !strings.Contains(output, "singctl doctor") || !strings.Contains(output, "singctl sr info") {
 		t.Errorf("missing maintenance commands in output:\n%s", output)
 	}
+
+	// 6. Verify unified Clack TUI formatting & copyable share link layout
+	if strings.Contains(output, "══════════════════════════════════════════════════════════════════════════") {
+		t.Errorf("legacy double-line separator must be replaced with Clack TUI cards:\n%s", output)
+	}
+	for _, want := range []string{"╭─", "╰", "╰─"} {
+		if !strings.Contains(output, want) {
+			t.Errorf("missing unified Clack TUI border/outro %q:\n%s", want, output)
+		}
+	}
+	for line := range strings.SplitSeq(output, "\n") {
+		if strings.Contains(line, "hysteria2://test-hy2-link") && strings.HasSuffix(strings.TrimSpace(line), "│") {
+			t.Errorf("share link line must stay free of trailing right box wall for intact copy: %q", line)
+		}
+	}
 }

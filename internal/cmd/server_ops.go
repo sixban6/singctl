@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"singctl/internal/common/tui"
 	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/deploy"
@@ -359,56 +360,56 @@ func ShowUnifiedServerPanel(cfg *config.Config, sbs *deploy.SingBoxServer, sbt *
 		warpVer = "已就绪"
 	}
 
-	fmt.Println("\n══════════════════════════════════════════════════════════════════════════")
-	fmt.Printf("                     %s\n", title)
-	fmt.Println("══════════════════════════════════════════════════════════════════════════")
-	fmt.Printf(" [✓] Caddy %-11s : TLS 证书申请成功，443 端口反代已就绪\n", caddyVer)
-	fmt.Printf(" [✓] sing-box %-9s: VLESS Reality & Hysteria 2 双协议已启动\n", sbVer)
-	fmt.Printf(" [✓] SubHub %-10s : Go 原生多协议订阅聚合转换已就绪 (端口 3001)\n", ssVer)
-	fmt.Printf(" [✓] WARP 出口 %-8s: 本地分流出口已就绪 (端口 40000)\n", warpVer)
-	fmt.Println("──────────────────────────────────────────────────────────────────────────")
-	fmt.Println(" 🌐 专属管理控制台 (核心 Web 后台入口):")
+	ui := tui.New(nil, os.Stdout)
+	ui.Banner(title, "四核服务端与专属 Web 控制台已就绪")
+
+	ui.SummaryCard("核心组件运行状态", [][2]string{
+		{"Caddy " + caddyVer, "TLS 证书申请成功，443 端口反代已就绪"},
+		{"sing-box " + sbVer, "VLESS Reality & Hysteria 2 双协议已启动"},
+		{"SubHub " + ssVer, "Go 原生多协议订阅聚合转换已就绪 (端口 3001)"},
+		{"WARP " + warpVer, "本地分流出口已就绪 (端口 40000)"},
+	})
+
+	adminRows := make([][2]string, 0, 5)
 	if adminURL != "" {
-		fmt.Printf("   • 访问链接 : %s\n", adminURL)
+		adminRows = append(adminRows, [2]string{"访问链接", ui.Link(adminURL, adminURL)})
 	} else {
-		fmt.Println("   • 访问链接 : [未配置后台路径]")
+		adminRows = append(adminRows, [2]string{"访问链接", "[未配置后台路径]"})
 	}
-	fmt.Printf("   • 管理账号 : %s\n", cfg.Server.GetWebAdminUsername())
+	adminRows = append(adminRows, [2]string{"管理账号", cfg.Server.GetWebAdminUsername()})
 	if config.IsHashedPassword(cfg.Server.GetWebAdminPassword()) {
-		fmt.Println("   • 登录密码 : [已加密保护] (已确认保存并完成 bcrypt 单向加密，可在后台修改)")
+		adminRows = append(adminRows, [2]string{"登录密码", "[已加密保护] (已确认保存并完成 bcrypt 单向加密)"})
 	} else {
-		fmt.Printf("   • 登录密码 : %s (登录后台后可随时修改)\n", cfg.Server.GetWebAdminPassword())
-		fmt.Println("   • 请立即把密码写入密码管理器。终端滚动记录和截图都会留下这行。")
+		adminRows = append(adminRows, [2]string{"登录密码", ui.Highlight(cfg.Server.GetWebAdminPassword()) + " (登录后可修改)"})
+		adminRows = append(adminRows, [2]string{"安全提示", ui.Danger("请立即把密码写入密码管理器，终端记录会保留该明文")})
 	}
-	fmt.Println("   • 安全机制 : 纯会话 Cookie 认证，公网端口严密关闭，防爆破 3次错封IP 保护")
-	fmt.Println("──────────────────────────────────────────────────────────────────────────")
-	fmt.Println(" 📦 客户端全平台聚合订阅:")
-	if subURL != "" {
-		fmt.Printf("   • 订阅地址 : %s\n", subURL)
-	} else {
-		fmt.Printf("   • 订阅地址 : https://%s/api/substore/download/singctl\n", domain)
+	adminRows = append(adminRows, [2]string{"安全机制", "Cookie 认证 · 公网端口关闭 · 防爆破 3 次错封 IP"})
+	ui.SummaryCard("专属管理控制台 (核心 Web 后台入口)", adminRows)
+
+	resolvedSubURL := subURL
+	if resolvedSubURL == "" {
+		resolvedSubURL = fmt.Sprintf("https://%s/api/substore/download/singctl", domain)
 	}
-	fmt.Println("   • 快速导入 : 登录上述管理控制台，可一键唤醒导入 Shadowrocket、")
-	fmt.Println("                Clash Verge、Sing-box，或在网页端直接扫码导入。")
+	ui.SummaryCard("客户端全平台聚合订阅", [][2]string{
+		{"订阅地址", ui.Link(resolvedSubURL, resolvedSubURL)},
+		{"快速导入", "登录上述后台即可一键导入 Shadowrocket / Clash Verge / sing-box"},
+	})
 
 	if sbs != nil && (sbs.ShareLinkHy2 != "" || sbs.ShareLinkVless != "") {
-		fmt.Println("──────────────────────────────────────────────────────────────────────────")
-		fmt.Println(" 📡 服务端节点直连分享链接 (Node Share Links):")
-		if sbs.ShareLinkHy2 != "" {
-			fmt.Printf("   • Hysteria 2    : %s\n", sbs.ShareLinkHy2)
-		}
-		if sbs.ShareLinkVless != "" {
-			fmt.Printf("   • VLESS Reality : %s\n", sbs.ShareLinkVless)
-		}
+		ui.CopyableBlock("服务端节点直连分享链接 (三击整行完整复制)", [][2]string{
+			{"Hysteria 2", sbs.ShareLinkHy2},
+			{"VLESS Reality", sbs.ShareLinkVless},
+		})
 	}
 
-	fmt.Println("──────────────────────────────────────────────────────────────────────────")
-	fmt.Println(" 🛡️ 伪装回落与辅助入口 (Mask Site & Fallback):")
+	fallbackRows := make([][2]string, 0, 3)
 	if serverIP := cfg.Server.GetServerIP(); serverIP != "" {
-		fmt.Printf("   • 公网 IP 直连  : https://%s (Let's Encrypt 原生免费公网 IP 证书)\n", deploy.FormatIPForCaddy(serverIP))
+		ipURL := fmt.Sprintf("https://%s", deploy.FormatIPForCaddy(serverIP))
+		fallbackRows = append(fallbackRows, [2]string{"公网 IP 直连", ui.Link(ipURL, ipURL) + " (原生 IP 证书)"})
 	}
 	if nodeDomain := cfg.Server.GetNodeDomain(); nodeDomain != "" {
-		fmt.Printf("   • 节点域名伪装  : https://%s\n", nodeDomain)
+		ndURL := fmt.Sprintf("https://%s", nodeDomain)
+		fallbackRows = append(fallbackRows, [2]string{"节点域名伪装", ui.Link(ndURL, ndURL)})
 	}
 	if cfg.Server.WebTerminal.Enabled && cfg.Server.WebTerminal.Path != "" {
 		terminalDomain := cfg.Server.GetNodeDomain()
@@ -416,18 +417,21 @@ func ShowUnifiedServerPanel(cfg *config.Config, sbs *deploy.SingBoxServer, sbt *
 			terminalDomain = cfg.Server.GetSubstoreDomain()
 		}
 		if terminalDomain != "" {
-			fmt.Printf("   • Web 运维终端   : https://%s%s/ (mTLS 双向认证保护)\n", terminalDomain, cfg.Server.WebTerminal.Path)
+			termURL := fmt.Sprintf("https://%s%s/", terminalDomain, cfg.Server.WebTerminal.Path)
+			fallbackRows = append(fallbackRows, [2]string{"Web 运维终端", ui.Link(termURL, termURL) + " (mTLS 双向认证)"})
 		}
 	}
+	if len(fallbackRows) > 0 {
+		ui.SummaryCard("伪装回落与辅助入口", fallbackRows)
+	}
 
-	fmt.Println("──────────────────────────────────────────────────────────────────────────")
-	fmt.Println(" 💡 核心运维常用命令:")
-	fmt.Println("   • 实时流量与分流雷达: singctl sr top")
-	fmt.Println("   • 全链路健康体检   : singctl doctor")
-	fmt.Println("   • 查看控制台访问信息: singctl sr info")
-	fmt.Println("   • 多节点全球舰队管控: singctl fleet (list|sync|doctor|reset|update)")
-	fmt.Println("   • 一键平滑升级组件 : singctl sr update [component|all]")
-	fmt.Println("   • 一键解封受限 IP  : singctl sr web unban [IP|all]")
-	fmt.Println("══════════════════════════════════════════════════════════════════════════")
-	fmt.Println()
+	ui.SummaryCard("核心运维常用命令", [][2]string{
+		{"singctl sr top", "实时流量与分流雷达"},
+		{"singctl doctor", "全链路健康体检"},
+		{"singctl sr info", "查看控制台与订阅信息"},
+		{"singctl fleet", "多节点全球舰队管控 (list|sync|doctor|reset|update)"},
+		{"singctl sr update", "一键平滑升级组件 ([component|all])"},
+		{"singctl sr web unban", "一键解封受限 IP ([IP|all])"},
+	})
+	ui.Outro("全部操作已完成，祝使用愉快！")
 }

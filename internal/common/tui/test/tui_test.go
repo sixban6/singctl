@@ -7,6 +7,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -176,4 +179,159 @@ func TestUI_SpinAndConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 	_ = context.Background()
+}
+
+func TestUI_HighContrastCalloutsAndCopyableBlock(t *testing.T) {
+	var colorOut bytes.Buffer
+	ui := tui.New(strings.NewReader(""), &colorOut)
+	ui.Color = true
+	ui.RawTTY = true
+	ui.Width = 100
+
+	ui.NoticeStep("请核对关键配置")
+	ui.WarnCallout("SSH 公钥防锁死核对",
+		ui.Danger("后续将禁用密码登录！"),
+		"点击链接: "+ui.Link("dash.example.com", "https://dash.example.com/very/long/api-tokens/path"),
+	)
+	ui.DangerCallout("高危防锁死警告", "未检测到任何公钥")
+	ui.SummaryCard("凭证卡片", [][2]string{
+		{"初始密码", ui.Highlight("Secr3tPass!")},
+	})
+	longShare := "hysteria2://test-user-credential@node.example.com:443/?sni=swdist.apple.com#example-long-node-tag"
+	ui.CopyableBlock("节点直连分享链接", [][2]string{
+		{"Hysteria 2", longShare},
+	})
+	ui.Outro("全部部署已完成")
+
+	got := colorOut.String()
+	for _, want := range []string{
+		"\x1b[1;93m", // 亮黄粗体
+		"\x1b[1;91m", // 亮红粗体
+		"\x1b[1;41;97m",
+		"[必核对]",
+		"[高危]",
+		"Secr3tPass!",
+		longShare,
+		"╰─",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("color output missing %q:\n%s", want, got)
+		}
+	}
+
+	// CopyableBlock 中的长链接行绝不能被右侧边框字符切断
+	for line := range strings.SplitSeq(got, "\n") {
+		if strings.Contains(line, longShare) && strings.HasSuffix(strings.TrimSpace(line), "│") {
+			t.Fatalf("share link line must not have a trailing right border wall: %q", line)
+		}
+	}
+
+	// 验证含 OSC 8 超链接的 WarnCallout 各框行显示宽度完全一致
+	var boxLines []string
+	inBox := false
+	for line := range strings.SplitSeq(got, "\n") {
+		if strings.Contains(line, "╭─") && strings.Contains(line, "SSH 公钥防锁死核对") {
+			inBox = true
+		}
+		if inBox {
+			boxLines = append(boxLines, line)
+			if strings.Contains(line, "╰") {
+				break
+			}
+		}
+	}
+	if len(boxLines) < 4 {
+		t.Fatalf("expected >=4 warn box lines, got %d:\n%s", len(boxLines), got)
+	}
+	wantW := table.StringDisplayWidth(boxLines[0])
+	for i, l := range boxLines {
+		if w := table.StringDisplayWidth(l); w != wantW {
+			t.Fatalf("OSC8 box line %d visual width=%d, want %d\nline=%q", i, w, wantW, l)
+		}
+	}
+}
+
+func TestStepProgress_SuccessAndFailureBurst(t *testing.T) {
+	t.Run("quiet_success_hides_noise_and_writes_0600_log", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "deploy.log")
+		var termOut bytes.Buffer
+		ui := tui.New(strings.NewReader(""), &termOut)
+		ui.Color = false
+		ui.RawTTY = false
+
+		sp := tui.NewStepProgress(ui, 2, logPath, false)
+		defer sp.Close()
+
+		if err := sp.RunStep(t.Context(), "安装基础环境", func(w *tui.CaptureBuffer) error {
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Go(func() {
+					_, _ = fmt.Fprintln(w, "NOISY_APT_TRACE_LINE")
+				})
+			}
+			wg.Wait()
+			return nil
+		}); err != nil {
+			t.Fatalf("step 1 failed: %v", err)
+		}
+		if err := sp.RunStep(t.Context(), "启动核心服务", func(w *tui.CaptureBuffer) error {
+			_, _ = fmt.Fprintln(w, "NOISY_SYSTEMD_LINE")
+			return nil
+		}); err != nil {
+			t.Fatalf("step 2 failed: %v", err)
+		}
+		_ = sp.Close()
+
+		termStr := termOut.String()
+		if strings.Contains(termStr, "NOISY_APT_TRACE_LINE") || strings.Contains(termStr, "NOISY_SYSTEMD_LINE") {
+			t.Fatalf("quiet mode leaked noisy command output to terminal:\n%s", termStr)
+		}
+		for _, want := range []string{"[1/2]", "[2/2]", "安装基础环境", "启动核心服务", "◆"} {
+			if !strings.Contains(termStr, want) {
+				t.Fatalf("progress terminal output missing %q:\n%s", want, termStr)
+			}
+		}
+
+		st, err := os.Stat(logPath)
+		if err != nil {
+			t.Fatalf("stat deploy log: %v", err)
+		}
+		if st.Mode().Perm() != 0600 {
+			t.Fatalf("deploy log perm = %04o, want 0600", st.Mode().Perm())
+		}
+		rawLog, _ := os.ReadFile(logPath)
+		if !strings.Contains(string(rawLog), "NOISY_APT_TRACE_LINE") || !strings.Contains(string(rawLog), "NOISY_SYSTEMD_LINE") {
+			t.Fatalf("deploy log file missing captured output:\n%s", string(rawLog))
+		}
+	})
+
+	t.Run("failure_bursts_tail_and_error_callout", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "fail.log")
+		var termOut bytes.Buffer
+		ui := tui.New(strings.NewReader(""), &termOut)
+		ui.Color = false
+		ui.RawTTY = false
+
+		sp := tui.NewStepProgress(ui, 3, logPath, false)
+		defer sp.Close()
+
+		wantErr := errors.New("exit status 1: caddy validate failed")
+		err := sp.RunStep(t.Context(), "部署 Caddy 网关", func(w *tui.CaptureBuffer) error {
+			for i := 1; i <= 40; i++ {
+				_, _ = fmt.Fprintf(w, "step output line %02d\n", i)
+			}
+			_, _ = fmt.Fprintln(w, "FATAL_CAUSE_PORT_443_CONFLICT")
+			return wantErr
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("RunStep err = %v, want %v", err, wantErr)
+		}
+
+		termStr := termOut.String()
+		for _, want := range []string{"✕", "部署 Caddy 网关", "FATAL_CAUSE_PORT_443_CONFLICT", "caddy validate failed", logPath} {
+			if !strings.Contains(termStr, want) {
+				t.Fatalf("failure burst missing %q:\n%s", want, termStr)
+			}
+		}
+	})
 }

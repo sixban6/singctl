@@ -36,6 +36,15 @@ func SetOutput(w io.Writer) {
 	errorLogger.SetOutput(w)
 }
 
+// ResetOutput 将内部 logger 恢复为标准输出/标准错误并重新开启终端色彩。
+func ResetOutput() {
+	mu.Lock()
+	defer mu.Unlock()
+	infoLogger.SetOutput(os.Stdout)
+	errorLogger.SetOutput(os.Stderr)
+	colorEnabled = true
+}
+
 // SetColor 开关 ANSI 颜色输出。输出重定向到文件时应关闭,
 // 避免日志文件中出现转义序列。
 func SetColor(enabled bool) {

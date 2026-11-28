@@ -3,6 +3,7 @@ package deploy
 import (
 	"embed"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 )
@@ -12,11 +13,11 @@ var scriptFiles embed.FS
 
 // runEmbeddedScript is a helper to run a bash script embedded in the binary
 func runEmbeddedScript(scriptName string, args ...string) error {
-	return runEmbeddedScriptWithEnv(scriptName, nil, args...)
+	return runEmbeddedScriptWithIO(scriptName, nil, nil, args...)
 }
 
-// runEmbeddedScriptWithEnv runs an embedded bash script with custom environment variables
-func runEmbeddedScriptWithEnv(scriptName string, env []string, args ...string) error {
+// runEmbeddedScriptWithIO runs an embedded bash script with custom env and optional output sink.
+func runEmbeddedScriptWithIO(scriptName string, env []string, out io.Writer, args ...string) error {
 	content, err := scriptFiles.ReadFile("scripts/" + scriptName)
 	if err != nil {
 		return fmt.Errorf("read embedded script %s failed: %w", scriptName, err)
@@ -34,8 +35,13 @@ func runEmbeddedScriptWithEnv(scriptName string, env []string, args ...string) e
 
 	cmdArgs := append([]string{tmpFile.Name()}, args...)
 	cmd := exec.Command("bash", cmdArgs...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	if out != nil {
+		cmd.Stdout = out
+		cmd.Stderr = out
+	} else {
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+	}
 	if len(env) > 0 {
 		cmd.Env = append(os.Environ(), env...)
 	}

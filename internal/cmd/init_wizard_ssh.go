@@ -177,16 +177,17 @@ func confirmSSHPublicKeys(ui *tui.UI, paths []string, autoYes bool) (int, string
 	if len(keys) > 0 {
 		for {
 			var lines []string
-			lines = append(lines, "后续部署将禁用 SSH 密码登录并修改 SSH 端口，请务必核对：")
+			lines = append(lines, ui.Danger("后续部署将禁用 SSH 密码登录并修改 SSH 端口，请务必核对："))
 			for i, k := range keys {
-				label := fmt.Sprintf("[%d] %s %s", i+1, k.KeyType, k.Preview)
+				label := fmt.Sprintf("[%d] %s %s", i+1, ui.Highlight(k.KeyType), k.Preview)
 				if k.Comment != "" {
 					label += " (" + k.Comment + ")"
 				}
 				label += " — " + k.FilePath
 				lines = append(lines, label)
 			}
-			ui.Callout("SSH 公钥防锁死核对", lines...)
+			ui.WarnCallout("SSH 公钥防锁死核对", lines...)
+			ui.NoticeStep("请人工确认 SSH 公钥授权后继续")
 
 			choice, ok := ui.PromptSelect("SSH 公钥防锁死确认", []tui.SelectOption{
 				{
@@ -224,11 +225,12 @@ func confirmSSHPublicKeys(ui *tui.UI, paths []string, autoYes bool) (int, string
 	}
 
 	ui.Warn("当前未检测到任何 SSH 公钥！")
-	ui.Callout("高危防锁死警告",
-		"后续部署将禁用密码登录并变更 SSH 端口，缺少公钥会立即导致失联！",
-		"请在个人电脑终端执行 `cat ~/.ssh/id_ed25519.pub` 复制后粘贴到下方",
-		"如确需稍后手工配置，请输入 skip（不推荐）",
+	ui.DangerCallout("高危防锁死警告",
+		ui.Danger("后续部署将禁用密码登录并变更 SSH 端口，缺少公钥会立即导致失联！"),
+		"请在个人电脑终端执行 "+ui.Highlight("cat ~/.ssh/id_ed25519.pub")+" 复制后粘贴到下方",
+		"如确需稍后手工配置，请输入 "+ui.Danger("skip")+"（不推荐）",
 	)
+	ui.NoticeStep("请立即注入本机 SSH 公钥")
 	for {
 		pubIn, ok := ui.PromptLine("请粘贴本机 SSH 公钥 (禁止留空跳过)", "")
 		if !ok {

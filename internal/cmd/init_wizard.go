@@ -32,6 +32,7 @@ type ServerInitFlags struct {
 	AdminUser      string
 	AutoYes        bool
 	Deploy         bool
+	Verbose        bool
 }
 
 // ServerInitDeps 封装初始化向导的显式 I/O 与外部依赖，方便单测全量 Mock 与隔离。
@@ -160,8 +161,8 @@ func resolveTokenCandidate(ui *tui.UI, ctx context.Context, cfClient *fleet.Clou
 
 	ui.Callout("获取 Cloudflare Token (约 30 秒)",
 		"1. 打开 "+ui.Link("dash.cloudflare.com", "https://dash.cloudflare.com/profile/api-tokens"),
-		"2. Create Token → 模板「Edit zone DNS」→ Zone Resources 选 All zones",
-		"3. 复制粘贴到下方（⚠️ 勿填 37 位 Global API Key）",
+		"2. Create Token -> 模板「Edit zone DNS」-> Zone Resources 选 All zones",
+		"3. 复制粘贴到下方 ("+ui.Danger("勿填 37 位 Global API Key")+")",
 	)
 
 	var pendingToken string
@@ -454,6 +455,7 @@ func RunServerInitWizard(ctx context.Context, resolvedPath string, flags ServerI
 			selectedZone = &cp
 			ui.Done("已自动选定 Cloudflare 根域名", selectedZone.Name)
 		} else {
+			ui.NoticeStep("发现多个 Cloudflare 根域名，请选择节点归属")
 			opts := make([]tui.SelectOption, 0, len(zones))
 			for _, z := range zones {
 				zn := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(z.Name)), ".")
@@ -462,7 +464,7 @@ func RunServerInitWizard(ctx context.Context, resolvedPath string, flags ServerI
 					Hint:  fmt.Sprintf("→ 将自动分配 %s.cdn.%s", autoTag, zn),
 				})
 			}
-			idx, ok := ui.PromptSelect("检测到多个 Cloudflare 根域名，请选择节点归属", opts, 0)
+			idx, ok := ui.PromptSelect("请选择要绑定的根域名", opts, 0)
 			if !ok {
 				idx = 0
 			}
