@@ -585,3 +585,81 @@ func TestController_OpenWrt21FW3IncludeAndInputPassThrough(t *testing.T) {
 		t.Fatalf("expected Teardown to delete firewall.singctl_side, got:\n%s", teardownJoined)
 	}
 }
+
+func TestController_SideRouter_FirewalldPassThrough_ApplyAndTeardown(t *testing.T) {
+	tmp := t.TempDir()
+	var executed []string
+
+	ctrl := &gateway.Controller{
+		StateDir:       filepath.Join(tmp, "state"),
+		FW4IncludeRoot: filepath.Join(tmp, "missing-fw4"),
+		FW3IncludePath: filepath.Join(tmp, "missing-fw3"),
+		HasCommand: func(name string) bool {
+			return name == "nft" || name == "ip" || name == "sysctl"
+		},
+		Prober: func() gateway.TopologyInfo {
+			return gateway.TopologyInfo{
+				LANIP:               "192.168.50.10",
+				LANCIDR:             "192.168.50.0/24",
+				LANIface:            "eth0",
+				CurrentGatewayIP:    "192.168.50.1",
+				HasLocalDNSListener: false,
+			}
+		},
+		Exec: func(name string, args ...string) ([]byte, error) {
+			cmd := name + " " + strings.Join(args, " ")
+			executed = append(executed, cmd)
+			switch cmd {
+			case "nft list table inet fw4":
+				return nil, os.ErrNotExist
+			case "nft list table inet firewalld":
+				return []byte("table inet firewalld {\n\tchain filter_INPUT {\n\t}\n\tchain filter_FORWARD {\n\t}\n}\n"), nil
+			case "nft -a list chain inet firewalld filter_INPUT":
+				return []byte("table inet firewalld {\n\tchain filter_INPUT {\n\t\tmeta mark 0x1 accept comment \"singctl-side\" # handle 101\n\t}\n}\n"), nil
+			case "nft -a list chain inet firewalld filter_FORWARD":
+				return []byte("table inet firewalld {\n\tchain filter_FORWARD {\n\t\tiifname \"eth0\" accept comment \"singctl-side\" # handle 202\n\t}\n}\n"), nil
+			case "sysctl -n net.ipv4.ip_forward":
+				return []byte("1\n"), nil
+			default:
+				return nil, nil
+			}
+		},
+	}
+
+	if err := ctrl.Apply(t.Context(), config.GatewayConfig{
+		Mode:         gateway.ModeSide,
+		MainRouterIP: "192.168.50.1",
+	}); err != nil {
+		t.Fatalf("Apply on Rocky firewalld failed: %v", err)
+	}
+
+	joinedApply := strings.Join(executed, "\n")
+	for _, want := range []string{
+		"nft list table inet firewalld",
+		"nft insert rule inet firewalld filter_INPUT meta mark 0x1 accept comment singctl-side",
+		"nft insert rule inet firewalld filter_INPUT meta mark 0x2 accept comment singctl-side",
+		"nft insert rule inet firewalld filter_INPUT iifname eth0 accept comment singctl-side",
+		"nft insert rule inet firewalld filter_FORWARD iifname eth0 accept comment singctl-side",
+		"nft insert rule inet firewalld filter_FORWARD oifname eth0 accept comment singctl-side",
+	} {
+		if !strings.Contains(joinedApply, want) {
+			t.Fatalf("missing firewalld side-router pass-through command %q in:\n%s", want, joinedApply)
+		}
+	}
+
+	executed = nil
+	if err := ctrl.Teardown(t.Context()); err != nil {
+		t.Fatalf("Teardown on Rocky firewalld failed: %v", err)
+	}
+	joinedTeardown := strings.Join(executed, "\n")
+	for _, want := range []string{
+		"nft -a list chain inet firewalld filter_INPUT",
+		"nft delete rule inet firewalld filter_INPUT handle 101",
+		"nft -a list chain inet firewalld filter_FORWARD",
+		"nft delete rule inet firewalld filter_FORWARD handle 202",
+	} {
+		if !strings.Contains(joinedTeardown, want) {
+			t.Fatalf("missing firewalld teardown command %q in:\n%s", want, joinedTeardown)
+		}
+	}
+}

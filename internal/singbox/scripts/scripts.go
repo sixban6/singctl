@@ -33,6 +33,12 @@ var startScriptDebian string
 //go:embed stop_singbox_debian.sh
 var stopScriptDebian string
 
+//go:embed start_singbox_rocky.sh
+var startScriptRocky string
+
+//go:embed stop_singbox_rocky.sh
+var stopScriptRocky string
+
 //go:embed start_singbox_darwin.sh
 var startScriptDarwin string
 
@@ -44,6 +50,36 @@ var startScriptWindows string
 
 //go:embed stop_singbox_windows.bat
 var stopScriptWindows string
+
+// LinuxScriptDistro 表示通用或嵌入式 Linux 发行版脚本家族。
+type LinuxScriptDistro string
+
+const (
+	LinuxDistroOpenWrt LinuxScriptDistro = "openwrt"
+	LinuxDistroDebian  LinuxScriptDistro = "debian"
+	LinuxDistroRocky   LinuxScriptDistro = "rocky"
+)
+
+type linuxDistroScriptProvider struct {
+	start func() string
+	stop  func() string
+}
+
+// linuxScriptRegistry 以声明式注册表映射 Linux 发行版启停脚本策略（OCP：新增发行版仅需注册一行，不改动既有分支）。
+var linuxScriptRegistry = map[LinuxScriptDistro]linuxDistroScriptProvider{
+	LinuxDistroDebian: {
+		start: func() string { return startScriptDebian },
+		stop:  func() string { return stopScriptDebian },
+	},
+	LinuxDistroRocky: {
+		start: func() string { return startScriptRocky },
+		stop:  func() string { return stopScriptRocky },
+	},
+	LinuxDistroOpenWrt: {
+		start: func() string { return GetOpenWrtStartScript(DetectOpenWrtFirewallBackend()) },
+		stop:  func() string { return GetOpenWrtStopScript(DetectOpenWrtFirewallBackend()) },
+	},
+}
 
 // OpenWrtFirewallBackend 表示 OpenWrt 透明代理防火墙后端策略。
 type OpenWrtFirewallBackend string
@@ -188,56 +224,95 @@ func WriteStopScript(path string) error {
 
 // GetStartScript 返回当前操作系统对应的启动脚本内容。
 func GetStartScript() string {
-	return GetStartScriptForTarget(runtime.GOOS, isDebian())
+	return GetStartScriptForDistro(runtime.GOOS, DetectLinuxScriptDistro())
 }
 
-// GetStartScriptForTarget 按指定操作系统与是否为 Debian 系发行版返回对应启动脚本内容。
+// GetStartScriptForTarget 按指定操作系统与是否为 Debian 系发行版返回对应启动脚本内容（保持既有向后兼容签名）。
 func GetStartScriptForTarget(goos string, debian bool) string {
+	distro := LinuxDistroOpenWrt
+	if debian {
+		distro = LinuxDistroDebian
+	}
+	return GetStartScriptForDistro(goos, distro)
+}
+
+// GetStartScriptForDistro 按指定操作系统与声明式 Linux 发行版返回对应启动脚本内容。
+func GetStartScriptForDistro(goos string, distro LinuxScriptDistro) string {
 	switch cmp.Or(goos, runtime.GOOS) {
 	case "darwin":
 		return startScriptDarwin
 	case "windows":
 		return startScriptWindows
 	case "linux":
-		if debian {
-			return startScriptDebian
+		if p, ok := linuxScriptRegistry[distro]; ok {
+			return p.start()
 		}
-		return GetOpenWrtStartScript(DetectOpenWrtFirewallBackend())
+		return linuxScriptRegistry[LinuxDistroOpenWrt].start()
 	default:
-		return GetOpenWrtStartScript(DetectOpenWrtFirewallBackend())
+		return linuxScriptRegistry[LinuxDistroOpenWrt].start()
 	}
 }
 
 // GetStopScript 返回当前操作系统对应的停止脚本内容。
 func GetStopScript() string {
-	switch runtime.GOOS {
+	return GetStopScriptForDistro(runtime.GOOS, DetectLinuxScriptDistro())
+}
+
+// GetStopScriptForDistro 按指定操作系统与声明式 Linux 发行版返回对应停止脚本内容。
+func GetStopScriptForDistro(goos string, distro LinuxScriptDistro) string {
+	switch cmp.Or(goos, runtime.GOOS) {
 	case "darwin":
 		return stopScriptDarwin
 	case "windows":
 		return stopScriptWindows
 	case "linux":
-		if isDebian() {
-			return stopScriptDebian
+		if p, ok := linuxScriptRegistry[distro]; ok {
+			return p.stop()
 		}
-		return GetOpenWrtStopScript(DetectOpenWrtFirewallBackend())
+		return linuxScriptRegistry[LinuxDistroOpenWrt].stop()
 	default:
-		return GetOpenWrtStopScript(DetectOpenWrtFirewallBackend())
+		return linuxScriptRegistry[LinuxDistroOpenWrt].stop()
 	}
 }
 
-func isDebian() bool {
-	for _, file := range []string{"/etc/debian_version", "/etc/apt/sources.list"} {
-		if _, err := os.Stat(file); err == nil {
-			return true
+// ResolveLinuxScriptDistro 根据 os-release 与发行版标记文件纯函数推导 Linux 脚本家族。
+func ResolveLinuxScriptDistro(osRelease string, hasOpenWrtRelease, hasDebianMarker, hasRHELMarker bool) LinuxScriptDistro {
+	lower := strings.ToLower(osRelease)
+	if hasOpenWrtRelease || strings.Contains(lower, "openwrt") {
+		return LinuxDistroOpenWrt
+	}
+	for _, token := range []string{"rocky", "almalinux", "rhel", "centos", "fedora"} {
+		if strings.Contains(lower, token) {
+			return LinuxDistroRocky
 		}
 	}
-	if content, err := os.ReadFile("/etc/os-release"); err == nil {
-		osRelease := strings.ToLower(string(content))
-		if strings.Contains(osRelease, "debian") || strings.Contains(osRelease, "ubuntu") {
-			return true
-		}
+	if strings.Contains(lower, "debian") || strings.Contains(lower, "ubuntu") {
+		return LinuxDistroDebian
 	}
-	return false
+	if hasRHELMarker {
+		return LinuxDistroRocky
+	}
+	if hasDebianMarker {
+		return LinuxDistroDebian
+	}
+	return LinuxDistroOpenWrt
+}
+
+// DetectLinuxScriptDistro 探测当前宿主的 Linux 脚本家族（OpenWrt / Debian / Rocky）。
+func DetectLinuxScriptDistro() LinuxScriptDistro {
+	anyExists := func(paths ...string) bool {
+		for _, p := range paths {
+			if _, err := os.Stat(p); err == nil {
+				return true
+			}
+		}
+		return false
+	}
+	hasOpenWrt := anyExists("/etc/openwrt_release", "/etc/openwrt_version")
+	hasDebian := anyExists("/etc/debian_version", "/etc/apt/sources.list")
+	hasRHEL := anyExists("/etc/rocky-release", "/etc/redhat-release", "/etc/almalinux-release")
+	osRelease, _ := os.ReadFile("/etc/os-release")
+	return ResolveLinuxScriptDistro(string(osRelease), hasOpenWrt, hasDebian, hasRHEL)
 }
 
 func writeScriptFile(path, content string) error {

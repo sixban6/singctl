@@ -15,13 +15,21 @@ if [ -d "/var/lib/caddy/.local/share/caddy/certificates" ]; then
     cp -a /var/lib/caddy/.local/share/caddy/certificates/* /var/lib/singctl/caddy_certs_backup/ 2>/dev/null || true
 fi
 
-# Clean up any legacy APT/dpkg Caddy book-keeping if present
-apt-mark unhold caddy 2>/dev/null || true
-apt-get remove -y caddy 2>/dev/null || true
-rm -f /etc/apt/sources.list.d/caddy-stable.list
-rm -f /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-rm -f /var/lib/apt/lists/*caddy* 2>/dev/null || true
-apt-get update -qq 2>/dev/null || true
+# Clean up any legacy package-manager Caddy book-keeping if present
+if command -v apt-get >/dev/null 2>&1; then
+    apt-mark unhold caddy 2>/dev/null || true
+    apt-get remove -y caddy 2>/dev/null || true
+    rm -f /etc/apt/sources.list.d/caddy-stable.list
+    rm -f /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    rm -f /var/lib/apt/lists/*caddy* 2>/dev/null || true
+    apt-get update -qq 2>/dev/null || true
+elif command -v rpm >/dev/null 2>&1 && rpm -q caddy >/dev/null 2>&1; then
+    if command -v dnf >/dev/null 2>&1; then
+        dnf remove -y caddy >/dev/null 2>&1 || true
+    elif command -v yum >/dev/null 2>&1; then
+        yum remove -y caddy >/dev/null 2>&1 || true
+    fi
+fi
 
 # Remove Caddy configuration directory and binary
 rm -rf /etc/caddy

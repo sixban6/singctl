@@ -27,8 +27,10 @@ func newInstallServerCmd(configPath, version string) *cobra.Command {
 				return fmt.Errorf("加载配置文件失败: %w", err)
 			}
 
-			if cfg.Server.GetNodeDomain() == "" || cfg.Server.CFDNSKey == "" {
-				return fmt.Errorf("server.node_domain (or sb_domain) and server.cf_dns_key are required in singctl.yaml")
+			nd := strings.TrimSpace(cfg.Server.GetNodeDomain())
+			cf := strings.TrimSpace(cfg.Server.CFDNSKey)
+			if nd == "" || nd == "node.example.com" || cf == "" || cf == "your_cloudflare_api_token" {
+				return fmt.Errorf("缺少有效的服务端域名或 Cloudflare API Token（server.node_domain / server.cf_dns_key）：请先运行「singctl sr init」完成向导初始化（或运行「singctl sr cf-token <token>」设置 Token）")
 			}
 
 			if len(args) == 0 {

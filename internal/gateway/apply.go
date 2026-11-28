@@ -188,6 +188,7 @@ func (c *Controller) Apply(ctx context.Context, cfg config.GatewayConfig) error 
 			return fmt.Errorf("加载旁路由 nftables 规则失败: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
 		c.applyFW4PassThrough(ctx, plan.LANIface)
+		c.applyFirewalldPassThrough(ctx, plan.LANIface)
 	} else if c.hasCommand("iptables") {
 		if err := c.applyLegacyIptablesSideRules(ctx, plan); err != nil {
 			return err
@@ -468,6 +469,30 @@ func (c *Controller) applyFW4PassThrough(ctx context.Context, lanIface string) {
 	_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "fw4", "forward", "oifname", lanIface, "accept", "comment", ruleCommentTag)
 }
 
+func (c *Controller) applyFirewalldPassThrough(ctx context.Context, lanIface string) {
+	out, err := c.runCmd(ctx, "nft", "list", "table", "inet", "firewalld")
+	if err != nil {
+		return
+	}
+	text := string(out)
+	hasInput := strings.Contains(text, "chain filter_INPUT")
+	hasForward := strings.Contains(text, "chain filter_FORWARD")
+	if !hasInput && !hasForward {
+		return
+	}
+	if hasInput {
+		_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "firewalld", "filter_INPUT", "meta", "mark", "0x1", "accept", "comment", ruleCommentTag)
+		_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "firewalld", "filter_INPUT", "meta", "mark", "0x2", "accept", "comment", ruleCommentTag)
+		if strings.TrimSpace(lanIface) != "" {
+			_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "firewalld", "filter_INPUT", "iifname", lanIface, "accept", "comment", ruleCommentTag)
+		}
+	}
+	if hasForward && strings.TrimSpace(lanIface) != "" {
+		_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "firewalld", "filter_FORWARD", "iifname", lanIface, "accept", "comment", ruleCommentTag)
+		_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "firewalld", "filter_FORWARD", "oifname", lanIface, "accept", "comment", ruleCommentTag)
+	}
+}
+
 func (c *Controller) ensureProxyTableThrowRoutes(ctx context.Context, lanCIDR string) {
 	if rc := c.rtnlClient(); rc != nil {
 		has100, err := rc.HasRouteTableLocal(4, 100)
@@ -541,24 +566,28 @@ func (c *Controller) cleanupFirewallOnly(ctx context.Context, deleteSideNFT bool
 		if deleteSideNFT {
 			_, _ = c.runCmd(ctx, "nft", "delete", "table", "inet", "singctl-side")
 		}
-		// 清理 fw4 中带 singctl-side 注释的规则句柄
-		for _, chain := range []string{"input", "forward"} {
-			out, err := c.runCmd(ctx, "nft", "-a", "list", "chain", "inet", "fw4", chain)
-			if err != nil {
-				continue
-			}
-			for line := range strings.SplitSeq(string(out), "\n") {
-				if !strings.Contains(line, ruleCommentTag) {
+		deleteNFTCommentRules := func(table string, chains ...string) {
+			for _, chain := range chains {
+				out, err := c.runCmd(ctx, "nft", "-a", "list", "chain", "inet", table, chain)
+				if err != nil {
 					continue
 				}
-				if _, after, ok := strings.Cut(line, "# handle "); ok {
-					handle := strings.Fields(after)
-					if len(handle) > 0 {
-						_, _ = c.runCmd(ctx, "nft", "delete", "rule", "inet", "fw4", chain, "handle", handle[0])
+				for line := range strings.SplitSeq(string(out), "\n") {
+					if !strings.Contains(line, ruleCommentTag) {
+						continue
+					}
+					if _, after, ok := strings.Cut(line, "# handle "); ok {
+						handle := strings.Fields(after)
+						if len(handle) > 0 {
+							_, _ = c.runCmd(ctx, "nft", "delete", "rule", "inet", table, chain, "handle", handle[0])
+						}
 					}
 				}
 			}
 		}
+		// 清理 OpenWrt fw4 与 Rocky/RHEL firewalld 中带 singctl-side 注释的规则句柄
+		deleteNFTCommentRules("fw4", "input", "forward")
+		deleteNFTCommentRules("firewalld", "filter_INPUT", "filter_FORWARD")
 	}
 
 	if c.hasCommand("iptables") {

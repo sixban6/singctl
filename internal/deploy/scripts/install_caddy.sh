@@ -58,9 +58,15 @@ if command -v caddy >/dev/null 2>&1; then
     fi
 fi
 
-if ! command -v curl >/dev/null 2>&1; then
-    apt-get update -qq
-    apt-get install -y curl ca-certificates tar
+if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get update -qq
+        apt-get install -y curl ca-certificates tar
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y curl ca-certificates tar
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y curl ca-certificates tar
+    fi
 fi
 
 # 2. Try downloading prebuilt custom Caddy binary to prevent OOM on low-spec VPS
@@ -148,3 +154,6 @@ if [ -d "/etc/singctl/mtls" ]; then
     done
 fi
 rm -rf /etc/caddy/mtls 2>/dev/null || true
+if command -v restorecon >/dev/null 2>&1; then
+    restorecon -RF /usr/bin/caddy /etc/caddy /var/lib/caddy /etc/singctl/mtls 2>/dev/null || true
+fi

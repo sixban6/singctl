@@ -352,6 +352,105 @@ func (c *CloudflareDNSClient) ProvisionNodeDNS(
 	return "", false, fmt.Errorf("在根域名 %s 下未能找到空闲子域名，请使用 --domain 手动指定", zone.Name)
 }
 
+// VerifyToken checks whether the Cloudflare API Token is active.
+func (c *CloudflareDNSClient) VerifyToken(ctx context.Context, token string) (bool, string) {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return false, "Cloudflare API Token 为空"
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	vCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+
+	var env cfEnvelope[struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}]
+	if err := c.doJSON(vCtx, trimmed, http.MethodGet, "/user/tokens/verify", nil, &env); err != nil {
+		return false, "请求 Cloudflare 校验失败: " + err.Error()
+	}
+	if env.Success && strings.EqualFold(strings.TrimSpace(env.Result.Status), "active") {
+		return true, "Token 有效且处于活跃状态 (Status: active)"
+	}
+	if len(env.Errors) > 0 && strings.TrimSpace(env.Errors[0].Message) != "" {
+		return false, fmt.Sprintf("Token 无效或权限不足 (%s；请确保使用 Edit zone DNS 生成的 API Token，勿填 Global API Key)", env.Errors[0].Message)
+	}
+	return false, "Token 无效或未处于活跃状态（请确保使用 Edit zone DNS 生成的 API Token，勿填 Global API Key）"
+}
+
+// InspectDomainRecords lists DNS records currently configured for fqdn in zoneID.
+func (c *CloudflareDNSClient) InspectDomainRecords(ctx context.Context, token, zoneID, fqdn string) ([]CFDNSRecord, error) {
+	return c.listRecordsByName(ctx, token, zoneID, fqdn)
+}
+
+// SuggestFreeSubdomain finds an unoccupied or self-matching <label>.cdn.<zone> subdomain for targetHost.
+func (c *CloudflareDNSClient) SuggestFreeSubdomain(ctx context.Context, token, zoneID, zoneName, nodeLabel, targetHost string) (string, bool, error) {
+	zone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(zoneName)), ".")
+	if zone == "" || strings.TrimSpace(zoneID) == "" {
+		return "", false, errors.New("Cloudflare Zone 信息无效")
+	}
+	ipStr, recType, err := resolveTargetRecordIP(targetHost)
+	if err != nil {
+		return "", false, err
+	}
+
+	clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(nodeLabel)), ".cdn")
+	clean = strings.Trim(cleanIDCharsRe.ReplaceAllString(clean, "-"), "-")
+	if clean == "" {
+		clean = "node"
+	}
+	basePrefix := trailingDigitRe.ReplaceAllString(clean, "")
+	if basePrefix == "" {
+		basePrefix = "node"
+	}
+
+	candidates := []string{
+		fmt.Sprintf("%s.cdn.%s", clean, zone),
+	}
+	for i := 1; i <= 9; i++ {
+		seqCand := fmt.Sprintf("%s%d.cdn.%s", basePrefix, i, zone)
+		if !strings.EqualFold(seqCand, candidates[0]) {
+			candidates = append(candidates, seqCand)
+		}
+	}
+	flCand := fmt.Sprintf("fl-%s.cdn.%s", clean, zone)
+	if !strings.EqualFold(flCand, candidates[0]) {
+		candidates = append(candidates, flCand)
+	}
+
+	for _, cand := range candidates {
+		records, rErr := c.listRecordsByName(ctx, token, zoneID, cand)
+		if rErr != nil {
+			return "", false, rErr
+		}
+		if len(records) == 0 {
+			return cand, false, nil
+		}
+		conflict := false
+		hasTargetType := false
+		for _, r := range records {
+			rt := strings.ToUpper(strings.TrimSpace(r.Type))
+			if rt == "CNAME" {
+				conflict = true
+				break
+			}
+			if rt == "A" || rt == "AAAA" {
+				if rt != recType || strings.TrimSpace(r.Content) != ipStr {
+					conflict = true
+					break
+				}
+				hasTargetType = true
+			}
+		}
+		if !conflict {
+			return cand, hasTargetType, nil
+		}
+	}
+	return "", false, fmt.Errorf("在根域名 %s 下默认候选子域名均已被其他主机占用", zone)
+}
+
 // DeleteNodeDNSIfMatching removes the A/AAAA DNS record for domain ONLY if its content matches expectedHostIP.
 func (c *CloudflareDNSClient) DeleteNodeDNSIfMatching(ctx context.Context, token, domain, expectedHost string) (bool, error) {
 	fqdn := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")

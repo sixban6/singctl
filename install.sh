@@ -1386,6 +1386,13 @@ purge_existing_singbox() {
         if command -v dpkg >/dev/null 2>&1 && dpkg -s sing-box >/dev/null 2>&1; then
             echo_info "正在通过 apt-get 卸载系统已有 sing-box..."
             DEBIAN_FRONTEND=noninteractive apt-get remove -y sing-box >/dev/null 2>&1 || true
+        elif command -v rpm >/dev/null 2>&1 && rpm -q sing-box >/dev/null 2>&1; then
+            echo_info "正在通过 dnf/yum 卸载系统已有 sing-box..."
+            if command -v dnf >/dev/null 2>&1; then
+                dnf remove -y sing-box >/dev/null 2>&1 || true
+            elif command -v yum >/dev/null 2>&1; then
+                yum remove -y sing-box >/dev/null 2>&1 || true
+            fi
         fi
     fi
 

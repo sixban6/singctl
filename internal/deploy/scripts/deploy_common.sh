@@ -23,7 +23,26 @@ detect_os() {
                 echo "${ID}"
                 return
                 ;;
+            rocky|rhel|almalinux|centos|fedora)
+                echo "rhel"
+                return
+                ;;
         esac
+        case " ${ID_LIKE:-} " in
+            *" rhel "*|*" centos "*|*" fedora "*)
+                echo "rhel"
+                return
+                ;;
+            *" debian "*|*" ubuntu "*)
+                echo "debian"
+                return
+                ;;
+        esac
+    fi
+
+    if [ -f /etc/rocky-release ] || [ -f /etc/redhat-release ] || [ -f /etc/almalinux-release ]; then
+        echo "rhel"
+        return
     fi
 
     echo "unknown"
@@ -175,11 +194,52 @@ configure_firewall_openwrt() {
     fi
 }
 
+configure_firewall_rhel() {
+    if command -v firewall-cmd >/dev/null 2>&1 && [ "$(firewall-cmd --state 2>/dev/null || true)" = "running" ]; then
+        echo "Configuring firewall via firewalld (Rocky/RHEL)..."
+        if is_ssh_already_converged "${SSH_PORT}"; then
+            echo "SSH already converged to port ${SSH_PORT}; allowing ${SSH_PORT} and removing port 22..."
+            firewall-cmd --permanent --add-port="${SSH_PORT}/tcp" >/dev/null 2>&1 || true
+            firewall-cmd --permanent --remove-service=ssh >/dev/null 2>&1 || true
+            firewall-cmd --permanent --remove-port=22/tcp >/dev/null 2>&1 || true
+        else
+            # Keep port 22 open during transition to prevent accidental lockout!
+            firewall-cmd --permanent --add-port=22/tcp >/dev/null 2>&1 || true
+            if [ "${SSH_PORT}" != "22" ] && [ "${SKIP_SSH_PORT_CHANGE}" != "true" ]; then
+                echo "Allowing SSH transition port ${SSH_PORT}/tcp in firewalld..."
+                firewall-cmd --permanent --add-port="${SSH_PORT}/tcp" >/dev/null 2>&1 || true
+            fi
+        fi
+
+        firewall-cmd --permanent --add-port=80/tcp >/dev/null 2>&1 || true
+        firewall-cmd --permanent --add-port=443/tcp >/dev/null 2>&1 || true
+        firewall-cmd --permanent --add-port=443/udp >/dev/null 2>&1 || true
+        if [ "${VLESS_PORT}" != "443" ] && [ "${VLESS_PORT}" != "80" ]; then
+            firewall-cmd --permanent --add-port="${VLESS_PORT}/tcp" >/dev/null 2>&1 || true
+        fi
+        if [ "${HY2_PORT}" != "443" ] && [ "${HY2_PORT}" != "80" ]; then
+            firewall-cmd --permanent --add-port="${HY2_PORT}/udp" >/dev/null 2>&1 || true
+        fi
+        firewall-cmd --reload >/dev/null 2>&1 || true
+        return
+    fi
+
+    if command -v nft >/dev/null 2>&1; then
+        configure_firewall_nftables
+        return
+    fi
+
+    echo "WARN: neither firewalld nor nftables is available on RHEL-family host; skipping firewall config."
+}
+
 configure_firewall() {
     local os_name="$1"
     case "${os_name}" in
         ubuntu|debian)
             configure_firewall_debian_like
+            ;;
+        rhel)
+            configure_firewall_rhel
             ;;
         openwrt)
             configure_firewall_openwrt
@@ -360,6 +420,112 @@ EOF
     fi
 }
 
+configure_ssh_rhel() {
+    echo "Configuring SSH for Rocky/RHEL (OpenSSH)..."
+
+    if ! has_authorized_key_openssh; then
+        echo "ERROR: no authorized key found for root/current sudo user, refuse to disable password authentication."
+        return 1
+    fi
+
+    mkdir -p /etc/ssh/sshd_config.d
+    rm -f /etc/ssh/sshd_config.d/99-singctl-hardening.conf
+    rm -f /etc/ssh/sshd_config.d/99-ctrl.conf
+
+    if ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
+        echo "Include /etc/ssh/sshd_config.d/*.conf" >> /etc/ssh/sshd_config
+    fi
+
+    local conf
+    for conf in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+        [ -f "${conf}" ] || continue
+        [ "${conf}" = "/etc/ssh/sshd_config.d/00-singctl-hardening.conf" ] && continue
+        sed -i -E 's/^[[:space:]]*Port[[:space:]]+[0-9]+/# &/g' "${conf}"
+        sed -i -E 's/^[[:space:]]*PermitRootLogin[[:space:]]+yes/# &/g' "${conf}"
+        sed -i -E 's/^[[:space:]]*X11Forwarding[[:space:]]+yes/# &/g' "${conf}"
+        sed -i -E 's/^[[:space:]]*PasswordAuthentication[[:space:]]+yes/# &/g' "${conf}"
+        sed -i -E 's/^[[:space:]]*KbdInteractiveAuthentication[[:space:]]+yes/# &/g' "${conf}"
+        sed -i -E 's/^[[:space:]]*ChallengeResponseAuthentication[[:space:]]+yes/# &/g' "${conf}"
+    done
+
+    if [ "${SKIP_SSH_PORT_CHANGE}" = "true" ] || [ "${SSH_PORT}" = "22" ]; then
+        echo "Keeping standard SSH Port 22..."
+        cat > /etc/ssh/sshd_config.d/00-singctl-hardening.conf <<EOF
+Port 22
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+PubkeyAuthentication yes
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+X11Forwarding no
+MaxAuthTries 3
+ClientAliveInterval 60
+ClientAliveCountMax 3
+EOF
+    elif is_ssh_already_converged "${SSH_PORT}"; then
+        echo "Preserving already-converged single-port SSH hardening on Port ${SSH_PORT}..."
+        cat > /etc/ssh/sshd_config.d/00-singctl-hardening.conf <<EOF
+Port ${SSH_PORT}
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+PubkeyAuthentication yes
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+X11Forwarding no
+MaxAuthTries 3
+ClientAliveInterval 60
+ClientAliveCountMax 3
+EOF
+    else
+        echo "Adopting dual-port transition (Port 22 and Port ${SSH_PORT}) to avoid lockout..."
+        cat > /etc/ssh/sshd_config.d/00-singctl-hardening.conf <<EOF
+Port 22
+Port ${SSH_PORT}
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+PubkeyAuthentication yes
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+X11Forwarding no
+MaxAuthTries 3
+ClientAliveInterval 60
+ClientAliveCountMax 3
+EOF
+        echo "[SAFETY NOTICE] SSH is listening on BOTH Port 22 and Port ${SSH_PORT}."
+        echo "[SAFETY NOTICE] Please ensure your cloud provider's firewall/security group allows Port ${SSH_PORT}."
+    fi
+
+    if command -v getenforce >/dev/null 2>&1; then
+        local se_state
+        se_state="$(getenforce 2>/dev/null || true)"
+        if [ "${se_state}" = "Enforcing" ] || [ "${se_state}" = "Permissive" ]; then
+            if command -v semanage >/dev/null 2>&1 && [ "${SSH_PORT}" != "22" ] && [ "${SKIP_SSH_PORT_CHANGE}" != "true" ]; then
+                if ! semanage port -l | grep -w ssh_port_t | grep -qw "${SSH_PORT}"; then
+                    semanage port -a -t ssh_port_t -p tcp "${SSH_PORT}" 2>/dev/null || \
+                        semanage port -m -t ssh_port_t -p tcp "${SSH_PORT}" 2>/dev/null || true
+                fi
+            fi
+            if command -v restorecon >/dev/null 2>&1; then
+                restorecon -R /etc/ssh/sshd_config.d 2>/dev/null || true
+            fi
+        fi
+    fi
+
+    local sshd_bin
+    sshd_bin="$(command -v sshd || true)"
+    if [ -z "${sshd_bin}" ]; then
+        sshd_bin="/usr/sbin/sshd"
+    fi
+
+    "${sshd_bin}" -t
+
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl restart sshd 2>/dev/null || systemctl restart ssh
+    else
+        /etc/init.d/sshd restart 2>/dev/null || service sshd restart
+    fi
+}
+
 harden_ssh_access() {
     local os_name="$1"
     case "${os_name}" in
@@ -368,6 +534,9 @@ harden_ssh_access() {
             ;;
         ubuntu|debian)
             configure_ssh_debian_like
+            ;;
+        rhel)
+            configure_ssh_rhel
             ;;
         *)
             echo "WARN: unsupported OS for SSH hardening: ${os_name}, skipping SSH hardening."
@@ -383,7 +552,7 @@ verify_ssh_settings() {
         openwrt)
             uci show dropbear | grep -E "Port=|PasswordAuth=|RootPasswordAuth=" || true
             ;;
-        ubuntu|debian)
+        ubuntu|debian|rhel)
             local sshd_bin
             sshd_bin="$(command -v sshd || true)"
             if [ -z "${sshd_bin}" ]; then

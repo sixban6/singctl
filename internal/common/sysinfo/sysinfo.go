@@ -170,6 +170,38 @@ func IsDebianAt(root string) bool {
 	return false
 }
 
+// IsRHELFamily 判断当前 Linux 宿主机是否为 Rocky / AlmaLinux / RHEL / CentOS / Fedora 系发行版。
+func IsRHELFamily() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	return IsRHELFamilyAt("/")
+}
+
+// IsRHELFamilyAt 在给定根目录前缀下检测 Rocky / RHEL 系发行版特征（便于离线单元测试）。
+func IsRHELFamilyAt(root string) bool {
+	if root == "" {
+		root = "/"
+	}
+	if IsOpenWrtAt(root) {
+		return false
+	}
+	for _, marker := range []string{"rocky-release", "redhat-release", "almalinux-release", "centos-release", "fedora-release"} {
+		if _, err := os.Stat(filepath.Join(root, "etc", marker)); err == nil {
+			return true
+		}
+	}
+	if raw, err := os.ReadFile(filepath.Join(root, "etc", "os-release")); err == nil {
+		lower := strings.ToLower(string(raw))
+		return strings.Contains(lower, "rocky") ||
+			strings.Contains(lower, "rhel") ||
+			strings.Contains(lower, "almalinux") ||
+			strings.Contains(lower, "centos") ||
+			strings.Contains(lower, "fedora")
+	}
+	return false
+}
+
 // ReadMemInfo 读取并解析 Linux /proc/meminfo。
 func ReadMemInfo() (MemInfo, error) {
 	if runtime.GOOS != "linux" {

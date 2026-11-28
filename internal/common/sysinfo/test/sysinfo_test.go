@@ -38,6 +38,79 @@ func TestDistroDetection_AtRoot(t *testing.T) {
 	// Host helpers must not panic
 	_ = sysinfo.IsOpenWrt()
 	_ = sysinfo.IsDebian()
+	_ = sysinfo.IsRHELFamily()
+}
+
+func TestDistroDetection_RHELFamilyAtRoot(t *testing.T) {
+	cases := []struct {
+		name      string
+		files     map[string]string
+		wantRHEL  bool
+	}{
+		{
+			name: "rocky_linux_9",
+			files: map[string]string{
+				"etc/os-release":    "NAME=\"Rocky Linux\"\nVERSION=\"9.5 (Blue Onyx)\"\nID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n",
+				"etc/rocky-release": "Rocky Linux release 9.5 (Blue Onyx)\n",
+			},
+			wantRHEL: true,
+		},
+		{
+			name: "almalinux_9",
+			files: map[string]string{
+				"etc/os-release": "ID=\"almalinux\"\nID_LIKE=\"rhel centos fedora\"\n",
+			},
+			wantRHEL: true,
+		},
+		{
+			name: "redhat_release_file_only",
+			files: map[string]string{
+				"etc/redhat-release": "Red Hat Enterprise Linux release 9.4 (Plow)\n",
+			},
+			wantRHEL: true,
+		},
+		{
+			name: "fedora",
+			files: map[string]string{
+				"etc/os-release": "ID=fedora\n",
+			},
+			wantRHEL: true,
+		},
+		{
+			name: "debian_12_not_rhel",
+			files: map[string]string{
+				"etc/os-release":     "ID=debian\n",
+				"etc/debian_version": "12.7\n",
+			},
+			wantRHEL: false,
+		},
+		{
+			name: "openwrt_not_rhel",
+			files: map[string]string{
+				"etc/openwrt_release": "DISTRIB_ID='OpenWrt'\n",
+				"etc/os-release":      "ID=\"openwrt\"\n",
+			},
+			wantRHEL: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for rel, body := range tc.files {
+				full := filepath.Join(root, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(body), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := sysinfo.IsRHELFamilyAt(root); got != tc.wantRHEL {
+				t.Fatalf("IsRHELFamilyAt(%s) = %v, want %v", tc.name, got, tc.wantRHEL)
+			}
+		})
+	}
 }
 
 func TestStatfs_And_MemInfo(t *testing.T) {

@@ -131,6 +131,11 @@ func RunPreflight(cfg *config.Config, fixBBR bool) (*PreflightReport, error) {
 	return report, nil
 }
 
+// DetectServerPublicIP 探测并返回当前宿主机的公网 IPv4 / IPv6 地址（不可用时返回空字符串）。
+func DetectServerPublicIP() (ipv4, ipv6 string) {
+	return detectServerPublicIP()
+}
+
 func detectServerPublicIP() (ipv4, ipv6 string) {
 	client := &http.Client{Timeout: 3 * time.Second}
 
@@ -210,7 +215,7 @@ func verifyCloudflareToken(token string) (bool, string) {
 	if res.Success && res.Result.Status == "active" {
 		return true, "Token 有效且处于活跃状态 (Status: active)"
 	}
-	return false, fmt.Sprintf("Token 无效或权限不足 (HTTP %d)", resp.StatusCode)
+	return false, fmt.Sprintf("Token 无效或权限不足 (HTTP %d；请确认使用的是 Edit zone DNS 模板创建的 API Token，勿填 Global API Key)", resp.StatusCode)
 }
 
 func checkBusyPorts(ports ...int) []int {

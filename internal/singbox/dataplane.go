@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"singctl/internal/common/fsx"
+	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/platform/fwtx"
@@ -622,11 +623,20 @@ func (sb *SingBox) applyNativeDataplane(ctx context.Context) error {
 	if !useNFT {
 		caps = DetectIPTablesCaps(ctx)
 	}
-	return ApplyDataplane(ctx, in, caps, useNFT, rtnl.Default(), fwtx.ExecRunner{})
+	if err := ApplyDataplane(ctx, in, caps, useNFT, rtnl.Default(), fwtx.ExecRunner{}); err != nil {
+		return err
+	}
+	if useNFT && sysinfo.IsRHELFamily() {
+		SyncFirewalldTProxyPassThrough(ctx, fwtx.ExecRunner{}, true)
+	}
+	return nil
 }
 
 func (sb *SingBox) cleanupNativeDataplane(ctx context.Context) error {
 	useNFT := useNativeNFTBackend()
 	_ = constant.SingBoxConfigDir
+	if useNFT && sysinfo.IsRHELFamily() {
+		SyncFirewalldTProxyPassThrough(ctx, fwtx.ExecRunner{}, false)
+	}
 	return CleanupDataplane(ctx, useNFT, rtnl.Default(), fwtx.ExecRunner{})
 }
