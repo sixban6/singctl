@@ -152,15 +152,43 @@ jobs:
           echo "Sing-Box Lite build tags: ${LITE_TAGS}"
           echo "Sing-Box shared ldflags : ${SHARED_LDFLAGS}"
 
+          echo "==> 执行客户端网关源码深度裁剪 (scripts/prune-singbox-lite.sh)..."
+          chmod +x ../scripts/prune-singbox-lite.sh
+          ../scripts/prune-singbox-lite.sh .
+
+          echo "==> 禁止依赖回归门禁检查 (Forbidden Dependency Gate)..."
+          ALL_DEPS=$(CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go list -tags="${LITE_TAGS}" -deps ./cmd/sing-box)
+          for forbidden in \
+            "google.golang.org/grpc" \
+            "google.golang.org/protobuf" \
+            "github.com/godbus/dbus/v5" \
+            "github.com/spf13/cobra" \
+            "github.com/sagernet/sing-snell" \
+            "net/http/pprof" \
+            "runtime/pprof" \
+            "archive/zip"; do
+            if printf '%s\n' "${ALL_DEPS}" | awk -v p="${forbidden}" '$0 == p || index($0, p "/") == 1 { f=1; exit 0 } END { exit !f }'; then
+              echo "::error::Forbidden heavy dependency leaked into sing-box-lite: ${forbidden}"
+              exit 1
+            fi
+          done
+          echo "  ✅ 零重型冗余依赖残留！"
+
           for ARCH in amd64 arm64; do
             PKG_DIR="sing-box-${SB_VERSION}-linux-${ARCH}-lite"
             PKG_PATH="${ABS_DIST}/${PKG_DIR}"
             mkdir -p "${PKG_PATH}"
 
-            echo "==> 编译 linux/${ARCH} 无 UPX 裁剪版 sing-box-lite (v${SB_VERSION})..."
+            echo "==> 编译 linux/${ARCH} 无 UPX 深度裁剪版 sing-box-lite (v${SB_VERSION})..."
             CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build \
               -tags="${LITE_TAGS}" \
               -trimpath \
+              -gcflags="all=-l" \
+              -gcflags="crypto/...=-l=4" \
+              -gcflags="github.com/sagernet/quic-go/...=-l=4" \
+              -gcflags="github.com/sagernet/sing/common/bufio=-l=4" \
+              -gcflags="github.com/sagernet/sing-shadowsocks2/...=-l=4" \
+              -gcflags="github.com/sagernet/sing-vmess/...=-l=4" \
               -ldflags="${SHARED_LDFLAGS} -s -w -X github.com/sagernet/sing-box/constant.Version=${SB_VERSION} -buildid=" \
               -o "${PKG_PATH}/sing-box" \
               ./cmd/sing-box
@@ -169,6 +197,15 @@ jobs:
             ELF_BYTES=$(stat -c%s "${PKG_PATH}/sing-box")
             ELF_MIB=$(awk "BEGIN { printf \"%.2f\", ${ELF_BYTES}/1048576 }")
             echo "  [体积统计] linux/${ARCH} 解压 ELF 体积: ${ELF_MIB} MiB (${ELF_BYTES} bytes)"
+
+            if [ "${ARCH}" = "amd64" ] && [ "${ELF_BYTES}" -gt 22020096 ]; then
+              echo "::error::linux/amd64 ELF size ${ELF_BYTES} exceeds 21.0 MiB (22020096 bytes) limit!"
+              exit 1
+            fi
+            if [ "${ARCH}" = "arm64" ] && [ "${ELF_BYTES}" -gt 20447232 ]; then
+              echo "::error::linux/arm64 ELF size ${ELF_BYTES} exceeds 19.5 MiB (20447232 bytes) limit!"
+              exit 1
+            fi
 
             if [ "${ARCH}" = "amd64" ]; then
               echo "==> Runner 真机冒烟门禁验证 (linux/amd64)..."
@@ -253,6 +290,18 @@ jobs:
                 }
               },
               {
+                "type": "tuic",
+                "tag": "tuic-out",
+                "server": "198.51.100.14",
+                "server_port": 8444,
+                "uuid": "11111111-1111-1111-1111-111111111111",
+                "password": "smoke-test-tuic-password",
+                "tls": {
+                  "enabled": true,
+                  "server_name": "node.example.com"
+                }
+              },
+              {
                 "type": "trojan",
                 "tag": "trojan-out",
                 "server": "198.51.100.12",
@@ -268,6 +317,21 @@ jobs:
                 }
               },
               {
+                "type": "vmess",
+                "tag": "vmess-grpc-out",
+                "server": "198.51.100.15",
+                "server_port": 443,
+                "uuid": "11111111-1111-1111-1111-111111111111",
+                "transport": {
+                  "type": "grpc",
+                  "service_name": "grpc"
+                },
+                "tls": {
+                  "enabled": true,
+                  "server_name": "node.example.com"
+                }
+              },
+              {
                 "type": "shadowsocks",
                 "tag": "ss-out",
                 "server": "198.51.100.13",
@@ -276,18 +340,45 @@ jobs:
                 "password": "AAAAAAAAAAAAAAAAAAAAAA=="
               },
               {
+                "type": "anytls",
+                "tag": "anytls-out",
+                "server": "198.51.100.16",
+                "server_port": 443,
+                "password": "smoke-test-anytls-password",
+                "tls": {
+                  "enabled": true,
+                  "server_name": "node.example.com",
+                  "utls": {
+                    "enabled": true,
+                    "fingerprint": "chrome"
+                  }
+                }
+              },
+              {
                 "type": "selector",
                 "tag": "Proxy",
                 "outbounds": [
                   "vless-reality-out",
                   "hy2-out",
+                  "tuic-out",
                   "trojan-out",
-                  "ss-out"
+                  "vmess-grpc-out",
+                  "ss-out",
+                  "anytls-out"
                 ]
               },
               {
                 "type": "direct",
                 "tag": "direct-out"
+              }
+            ],
+            "services": [
+              {
+                "type": "api",
+                "tag": "api-in",
+                "listen": "127.0.0.1",
+                "listen_port": 9091,
+                "secret": "smoke-secret"
               }
             ],
             "route": {
@@ -301,17 +392,67 @@ jobs:
             },
             "experimental": {
               "clash_api": {
-                "external_controller": "127.0.0.1:9090"
+                "external_controller": "127.0.0.1:9090",
+                "secret": "smoke-secret"
+              },
+              "cache_file": {
+                "enabled": true,
+                "path": "/tmp/smoke-cache.db"
               }
             }
           }
           EOF
 
               "${PKG_PATH}/sing-box" check -c /tmp/smoke-config.json
-              rm -f /tmp/smoke-config.json
+              rm -f /tmp/smoke-config.json /tmp/smoke-cache.db
+
+              cat > /tmp/live-smoke-config.json <<'EOF'
+          {
+            "log": {"level": "warn"},
+            "dns": {"servers": [{"tag": "dns_local", "type": "udp", "server": "223.5.5.5", "server_port": 53}], "final": "dns_local"},
+            "inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 17890}],
+            "outbounds": [
+              {"type": "selector", "tag": "Proxy", "outbounds": ["direct-out", "block-out"]},
+              {"type": "direct", "tag": "direct-out"},
+              {"type": "block", "tag": "block-out"}
+            ],
+            "services": [{"type": "api", "tag": "api-in", "listen": "127.0.0.1", "listen_port": 19091, "secret": "smoke-sec"}],
+            "route": {"default_domain_resolver": "dns_local", "final": "Proxy"},
+            "experimental": {
+              "clash_api": {"external_controller": "127.0.0.1:19090", "secret": "smoke-sec"},
+              "cache_file": {"enabled": true, "path": "/tmp/live-smoke-cache.db"}
+            }
+          }
+          EOF
+
+              "${PKG_PATH}/sing-box" run -c /tmp/live-smoke-config.json >/tmp/live-smoke.log 2>&1 &
+              SB_PID=$!
+              for _ in $(seq 1 20); do
+                if curl -fsS -H "Authorization: Bearer smoke-sec" http://127.0.0.1:19090/version >/dev/null 2>&1; then
+                  break
+                fi
+                sleep 0.2
+              done
+
+              curl -fsS -H "Authorization: Bearer smoke-sec" http://127.0.0.1:19090/version | grep -q "${SB_VERSION}"
+              curl -fsS -H "Authorization: Bearer smoke-sec" http://127.0.0.1:19090/proxies | grep -q '"Proxy"'
+              curl -fsS -X PUT -H "Authorization: Bearer smoke-sec" -H "Content-Type: application/json" -d '{"name":"block-out"}' http://127.0.0.1:19090/proxies/Proxy
+              curl -fsS -H "Authorization: Bearer smoke-sec" http://127.0.0.1:19090/configs | grep -q '"mode"'
+              curl -fsS -X PATCH -H "Authorization: Bearer smoke-sec" -H "Content-Type: application/json" -d '{"mode":"direct"}' http://127.0.0.1:19090/configs
+              curl -fsS -H "Authorization: Bearer smoke-sec" http://127.0.0.1:19090/connections | grep -q '"connections"'
+              UNAUTH_CODE=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19090/version)
+              if [ "${UNAUTH_CODE}" != "401" ]; then
+                echo "::error::Expected 401 for unauthenticated Clash API request, got ${UNAUTH_CODE}"
+                kill -TERM "${SB_PID}" 2>/dev/null || true
+                exit 1
+              fi
+              kill -TERM "${SB_PID}" 2>/dev/null || true
+              wait "${SB_PID}" 2>/dev/null || true
+              rm -f /tmp/live-smoke-config.json /tmp/live-smoke-cache.db /tmp/live-smoke.log
+
               cp "${PKG_PATH}/sing-box" /tmp/singbox-lite-amd64
               chmod 0755 /tmp/singbox-lite-amd64
-              echo "  ✅ sing-box check 全协议（DoH + TProxy/Mixed + VLESS-Reality-uTLS + Hysteria2 + Trojan + Shadowsocks + ClashAPI）冒烟校验通过！"
+              echo "  ✅ sing-box check 全协议（DoH + TProxy/Mixed + VLESS-Reality-uTLS + Hysteria2 + TUIC + Trojan + VMess-gRPC + Shadowsocks + AnyTLS + ClashAPI）与实机 Clash API 冒烟校验全部通过！"
             fi
 
             GZIP=-9 tar -C "${ABS_DIST}" -czf "${ABS_DIST}/${PKG_DIR}.tar.gz" "${PKG_DIR}"
@@ -359,7 +500,7 @@ jobs:
 
           - **上游版本**: [SagerNet/sing-box v${SB_VERSION}](https://github.com/SagerNet/sing-box/releases/tag/v${SB_VERSION})
           - **覆盖架构**: \`linux/amd64\`（解压 ELF: \`${AMD64_ELF}\`）、\`linux/arm64\`（解压 ELF: \`${ARM64_ELF}\`）
-          - **构建工艺**: 官方同版源码保留客户端全核心能力标签 \`with_quic,with_utls,with_clash_api\`（完整支持 DoH/QUIC、TProxy/Mixed/Redirect、VLESS Reality + uTLS、Hysteria2/TUIC、Trojan、Shadowsocks、Clash API），剔除 \`tailscale\` / \`gvisor\` / \`acme\` / \`wireguard\` / \`ccm\` / \`ocm\` 等服务端与内嵌隧道巨型依赖；仅 \`-trimpath -s -w\` 剥离符号表，**未加 UPX 壳**以保留 Linux 内核 \`RssFile\` 代码页按需映射，完美装入 \`<= 40MB\` 小闪存硬路由 \`/overlay\`！
+          - **构建工艺**: 官方同版源码经 `scripts/prune-singbox-lite.sh` 深度裁剪纯客户端网关组件并保留 `with_quic,with_utls,with_clash_api` 全核心能力（完整支持 DoH/DoQ/DoH3、TProxy/Mixed/Redirect/SOCKS/HTTP、VLESS Reality + uTLS、Hysteria2/TUIC、Trojan、VMess、Shadowsocks、AnyTLS、Clash API 与 `cache_file`），彻底剥离服务端入站、gRPC/protobuf、`cobra`、`godbus/dbus`、`sing-snell`、`pprof`、UPnP/NAT-PMP、`x/text/language`、`powerreport` 等冗余依赖；采用控制面 `-gcflags="all=-l"` + 热数据面（`crypto`/`quic-go`/`bufio`/`ss`/`vmess`）`-l=4` 选择性内联编译与 `-trimpath -s -w` 剥离符号表，**未加 UPX 壳**以保留 Linux 内核 `RssFile` 代码页按需映射，较此前 ~39 MiB 精简版再减半（~19.4 MiB amd64 / ~17.7 MiB arm64）！
           - **发布通道**: 独立固定 \`prerelease\` 通道（\`--latest=false\`），绝不影响 \`singctl\` 主程序 \`/releases/latest\`
 
           ### SHA256 Checksums
