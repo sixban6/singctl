@@ -6,24 +6,18 @@ import (
 	"strings"
 )
 
-// MaskURL 对订阅或含密钥的 URL 进行安全脱敏展示。
 func MaskURL(rawURL string) string {
 	if rawURL == "" {
 		return "未配置"
 	}
-
 	schemeIdx := strings.Index(rawURL, "://")
 	if schemeIdx < 0 {
 		return "***"
 	}
-
-	scheme := rawURL[:schemeIdx+3]
-	remaining := rawURL[schemeIdx+3:]
-	if remaining == "" {
+	scheme, authority := rawURL[:schemeIdx+3], rawURL[schemeIdx+3:]
+	if authority == "" {
 		return "***"
 	}
-
-	authority := remaining
 	for _, sep := range []byte{'/', '?', '#'} {
 		if idx := strings.IndexByte(authority, sep); idx >= 0 {
 			authority = authority[:idx]
@@ -35,15 +29,11 @@ func MaskURL(rawURL string) string {
 	if authority == "" {
 		return "***"
 	}
-
-	host := authority
-	portSuffix := ""
+	host, portSuffix := authority, ""
 	if h, p, err := net.SplitHostPort(authority); err == nil && h != "" {
-		host = h
-		portSuffix = ":" + p
+		host, portSuffix = h, ":"+p
 	}
 	hostClean := strings.Trim(host, "[]")
-
 	if ip := net.ParseIP(hostClean); ip != nil {
 		if v4 := ip.To4(); v4 != nil {
 			parts := strings.Split(v4.String(), ".")
@@ -51,19 +41,20 @@ func MaskURL(rawURL string) string {
 		}
 		return scheme + "[***]" + portSuffix + "/***"
 	}
-
-	domainParts := strings.Split(hostClean, ".")
-	if len(domainParts) >= 2 {
-		runes := []rune(domainParts[0])
-		if len(runes) > 1 {
-			domainParts[0] = string(runes[0]) + strings.Repeat("*", len(runes)-1)
+	maskWord := func(s string) string {
+		if runes := []rune(s); len(runes) > 1 {
+			return string(runes[0]) + strings.Repeat("*", len(runes)-1)
+		}
+		return ""
+	}
+	if domainParts := strings.Split(hostClean, "."); len(domainParts) >= 2 {
+		if m := maskWord(domainParts[0]); m != "" {
+			domainParts[0] = m
 		}
 		return scheme + strings.Join(domainParts, ".") + portSuffix + "/***"
 	}
-
-	runes := []rune(hostClean)
-	if len(runes) > 1 {
-		return scheme + string(runes[0]) + strings.Repeat("*", len(runes)-1) + portSuffix + "/***"
+	if m := maskWord(hostClean); m != "" {
+		return scheme + m + portSuffix + "/***"
 	}
 	return scheme + "***" + portSuffix + "/***"
 }

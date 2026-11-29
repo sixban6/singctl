@@ -5,24 +5,21 @@ import (
 	"net"
 	"net/url"
 	"regexp"
-	"slices"
-	"strings"
-
 	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/singbox/sboption"
+	"slices"
+	"strings"
 )
 
 var adBlockWhitelistDomainRe = regexp.MustCompile(`^[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9_])?)+$`)
 
-// NormalizeWhitelistDomain 规范化白名单域名并剔除 IP、CIDR、localhost 与非法控制字符。
 func NormalizeWhitelistDomain(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" || strings.ContainsAny(s, " \t\r\n\x00;'\"`\\") {
 		return "", false
 	}
-	s = strings.TrimPrefix(s, "@@")
-	s = strings.TrimPrefix(s, "||")
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "@@"), "||")
 	if idx := strings.IndexByte(s, '^'); idx >= 0 {
 		s = s[:idx]
 	}
@@ -40,45 +37,23 @@ func NormalizeWhitelistDomain(raw string) (string, bool) {
 	if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
 		s = h
 	}
-	s = strings.Trim(s, "[]")
-	s = strings.TrimPrefix(s, "*.")
-	s = strings.Trim(strings.ToLower(strings.TrimSpace(s)), ".")
-	if s == "" || len(s) > 253 || s == "localhost" || net.ParseIP(s) != nil || strings.Contains(s, "..") {
-		return "", false
-	}
-	if !adBlockWhitelistDomainRe.MatchString(s) {
+	s = strings.Trim(strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.Trim(s, "[]"), "*."))), ".")
+	if s == "" || len(s) > 253 || s == "localhost" || net.ParseIP(s) != nil || strings.Contains(s, "..") || !adBlockWhitelistDomainRe.MatchString(s) {
 		return "", false
 	}
 	return s, true
 }
-
-// EffectiveAdBlockWhitelist 汇总当前配置下应豁免 geosite-ad1/ad2 拦截的规范化域名集合：
-// 内置防误杀基线（剔除 custom_rules.block 显式拉黑项） ∪ dns.whitelist ∪ audit.whitelist 域名项 ∪ 订阅域名。
 func EffectiveAdBlockWhitelist(cfg *config.Config) []string {
-	explicitlyBlocked := make(map[string]struct{})
+	explicitlyBlocked, wechatBlocked := make(map[string]struct{}), make(map[string]struct{})
 	if cfg != nil {
 		for _, b := range cfg.CustomRules.Block {
-			if strings.TrimSpace(b.SourceIP) != "" {
-				continue
+			if strings.TrimSpace(b.SourceIP) == "" {
+				if norm, isIP := NormalizeBlockTarget(b.Target); !isIP && norm != "" && !strings.HasPrefix(norm, "ruleset:") {
+					explicitlyBlocked[norm] = struct{}{}
+				}
 			}
-			norm, isIP := NormalizeBlockTarget(b.Target)
-			if isIP || norm == "" || strings.HasPrefix(norm, "ruleset:") {
-				continue
-			}
-			explicitlyBlocked[norm] = struct{}{}
 		}
 	}
-
-	seen := make(map[string]struct{}, len(constant.DefaultAdBlockSafeDomains)+8)
-	addDomain := func(raw string) {
-		dom, ok := NormalizeWhitelistDomain(raw)
-		if !ok {
-			return
-		}
-		seen[dom] = struct{}{}
-	}
-
-	wechatBlocked := make(map[string]struct{})
 	if IsWeChatHTTPDNSRejectActive(cfg) {
 		for _, wd := range WeChatProprietaryHTTPDNSDomains() {
 			if dom, ok := NormalizeWhitelistDomain(wd); ok {
@@ -86,38 +61,27 @@ func EffectiveAdBlockWhitelist(cfg *config.Config) []string {
 			}
 		}
 	}
-
+	seen := make(map[string]struct{}, len(constant.DefaultAdBlockSafeDomains)+8)
 	for _, safeDom := range constant.DefaultAdBlockSafeDomains {
 		if dom, ok := NormalizeWhitelistDomain(safeDom); ok {
-			if _, blocked := explicitlyBlocked[dom]; blocked {
-				continue
+			if _, blk := explicitlyBlocked[dom]; !blk {
+				if _, wx := wechatBlocked[dom]; !wx {
+					seen[dom] = struct{}{}
+				}
 			}
-			if _, wxRejected := wechatBlocked[dom]; wxRejected {
-				continue
-			}
-			seen[dom] = struct{}{}
 		}
 	}
 	if cfg != nil {
-		for _, d := range cfg.DNS.Whitelist {
-			addDomain(d)
-		}
-		for _, item := range cfg.Audit.Whitelist {
-			addDomain(item)
-		}
-		for _, subDom := range ExtractSubscriptionDomains(cfg) {
-			addDomain(subDom)
+		for _, list := range [][]string{cfg.DNS.Whitelist, cfg.Audit.Whitelist, ExtractSubscriptionDomains(cfg)} {
+			for _, item := range list {
+				if dom, ok := NormalizeWhitelistDomain(item); ok {
+					seen[dom] = struct{}{}
+				}
+			}
 		}
 	}
-
-	out := make([]string, 0, len(seen))
-	for dom := range seen {
-		out = append(out, dom)
-	}
-	slices.Sort(out)
-	return out
+	return sortedDomainSet(seen)
 }
-
 func toNormalizedDomainSet(items []string) map[string]struct{} {
 	set := make(map[string]struct{}, len(items))
 	for _, raw := range items {
@@ -127,7 +91,6 @@ func toNormalizedDomainSet(items []string) map[string]struct{} {
 	}
 	return set
 }
-
 func sortedDomainSet(set map[string]struct{}) []string {
 	if len(set) == 0 {
 		return nil
@@ -139,19 +102,16 @@ func sortedDomainSet(set map[string]struct{}) []string {
 	slices.Sort(out)
 	return out
 }
-
 func ruleSetTagsHaveAdBlock(tags []string) bool {
 	return slices.Contains(tags, "geosite-ad1") || slices.Contains(tags, "geosite-ad2")
 }
-
 func mergeInvertSuffixList(existing []string, oldSet, newSet map[string]struct{}) []string {
 	merged := make(map[string]struct{}, len(existing)+len(newSet))
 	for _, raw := range existing {
 		dom, ok := NormalizeWhitelistDomain(raw)
 		if !ok {
-			trimmed := strings.TrimSpace(raw)
-			if trimmed != "" {
-				merged[trimmed] = struct{}{}
+			if t := strings.TrimSpace(raw); t != "" {
+				merged[t] = struct{}{}
 			}
 			continue
 		}
@@ -169,216 +129,138 @@ func mergeInvertSuffixList(existing []string, oldSet, newSet map[string]struct{}
 	return sortedDomainSet(merged)
 }
 
-func isPureInvertDomainSuffixDNSRule(r sboption.DNSRule) bool {
-	if r.Invert == nil || !*r.Invert || r.Type != "" || r.Action != "" || len(r.Extra) > 0 {
-		return false
-	}
-	return r.RuleSet.IsEmpty() && r.Domain.IsEmpty() && r.DomainKeyword.IsEmpty() &&
-		r.DomainRegex.IsEmpty() && r.SourceIPCIDR.IsEmpty() && r.QueryType.IsEmpty() && r.ClashMode == ""
+type adRuleView[R any] struct {
+	action       func(R) string
+	setAction    func(*R, string)
+	typ, mode    func(R) string
+	ruleSet      func(R) sboption.Listable[string]
+	invert       func(R) *bool
+	domainSuffix func(R) sboption.Listable[string]
+	setDomSuffix func(*R, sboption.Listable[string])
+	subRules     func(R) []R
+	setSubRules  func(*R, []R)
+	isPureInvert func(R) bool
+	clone        func(R) R
+	makeLogical  func(action string, rules []R) R
+	makeInvRule  func(domains []string) R
 }
 
-func isPureInvertDomainSuffixRouteRule(r sboption.RouteRule) bool {
-	if r.Invert == nil || !*r.Invert || r.Type != "" || r.Action != "" || len(r.Extra) > 0 {
-		return false
-	}
-	return r.RuleSet.IsEmpty() && r.Domain.IsEmpty() && r.DomainKeyword.IsEmpty() &&
-		r.DomainRegex.IsEmpty() && r.IPCIDR.IsEmpty() && r.SourceIPCIDR.IsEmpty() &&
-		r.Network.IsEmpty() && r.Protocol.IsEmpty() && r.Port.IsEmpty() && r.PortRange.IsEmpty() &&
-		r.IPIsPrivate == nil && r.ClashMode == ""
-}
-
-func syncDNSAdBlockRule(r sboption.DNSRule, oldSet, newSet map[string]struct{}) (sboption.DNSRule, bool) {
-	if !strings.EqualFold(strings.TrimSpace(r.Action), "reject") {
+func syncGenericAdBlockRule[R any](r R, oldSet, newSet map[string]struct{}, v adRuleView[R]) (R, bool) {
+	if !strings.EqualFold(strings.TrimSpace(v.action(r)), "reject") {
 		return r, false
 	}
-
-	// 情况 A：平铺去广告规则 {"rule_set": ["geosite-ad1", ...], "action": "reject"}
-	if r.Type == "" && ruleSetTagsHaveAdBlock(r.RuleSet.Slice()) {
+	if v.typ(r) == "" && ruleSetTagsHaveAdBlock(v.ruleSet(r).Slice()) {
 		if len(newSet) == 0 {
 			return r, false
 		}
-		base := r.Clone()
-		base.Action = ""
-		inv := true
-		return sboption.DNSRule{
-			Type:   "logical",
-			Mode:   "and",
-			Action: r.Action,
-			Rules: []sboption.DNSRule{
-				base,
-				{
-					Invert:       &inv,
-					DomainSuffix: sboption.ListOf(sortedDomainSet(newSet)...),
-				},
-			},
-		}, true
+		base := v.clone(r)
+		v.setAction(&base, "")
+		return v.makeLogical(v.action(r), []R{base, v.makeInvRule(sortedDomainSet(newSet))}), true
 	}
-
-	// 情况 B：已包装的 logical AND 规则（兼容现网已有订阅域名的反选豁免）
-	if r.Type != "logical" || r.Mode != "and" || len(r.Rules) == 0 {
+	if v.typ(r) != "logical" || v.mode(r) != "and" || len(v.subRules(r)) == 0 {
 		return r, false
 	}
-	hasAdSub := false
-	invIdx := -1
-	for i, sub := range r.Rules {
-		if ruleSetTagsHaveAdBlock(sub.RuleSet.Slice()) {
+	hasAdSub, invIdx := false, -1
+	for i, sub := range v.subRules(r) {
+		if ruleSetTagsHaveAdBlock(v.ruleSet(sub).Slice()) {
 			hasAdSub = true
 		}
-		if invIdx < 0 && sub.Invert != nil && *sub.Invert && (!sub.DomainSuffix.IsEmpty() || isPureInvertDomainSuffixDNSRule(sub)) {
+		if inv := v.invert(sub); invIdx < 0 && inv != nil && *inv && (!v.domainSuffix(sub).IsEmpty() || v.isPureInvert(sub)) {
 			invIdx = i
 		}
 	}
 	if !hasAdSub {
 		return r, false
 	}
-
-	out := r.Clone()
+	out := v.clone(r)
+	subs := v.subRules(out)
 	if invIdx >= 0 {
-		prevSuffixes := out.Rules[invIdx].DomainSuffix.Slice()
-		merged := mergeInvertSuffixList(prevSuffixes, oldSet, newSet)
-		if len(merged) == 0 && isPureInvertDomainSuffixDNSRule(out.Rules[invIdx]) {
-			out.Rules = slices.Delete(out.Rules, invIdx, invIdx+1)
-			if len(out.Rules) == 1 && out.Rules[0].Type == "" {
-				unwrapped := out.Rules[0].Clone()
-				unwrapped.Action = out.Action
+		prev := v.domainSuffix(subs[invIdx]).Slice()
+		merged := mergeInvertSuffixList(prev, oldSet, newSet)
+		if len(merged) == 0 && v.isPureInvert(subs[invIdx]) {
+			subs = slices.Delete(subs, invIdx, invIdx+1)
+			v.setSubRules(&out, subs)
+			if len(subs) == 1 && v.typ(subs[0]) == "" {
+				unwrapped := v.clone(subs[0])
+				v.setAction(&unwrapped, v.action(out))
 				return unwrapped, true
 			}
 			return out, true
 		}
-		if slices.Equal(prevSuffixes, merged) {
+		if slices.Equal(prev, merged) {
 			return r, false
 		}
-		out.Rules[invIdx].DomainSuffix = sboption.ListOf(merged...)
+		v.setDomSuffix(&subs[invIdx], sboption.ListOf(merged...))
+		v.setSubRules(&out, subs)
 		return out, true
 	}
-
 	if len(newSet) == 0 {
 		return r, false
 	}
-	inv := true
-	out.Rules = append(out.Rules, sboption.DNSRule{
-		Invert:       &inv,
-		DomainSuffix: sboption.ListOf(sortedDomainSet(newSet)...),
-	})
+	v.setSubRules(&out, append(subs, v.makeInvRule(sortedDomainSet(newSet))))
 	return out, true
 }
 
-func syncRouteAdBlockRule(r sboption.RouteRule, oldSet, newSet map[string]struct{}) (sboption.RouteRule, bool) {
-	if !strings.EqualFold(strings.TrimSpace(r.Action), "reject") {
-		return r, false
+var (
+	dnsAdRuleView = adRuleView[sboption.DNSRule]{
+		action: func(r sboption.DNSRule) string { return r.Action }, setAction: func(r *sboption.DNSRule, a string) { r.Action = a },
+		typ: func(r sboption.DNSRule) string { return r.Type }, mode: func(r sboption.DNSRule) string { return r.Mode },
+		ruleSet: func(r sboption.DNSRule) sboption.Listable[string] { return r.RuleSet }, invert: func(r sboption.DNSRule) *bool { return r.Invert },
+		domainSuffix: func(r sboption.DNSRule) sboption.Listable[string] { return r.DomainSuffix }, setDomSuffix: func(r *sboption.DNSRule, l sboption.Listable[string]) { r.DomainSuffix = l },
+		subRules: func(r sboption.DNSRule) []sboption.DNSRule { return r.Rules }, setSubRules: func(r *sboption.DNSRule, s []sboption.DNSRule) { r.Rules = s },
+		clone: func(r sboption.DNSRule) sboption.DNSRule { return r.Clone() },
+		isPureInvert: func(r sboption.DNSRule) bool {
+			return r.Invert != nil && *r.Invert && r.Type == "" && r.Action == "" && len(r.Extra) == 0 && r.RuleSet.IsEmpty() && r.Domain.IsEmpty() && r.DomainKeyword.IsEmpty() && r.DomainRegex.IsEmpty() && r.SourceIPCIDR.IsEmpty() && r.QueryType.IsEmpty() && r.ClashMode == ""
+		},
+		makeLogical: func(action string, rules []sboption.DNSRule) sboption.DNSRule {
+			return sboption.DNSRule{Type: "logical", Mode: "and", Action: action, Rules: rules}
+		},
+		makeInvRule: func(domains []string) sboption.DNSRule {
+			return sboption.DNSRule{Invert: new(true), DomainSuffix: sboption.ListOf(domains...)}
+		},
 	}
+	routeAdRuleView = adRuleView[sboption.RouteRule]{
+		action: func(r sboption.RouteRule) string { return r.Action }, setAction: func(r *sboption.RouteRule, a string) { r.Action = a },
+		typ: func(r sboption.RouteRule) string { return r.Type }, mode: func(r sboption.RouteRule) string { return r.Mode },
+		ruleSet: func(r sboption.RouteRule) sboption.Listable[string] { return r.RuleSet }, invert: func(r sboption.RouteRule) *bool { return r.Invert },
+		domainSuffix: func(r sboption.RouteRule) sboption.Listable[string] { return r.DomainSuffix }, setDomSuffix: func(r *sboption.RouteRule, l sboption.Listable[string]) { r.DomainSuffix = l },
+		subRules: func(r sboption.RouteRule) []sboption.RouteRule { return r.Rules }, setSubRules: func(r *sboption.RouteRule, s []sboption.RouteRule) { r.Rules = s },
+		clone: func(r sboption.RouteRule) sboption.RouteRule { return r.Clone() },
+		isPureInvert: func(r sboption.RouteRule) bool {
+			return r.Invert != nil && *r.Invert && r.Type == "" && r.Action == "" && len(r.Extra) == 0 && r.RuleSet.IsEmpty() && r.Domain.IsEmpty() && r.DomainKeyword.IsEmpty() && r.DomainRegex.IsEmpty() && r.IPCIDR.IsEmpty() && r.SourceIPCIDR.IsEmpty() && r.Network.IsEmpty() && r.Protocol.IsEmpty() && r.Port.IsEmpty() && r.PortRange.IsEmpty() && r.IPIsPrivate == nil && r.ClashMode == ""
+		},
+		makeLogical: func(action string, rules []sboption.RouteRule) sboption.RouteRule {
+			return sboption.RouteRule{Type: "logical", Mode: "and", Action: action, Rules: rules}
+		},
+		makeInvRule: func(domains []string) sboption.RouteRule {
+			return sboption.RouteRule{Invert: new(true), DomainSuffix: sboption.ListOf(domains...)}
+		},
+	}
+)
 
-	// 情况 A：平铺去广告路由规则
-	if r.Type == "" && ruleSetTagsHaveAdBlock(r.RuleSet.Slice()) {
-		if len(newSet) == 0 {
-			return r, false
-		}
-		base := r.Clone()
-		base.Action = ""
-		inv := true
-		return sboption.RouteRule{
-			Type:   "logical",
-			Mode:   "and",
-			Action: r.Action,
-			Rules: []sboption.RouteRule{
-				base,
-				{
-					Invert:       &inv,
-					DomainSuffix: sboption.ListOf(sortedDomainSet(newSet)...),
-				},
-			},
-		}, true
-	}
-
-	// 情况 B：已包装的 logical AND 路由规则
-	if r.Type != "logical" || r.Mode != "and" || len(r.Rules) == 0 {
-		return r, false
-	}
-	hasAdSub := false
-	invIdx := -1
-	for i, sub := range r.Rules {
-		if ruleSetTagsHaveAdBlock(sub.RuleSet.Slice()) {
-			hasAdSub = true
-		}
-		if invIdx < 0 && sub.Invert != nil && *sub.Invert && (!sub.DomainSuffix.IsEmpty() || isPureInvertDomainSuffixRouteRule(sub)) {
-			invIdx = i
-		}
-	}
-	if !hasAdSub {
-		return r, false
-	}
-
-	out := r.Clone()
-	if invIdx >= 0 {
-		prevSuffixes := out.Rules[invIdx].DomainSuffix.Slice()
-		merged := mergeInvertSuffixList(prevSuffixes, oldSet, newSet)
-		if len(merged) == 0 && isPureInvertDomainSuffixRouteRule(out.Rules[invIdx]) {
-			out.Rules = slices.Delete(out.Rules, invIdx, invIdx+1)
-			if len(out.Rules) == 1 && out.Rules[0].Type == "" {
-				unwrapped := out.Rules[0].Clone()
-				unwrapped.Action = out.Action
-				return unwrapped, true
-			}
-			return out, true
-		}
-		if slices.Equal(prevSuffixes, merged) {
-			return r, false
-		}
-		out.Rules[invIdx].DomainSuffix = sboption.ListOf(merged...)
-		return out, true
-	}
-
-	if len(newSet) == 0 {
-		return r, false
-	}
-	inv := true
-	out.Rules = append(out.Rules, sboption.RouteRule{
-		Invert:       &inv,
-		DomainSuffix: sboption.ListOf(sortedDomainSet(newSet)...),
-	})
-	return out, true
-}
-
-// ApplyAdBlockWhitelistToDoc 在单树 *sboption.Document 上对 DNS 与 Route 全部 geosite-ad1/ad2 拦截规则执行白名单反选同步。
 func ApplyAdBlockWhitelistToDoc(doc *sboption.Document, oldManaged, newManaged []string) bool {
 	if doc == nil {
 		return false
 	}
-	oldSet := toNormalizedDomainSet(oldManaged)
-	newSet := toNormalizedDomainSet(newManaged)
-	changed := false
-
+	oldSet, newSet, changed := toNormalizedDomainSet(oldManaged), toNormalizedDomainSet(newManaged), false
 	if doc.DNS != nil {
 		for i := range doc.DNS.Rules {
-			if updated, ok := syncDNSAdBlockRule(doc.DNS.Rules[i], oldSet, newSet); ok {
-				doc.DNS.Rules[i] = updated
-				changed = true
+			if updated, ok := syncGenericAdBlockRule(doc.DNS.Rules[i], oldSet, newSet, dnsAdRuleView); ok {
+				doc.DNS.Rules[i], changed = updated, true
 			}
 		}
 	}
 	if doc.Route != nil {
 		for i := range doc.Route.Rules {
-			if updated, ok := syncRouteAdBlockRule(doc.Route.Rules[i], oldSet, newSet); ok {
-				doc.Route.Rules[i] = updated
-				changed = true
+			if updated, ok := syncGenericAdBlockRule(doc.Route.Rules[i], oldSet, newSet, routeAdRuleView); ok {
+				doc.Route.Rules[i], changed = updated, true
 			}
 		}
 	}
 	return changed
 }
-
-// SyncAdBlockWhitelistInConfigJSON 对磁盘/运行态 sing-box config.json 执行去广告白名单差量同步（无损保留非受管订阅域名）。
 func SyncAdBlockWhitelistInConfigJSON(rawJSON string, oldManaged, newManaged []string) (string, bool, error) {
-	doc, err := sboption.ParseDocument([]byte(rawJSON))
-	if err != nil {
-		return "", false, err
-	}
-	if !ApplyAdBlockWhitelistToDoc(doc, oldManaged, newManaged) {
-		return rawJSON, false, nil
-	}
-	out, err := doc.MarshalPretty()
-	if err != nil {
-		return "", false, err
-	}
-	return out, true, nil
+	return patchDocumentJSON(rawJSON, marshalPretty, false, "", func(doc *sboption.Document) (bool, error) {
+		return ApplyAdBlockWhitelistToDoc(doc, oldManaged, newManaged), nil
+	})
 }

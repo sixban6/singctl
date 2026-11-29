@@ -1,621 +1,410 @@
 package ssh
 
 import (
+	"cmp"
 	"fmt"
+	"singctl/internal/common/table"
+	"singctl/internal/logger"
 	"slices"
 	"sync"
 	"time"
-
-	"singctl/internal/logger"
 )
 
-// Runner manages multi-host concurrent operations.
 type Runner struct{}
 
-// NewRunner creates a new Runner instance.
 func NewRunner() *Runner {
 	return &Runner{}
 }
-
-// RunInit runs the full lifecycle: push key -> verify 22 -> dual-port -> verify 2222 -> close 22 & password -> sync ~/.ssh/config.
-func (r *Runner) RunInit(hosts []*Host, concurrency int, dryRun bool, skipConfig bool) []*HostResult {
+func runWorkerPool[R any](hosts []*Host, concurrency int, fn func(*Host) R) []R {
 	if concurrency <= 0 {
 		concurrency = 5
 	}
-
-	logger.Info("🚀 开始执行 SSH 批量初始化与安全加固 (主机数: %d, 并发: %d)...", len(hosts), concurrency)
-	if dryRun {
-		logger.Warn("⚠️ 处于 DRY-RUN 演练模式：仅检测连通性与配置，不下发破坏性变更。")
-	}
-
-	results := make([]*HostResult, len(hosts))
+	results := make([]R, len(hosts))
 	jobs := make(chan int, len(hosts))
 	var wg sync.WaitGroup
-
-	for w := 0; w < concurrency; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range concurrency {
+		wg.Go(func() {
 			for idx := range jobs {
-				results[idx] = r.executeInitHost(hosts[idx], dryRun)
+				results[idx] = fn(hosts[idx])
 			}
-		}()
+		})
 	}
-
 	for i := range hosts {
 		jobs <- i
 	}
 	close(jobs)
 	wg.Wait()
-
-	// Sync local ~/.ssh/config only for successful DIRECT hosts (alias hosts are already managed in ~/.ssh/config)
-	if !skipConfig && !dryRun {
-		var successHosts []*Host
-		for _, res := range results {
-			if res.Status == StatusSuccess && !res.Host.IsAliasMode {
-				successHosts = append(successHosts, res.Host)
-			}
-		}
-		if len(successHosts) > 0 {
-			cfgMgr := NewLocalConfigManager("")
-			if err := cfgMgr.SyncHosts(successHosts); err != nil {
-				logger.Error("回写本地 ~/.ssh/config 失败: %v", err)
-			} else {
-				for _, res := range results {
-					if res.Status == StatusSuccess && !res.Host.IsAliasMode {
-						res.ConfigUpdated = true
-					}
-				}
-				logger.Success("已增量同步 %d 台主机配置至本地 %s", len(successHosts), cfgMgr.GetConfigPath())
-			}
-		}
-	}
-
 	return results
 }
-
+func probeHostKey(h *Host, port int) (bool, error) {
+	if h.IsAliasMode {
+		return ProbeAliasLogin(h, h.Timeout), nil
+	}
+	return ProbeKeyLogin(h, port, h.Timeout)
+}
+func syncSuccessConfigs(results []*HostResult, logResult bool) {
+	var successHosts []*Host
+	for _, res := range results {
+		if res.Status == StatusSuccess && !res.Host.IsAliasMode {
+			successHosts = append(successHosts, res.Host)
+		}
+	}
+	if len(successHosts) == 0 {
+		return
+	}
+	cfgMgr := NewLocalConfigManager("")
+	if err := cfgMgr.SyncHosts(successHosts); err != nil {
+		if logResult {
+			logger.Error("回写本地 ~/.ssh/config 失败: %v", err)
+		}
+		return
+	}
+	for _, res := range results {
+		if res.Status == StatusSuccess && !res.Host.IsAliasMode {
+			res.ConfigUpdated = true
+		}
+	}
+	if logResult {
+		logger.Success("已增量同步 %d 台主机配置至本地 %s", len(successHosts), cfgMgr.GetConfigPath())
+	}
+}
+func (r *Runner) RunInit(hosts []*Host, concurrency int, dryRun, skipConfig bool) []*HostResult {
+	logger.Info("🚀 开始执行 SSH 批量初始化与安全加固 (主机数: %d, 并发: %d)...", len(hosts), cmp.Or(max(concurrency, 0), 5))
+	if dryRun {
+		logger.Warn("⚠️ 处于 DRY-RUN 演练模式：仅检测连通性与配置，不下发破坏性变更。")
+	}
+	results := runWorkerPool(hosts, concurrency, func(h *Host) *HostResult {
+		return r.executeInitHost(h, dryRun)
+	})
+	if !skipConfig && !dryRun {
+		syncSuccessConfigs(results, true)
+	}
+	return results
+}
+func tryDualPortSwitch(fw *FirewallManager, harden *SshdHarden, h *Host, res *HostResult, start time.Time) bool {
+	if h.TargetPort == h.CurrentPort {
+		return true
+	}
+	if h.ManageFirewall {
+		_ = fw.AllowPort(h.TargetPort)
+		res.FirewallConfigured = true
+	}
+	if err := harden.EnableDualPort(h.CurrentPort, h.TargetPort); err != nil {
+		res.Error, res.Duration = fmt.Errorf("enable dual-port failed: %w", err), time.Since(start)
+		logger.Error("[%s] ❌ 启用双端口失败: %v", h.Name, err)
+		return false
+	}
+	time.Sleep(time.Second)
+	if ok, targetErr := ProbeKeyLogin(h, h.TargetPort, h.Timeout); !ok {
+		logger.Warn("[%s] 🚨 熔断保护触发: 目标端口 %d 外部拨测失败 (错误: %v)，正在自动回滚至 %d", h.Name, h.TargetPort, targetErr, h.CurrentPort)
+		_ = harden.RollbackToPort(h.CurrentPort)
+		res.Status, res.FinalPort, res.Duration = StatusWarning, h.CurrentPort, time.Since(start)
+		res.WarningMsg = fmt.Sprintf("Target port %d is unreachable (check cloud security group/firewall). Rolled back to port %d safely.", h.TargetPort, h.CurrentPort)
+		return false
+	}
+	return true
+}
 func (r *Runner) executeInitHost(h *Host, dryRun bool) *HostResult {
 	start := time.Now()
 	res := &HostResult{
-		Host:        h,
-		InitialPort: h.CurrentPort,
-		FinalPort:   h.CurrentPort,
-		Status:      StatusFailed,
+		Host: h, InitialPort: h.CurrentPort, FinalPort: h.CurrentPort, Status: StatusFailed}
+	fail := func(err error, msg string, args ...any) *HostResult {
+		res.Error, res.Duration = err, time.Since(start)
+		logger.Error(msg, args...)
+		return res
 	}
-
-	// Case A: Host already configured in ~/.ssh/config (Alias mode)
 	if h.IsAliasMode {
 		logger.Info("[%s] 🌐 检测到 ~/.ssh/config 中已配置的主机 (别名: %s)", h.Name, h.Alias)
 		executor, err := CreateExecutor(h, h.CurrentPort, false)
 		if err != nil {
-			res.Error = fmt.Errorf("alias client init failed: %w", err)
-			res.Duration = time.Since(start)
+			res.Error, res.Duration = fmt.Errorf("alias client init failed: %w", err), time.Since(start)
 			return res
 		}
 		defer executor.Close()
-
 		if dryRun {
 			if !ProbeAliasLogin(h, h.Timeout) {
-				res.Error = fmt.Errorf("alias '%s' connection probe failed", h.Alias)
-				res.Duration = time.Since(start)
-				logger.Error("[%s] ❌ [DRY-RUN] 连接失败", h.Name)
-				return res
+				return fail(fmt.Errorf("alias '%s' connection probe failed", h.Alias), "[%s] ❌ [DRY-RUN] 连接失败", h.Name)
 			}
-			res.Status = StatusSuccess
-			res.KeyPushed = true
-			res.KeyVerified = true
-			res.Duration = time.Since(start)
+			res.Status, res.KeyPushed, res.KeyVerified, res.Duration = StatusSuccess, true, true, time.Since(start)
 			logger.Success("[%s] ✅ [DRY-RUN] ~/.ssh/config 主机通道畅通", h.Name)
 			return res
 		}
-
-		// 1. Inject public key
-		logger.Info("[%s] 🔑 [1/3] 注入本地公钥至 ~/.ssh/authorized_keys...", h.Name)
 		if err := executor.InjectPublicKey(h.IdentityFile); err != nil {
-			res.Error = fmt.Errorf("inject public key failed: %w", err)
-			res.Duration = time.Since(start)
-			logger.Error("[%s] ❌ 公钥注入失败: %v", h.Name, err)
-			return res
+			return fail(fmt.Errorf("inject public key failed: %w", err), "[%s] ❌ 公钥注入失败: %v", h.Name, err)
 		}
 		res.KeyPushed = true
-		logger.Success("[%s] 🔑 [1/3] 公钥已写入", h.Name)
-
-		// 2. Probe key login
 		time.Sleep(500 * time.Millisecond)
-		logger.Info("[%s] 🩺 [2/3] 验证免密登录连通性...", h.Name)
 		if !ProbeAliasLogin(h, h.Timeout) {
-			res.Error = fmt.Errorf("verification of key login via alias '%s' failed", h.Alias)
-			res.Duration = time.Since(start)
-			logger.Error("[%s] ❌ 免密登录验证失败 (中止加固以防失联): %v", h.Name, res.Error)
-			return res
+			return fail(fmt.Errorf("verification of key login via alias '%s' failed", h.Alias), "[%s] ❌ 免密登录验证失败 (中止加固以防失联)", h.Name)
 		}
 		res.KeyVerified = true
-		logger.Success("[%s] ✅ [2/3] 免密验证通过", h.Name)
-
-		// 3. Finalize hardening: enforce h.TargetPort (never 0!) and disable password auth
-		logger.Info("[%s] 🔒 [3/3] 执行安全加固 (端口: %d, 禁用密码登录: %v)...", h.Name, h.TargetPort, h.DisablePasswordAuth)
-		harden := NewSshdHarden(executor)
-		if err := harden.FinalizeHardening(h.TargetPort, h.DisablePasswordAuth); err != nil {
-			res.Error = fmt.Errorf("finalize hardening failed: %w", err)
-			res.Duration = time.Since(start)
-			logger.Error("[%s] ❌ 安全加固失败: %v", h.Name, err)
-			return res
+		if err := NewSshdHarden(executor).FinalizeHardening(h.TargetPort, h.DisablePasswordAuth); err != nil {
+			return fail(fmt.Errorf("finalize hardening failed: %w", err), "[%s] ❌ 安全加固失败: %v", h.Name, err)
 		}
-
-		// 4. Post-check verification
 		time.Sleep(500 * time.Millisecond)
 		if !ProbeAliasLogin(h, h.Timeout) {
-			res.Error = fmt.Errorf("post-hardening key login verification via alias '%s' failed", h.Alias)
-			res.Duration = time.Since(start)
-			logger.Error("[%s] ❌ 加固后通道免密验证失败: %v", h.Name, res.Error)
-			return res
+			return fail(fmt.Errorf("post-hardening key login verification via alias '%s' failed", h.Alias), "[%s] ❌ 加固后通道免密验证失败", h.Name)
 		}
-
-		res.FinalPort = h.TargetPort
-		res.PasswordDisabled = h.DisablePasswordAuth
-		res.Status = StatusSuccess
-		res.Duration = time.Since(start)
+		res.FinalPort, res.PasswordDisabled, res.Status, res.Duration = h.TargetPort, h.DisablePasswordAuth, StatusSuccess, time.Since(start)
 		logger.Success("[%s] 🎉 ~/.ssh/config 已配置主机加固完成！", h.Name)
 		return res
 	}
-
-	// Case B: Direct Host (IP / Hostname)
-	targetAddr := h.Host
-	if targetAddr == "" {
-		targetAddr = h.IP
-	}
-
-	logger.Info("[%s] 🔑 [1/5] 连接初始端口 %d 并注入公钥...", h.Name, h.CurrentPort)
-
-	// Step 1: Initial connection with password or initial key
 	client, err := DialHost(h, h.CurrentPort, false)
 	if err != nil {
-		res.Error = fmt.Errorf("initial connection failed on %s:%d: %w", targetAddr, h.CurrentPort, err)
-		res.Duration = time.Since(start)
-		logger.Error("[%s] ❌ 初始连接失败: %v", h.Name, err)
-		return res
+		return fail(fmt.Errorf("initial connection failed on %s:%d: %w", cmp.Or(h.Host, h.IP), h.CurrentPort, err), "[%s] ❌ 初始连接失败: %v", h.Name, err)
 	}
 	defer client.Close()
-
 	if dryRun {
-		res.Status = StatusSuccess
-		res.KeyPushed = true
-		res.KeyVerified = true
-		res.FinalPort = h.TargetPort
-		res.Duration = time.Since(start)
+		res.Status, res.KeyPushed, res.KeyVerified, res.FinalPort, res.Duration = StatusSuccess, true, true, h.TargetPort, time.Since(start)
 		logger.Success("[%s] ✅ [DRY-RUN] 初始通道连通性正常", h.Name)
 		return res
 	}
-
-	// Step 2: Inject public key
 	if err := client.InjectPublicKey(h.IdentityFile); err != nil {
-		res.Error = fmt.Errorf("failed to inject public key: %w", err)
-		res.Duration = time.Since(start)
-		logger.Error("[%s] ❌ 公钥注入失败: %v", h.Name, err)
-		return res
+		return fail(fmt.Errorf("failed to inject public key: %w", err), "[%s] ❌ 公钥注入失败: %v", h.Name, err)
 	}
 	res.KeyPushed = true
-	logger.Success("[%s] 🔑 [2/5] 公钥已写入 ~/.ssh/authorized_keys", h.Name)
-
-	// Step 3: Gate 1 - Verify key login on current port
 	time.Sleep(500 * time.Millisecond)
-	ok, err := ProbeKeyLogin(h, h.CurrentPort, h.Timeout)
-	if !ok || err != nil {
-		res.Error = fmt.Errorf("verification of newly injected key on port %d failed: %v", h.CurrentPort, err)
-		res.Duration = time.Since(start)
-		logger.Error("[%s] ❌ 新密钥首验失败 (中止加固以防失联): %v", h.Name, res.Error)
-		return res
+	if ok, err := ProbeKeyLogin(h, h.CurrentPort, h.Timeout); !ok || err != nil {
+		return fail(fmt.Errorf("verification of newly injected key on port %d failed: %v", h.CurrentPort, err), "[%s] ❌ 新密钥首验失败 (中止加固以防失联): %v", h.Name, err)
 	}
 	res.KeyVerified = true
-	logger.Success("[%s] ✅ [3/5] 新私钥免密登录首验成功 (端口 %d)", h.Name, h.CurrentPort)
-
-	fw := NewFirewallManager(client)
-	harden := NewSshdHarden(client)
-
-	if h.TargetPort != h.CurrentPort {
-		// Step 4: Firewall allow target port
-		if h.ManageFirewall {
-			_ = fw.AllowPort(h.TargetPort)
-			res.FirewallConfigured = true
-		}
-
-		// Step 5: Enable dual-port (Port 22 + TargetPort)
-		logger.Info("[%s] 🛡️ [4/5] 开启双端口过渡 (Port %d + Port %d)...", h.Name, h.CurrentPort, h.TargetPort)
-		if err := harden.EnableDualPort(h.CurrentPort, h.TargetPort); err != nil {
-			res.Error = fmt.Errorf("enable dual-port failed: %w", err)
-			res.Duration = time.Since(start)
-			logger.Error("[%s] ❌ 启用双端口失败: %v", h.Name, err)
-			return res
-		}
-
-		// Step 6: Gate 2 - Verify key login on target port from local machine
-		time.Sleep(1 * time.Second)
-		targetOk, targetErr := ProbeKeyLogin(h, h.TargetPort, h.Timeout)
-		if !targetOk {
-			// CIRCUIT BREAKER TRIGGERED!
-			logger.Warn("[%s] 🚨 熔断保护触发: 目标端口 %d 外部拨测失败 (错误: %v)！", h.Name, h.TargetPort, targetErr)
-			logger.Warn("[%s] 🚨 正在自动回滚, 维持安全端口 %d 监听并保留密码访问...", h.Name, h.CurrentPort)
-			_ = harden.RollbackToPort(h.CurrentPort)
-
-			res.Status = StatusWarning
-			res.FinalPort = h.CurrentPort
-			res.WarningMsg = fmt.Sprintf("Target port %d is unreachable (check cloud security group/firewall). Rolled back to port %d safely.", h.TargetPort, h.CurrentPort)
-			res.Duration = time.Since(start)
-			return res
-		}
-		logger.Success("[%s] ✅ [4/5] 目标端口 %d 外部免密直连拨测成功！", h.Name, h.TargetPort)
-	}
-
-	// Step 7: Finalize hardening: switch only to target port, disable password auth if requested
-	logger.Info("[%s] 🔒 [5/5] 收敛安全基线 (锁定端口 %d, 关闭密码认证: %v)...", h.Name, h.TargetPort, h.DisablePasswordAuth)
-	if err := harden.FinalizeHardening(h.TargetPort, h.DisablePasswordAuth); err != nil {
-		res.Error = fmt.Errorf("finalize hardening failed: %w", err)
-		res.Duration = time.Since(start)
-		logger.Error("[%s] ❌ 收敛加固失败: %v", h.Name, err)
+	fw, harden := NewFirewallManager(client), NewSshdHarden(client)
+	if !tryDualPortSwitch(fw, harden, h, res, start) {
 		return res
 	}
-
+	if err := harden.FinalizeHardening(h.TargetPort, h.DisablePasswordAuth); err != nil {
+		return fail(fmt.Errorf("finalize hardening failed: %w", err), "[%s] ❌ 收敛加固失败: %v", h.Name, err)
+	}
 	if h.TargetPort != h.CurrentPort && h.ManageFirewall {
 		_ = fw.DisallowPort(h.CurrentPort)
 	}
-
-	res.FinalPort = h.TargetPort
-	res.PasswordDisabled = h.DisablePasswordAuth
-	res.Status = StatusSuccess
-	res.Duration = time.Since(start)
+	res.FinalPort, res.PasswordDisabled, res.Status, res.Duration = h.TargetPort, h.DisablePasswordAuth, StatusSuccess, time.Since(start)
 	logger.Success("[%s] 🎉 该节点全流程加固完成！", h.Name)
 	return res
 }
-
-// RunTest executes diagnostic probing for all hosts in the list.
 func (r *Runner) RunTest(hosts []*Host, concurrency int) []*TestResult {
-	if concurrency <= 0 {
-		concurrency = 5
-	}
-
-	logger.Info("🩺 正在对 %d 台主机进行连通性与合规性体检 (并发: %d)...", len(hosts), concurrency)
-
-	results := make([]*TestResult, len(hosts))
-	jobs := make(chan int, len(hosts))
-	var wg sync.WaitGroup
-
-	for w := 0; w < concurrency; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				h := hosts[idx]
-				start := time.Now()
-
-				tr := &TestResult{
-					Host:     h,
-					Duration: 0,
-				}
-
-				var currentPortOpen bool
-				var port22Open bool
-				var targetPortOpen bool
-				var keyAuthWork bool
-				var passwordAuthWork bool
-
-				if h.IsAliasMode {
-					// 1. In alias mode, probe key login via system SSH alias
-					keyAuthWork = ProbeAliasLogin(h, h.Timeout)
-					if keyAuthWork {
-						// 2. Query remote sshd -T for authoritative port & password auth state
-						aliasClient := NewAliasClient(h)
-						if info, err := InspectRemoteSshd(aliasClient); err == nil {
-							port22Open = slices.Contains(info.Ports, 22)
-							currentPortOpen = slices.Contains(info.Ports, h.CurrentPort)
-							targetPortOpen = slices.Contains(info.Ports, h.TargetPort)
-							passwordAuthWork = info.PasswordAuth
-						} else {
-							currentPortOpen = true
-							targetPortOpen = true
-							port22Open = (h.CurrentPort == 22)
-						}
-					}
-				} else {
-					hostTarget := h.Host
-					if hostTarget == "" {
-						hostTarget = h.IP
-					}
-
-					// 1. Probe ports
-					currentPortOpen = TestTCPPort(hostTarget, h.CurrentPort, h.Timeout)
-					port22Open = TestTCPPort(hostTarget, 22, h.Timeout)
-					if h.TargetPort == h.CurrentPort {
-						targetPortOpen = currentPortOpen
-					} else {
-						targetPortOpen = TestTCPPort(hostTarget, h.TargetPort, h.Timeout)
-					}
-
-					// 2. Test Key Auth on whichever port is open
-					activePort := h.CurrentPort
-					if targetPortOpen {
-						activePort = h.TargetPort
-					}
-
-					keyAuthWork, _ = ProbeKeyLogin(h, activePort, h.Timeout)
-
-					if keyAuthWork {
-						// Query remote sshd -T for authoritative password authentication status
-						if executor, err := CreateExecutor(h, activePort, true); err == nil {
-							if info, err := InspectRemoteSshd(executor); err == nil {
-								port22Open = slices.Contains(info.Ports, 22)
-								currentPortOpen = slices.Contains(info.Ports, h.CurrentPort)
-								targetPortOpen = slices.Contains(info.Ports, h.TargetPort)
-								passwordAuthWork = info.PasswordAuth
-							}
-							_ = executor.Close()
-						}
-					} else {
-						passAccepted, _ := ProbePasswordLogin(h, activePort, "", h.Timeout)
-						passwordAuthWork = passAccepted
-					}
-				}
-
-				tr.CurrentPortOpen = currentPortOpen
-				tr.Port22Open = port22Open
-				tr.TargetPortOpen = targetPortOpen
-				tr.KeyAuthWork = keyAuthWork
-				tr.PasswordAuthWork = passwordAuthWork
-				tr.Duration = time.Since(start)
-				results[idx] = tr
+	logger.Info("🩺 正在对 %d 台主机进行连通性与合规性体检 (并发: %d)...", len(hosts), cmp.Or(max(concurrency, 0), 5))
+	return runWorkerPool(hosts, concurrency, func(h *Host) *TestResult {
+		start := time.Now()
+		tr := &TestResult{Host: h}
+		fillSshdInfo := func(exec Executor) bool {
+			info, err := InspectRemoteSshd(exec)
+			if err != nil {
+				return false
 			}
-		}()
-	}
-
-	for i := range hosts {
-		jobs <- i
-	}
-	close(jobs)
-	wg.Wait()
-
-	return results
-}
-
-// RunPushKey only pushes the public key to target machines.
-func (r *Runner) RunPushKey(hosts []*Host, concurrency int) []*HostResult {
-	if concurrency <= 0 {
-		concurrency = 5
-	}
-
-	logger.Info("🔑 开始批量分发公钥至 %d 台主机 (并发: %d)...", len(hosts), concurrency)
-
-	results := make([]*HostResult, len(hosts))
-	jobs := make(chan int, len(hosts))
-	var wg sync.WaitGroup
-
-	for w := 0; w < concurrency; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				h := hosts[idx]
-				start := time.Now()
-				res := &HostResult{
-					Host:        h,
-					InitialPort: h.CurrentPort,
-					FinalPort:   h.CurrentPort,
-					Status:      StatusFailed,
-				}
-
-				executor, err := CreateExecutor(h, h.CurrentPort, false)
-				if err != nil {
-					res.Error = fmt.Errorf("connect failed: %w", err)
-					res.Duration = time.Since(start)
-					results[idx] = res
-					continue
-				}
-
-				if err := executor.InjectPublicKey(h.IdentityFile); err != nil {
+			tr.Port22Open, tr.CurrentPortOpen, tr.TargetPortOpen, tr.PasswordAuthWork = slices.Contains(info.Ports, 22), slices.Contains(info.Ports, h.CurrentPort), slices.Contains(info.Ports, h.TargetPort), info.PasswordAuth
+			return true
+		}
+		if h.IsAliasMode {
+			tr.KeyAuthWork = ProbeAliasLogin(h, h.Timeout)
+			if tr.KeyAuthWork && !fillSshdInfo(NewAliasClient(h)) {
+				tr.CurrentPortOpen, tr.TargetPortOpen, tr.Port22Open = true, true, h.CurrentPort == 22
+			}
+		} else {
+			hostTarget := cmp.Or(h.Host, h.IP)
+			tr.CurrentPortOpen, tr.Port22Open = TestTCPPort(hostTarget, h.CurrentPort, h.Timeout), TestTCPPort(hostTarget, 22, h.Timeout)
+			tr.TargetPortOpen = tr.CurrentPortOpen
+			if h.TargetPort != h.CurrentPort {
+				tr.TargetPortOpen = TestTCPPort(hostTarget, h.TargetPort, h.Timeout)
+			}
+			activePort := h.CurrentPort
+			if tr.TargetPortOpen {
+				activePort = h.TargetPort
+			}
+			tr.KeyAuthWork, _ = ProbeKeyLogin(h, activePort, h.Timeout)
+			if tr.KeyAuthWork {
+				if executor, err := CreateExecutor(h, activePort, true); err == nil {
+					fillSshdInfo(executor)
 					_ = executor.Close()
-					res.Error = fmt.Errorf("inject key failed: %w", err)
-					res.Duration = time.Since(start)
-					results[idx] = res
-					continue
 				}
-				_ = executor.Close()
-
-				res.KeyPushed = true
-				var ok bool
-				if h.IsAliasMode {
-					ok = ProbeAliasLogin(h, h.Timeout)
-				} else {
-					ok, _ = ProbeKeyLogin(h, h.CurrentPort, h.Timeout)
-				}
-				res.KeyVerified = ok
-				if ok {
-					res.Status = StatusSuccess
-					logger.Success("[%s] 🔑 公钥注入与免密验证通过", h.Name)
-				} else {
-					res.Status = StatusWarning
-					res.WarningMsg = "Public key injected but external key probe failed"
-					logger.Warn("[%s] ⚠️ 公钥已注入，但外部免密探测未通过", h.Name)
-				}
-
-				res.Duration = time.Since(start)
-				results[idx] = res
+			} else {
+				tr.PasswordAuthWork, _ = ProbePasswordLogin(h, activePort, "", h.Timeout)
 			}
-		}()
+		}
+		tr.Duration = time.Since(start)
+		return tr
+	})
+}
+func (r *Runner) RunPushKey(hosts []*Host, concurrency int) []*HostResult {
+	logger.Info("🔑 开始批量分发公钥至 %d 台主机 (并发: %d)...", len(hosts), cmp.Or(max(concurrency, 0), 5))
+	return runWorkerPool(hosts, concurrency, func(h *Host) *HostResult {
+		start := time.Now()
+		res := &HostResult{
+			Host: h, InitialPort: h.CurrentPort, FinalPort: h.CurrentPort, Status: StatusFailed}
+		executor, err := CreateExecutor(h, h.CurrentPort, false)
+		if err != nil {
+			res.Error, res.Duration = fmt.Errorf("connect failed: %w", err), time.Since(start)
+			return res
+		}
+		if err := executor.InjectPublicKey(h.IdentityFile); err != nil {
+			_ = executor.Close()
+			res.Error, res.Duration = fmt.Errorf("inject key failed: %w", err), time.Since(start)
+			return res
+		}
+		_ = executor.Close()
+		res.KeyPushed = true
+		ok, _ := probeHostKey(h, h.CurrentPort)
+		res.KeyVerified = ok
+		if ok {
+			res.Status = StatusSuccess
+			logger.Success("[%s] 🔑 公钥注入与免密验证通过", h.Name)
+		} else {
+			res.Status, res.WarningMsg = StatusWarning, "Public key injected but external key probe failed"
+			logger.Warn("[%s] ⚠️ 公钥已注入，但外部免密探测未通过", h.Name)
+		}
+		res.Duration = time.Since(start)
+		return res
+	})
+}
+func (r *Runner) RunHarden(hosts []*Host, concurrency, overridePort int, disablePassword, skipConfig bool) []*HostResult {
+	logger.Info("🔒 开始批量执行 SSH 端口切换与密码禁用安全加固 (主机数: %d)...", len(hosts))
+	results := runWorkerPool(hosts, concurrency, func(h *Host) *HostResult {
+		start := time.Now()
+		if overridePort > 0 {
+			h.TargetPort = overridePort
+		}
+		if disablePassword {
+			h.DisablePasswordAuth = true
+		}
+		res := &HostResult{
+			Host: h, InitialPort: h.CurrentPort, FinalPort: h.CurrentPort, Status: StatusFailed}
+		executor, err := CreateExecutor(h, h.CurrentPort, true)
+		if err != nil && !h.IsAliasMode && h.TargetPort != h.CurrentPort {
+			if alt, altErr := CreateExecutor(h, h.TargetPort, true); altErr == nil {
+				executor, h.CurrentPort = alt, h.TargetPort
+			}
+		}
+		if executor == nil {
+			res.Error, res.Duration = fmt.Errorf("connect on port %d failed: %w", h.CurrentPort, err), time.Since(start)
+			return res
+		}
+		defer executor.Close()
+		if err := executor.InjectPublicKey(h.IdentityFile); err != nil {
+			logger.Warn("[%s] 注入公钥提示: %v", h.Name, err)
+		}
+		if ok, _ := probeHostKey(h, h.CurrentPort); !ok {
+			res.Error, res.Duration = fmt.Errorf("pre-check key authentication failed on port %d, aborting hardening to prevent lockout", h.CurrentPort), time.Since(start)
+			return res
+		}
+		res.KeyVerified = true
+		fw, harden := NewFirewallManager(executor), NewSshdHarden(executor)
+		if !h.IsAliasMode && !tryDualPortSwitch(fw, harden, h, res, start) {
+			return res
+		}
+		if err := harden.FinalizeHardening(h.TargetPort, h.DisablePasswordAuth); err != nil {
+			res.Error, res.Duration = fmt.Errorf("finalize hardening failed: %w", err), time.Since(start)
+			return res
+		}
+		time.Sleep(500 * time.Millisecond)
+		if ok, _ := probeHostKey(h, h.TargetPort); !ok {
+			if !h.IsAliasMode && h.TargetPort != h.CurrentPort {
+				_ = harden.EnableDualPort(h.CurrentPort, h.TargetPort)
+			}
+			res.Error, res.Status, res.WarningMsg, res.Duration = fmt.Errorf("post-hardening key login verification failed on port %d", h.TargetPort), StatusWarning, "Post verification failed; dual-port safely maintained to prevent lockout.", time.Since(start)
+			return res
+		}
+		if !h.IsAliasMode && h.TargetPort != h.CurrentPort && h.ManageFirewall {
+			_ = fw.DisallowPort(h.CurrentPort)
+		}
+		res.FinalPort, res.PasswordDisabled, res.Status, res.Duration = h.TargetPort, h.DisablePasswordAuth, StatusSuccess, time.Since(start)
+		return res
+	})
+	if !skipConfig {
+		syncSuccessConfigs(results, false)
 	}
-
-	for i := range hosts {
-		jobs <- i
-	}
-	close(jobs)
-	wg.Wait()
-
 	return results
 }
-
-// RunHarden applies port switching and disables password authentication for hosts that already have key authentication.
-func (r *Runner) RunHarden(hosts []*Host, concurrency int, overridePort int, disablePassword bool, skipConfig bool) []*HostResult {
-	if concurrency <= 0 {
-		concurrency = 5
+func setTableAligns(tbl *table.Table, aligns ...table.Alignment) {
+	for i, a := range aligns {
+		tbl.SetAlign(i, a)
 	}
-
-	logger.Info("🔒 开始批量执行 SSH 端口切换与密码禁用安全加固 (主机数: %d)...", len(hosts))
-
-	results := make([]*HostResult, len(hosts))
-	jobs := make(chan int, len(hosts))
-	var wg sync.WaitGroup
-
-	for w := 0; w < concurrency; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				h := hosts[idx]
-				start := time.Now()
-
-				if overridePort > 0 {
-					h.TargetPort = overridePort
-				}
-				if disablePassword {
-					h.DisablePasswordAuth = true
-				}
-
-				res := &HostResult{
-					Host:        h,
-					InitialPort: h.CurrentPort,
-					FinalPort:   h.CurrentPort,
-					Status:      StatusFailed,
-				}
-
-				executor, err := CreateExecutor(h, h.CurrentPort, true)
-				if err != nil {
-					// In direct mode, try target port if already switched
-					if !h.IsAliasMode && h.TargetPort != h.CurrentPort {
-						if altExecutor, altErr := CreateExecutor(h, h.TargetPort, true); altErr == nil {
-							executor = altExecutor
-							h.CurrentPort = h.TargetPort
-						}
-					}
-					if executor == nil {
-						res.Error = fmt.Errorf("connect on port %d failed: %w", h.CurrentPort, err)
-						res.Duration = time.Since(start)
-						results[idx] = res
-						continue
-					}
-				}
-				defer executor.Close()
-
-				// Step 1: Ensure public key is injected to avoid lockout
-				if err := executor.InjectPublicKey(h.IdentityFile); err != nil {
-					logger.Warn("[%s] 注入公钥提示: %v", h.Name, err)
-				}
-
-				// Step 2: Verify key authentication works BEFORE modifying anything
-				var preCheckOk bool
-				if h.IsAliasMode {
-					preCheckOk = ProbeAliasLogin(h, h.Timeout)
-				} else {
-					preCheckOk, _ = ProbeKeyLogin(h, h.CurrentPort, h.Timeout)
-				}
-				if !preCheckOk {
-					res.Error = fmt.Errorf("pre-check key authentication failed on port %d, aborting hardening to prevent lockout", h.CurrentPort)
-					res.Duration = time.Since(start)
-					results[idx] = res
-					continue
-				}
-
-				res.KeyVerified = true
-				fw := NewFirewallManager(executor)
-				harden := NewSshdHarden(executor)
-
-				// Step 3: Dual-port transition if TargetPort differs from CurrentPort (direct mode)
-				if !h.IsAliasMode && h.TargetPort != h.CurrentPort {
-					if h.ManageFirewall {
-						_ = fw.AllowPort(h.TargetPort)
-					}
-
-					if err := harden.EnableDualPort(h.CurrentPort, h.TargetPort); err != nil {
-						res.Error = fmt.Errorf("enable dual-port failed: %w", err)
-						res.Duration = time.Since(start)
-						results[idx] = res
-						continue
-					}
-
-					time.Sleep(1 * time.Second)
-					ok, probeErr := ProbeKeyLogin(h, h.TargetPort, h.Timeout)
-					if !ok {
-						_ = harden.RollbackToPort(h.CurrentPort)
-						res.Status = StatusWarning
-						res.WarningMsg = fmt.Sprintf("Target port %d probe failed (%v), rolled back safely to %d.", h.TargetPort, probeErr, h.CurrentPort)
-						res.Duration = time.Since(start)
-						results[idx] = res
-						continue
-					}
-				}
-
-				// Step 4: Finalize hardening with h.TargetPort (NEVER 0!)
-				if err := harden.FinalizeHardening(h.TargetPort, h.DisablePasswordAuth); err != nil {
-					res.Error = fmt.Errorf("finalize hardening failed: %w", err)
-					res.Duration = time.Since(start)
-					results[idx] = res
-					continue
-				}
-
-				// Step 5: Post-hardening verification
-				time.Sleep(500 * time.Millisecond)
-				var postCheckOk bool
-				if h.IsAliasMode {
-					postCheckOk = ProbeAliasLogin(h, h.Timeout)
-				} else {
-					postCheckOk, _ = ProbeKeyLogin(h, h.TargetPort, h.Timeout)
-				}
-				if !postCheckOk {
-					// Post verification failed! Rollback to prevent lockout!
-					if !h.IsAliasMode && h.TargetPort != h.CurrentPort {
-						_ = harden.EnableDualPort(h.CurrentPort, h.TargetPort)
-					}
-					res.Error = fmt.Errorf("post-hardening key login verification failed on port %d", h.TargetPort)
-					res.Status = StatusWarning
-					res.WarningMsg = "Post verification failed; dual-port safely maintained to prevent lockout."
-					res.Duration = time.Since(start)
-					results[idx] = res
-					continue
-				}
-
-				// Step 6: Close old port in firewall if TargetPort != CurrentPort and not alias mode
-				if !h.IsAliasMode && h.TargetPort != h.CurrentPort && h.ManageFirewall {
-					_ = fw.DisallowPort(h.CurrentPort)
-				}
-
-				res.FinalPort = h.TargetPort
-				res.PasswordDisabled = h.DisablePasswordAuth
-				res.Status = StatusSuccess
-				res.Duration = time.Since(start)
-				results[idx] = res
-			}
-		}()
+}
+func formatTargetAddr(h *Host) string {
+	if h.IsAliasMode {
+		return fmt.Sprintf("alias(%s)", h.Alias)
 	}
-
-	for i := range hosts {
-		jobs <- i
+	return cmp.Or(h.Host, h.IP)
+}
+func boolLabel(ok bool, yes, no string) string {
+	if ok {
+		return yes
 	}
-	close(jobs)
-	wg.Wait()
-
-	if !skipConfig {
-		var successHosts []*Host
-		for _, res := range results {
-			if res.Status == StatusSuccess && !res.Host.IsAliasMode {
-				successHosts = append(successHosts, res.Host)
-			}
+	return no
+}
+func PrintExecutionReport(results []*HostResult) {
+	fmt.Println()
+	logger.Success("📊 SSH 批量操作与加固执行报告\n")
+	tbl := table.New("主机别名", "目标地址", "端口变更", "公钥分发", "密钥登录", "密码登录", "配置托管", "执行状态", "耗时")
+	setTableAligns(tbl, table.AlignLeft, table.AlignLeft, table.AlignCenter, table.AlignCenter, table.AlignCenter, table.AlignCenter, table.AlignCenter, table.AlignCenter, table.AlignRight)
+	statusMap := map[ExecutionStatus]string{
+		StatusSuccess: "🟢 成功", StatusWarning: "🟡 警告", StatusFailed: "❌ 失败"}
+	for _, r := range results {
+		portStr := fmt.Sprintf("%d", r.FinalPort)
+		if r.InitialPort != r.FinalPort {
+			portStr = fmt.Sprintf("%d ➔ %d", r.InitialPort, r.FinalPort)
 		}
-		if len(successHosts) > 0 {
-			cfgMgr := NewLocalConfigManager("")
-			_ = cfgMgr.SyncHosts(successHosts)
-			for _, res := range results {
-				if res.Status == StatusSuccess && !res.Host.IsAliasMode {
-					res.ConfigUpdated = true
-				}
-			}
+		cfgStr := boolLabel(r.ConfigUpdated, "✅ 已写入", "➖")
+		if r.Host.IsAliasMode {
+			cfgStr = "已存在"
+		}
+		tbl.AddRow(r.Host.Name, formatTargetAddr(r.Host), portStr, boolLabel(r.KeyPushed, "✅ 已写入", "➖"), boolLabel(r.KeyVerified, "🟢 成功", "❌ 失败"), boolLabel(r.PasswordDisabled, "🔒 已禁用", "保持原样"), cfgStr, cmp.Or(statusMap[r.Status], string(r.Status)), fmt.Sprintf("%.1fs", r.Duration.Seconds()))
+	}
+	fmt.Print(tbl.Render())
+	hasErrors := false
+	for _, r := range results {
+		if r.Error != nil {
+			hasErrors = true
+			logger.Error("[%s] 异常信息: %v", r.Host.Name, r.Error)
+		}
+		if r.WarningMsg != "" {
+			logger.Warn("[%s] 提示: %s", r.Host.Name, r.WarningMsg)
 		}
 	}
-
-	return results
+	if !hasErrors {
+		logger.Success("\n🎉 所有目标主机均已完成验证！您可直接使用标准别名秒级连接：")
+		for _, r := range results {
+			if r.Status == StatusSuccess {
+				fmt.Printf("   ssh %s\n", r.Host.Name)
+			}
+		}
+		fmt.Println()
+	}
+}
+func PrintTestReport(results []*TestResult) {
+	fmt.Println()
+	logger.Success("🩺 SSH 主机连通性与合规诊断\n")
+	tbl := table.New("主机别名", "目标地址", "当前端口", "目标端口", "密钥登录", "密码登录", "安全评级", "耗时")
+	setTableAligns(tbl, table.AlignLeft, table.AlignLeft, table.AlignCenter, table.AlignCenter, table.AlignCenter, table.AlignCenter, table.AlignCenter, table.AlignRight)
+	for _, r := range results {
+		curPortStr := fmt.Sprintf("%d ❌", r.Host.CurrentPort)
+		if r.CurrentPortOpen {
+			curPortStr = fmt.Sprintf("%d 🟢", r.Host.CurrentPort)
+		} else if r.Host.CurrentPort == 22 && r.Host.TargetPort != 22 && r.TargetPortOpen {
+			curPortStr = fmt.Sprintf("%d 🔒 已收敛", r.Host.CurrentPort)
+		}
+		compliance := "✅ 达标"
+		if !r.KeyAuthWork {
+			compliance = "❌ 密钥未通"
+		} else if r.PasswordAuthWork || (r.Port22Open && r.Host.TargetPort != 22) {
+			compliance = "🟡 待加固"
+		}
+		tbl.AddRow(r.Host.Name, formatTargetAddr(r.Host), curPortStr, fmt.Sprintf("%d %s", r.Host.TargetPort, boolLabel(r.TargetPortOpen, "🟢", "❌")), boolLabel(r.KeyAuthWork, "🟢 畅通", "❌ 失败"), boolLabel(r.PasswordAuthWork, "🔓 仍开启", "🔒 已关闭"), compliance, fmt.Sprintf("%.1fs", r.Duration.Seconds()))
+	}
+	fmt.Print(tbl.Render() + "\n")
+}
+func PrintManagedHosts(hosts []ManagedHost, configPath string) {
+	fmt.Println()
+	logger.Info("📋 ~/.ssh/config 中由 singctl 托管的主机清单")
+	logger.Info("📍 配置文件路径: %s\n", configPath)
+	if len(hosts) == 0 {
+		logger.Warn("当前 ~/.ssh/config 中没有任何由 singctl 托管的主机。\n")
+		return
+	}
+	tbl := table.New("Host 别名", "HostName", "User", "Port", "IdentityFile")
+	setTableAligns(tbl, table.AlignLeft, table.AlignLeft, table.AlignCenter, table.AlignCenter, table.AlignLeft)
+	for _, h := range hosts {
+		tbl.AddRow(h.Name, h.HostName, h.User, fmt.Sprintf("%d", h.Port), h.IdentityFile)
+	}
+	fmt.Print(tbl.Render())
+	fmt.Printf("\n总计: %d 台主机\n\n", len(hosts))
 }

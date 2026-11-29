@@ -9,23 +9,12 @@ import (
 	"singctl/internal/singbox/clashapi"
 )
 
-// ClashConn 表示浏览器安全 DNS 检测所需的一条网关活跃连接摘要。
 type ClashConn struct {
-	ID        string
-	Upload    int64
-	Download  int64
-	Start     string
-	SourceIP  string
-	DestIP    string
-	DestPort  string
-	Host      string
-	SniffHost string
-	Network   string
-	Rule      string
-	Chains    []string
+	ID, Start, SourceIP, DestIP, DestPort, Host, SniffHost, Network, Rule string
+	Upload, Download                                                      int64
+	Chains                                                                []string
 }
 
-// EDNSSample 描述浏览器侧单次随机子域探测命中的递归 DNS 出口画像。
 type EDNSSample struct {
 	DNSIP       string `json:"dnsIp"`
 	Country     string `json:"country,omitempty"`
@@ -33,7 +22,6 @@ type EDNSSample struct {
 	ISP         string `json:"isp,omitempty"`
 }
 
-// CheckRequest 描述两阶段（begin / finish）浏览器 DoH 旁路检测请求载荷。
 type CheckRequest struct {
 	Phase                 string       `json:"phase,omitempty"`
 	ProbeID               string       `json:"probeId,omitempty"`
@@ -42,7 +30,6 @@ type CheckRequest struct {
 	BrowserProbeFailed    int          `json:"browserProbeFailed"`
 }
 
-// EndpointMatch 描述网关连接表中匹配到的公共 DoH/DoT 活跃连接特征。
 type EndpointMatch struct {
 	Provider string `json:"provider"`
 	Host     string `json:"host,omitempty"`
@@ -53,7 +40,6 @@ type EndpointMatch struct {
 	Rule     string `json:"rule,omitempty"`
 }
 
-// CheckResponse 描述浏览器 DoH 旁路检测完整诊断结果。
 type CheckResponse struct {
 	Status            string                      `json:"status"`
 	Confidence        string                      `json:"confidence"`
@@ -72,7 +58,6 @@ type CheckResponse struct {
 	CheckedAt         string                      `json:"checkedAt"`
 }
 
-// Deps 显式注入浏览器 DoH 旁路检测器的运行态依赖（严禁反向依赖控制面或守护进程包）。
 type Deps struct {
 	ClientIP          string
 	PeerIPsForMAC     func(ctx context.Context, clientIP string) []string
@@ -83,23 +68,14 @@ type Deps struct {
 	Now               func() time.Time
 }
 
-// ClashConnsFromSnapshot 将 clashapi.ConnectionsSnapshot 转换为领域连接摘要切片。
 func ClashConnsFromSnapshot(snap clashapi.ConnectionsSnapshot) []ClashConn {
 	out := make([]ClashConn, 0, len(snap.Connections))
 	for _, c := range snap.Connections {
 		out = append(out, ClashConn{
-			ID:        c.ID,
-			Upload:    c.Upload,
-			Download:  c.Download,
-			Start:     c.Start,
-			SourceIP:  c.Metadata.SourceIP,
-			DestIP:    c.Metadata.DestinationIP,
-			DestPort:  c.Metadata.DestinationPort,
-			Host:      c.Metadata.Host,
-			SniffHost: c.Metadata.SniffHost,
-			Network:   c.Metadata.Network,
-			Rule:      c.Rule,
-			Chains:    c.Chains,
+			ID: c.ID, Upload: c.Upload, Download: c.Download, Start: c.Start,
+			SourceIP: c.Metadata.SourceIP, DestIP: c.Metadata.DestinationIP, DestPort: c.Metadata.DestinationPort,
+			Host: c.Metadata.Host, SniffHost: c.Metadata.SniffHost, Network: c.Metadata.Network,
+			Rule: c.Rule, Chains: c.Chains,
 		})
 	}
 	return out

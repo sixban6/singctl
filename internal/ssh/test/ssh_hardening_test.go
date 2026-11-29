@@ -9,11 +9,12 @@ import (
 	"testing"
 
 	"singctl/internal/ssh"
+	"singctl/internal/testkit"
 )
 
 type recordingExecutor struct {
 	cmds    []string
-	handler func(cmd string) (string, error)
+	handler func(string) (string, error)
 }
 
 func (r *recordingExecutor) Run(cmd string) (string, error) {
@@ -23,11 +24,10 @@ func (r *recordingExecutor) Run(cmd string) (string, error) {
 	}
 	return "", nil
 }
-
 func (r *recordingExecutor) InjectPublicKey(string) error { return nil }
 func (r *recordingExecutor) Close() error                 { return nil }
 
-func TestSshdHarden_And_FirewallManager_PortValidationAndCommands(t *testing.T) {
+func TestSshdHarden_Firewall_And_LocalConfig0600(t *testing.T) {
 	exec := &recordingExecutor{
 		handler: func(cmd string) (string, error) {
 			switch {
@@ -41,113 +41,59 @@ func TestSshdHarden_And_FirewallManager_PortValidationAndCommands(t *testing.T) 
 				return "running\n", nil
 			case strings.Contains(cmd, "iptables -S"):
 				return "drop_policy\n", nil
-			default:
-				return "", nil
 			}
+			return "", nil
 		},
 	}
 
 	info, err := ssh.InspectRemoteSshd(exec)
-	if err != nil {
-		t.Fatalf("InspectRemoteSshd failed: %v", err)
-	}
-	if !slices.Equal(info.Ports, []int{22, 2222}) || info.PasswordAuth || !info.PubkeyAuth {
-		t.Fatalf("unexpected RemoteSshdInfo: %+v", info)
+	if err != nil || !slices.Equal(info.Ports, []int{22, 2222}) || info.PasswordAuth || !info.PubkeyAuth {
+		t.Fatalf("InspectRemoteSshd: %+v err=%v", info, err)
 	}
 
 	harden := ssh.NewSshdHarden(exec)
-	if err := harden.EnableDualPort(22, 70000); err == nil {
-		t.Fatal("expected EnableDualPort to reject port > 65535")
-	}
-	if err := harden.FinalizeHardening(70000, true); err == nil {
-		t.Fatal("expected FinalizeHardening to reject port > 65535")
+	if harden.EnableDualPort(22, 70000) == nil || harden.FinalizeHardening(70000, true) == nil {
+		t.Fatal("port > 65535 must fail")
 	}
 	if err := harden.EnableDualPort(22, 2222); err != nil {
-		t.Fatalf("EnableDualPort(22, 2222) failed: %v", err)
+		t.Fatal(err)
 	}
 	if err := harden.FinalizeHardening(2222, true); err != nil {
-		t.Fatalf("FinalizeHardening(2222, true) failed: %v", err)
+		t.Fatal(err)
 	}
 	if err := harden.RollbackToPort(99999); err != nil {
-		t.Fatalf("RollbackToPort fallback failed: %v", err)
+		t.Fatal(err)
 	}
-	lastWrite := ""
+	var lastWrite string
 	for _, c := range exec.cmds {
 		if strings.Contains(c, ssh.HardeningConfPath) {
 			lastWrite = c
 		}
 	}
 	if !strings.Contains(lastWrite, "Port 22\n") {
-		t.Fatalf("expected RollbackToPort(99999) to fall back to Port 22, got:\n%s", lastWrite)
+		t.Fatalf("RollbackToPort fallback:\n%s", lastWrite)
 	}
 
 	fw := ssh.NewFirewallManager(exec)
-	if err := fw.AllowPort(0); err == nil {
-		t.Fatal("expected AllowPort(0) to return error")
-	}
-	if err := fw.AllowPort(70000); err == nil {
-		t.Fatal("expected AllowPort(70000) to return error")
-	}
-	if err := fw.DisallowPort(-1); err == nil {
-		t.Fatal("expected DisallowPort(-1) to return error")
-	}
-	if err := fw.AllowPort(2222); err != nil {
-		t.Fatalf("AllowPort(2222) failed: %v", err)
-	}
-	if err := fw.DisallowPort(22); err != nil {
-		t.Fatalf("DisallowPort(22) failed: %v", err)
-	}
-}
-
-func TestLocalConfigManager_Enforces0600EvenOnPreExisting0644(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, ".ssh", "config")
-	if err := os.MkdirAll(filepath.Dir(cfgPath), 0755); err != nil {
-		t.Fatal(err)
-	}
-	// Pre-existing insecure 0644 ~/.ssh/config with user's custom entry
-	initial := "Host personal-box\n    HostName 192.0.2.10\n    User dev\n"
-	if err := os.WriteFile(cfgPath, []byte(initial), 0644); err != nil {
-		t.Fatal(err)
+	if fw.AllowPort(0) == nil || fw.AllowPort(70000) == nil || fw.DisallowPort(-1) == nil || fw.AllowPort(2222) != nil || fw.DisallowPort(22) != nil {
+		t.Fatal("FirewallManager port validation failed")
 	}
 
+	cfgPath := filepath.Join(t.TempDir(), ".ssh", "config")
+	_ = os.MkdirAll(filepath.Dir(cfgPath), 0755)
+	_ = os.WriteFile(cfgPath, []byte("Host personal-box\n    HostName 192.0.2.10\n    User dev\n"), 0644)
 	mgr := ssh.NewLocalConfigManager(cfgPath)
-	hosts := []*ssh.Host{
-		{
-			Name:       "edge-01",
-			Host:       "node1.example.com",
-			User:       "root",
-			TargetPort: 2222,
-			PrivateKey: "/tmp/test_ed25519",
-		},
-		{
-			Name:        "skip-alias",
-			IsAliasMode: true,
-		},
-	}
-	if err := mgr.SyncHosts(hosts); err != nil {
-		t.Fatalf("SyncHosts failed: %v", err)
-	}
-
-	st, err := os.Stat(cfgPath)
-	if err != nil {
+	if err := mgr.SyncHosts([]*ssh.Host{{Name: "edge-01", Host: "node1.example.com", User: "root", TargetPort: 2222, PrivateKey: "/tmp/test_ed25519"}, {Name: "skip-alias", IsAliasMode: true}}); err != nil {
 		t.Fatal(err)
 	}
-	if perm := st.Mode().Perm(); perm != 0600 {
-		t.Fatalf("expected ~/.ssh/config perm forced to 0600, got %04o", perm)
+	testkit.AssertPerm0600(t, cfgPath)
+	if managed, err := mgr.ListManagedHosts(); err != nil || len(managed) != 1 || managed[0].Name != "edge-01" || managed[0].Port != 2222 {
+		t.Fatalf("ListManagedHosts: %+v err=%v", managed, err)
 	}
-
-	managed, err := mgr.ListManagedHosts()
-	if err != nil || len(managed) != 1 || managed[0].Name != "edge-01" || managed[0].Port != 2222 {
-		t.Fatalf("unexpected ListManagedHosts: (%+v, %v)", managed, err)
+	if removed, err := mgr.CleanManagedHosts("edge-01"); err != nil || removed != 1 {
+		t.Fatalf("CleanManagedHosts: %d err=%v", removed, err)
 	}
-
-	removed, err := mgr.CleanManagedHosts("edge-01")
-	if err != nil || removed != 1 {
-		t.Fatalf("CleanManagedHosts = (%d, %v), want (1, nil)", removed, err)
-	}
-	rawAfter, _ := os.ReadFile(cfgPath)
-	if !strings.Contains(string(rawAfter), "Host personal-box") || strings.Contains(string(rawAfter), "edge-01") {
-		t.Fatalf("unexpected config content after clean:\n%s", string(rawAfter))
+	if raw, _ := os.ReadFile(cfgPath); !strings.Contains(string(raw), "Host personal-box") || strings.Contains(string(raw), "edge-01") {
+		t.Fatalf("after clean:\n%s", string(raw))
 	}
 }

@@ -13,42 +13,32 @@ import (
 const DefaultHomeDomainSuffix = "home"
 
 var (
-	homeDomainLabelRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-	forbiddenHomeTLDs = map[string]bool{
+	homeDomainLabelRe     = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	reservedDeviceAliases = map[string]bool{"localhost": true, "wpad": true, "isatap": true, "broadcasthost": true}
+	forbiddenHomeTLDs     = map[string]bool{
 		"local": true, "localhost": true, "invalid": true, "example": true, "test": true,
 		"com": true, "net": true, "org": true, "cn": true, "io": true, "co": true,
 		"gov": true, "edu": true, "mil": true, "int": true, "dev": true, "app": true,
 		"ai": true, "me": true, "tv": true, "cc": true, "xyz": true, "top": true,
 		"vip": true, "cloud": true, "google": true, "apple": true, "ms": true,
 	}
-	reservedDeviceAliases = map[string]bool{
-		"localhost": true,
-		"wpad":      true,
-		"isatap":    true,
-		"broadcasthost": true,
-	}
 )
 
-// HomeDomainService 描述设备卡片上展示的一键直达服务快捷入口（如 WebUI :8090、NAS :5000、SSH）。
 type HomeDomainService struct {
 	Label  string `yaml:"label,omitempty" json:"label,omitempty"`
-	Scheme string `yaml:"scheme,omitempty" json:"scheme,omitempty"` // "http" | "https" | "ssh"
+	Scheme string `yaml:"scheme,omitempty" json:"scheme,omitempty"`
 	Port   int    `yaml:"port,omitempty" json:"port,omitempty"`
 }
-
-// HomeDomainDevice 描述一台已命名并绑定本地域名的局域网/Tailscale 设备。
 type HomeDomainDevice struct {
 	Alias       string              `yaml:"alias" json:"alias"`
 	DisplayName string              `yaml:"display_name,omitempty" json:"displayName,omitempty"`
 	IP          string              `yaml:"ip" json:"ip"`
 	MAC         string              `yaml:"mac,omitempty" json:"mac,omitempty"`
-	Source      string              `yaml:"source,omitempty" json:"source,omitempty"` // "self" | "lan" | "tailscale" | "manual"
+	Source      string              `yaml:"source,omitempty" json:"source,omitempty"`
 	Wildcard    bool                `yaml:"wildcard,omitempty" json:"wildcard,omitempty"`
 	Services    []HomeDomainService `yaml:"services,omitempty" json:"services,omitempty"`
 	Note        string              `yaml:"note,omitempty" json:"note,omitempty"`
 }
-
-// HomeDomainConfig 定义客户端设备昵称与跨 Tailscale 本地域名解析配置。
 type HomeDomainConfig struct {
 	Enabled      *bool              `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	Suffix       string             `yaml:"suffix,omitempty" json:"suffix,omitempty"`
@@ -57,63 +47,33 @@ type HomeDomainConfig struct {
 	Devices      []HomeDomainDevice `yaml:"devices,omitempty" json:"devices,omitempty"`
 }
 
-// IsEnabled 返回本地域名功能是否处于启用状态（nil 或 true 视为启用）。
-func (h HomeDomainConfig) IsEnabled() bool {
-	return h.Enabled == nil || *h.Enabled
-}
-
-// IsEmpty 判断是否未显式设置任何本地域名配置字段。
+func (h HomeDomainConfig) IsEnabled() bool             { return boolPtrOrTrue(h.Enabled) }
+func (h HomeDomainConfig) IsTailscaleDNSEnabled() bool { return boolPtrOrTrue(h.TailscaleDNS) }
+func (h HomeDomainConfig) IsFollowDHCPEnabled() bool   { return boolPtrOrTrue(h.FollowDHCP) }
 func (h HomeDomainConfig) IsEmpty() bool {
-	return h.Enabled == nil &&
-		strings.TrimSpace(h.Suffix) == "" &&
-		h.TailscaleDNS == nil &&
-		h.FollowDHCP == nil &&
-		len(h.Devices) == 0
+	return h.Enabled == nil && strings.TrimSpace(h.Suffix) == "" && h.TailscaleDNS == nil && h.FollowDHCP == nil && len(h.Devices) == 0
 }
-
-// SetEnabled 显式设置本地域名启用状态。
 func (h *HomeDomainConfig) SetEnabled(v bool) {
-	if h == nil {
-		return
+	if h != nil {
+		h.Enabled = &v
 	}
-	h.Enabled = &v
 }
-
-// IsTailscaleDNSEnabled 返回是否启用内置 Tailscale 专属 Split-DNS 应答器（默认 true）。
-func (h HomeDomainConfig) IsTailscaleDNSEnabled() bool {
-	return h.TailscaleDNS == nil || *h.TailscaleDNS
-}
-
-// SetTailscaleDNSEnabled 设置内置 Tailscale Split-DNS 应答器开关。
 func (h *HomeDomainConfig) SetTailscaleDNSEnabled(v bool) {
-	if h == nil {
-		return
+	if h != nil {
+		h.TailscaleDNS = &v
 	}
-	h.TailscaleDNS = &v
 }
-
-// IsFollowDHCPEnabled 返回 MAC 绑定设备在 DHCP 换 IP 时是否自动跟随更新（默认 true）。
-func (h HomeDomainConfig) IsFollowDHCPEnabled() bool {
-	return h.FollowDHCP == nil || *h.FollowDHCP
-}
-
-// SetFollowDHCPEnabled 设置 DHCP 自动跟随更新开关。
 func (h *HomeDomainConfig) SetFollowDHCPEnabled(v bool) {
-	if h == nil {
-		return
+	if h != nil {
+		h.FollowDHCP = &v
 	}
-	h.FollowDHCP = &v
 }
-
-// EffectiveSuffix 返回归一化后的安全内网域名后缀（默认 "home"）。
 func (h HomeDomainConfig) EffectiveSuffix() string {
 	if norm, err := NormalizeHomeDomainSuffix(h.Suffix); err == nil && norm != "" {
 		return norm
 	}
 	return DefaultHomeDomainSuffix
 }
-
-// NormalizeHomeDomainSuffix 校验并归一化内网域名后缀（默认 home，允许 home.arpa/lan/internal 等 1~2 段私网后缀，拦截 .local 与公网 TLD）。
 func NormalizeHomeDomainSuffix(raw string) (string, error) {
 	s := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "."))
 	if s == "" {
@@ -143,8 +103,6 @@ func NormalizeHomeDomainSuffix(raw string) (string, error) {
 	}
 	return s, nil
 }
-
-// NormalizeDeviceAlias 校验并归一化 RFC 1123 单段英文短域名标签（如 ax3000t / nas / n60-pro）。
 func NormalizeDeviceAlias(raw string) (string, error) {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {
@@ -158,22 +116,18 @@ func NormalizeDeviceAlias(raw string) (string, error) {
 	}
 	return s, nil
 }
-
-// SanitizeSuggestedAlias 将原始主机名（如 Xiaomi_AX3000T、My NAS.local）自动清洗为可直接作为默认建议的合法短域名。
 func SanitizeSuggestedAlias(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {
 		return ""
 	}
-	// 去掉常见的 .local / .lan / .home / .home.arpa / tailnet 尾缀，取首段主机名
 	if dot := strings.IndexByte(s, '.'); dot > 0 {
 		s = s[:dot]
 	}
 	var b strings.Builder
 	prevDash := false
 	for i := range len(s) {
-		ch := s[i]
-		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+		if ch := s[i]; (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
 			b.WriteByte(ch)
 			prevDash = false
 		} else if !prevDash && b.Len() > 0 {
@@ -190,14 +144,11 @@ func SanitizeSuggestedAlias(raw string) string {
 	}
 	return ""
 }
-
-// NormalizeMAC 将 MAC 地址归一化为小写冒号分隔格式（aa:bb:cc:dd:ee:ff）；非合法 6 字节 MAC 返回空串。
 func NormalizeMAC(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	if s == "" {
+	s := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(raw)), "-", ":")
+	if s == "" || s == "00:00:00:00:00:00" || s == "ff:ff:ff:ff:ff:ff" {
 		return ""
 	}
-	s = strings.ReplaceAll(s, "-", ":")
 	parts := strings.Split(s, ":")
 	if len(parts) != 6 {
 		return ""
@@ -207,19 +158,20 @@ func NormalizeMAC(raw string) string {
 			return ""
 		}
 		for i := range 2 {
-			c := p[i]
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			if c := p[i]; !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 				return ""
 			}
 		}
 	}
-	if s == "00:00:00:00:00:00" || s == "ff:ff:ff:ff:ff:ff" {
-		return ""
-	}
 	return s
 }
-
-// Validate 全面校验本地域名配置（后缀合法性、设备别名唯一性、目标 IP 合法性与服务端口合法性）。
+func parseValidHomeIP(raw string) (string, bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil || addr.IsUnspecified() || addr.IsMulticast() {
+		return "", false
+	}
+	return addr.Unmap().String(), true
+}
 func (h HomeDomainConfig) Validate() error {
 	if _, err := NormalizeHomeDomainSuffix(h.Suffix); err != nil {
 		return err
@@ -234,17 +186,14 @@ func (h HomeDomainConfig) Validate() error {
 			return fmt.Errorf("存在重复的设备短域名: %s", alias)
 		}
 		seenAlias[alias] = struct{}{}
-
-		addr, parseErr := netip.ParseAddr(strings.TrimSpace(d.IP))
-		if parseErr != nil || addr.IsUnspecified() || addr.IsMulticast() {
+		if _, ok := parseValidHomeIP(d.IP); !ok {
 			return fmt.Errorf("设备 %s 的目标 IP %q 无效", alias, d.IP)
 		}
 		if strings.TrimSpace(d.MAC) != "" && NormalizeMAC(d.MAC) == "" {
 			return fmt.Errorf("设备 %s 的 MAC 地址 %q 格式无效", alias, d.MAC)
 		}
 		for _, svc := range d.Services {
-			scheme := strings.ToLower(strings.TrimSpace(svc.Scheme))
-			if scheme != "" && scheme != "http" && scheme != "https" && scheme != "ssh" {
+			if scheme := strings.ToLower(strings.TrimSpace(svc.Scheme)); scheme != "" && scheme != "http" && scheme != "https" && scheme != "ssh" {
 				return fmt.Errorf("设备 %s 的快捷服务协议 %q 不受支持（仅支持 http/https/ssh）", alias, svc.Scheme)
 			}
 			if svc.Port < 0 || svc.Port > 65535 {
@@ -254,42 +203,28 @@ func (h HomeDomainConfig) Validate() error {
 	}
 	return nil
 }
-
-// BuildManagedRewrites 将已启用且合法的命名设备编译为确定性排序的 DNS 重写规则列表（含可选 *.alias.<suffix> 通配记录）。
 func (h HomeDomainConfig) BuildManagedRewrites() []DNSRewriteRule {
 	if !h.IsEnabled() || len(h.Devices) == 0 {
 		return nil
 	}
 	suffix := h.EffectiveSuffix()
-	type deviceEntry struct {
-		alias    string
-		ip       string
-		wildcard bool
+	type entry struct {
+		alias, ip string
+		wildcard  bool
 	}
-	entries := make([]deviceEntry, 0, len(h.Devices))
-	seen := make(map[string]struct{}, len(h.Devices))
+	entries, seen := make([]entry, 0, len(h.Devices)), make(map[string]struct{}, len(h.Devices))
 	for _, d := range h.Devices {
 		alias, err := NormalizeDeviceAlias(d.Alias)
-		if err != nil {
+		ip, ok := parseValidHomeIP(d.IP)
+		if err != nil || !ok {
 			continue
 		}
-		addr, err := netip.ParseAddr(strings.TrimSpace(d.IP))
-		if err != nil || addr.IsUnspecified() || addr.IsMulticast() {
-			continue
+		if _, dup := seen[alias]; !dup {
+			seen[alias] = struct{}{}
+			entries = append(entries, entry{alias: alias, ip: ip, wildcard: d.Wildcard})
 		}
-		if _, dup := seen[alias]; dup {
-			continue
-		}
-		seen[alias] = struct{}{}
-		entries = append(entries, deviceEntry{
-			alias:    alias,
-			ip:       addr.Unmap().String(),
-			wildcard: d.Wildcard,
-		})
 	}
-	slices.SortFunc(entries, func(a, b deviceEntry) int {
-		return cmp.Compare(a.alias, b.alias)
-	})
+	slices.SortFunc(entries, func(a, b entry) int { return cmp.Compare(a.alias, b.alias) })
 	out := make([]DNSRewriteRule, 0, len(entries)*2)
 	for _, e := range entries {
 		fqdn := e.alias + "." + suffix
@@ -300,75 +235,57 @@ func (h HomeDomainConfig) BuildManagedRewrites() []DNSRewriteRule {
 	}
 	return out
 }
-
-// ManagedDomainMap 返回全部托管域名（含 *. 通配键，小写）到对应设备的映射，供 DNS 面板徽章与防误删保护使用。
 func (h HomeDomainConfig) ManagedDomainMap() map[string]HomeDomainDevice {
 	if !h.IsEnabled() || len(h.Devices) == 0 {
 		return nil
 	}
-	suffix := h.EffectiveSuffix()
-	out := make(map[string]HomeDomainDevice, len(h.Devices)*2)
+	suffix, out := h.EffectiveSuffix(), make(map[string]HomeDomainDevice, len(h.Devices)*2)
 	for _, d := range h.Devices {
-		alias, err := NormalizeDeviceAlias(d.Alias)
-		if err != nil {
-			continue
-		}
-		fqdn := alias + "." + suffix
-		out[fqdn] = d
-		if d.Wildcard {
-			out["*."+fqdn] = d
+		if alias, err := NormalizeDeviceAlias(d.Alias); err == nil {
+			fqdn := alias + "." + suffix
+			out[fqdn] = d
+			if d.Wildcard {
+				out["*."+fqdn] = d
+			}
 		}
 	}
 	return out
 }
-
-// LookupFriendlyName 按 MAC 优先、IP 兜底反查已命名设备的友好备注与完整本地域名，供流量审计与防绕过界面联动展示。
 func (h HomeDomainConfig) LookupFriendlyName(ipStr, macStr string) (displayName, fqdn string, ok bool) {
 	if len(h.Devices) == 0 {
 		return "", "", false
 	}
-	suffix := h.EffectiveSuffix()
-	normMAC := NormalizeMAC(macStr)
-	var canonIP string
+	suffix, normMAC, canonIP := h.EffectiveSuffix(), NormalizeMAC(macStr), ""
 	if addr, err := netip.ParseAddr(strings.TrimSpace(ipStr)); err == nil {
 		canonIP = addr.Unmap().String()
 	}
-
-	if normMAC != "" {
+	matchDevice := func(pred func(HomeDomainDevice) bool) (string, string, bool) {
 		for _, d := range h.Devices {
-			if NormalizeMAC(d.MAC) == normMAC {
+			if pred(d) {
 				if alias, err := NormalizeDeviceAlias(d.Alias); err == nil {
 					return cmp.Or(strings.TrimSpace(d.DisplayName), alias), alias + "." + suffix, true
 				}
 			}
+		}
+		return "", "", false
+	}
+	if normMAC != "" {
+		if dn, f, found := matchDevice(func(d HomeDomainDevice) bool { return NormalizeMAC(d.MAC) == normMAC }); found {
+			return dn, f, true
 		}
 	}
 	if canonIP != "" {
-		for _, d := range h.Devices {
-			if dAddr, err := netip.ParseAddr(strings.TrimSpace(d.IP)); err == nil && dAddr.Unmap().String() == canonIP {
-				if alias, err := NormalizeDeviceAlias(d.Alias); err == nil {
-					return cmp.Or(strings.TrimSpace(d.DisplayName), alias), alias + "." + suffix, true
-				}
-			}
-		}
+		return matchDevice(func(d HomeDomainDevice) bool {
+			addr, err := netip.ParseAddr(strings.TrimSpace(d.IP))
+			return err == nil && addr.Unmap().String() == canonIP
+		})
 	}
 	return "", "", false
 }
-
-// Clone 深拷贝 HomeDomainConfig 及其所有切片与指针字段。
 func (h HomeDomainConfig) Clone() HomeDomainConfig {
-	out := HomeDomainConfig{
-		Enabled:      cloneBoolPtr(h.Enabled),
-		Suffix:       h.Suffix,
-		TailscaleDNS: cloneBoolPtr(h.TailscaleDNS),
-		FollowDHCP:   cloneBoolPtr(h.FollowDHCP),
+	return HomeDomainConfig{
+		Enabled: cloneBoolPtr(h.Enabled), Suffix: h.Suffix,
+		TailscaleDNS: cloneBoolPtr(h.TailscaleDNS), FollowDHCP: cloneBoolPtr(h.FollowDHCP),
+		Devices: cloneSliceWith(h.Devices, func(d HomeDomainDevice) HomeDomainDevice { d.Services = slices.Clone(d.Services); return d }),
 	}
-	if h.Devices != nil {
-		out.Devices = make([]HomeDomainDevice, len(h.Devices))
-		for i, d := range h.Devices {
-			out.Devices[i] = d
-			out.Devices[i].Services = slices.Clone(d.Services)
-		}
-	}
-	return out
 }

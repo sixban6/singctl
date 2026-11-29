@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -15,66 +16,39 @@ import (
 const minCompressBytes = 1024
 
 var (
-	gzipWriterPool = sync.Pool{
-		New: func() any {
-			gw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
-			return gw
-		},
-	}
-	sniffBufPool = sync.Pool{
-		New: func() any {
-			return bytes.NewBuffer(make([]byte, 0, minCompressBytes))
-		},
-	}
+	gzipWriterPool = sync.Pool{New: func() any { gw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed); return gw }}
+	sniffBufPool   = sync.Pool{New: func() any { return bytes.NewBuffer(make([]byte, 0, minCompressBytes)) }}
 )
 
-// PoolGzip 返回包装 next 的低分配透明 Gzip 中间件。
 func PoolGzip(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ServeGzip(w, r, next)
-	}
+	return func(w http.ResponseWriter, r *http.Request) { ServeGzip(w, r, next) }
 }
 
-// ServeGzip 对体积达到 >= 1024B 的文本/JSON 响应透明启用 sync.Pool Gzip 压缩，保留 Flusher 与 Hijacker 能力。
 func ServeGzip(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
 	if next == nil {
 		return
 	}
-	if r == nil ||
-		r.Method == http.MethodHead ||
-		r.Header.Get("Upgrade") != "" ||
+	if r == nil || r.Method == http.MethodHead || r.Header.Get("Upgrade") != "" ||
 		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") ||
-		strings.HasSuffix(r.URL.Path, "/stream") ||
-		w.Header().Get("Content-Encoding") != "" ||
+		strings.HasSuffix(r.URL.Path, "/stream") || w.Header().Get("Content-Encoding") != "" ||
 		!acceptsGzip(r.Header.Get("Accept-Encoding")) {
 		next(w, r)
 		return
 	}
-
-	gw := &gzipResponseWriter{
-		w:          w,
-		statusCode: http.StatusOK,
-		buf:        sniffBufPool.Get().(*bytes.Buffer),
-	}
+	gw := &gzipResponseWriter{w: w, statusCode: http.StatusOK, buf: sniffBufPool.Get().(*bytes.Buffer)}
 	gw.buf.Reset()
 	defer gw.finish()
-
 	next(gw, r)
 }
 
 func acceptsGzip(header string) bool {
-	if header == "" {
-		return false
-	}
 	for part := range strings.SplitSeq(header, ",") {
-		part = strings.TrimSpace(strings.ToLower(part))
-		name, params, hasParams := strings.Cut(part, ";")
-		if strings.TrimSpace(name) != "gzip" && strings.TrimSpace(name) != "*" {
+		name, params, hasParams := strings.Cut(strings.TrimSpace(strings.ToLower(part)), ";")
+		if name = strings.TrimSpace(name); name != "gzip" && name != "*" {
 			continue
 		}
 		if hasParams {
-			pClean := strings.ReplaceAll(params, " ", "")
-			if pClean == "q=0" || pClean == "q=0.0" || pClean == "q=0.00" || pClean == "q=0.000" {
+			if p := strings.ReplaceAll(params, " ", ""); p == "q=0" || p == "q=0.0" || p == "q=0.00" || p == "q=0.000" {
 				return false
 			}
 		}
@@ -83,45 +57,32 @@ func acceptsGzip(header string) bool {
 	return false
 }
 
+var skipCompressCTPrefixes = []string{"text/event-stream", "image/", "video/", "audio/", "font/", "application/gzip", "application/zip"}
+
 func isCompressibleResponse(h http.Header, status int) bool {
-	if (status >= 100 && status < 200) || status == http.StatusNoContent || status == http.StatusNotModified {
-		return false
-	}
-	if h.Get("Content-Encoding") != "" {
+	if (status >= 100 && status < 200) || status == http.StatusNoContent || status == http.StatusNotModified || h.Get("Content-Encoding") != "" {
 		return false
 	}
 	ct := strings.ToLower(strings.TrimSpace(h.Get("Content-Type")))
-	if ct == "" {
-		return true
-	}
-	for _, skip := range []string{
-		"text/event-stream", "image/", "video/", "audio/", "font/", "application/gzip", "application/zip",
-	} {
-		if strings.HasPrefix(ct, skip) {
-			return false
-		}
-	}
-	return true
+	return ct == "" || !slices.ContainsFunc(skipCompressCTPrefixes, func(p string) bool { return strings.HasPrefix(ct, p) })
 }
 
 type gzipResponseWriter struct {
-	w           http.ResponseWriter
-	statusCode  int
-	wroteHeader bool
-	decided     bool
-	compressing bool
-	buf         *bytes.Buffer
-	gz          *gzip.Writer
+	w                                 http.ResponseWriter
+	statusCode                        int
+	wroteHeader, decided, compressing bool
+	buf                               *bytes.Buffer
+	gz                                *gzip.Writer
 }
 
-func (g *gzipResponseWriter) Header() http.Header { return g.w.Header() }
+func (g *gzipResponseWriter) Header() http.Header         { return g.w.Header() }
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter { return g.w }
 
 func (g *gzipResponseWriter) WriteHeader(code int) {
 	if g.wroteHeader {
 		return
 	}
-	g.statusCode = code
-	g.wroteHeader = true
+	g.statusCode, g.wroteHeader = code, true
 	if !g.decided && !isCompressibleResponse(g.w.Header(), code) {
 		g.decideRaw()
 	}
@@ -168,12 +129,8 @@ func (g *gzipResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return nil, nil, http.ErrNotSupported
 }
 
-func (g *gzipResponseWriter) Unwrap() http.ResponseWriter { return g.w }
-
 func (g *gzipResponseWriter) startCompress() error {
-	g.decided = true
-	g.compressing = true
-
+	g.decided, g.compressing = true, true
 	h := g.w.Header()
 	h.Del("Content-Length")
 	h.Set("Content-Encoding", "gzip")
@@ -181,11 +138,9 @@ func (g *gzipResponseWriter) startCompress() error {
 	if g.wroteHeader {
 		g.w.WriteHeader(g.statusCode)
 	}
-
 	gz := gzipWriterPool.Get().(*gzip.Writer)
 	gz.Reset(g.w)
 	g.gz = gz
-
 	if g.buf != nil && g.buf.Len() > 0 {
 		if _, err := g.gz.Write(g.buf.Bytes()); err != nil {
 			g.releaseBuf()
@@ -197,8 +152,7 @@ func (g *gzipResponseWriter) startCompress() error {
 }
 
 func (g *gzipResponseWriter) decideRaw() {
-	g.decided = true
-	g.compressing = false
+	g.decided, g.compressing = true, false
 	if g.wroteHeader {
 		g.w.WriteHeader(g.statusCode)
 	}

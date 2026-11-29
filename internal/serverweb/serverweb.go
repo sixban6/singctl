@@ -1,4 +1,4 @@
-// 文件职责：组装服务端 Web 管理面板薄控制面、66 条 HTTP 路由注册、确定性三阶段生命周期与领域协作者显式注入。
+// 文件职责：组装服务端 Web 管理面板薄控制面、路由表装配、确定性三阶段生命周期、配置事务与共享辅助原语。
 package serverweb
 
 import (
@@ -10,21 +10,27 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"singctl/internal/common/execx"
+	"singctl/internal/common/fsx"
 	"singctl/internal/common/httpx"
 	"singctl/internal/common/socktune"
+	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/deploy"
 	"singctl/internal/fleet"
 	"singctl/internal/heal"
 	"singctl/internal/lifecycle"
 	"singctl/internal/logger"
+	"singctl/internal/platform/servicemgr"
 	"singctl/internal/sniff"
 	"singctl/internal/subhub"
 	"singctl/internal/telemetry"
@@ -35,12 +41,12 @@ const sessionCookieName = "singctl_server_session"
 // Options 服务端 Web 界面配置。
 type Options struct {
 	ConfigPath        string
-	ConfigStore       *config.Store // (可选) 外部注入的配置快照仓库；为空时自动按 ConfigPath 创建
-	SingBoxConfigPath string        // (可选) sing-box 配置文件路径，默认 /etc/sing-box/config.json
-	SubStoreDir       string        // (可选) SubHub 数据存储目录，默认 /etc/sub-store
-	FleetFilePath     string        // (可选) 节点舰队存储文件路径，默认 <ConfigDir>/fleet.yaml
-	BanFilePath       string        // (可选) 防爆破封禁列表存储文件 (默认: <ConfigDir>/.serverweb_bans.json)
-	AuditFilePath     string        // (可选) 管理操作审计日志存储文件 (默认: <ConfigDir>/.serverweb_audit.json)
+	ConfigStore       *config.Store
+	SingBoxConfigPath string
+	SubStoreDir       string
+	FleetFilePath     string
+	BanFilePath       string
+	AuditFilePath     string
 	Listen            string
 	Username          string
 	Password          string
@@ -50,15 +56,15 @@ type Options struct {
 
 // Deps 定义控制面测试可替换协作者依赖（未设置字段自动回退生产默认实现）。
 type Deps struct {
-	CmdRunner          execx.Runner
-	ServiceConfigPaths map[string]string
-	SingBoxBin         string
-	ConfigLoader       func(string) (*config.Config, error)
-	StatusProber       func() map[string]ServiceProbeSnapshot
-	HealScanner        func(ctx context.Context, configPath, currentVer string) heal.StatusReport
-	WarpApplyDeps      *deploy.LiveWarpApplyDeps
-	WarpDaemonProbe    func(forceRefresh bool) WarpDaemonStatus
-	WarpPortChecker    func() bool
+	CmdRunner                     execx.Runner
+	ServiceConfigPaths            map[string]string
+	SingBoxBin                    string
+	ConfigLoader                  func(string) (*config.Config, error)
+	StatusProber                  func() map[string]ServiceProbeSnapshot
+	HealScanner                   func(ctx context.Context, configPath, currentVer string) heal.StatusReport
+	WarpApplyDeps                 *deploy.LiveWarpApplyDeps
+	WarpDaemonProbe               func(forceRefresh bool) WarpDaemonStatus
+	WarpPortChecker               func() bool
 	WarpExitFetcher               func(timeout time.Duration) (ip, loc, traceRaw string, ok bool)
 	WarpRotateIdentity            func(previousIP string) (string, string, error)
 	WarpWatchdogDeps              *WarpWatchdogDeps
@@ -78,7 +84,7 @@ const (
 	MaxActiveSessions  = 50
 )
 
-// Server 服务端 Web 薄控制面实例（状态与锁按子职责内聚下沉至各领域协作者）。
+// Server 服务端 Web 薄控制面实例。
 type Server struct {
 	opts               Options
 	Mux                *http.ServeMux
@@ -103,8 +109,7 @@ type Server struct {
 
 // New 创建服务端 Web 实例并完成领域协作者装配与路由注册。
 func New(opts Options) *Server {
-	pendingAck := false
-	gatewayToken := ""
+	pendingAck, gatewayToken := false, ""
 	var initialCfg *config.Config
 	if opts.ConfigPath != "" {
 		if cfg, err := config.Load(opts.ConfigPath); err == nil && cfg != nil {
@@ -112,12 +117,8 @@ func New(opts Options) *Server {
 				_ = config.Save(opts.ConfigPath, cfg)
 			}
 			initialCfg = cfg
-			if opts.Username == "" {
-				opts.Username = cfg.Server.GetWebAdminUsername()
-			}
-			if opts.Password == "" {
-				opts.Password = cfg.Server.GetWebAdminPassword()
-			}
+			opts.Username = cmp.Or(opts.Username, cfg.Server.GetWebAdminUsername())
+			opts.Password = cmp.Or(opts.Password, cfg.Server.GetWebAdminPassword())
 			if opts.Listen == "" || opts.Listen == DefaultListenAddr {
 				opts.Listen = fmt.Sprintf("127.0.0.1:%d", cfg.Server.GetWebAdminPort())
 			}
@@ -125,34 +126,23 @@ func New(opts Options) *Server {
 			gatewayToken = config.DeriveGatewayToken(cfg.Server.GetWebAdminPath())
 		}
 	}
-	if opts.Listen == "" {
-		opts.Listen = DefaultListenAddr
-	}
-	if opts.Username == "" {
-		opts.Username = "singctl"
-	}
+	opts.Listen = cmp.Or(opts.Listen, DefaultListenAddr)
+	opts.Username = cmp.Or(opts.Username, "singctl")
 
 	banFile := resolveBanFilePath(opts)
 	if banFile != "" {
 		CleanupStaleServerWebTmpFiles(filepath.Dir(banFile))
 	}
-	auditFile := resolveAuditFilePath(opts)
-	cliToken := ensureCLIToken(ResolveCLITokenPath(opts.ConfigPath))
-
 	subStore := subhub.NewStore(opts.SubStoreDir, "")
-	fleetFile := opts.FleetFilePath
-	if fleetFile == "" {
-		fleetFile = fleet.ResolveFleetFilePath(opts.ConfigPath)
-	}
-	fleetStore := fleet.NewStore(fleetFile)
-	fleetMgr := fleet.NewManager(fleetStore, subStore)
+	fleetFile := cmp.Or(opts.FleetFilePath, fleet.ResolveFleetFilePath(opts.ConfigPath))
+	fleetMgr := fleet.NewManager(fleet.NewStore(fleetFile), subStore)
 	if opts.ConfigPath != "" {
 		fleetMgr.ConfigPath = opts.ConfigPath
 	}
 
 	limiter := NewIPLimiter(3, 10*time.Minute, 15*time.Minute, banFile)
-	geo := NewIPGeoResolver(resolveGeoFilePath(opts))
-	sniffTracker := NewSniffTracker(geo, limiter, resolveSniffFilePath(opts))
+	geo := NewIPGeoResolver(resolveStateFilePath("", opts.ConfigPath, ".serverweb_geo_cache.json"))
+	sniffTracker := NewSniffTracker(geo, limiter, resolveStateFilePath("", opts.ConfigPath, ".serverweb_sniff.json"))
 	wireSniffRemoteProvider(sniffTracker, fleetMgr)
 
 	cfgStore := opts.ConfigStore
@@ -170,10 +160,10 @@ func New(opts Options) *Server {
 		telemetry:          telemetry.NewCollector(opts.SingBoxConfigPath),
 		fleet:              fleetMgr,
 		limiter:            limiter,
-		audit:              NewAuditManager(auditFile),
+		audit:              NewAuditManager(resolveStateFilePath(opts.AuditFilePath, opts.ConfigPath, ".serverweb_audit.json")),
 		geo:                geo,
 		sniff:              sniffTracker,
-		cliToken:           cliToken,
+		cliToken:           ensureCLIToken(ResolveCLITokenPath(opts.ConfigPath)),
 		passwordPendingAck: pendingAck,
 		gatewayToken:       gatewayToken,
 		Sessions:           make(map[string]SessionRecord),
@@ -183,35 +173,43 @@ func New(opts Options) *Server {
 	if initialCfg != nil {
 		s.updateConfigCache(initialCfg)
 	}
-
 	s.mountStaticRoutes()
-
 	s.registerRoutes()
 	return s
 }
 
 func (s *Server) mountStaticRoutes() {
+	wrap := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			applyServerWebBaseSecurityHeaders(w)
+			if strings.HasPrefix(r.URL.Path, "/assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+				w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 	if staticContent, err := fs.Sub(staticFS, "static"); err == nil {
-		if _, statErr := fs.Stat(staticContent, "index.html"); statErr == nil {
-			fileServer := http.FileServer(http.FS(staticContent))
-			s.Mux.Handle("/", wrapStaticCacheHeaders(fileServer))
+		_, hasPlain := fs.Stat(staticContent, "index.html")
+		_, hasGzip := fs.Stat(staticContent, "index.html.gz")
+		if hasPlain == nil || hasGzip == nil {
+			s.Mux.Handle("/", wrap(httpx.NewStaticHandler(staticContent)))
 			return
 		}
 	}
-	s.Mux.Handle("/", wrapStaticCacheHeaders(http.HandlerFunc(serveLiteStaticPlaceholder)))
-}
-
-func serveLiteStaticPlaceholder(w http.ResponseWriter, r *http.Request) {
-	switch r.URL.Path {
-	case "/", "/index.html":
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte("<!doctype html><html><head><meta charset=\"utf-8\"><title>SingCtl Lite</title><script src=\"/assets/lite-notice.js\"></script></head><body>SingCtl -lite 客户端精简构建未内嵌服务端 Web 管理静态资源，服务端请安装标准完整版。</body></html>"))
-	case "/assets/lite-notice.js":
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		_, _ = w.Write([]byte("// singctl lite build: server web static bundle omitted\n"))
-	default:
-		http.NotFound(w, r)
-	}
+	s.Mux.Handle("/", wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/", "/index.html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"><title>SingCtl Lite</title><script src="/assets/lite-notice.js"></script></head><body>SingCtl -lite 客户端精简构建未内嵌服务端 Web 管理静态资源，服务端请安装标准完整版。</body></html>`))
+		case "/assets/lite-notice.js":
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			_, _ = w.Write([]byte("// singctl lite build: server web static bundle omitted\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	})))
 }
 
 func wireSniffRemoteProvider(tracker *SniffTracker, fleetMgr *fleet.Manager) {
@@ -237,11 +235,8 @@ func wireSniffRemoteProvider(tracker *SniffTracker, fleetMgr *fleet.Manager) {
 			out := make([]sniff.RemoteTarget, 0, len(nodes))
 			for _, n := range nodes {
 				out = append(out, sniff.RemoteTarget{
-					ID:      n.ID,
-					Name:    cmp.Or(n.Name, n.ID),
-					Host:    cmp.Or(n.Host, n.Domain),
-					Enabled: n.Enabled,
-					Online:  n.Online,
+					ID: n.ID, Name: cmp.Or(n.Name, n.ID), Host: cmp.Or(n.Host, n.Domain),
+					Enabled: n.Enabled, Online: n.Online,
 				})
 			}
 			return out, nil
@@ -297,7 +292,6 @@ func (s *Server) SetDeps(d Deps) {
 		s.deps.CaddyAsyncRestartDelayForTest = d.CaddyAsyncRestartDelayForTest
 	}
 	s.mu.Unlock()
-
 	if s.warp != nil {
 		if d.WarpDaemonProbe != nil {
 			s.warp.prober.DaemonProbe = d.WarpDaemonProbe
@@ -320,26 +314,13 @@ func (s *Server) snapshotDeps() Deps {
 	return s.deps
 }
 
-// FleetManager 暴露底层舰队编排管理器。
 func (s *Server) FleetManager() *fleet.Manager { return s.fleet }
-
-// SubStore 暴露底层 SubHub 存储实例。
-func (s *Server) SubStore() *subhub.Store { return s.subStore }
-
-// SniffTracker 暴露底层嗅探雷达追踪器。
-func (s *Server) SniffTracker() *SniffTracker { return s.sniff }
-
-// GeoResolver 暴露底层实例级 GeoIP 解析器。
-func (s *Server) GeoResolver() *IPGeoResolver { return s.geo }
-
-// Limiter 暴露底层登录防爆破限流器。
-func (s *Server) Limiter() *IPLimiter { return s.limiter }
-
-// AuditManager 暴露底层操作审计日志管理器。
-func (s *Server) AuditManager() *AuditManager { return s.audit }
-
-// CLIToken 返回本机回环 CLI 管理令牌。
-func (s *Server) CLIToken() string { return s.cliToken }
+func (s *Server) SubStore() *subhub.Store      { return s.subStore }
+func (s *Server) SniffTracker() *SniffTracker  { return s.sniff }
+func (s *Server) GeoResolver() *IPGeoResolver  { return s.geo }
+func (s *Server) Limiter() *IPLimiter          { return s.limiter }
+func (s *Server) AuditManager() *AuditManager  { return s.audit }
+func (s *Server) CLIToken() string             { return s.cliToken }
 
 // SeedStatusCaches 预置组件版本与证书健康快照缓存（供测试隔离外部子进程调用）。
 func (s *Server) SeedStatusCaches(versions map[string]string, certs []CertHealth) {
@@ -356,10 +337,9 @@ func (s *Server) SeedStatusCaches(versions map[string]string, certs []CertHealth
 
 // SeedHealCache 预置安全自愈状态缓存与采集时间。
 func (s *Server) SeedHealCache(rep *heal.StatusReport, fetchedAt time.Time) {
-	if s.caches == nil || s.caches.heal == nil || rep == nil {
-		return
+	if s.caches != nil && s.caches.heal != nil && rep != nil {
+		s.caches.heal.set(rep, fetchedAt)
 	}
-	s.caches.heal.set(rep, fetchedAt)
 }
 
 // SeedWarpExitCache 预置本地 WARP 出口 IP 与地区缓存。
@@ -369,117 +349,94 @@ func (s *Server) SeedWarpExitCache(ip, loc string, at time.Time) {
 	}
 }
 
-// serverWebCSP 服务端管理面板严格纯同源 CSP，彻底阻断任何未授权外部脚本与外泄连接。
 const serverWebCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
 
 func applyServerWebBaseSecurityHeaders(w http.ResponseWriter) {
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Content-Security-Policy", serverWebCSP)
+	httpx.ApplySecurityHeaders(w, serverWebCSP, false, false)
 }
 
-func wrapStaticCacheHeaders(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		applyServerWebBaseSecurityHeaders(w)
-		if strings.HasPrefix(r.URL.Path, "/assets/") {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		} else if r.URL.Path == "/" || r.URL.Path == "/index.html" {
-			w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
-		}
-		next.ServeHTTP(w, r)
-	})
+func applySecurityResponseHeaders(w http.ResponseWriter) {
+	httpx.ApplySecurityHeaders(w, serverWebCSP, false, true)
 }
 
 func (s *Server) registerRoutes() {
-	// 状态与总览
-	s.Mux.HandleFunc("GET /api/server/status", s.guard(s.handleStatus))
-	s.Mux.HandleFunc("GET /api/server/nodes", s.guard(s.handleNodes))
-
-	// 实时流量与分流遥测驾驶舱
-	s.Mux.HandleFunc("GET /api/server/telemetry/snapshot", s.guard(s.handleTelemetrySnapshot))
-	s.Mux.HandleFunc("GET /api/server/telemetry/stream", s.guard(s.handleTelemetrySSE))
-	s.Mux.HandleFunc("POST /api/server/telemetry/enable", s.guard(s.handleEnableTelemetry))
-
-	// 原生 SubHub 订阅管理与防盗刷访问审计
-	s.Mux.HandleFunc("GET /api/server/subscriptions", s.guard(s.handleSubscriptions))
-	s.Mux.HandleFunc("POST /api/server/subscriptions/sources", s.guard(s.handleUpsertSubscriptionSource))
-	s.Mux.HandleFunc("POST /api/server/subscriptions/sources/refresh", s.guard(s.handleRefreshSubscriptionSources))
-	s.Mux.HandleFunc("DELETE /api/server/subscriptions/sources", s.guard(s.handleDeleteSubscriptionSource))
-	s.Mux.HandleFunc("POST /api/server/subscriptions/rotate-key", s.guard(s.handleRotateSubscriptionKey))
-	s.Mux.HandleFunc("GET /api/server/subscriptions/preview", s.guard(s.handlePreviewSubscription))
-	s.Mux.HandleFunc("GET /api/server/subscriptions/audit", s.guard(s.handleListSubscriptionAccessLogs))
-	s.Mux.HandleFunc("DELETE /api/server/subscriptions/audit", s.guard(s.handleClearSubscriptionAccessLogs))
-
-	// 多节点舰队编排 (Multi-Node Fleet)
-	s.Mux.HandleFunc("GET /api/server/fleet", s.guard(s.handleFleetList))
-	s.Mux.HandleFunc("POST /api/server/fleet/probe", s.guard(s.handleFleetProbe))
-	s.Mux.HandleFunc("GET /api/server/fleet/defaults", s.guard(s.handleFleetDefaults))
-	s.Mux.HandleFunc("POST /api/server/fleet/preview-bootstrap", s.guard(s.handleFleetPreviewBootstrap))
-	s.Mux.HandleFunc("POST /api/server/fleet/nodes", s.guard(s.handleFleetUpsertNode))
-	s.Mux.HandleFunc("DELETE /api/server/fleet/nodes", s.guard(s.handleFleetDeleteNode))
-	s.Mux.HandleFunc("POST /api/server/fleet/action", s.guard(s.handleFleetAction))
-	s.Mux.HandleFunc("POST /api/server/fleet/bootstrap", s.guard(s.handleFleetBootstrap))
-
-	// 四核服务生命周期与配置编辑
-	s.Mux.HandleFunc("POST /api/server/action", s.guard(s.handleAction))
-	s.Mux.HandleFunc("POST /api/server/service/action", s.guard(s.handleServiceAction))
-	s.Mux.HandleFunc("GET /api/server/service/check-update", s.guard(s.handleCheckServiceUpdate))
-	s.Mux.HandleFunc("POST /api/server/service/upgrade", s.guard(s.handleUpgradeService))
-	s.Mux.HandleFunc("GET /api/server/service/logs", s.guard(s.handleServiceLogs))
-	s.Mux.HandleFunc("GET /api/server/service/config", s.guard(s.handleServiceConfig))
-	s.Mux.HandleFunc("PUT /api/server/service/config", s.guard(s.handleUpdateServiceConfig))
-	s.Mux.HandleFunc("GET /api/server/logs/stream", s.guard(s.handleLogsSSE))
-
-	// 网络诊断、体检与隐蔽安全管理
-	s.Mux.HandleFunc("GET /api/server/net/return", s.guard(s.handleNetReturn))
-	s.Mux.HandleFunc("POST /api/server/net/return", s.guard(s.handleNetReturn))
-	s.Mux.HandleFunc("POST /api/server/bbr", s.guard(s.handleEnableBBR))
-	s.Mux.HandleFunc("GET /api/server/socket-tune", s.guard(s.handleGetSocketTune))
-	s.Mux.HandleFunc("POST /api/server/socket-tune", s.guard(s.handleApplySocketTune))
-	s.Mux.HandleFunc("GET /api/server/warp/diagnose", s.guard(s.handleWarpDiagnose))
-	s.Mux.HandleFunc("GET /api/server/warp/routing", s.guard(s.handleGetWarpRouting))
-	s.Mux.HandleFunc("PUT /api/server/warp/routing", s.guard(s.handleUpdateWarpRouting))
-	s.Mux.HandleFunc("POST /api/server/warp/quick-switch", s.guard(s.handleQuickSwitchWarp))
-	s.Mux.HandleFunc("GET /api/server/warp/connections", s.guard(s.handleGetWarpConnections))
-	s.Mux.HandleFunc("POST /api/server/warp/action", s.guard(s.handleWarpAction))
-	s.Mux.HandleFunc("POST /api/server/path/regenerate", s.guard(s.handleRegeneratePath))
-	s.Mux.HandleFunc("POST /api/server/mask-site/regenerate", s.guard(s.handleRegenerateMaskSite))
-	s.Mux.HandleFunc("PUT /api/server/sni", s.guard(s.handleUpdateSNI))
-	s.Mux.HandleFunc("PUT /api/server/cf-token", s.guard(s.handleUpdateCFToken))
-	s.Mux.HandleFunc("PUT /api/server/credentials", s.guard(s.handleUpdateCredentials))
-	s.Mux.HandleFunc("POST /api/server/credentials/ack", s.guard(s.handleAckCredentials))
-	s.Mux.HandleFunc("GET /api/server/session/url", s.guard(s.handleSessionURL))
-	s.Mux.HandleFunc("GET /api/server/bans", s.guard(s.handleListBans))
-	s.Mux.HandleFunc("POST /api/server/unban", s.guard(s.handleUnban))
-	s.Mux.HandleFunc("GET /api/server/security/sniffers", s.guard(s.handleGetSniffers))
-	s.Mux.HandleFunc("POST /api/server/security/block", s.guard(s.handleBlockSniffer))
-	s.Mux.HandleFunc("POST /api/server/security/unblock", s.guard(s.handleUnban))
-	s.Mux.HandleFunc("GET /api/server/certs", s.guard(s.handleInspectCerts))
-	s.Mux.HandleFunc("POST /api/server/backup/export", s.guard(s.handleBackupExport))
-	s.Mux.HandleFunc("POST /api/server/backup/restore", s.guard(s.handleBackupRestore))
-	s.Mux.HandleFunc("GET /api/server/audit-logs", s.guard(s.handleListAuditLogs))
-	s.Mux.HandleFunc("GET /api/server/doctor", s.guard(s.handleDoctor))
-	s.Mux.HandleFunc("GET /api/server/diagnose/unlock", s.guard(s.handleUnlockDiagnose))
-	s.Mux.HandleFunc("GET /api/server/camouflage/defaults", s.guard(s.handleCamouflageDefaults))
-	s.Mux.HandleFunc("POST /api/server/camouflage/probe", s.guard(s.handleCamouflageProbe))
-
-	// 三层自动化安全漏洞自愈中心
-	s.Mux.HandleFunc("GET /api/server/heal/status", s.guard(s.handleHealStatus))
-	s.Mux.HandleFunc("POST /api/server/heal/run", s.guard(s.handleHealRun))
-	s.Mux.HandleFunc("PUT /api/server/heal/policy", s.guard(s.handleHealPolicy))
-
-	// 认证 API (公开访问)
+	routes := []struct {
+		pat string
+		h   http.HandlerFunc
+	}{
+		{"GET /api/server/status", s.handle(s.handleStatus)},
+		{"GET /api/server/nodes", s.handle(s.handleNodes)},
+		{"GET /api/server/telemetry/snapshot", s.handle(s.handleTelemetrySnapshot)},
+		{"GET /api/server/telemetry/stream", s.handleTelemetrySSE},
+		{"POST /api/server/telemetry/enable", s.handle(s.handleEnableTelemetry)},
+		{"GET /api/server/subscriptions", s.handle(s.handleSubscriptions)},
+		{"POST /api/server/subscriptions/sources", handleBody(false, "", s.handleUpsertSubscriptionSource)},
+		{"POST /api/server/subscriptions/sources/refresh", s.handleRefreshSubscriptionSources},
+		{"DELETE /api/server/subscriptions/sources", handleBody(true, "", s.handleDeleteSubscriptionSource)},
+		{"POST /api/server/subscriptions/rotate-key", s.handle(s.handleRotateSubscriptionKey)},
+		{"GET /api/server/subscriptions/preview", s.handle(s.handlePreviewSubscription)},
+		{"GET /api/server/subscriptions/audit", s.handle(s.handleListSubscriptionAccessLogs)},
+		{"DELETE /api/server/subscriptions/audit", s.handle(s.handleClearSubscriptionAccessLogs)},
+		{"GET /api/server/fleet", s.handle(s.handleFleetList)},
+		{"POST /api/server/fleet/probe", handleBody(true, "", s.handleFleetProbe)},
+		{"GET /api/server/fleet/defaults", s.handle(s.handleFleetDefaults)},
+		{"POST /api/server/fleet/preview-bootstrap", handleBody(false, "", s.handleFleetPreviewBootstrap)},
+		{"POST /api/server/fleet/nodes", handleBody(false, "", s.handleFleetUpsertNode)},
+		{"DELETE /api/server/fleet/nodes", handleBody(true, "", s.handleFleetDeleteNode)},
+		{"POST /api/server/fleet/action", handleBody(false, "无效的 JSON 请求", s.handleFleetAction)},
+		{"POST /api/server/fleet/bootstrap", handleBody(false, "", s.handleFleetBootstrap)},
+		{"POST /api/server/action", handleBody(false, "无效的 JSON 请求", s.handleAction)},
+		{"POST /api/server/service/action", handleBody(false, "无效的 JSON 请求", s.handleServiceAction)},
+		{"GET /api/server/service/check-update", s.handle(s.handleCheckServiceUpdate)},
+		{"POST /api/server/service/upgrade", handleBody(false, "缺少升级目标服务名称", s.handleUpgradeService)},
+		{"GET /api/server/service/logs", s.handle(s.handleServiceLogs)},
+		{"GET /api/server/service/config", s.handle(s.handleServiceConfig)},
+		{"PUT /api/server/service/config", handleBody(false, "无效的请求格式", s.handleUpdateServiceConfig)},
+		{"GET /api/server/logs/stream", s.handleLogsSSE},
+		{"GET /api/server/net/return", s.handle(s.handleNetReturn)},
+		{"POST /api/server/net/return", s.handle(s.handleNetReturn)},
+		{"POST /api/server/bbr", s.handle(s.handleEnableBBR)},
+		{"GET /api/server/socket-tune", s.handle(s.handleGetSocketTune)},
+		{"POST /api/server/socket-tune", s.handleApplySocketTune},
+		{"GET /api/server/warp/diagnose", s.handle(s.handleWarpDiagnose)},
+		{"GET /api/server/warp/routing", s.handle(s.handleGetWarpRouting)},
+		{"PUT /api/server/warp/routing", handleBody(false, "无效的 JSON 请求格式", s.handleUpdateWarpRouting)},
+		{"POST /api/server/warp/quick-switch", handleBody(false, "请提供要切换的目标域名或 IP/CIDR", s.handleQuickSwitchWarp)},
+		{"GET /api/server/warp/connections", s.handle(s.handleGetWarpConnections)},
+		{"POST /api/server/warp/action", handleBody(false, "无效的 JSON 请求", s.handleWarpAction)},
+		{"POST /api/server/path/regenerate", s.handle(s.handleRegeneratePath)},
+		{"POST /api/server/mask-site/regenerate", s.handle(s.handleRegenerateMaskSite)},
+		{"PUT /api/server/sni", handleBody(false, "SNI 域名不能为空", s.handleUpdateSNI)},
+		{"PUT /api/server/cf-token", handleBody(false, "Cloudflare Token 不能为空", s.handleUpdateCFToken)},
+		{"PUT /api/server/credentials", s.handleUpdateCredentials},
+		{"POST /api/server/credentials/ack", handleBody(true, "", s.handleAckCredentials)},
+		{"GET /api/server/session/url", s.handle(s.handleSessionURL)},
+		{"GET /api/server/bans", s.handle(s.handleListBans)},
+		{"POST /api/server/unban", handleBody(true, "", s.handleUnban)},
+		{"GET /api/server/security/sniffers", s.handle(s.handleGetSniffers)},
+		{"POST /api/server/security/block", handleBody(false, "请提供要封禁的 IP 地址或 /24 网段", s.handleBlockSniffer)},
+		{"POST /api/server/security/unblock", handleBody(true, "", s.handleUnban)},
+		{"GET /api/server/certs", s.handle(s.handleInspectCerts)},
+		{"POST /api/server/backup/export", httpx.HandleBodyWithPrep(applySecurityResponseHeaders, 4096, false, "无效的请求格式", s.handleBackupExport)},
+		{"POST /api/server/backup/restore", handleBody(false, "无效的请求或备份文件超过 4MB 上限", s.handleBackupRestore)},
+		{"GET /api/server/audit-logs", s.handle(s.handleListAuditLogs)},
+		{"GET /api/server/doctor", s.handle(s.handleDoctor)},
+		{"GET /api/server/diagnose/unlock", s.handle(s.handleUnlockDiagnose)},
+		{"GET /api/server/camouflage/defaults", s.handle(s.handleCamouflageDefaults)},
+		{"POST /api/server/camouflage/probe", handleBody(true, "", s.handleCamouflageProbe)},
+		{"GET /api/server/heal/status", s.handle(s.handleHealStatus)},
+		{"POST /api/server/heal/run", handleBody(true, "", s.handleHealRun)},
+		{"PUT /api/server/heal/policy", handleBody(false, "", s.handleHealPolicy)},
+	}
+	for _, rt := range routes {
+		s.Mux.HandleFunc(rt.pat, s.guard(rt.h))
+	}
 	s.Mux.HandleFunc("POST /api/server/login", s.handleLogin)
 	s.Mux.HandleFunc("POST /api/server/logout", s.handleLogout)
 }
 
-// ListenAndServe 启动 HTTP 服务（阻塞直至服务退出）。
-func (s *Server) ListenAndServe() error {
-	return s.ServeContext(context.Background())
-}
+func (s *Server) ListenAndServe() error { return s.ServeContext(context.Background()) }
 
-// buildLifecycle 构建服务端后台协程与持久化落盘的确定性三阶段生命周期编排组。
 func (s *Server) buildLifecycle(patrolCtx context.Context, cancelPatrol context.CancelFunc) *lifecycle.Group {
 	g := lifecycle.NewGroup()
 	g.Add(
@@ -549,7 +506,6 @@ func (s *Server) ServeContext(ctx context.Context) error {
 	if s.opts.OnReady != nil {
 		s.opts.OnReady(ln.Addr().String())
 	}
-
 	logger.Success("SingCtl 服务端管理面板已启动")
 	logger.Info("  ➜  http://%s", ln.Addr().String())
 
@@ -565,12 +521,7 @@ func (s *Server) ServeContext(ctx context.Context) error {
 		_ = lc.Close()
 	}()
 
-	srv := &http.Server{
-		Handler:           s.Mux,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
-
+	srv := &http.Server{Handler: s.Mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	serveDone := make(chan struct{})
 	defer close(serveDone)
 	go func() {
@@ -619,6 +570,21 @@ func (s *Server) readConfigOrNil() *config.Config {
 	return nil
 }
 
+func (s *Server) requireConfig() (*config.Config, error) {
+	cfg, err := s.loadConfigSnapshot()
+	if err != nil && s.cfgStore != nil && s.cfgStore.Revision() > 0 {
+		return s.cfgStore.Get(), nil
+	}
+	if err != nil || cfg == nil {
+		msg := "empty config"
+		if err != nil {
+			msg = err.Error()
+		}
+		return nil, httpx.Internal("加载配置失败: " + msg)
+	}
+	return cfg, nil
+}
+
 func (s *Server) loadMutableConfig() (*config.Config, error) {
 	snap, err := s.loadConfigSnapshot()
 	if err != nil || snap == nil {
@@ -646,10 +612,7 @@ func (s *Server) updateConfigCache(cfg *config.Config) {
 		s.cfgStore.Set(cfg)
 	}
 	if s.caches != nil && s.caches.config != nil {
-		s.caches.config.Set(cachedConfigBundle{
-			cfg:         cfg,
-			subAdminURL: s.resolveSubstoreAdminURLFast(cfg),
-		})
+		s.caches.config.Set(cachedConfigBundle{cfg: cfg, subAdminURL: s.resolveSubstoreAdminURLFast(cfg)})
 	}
 }
 
@@ -663,9 +626,48 @@ func (s *Server) InvalidateConfigCache() {
 	}
 }
 
-func applySecurityResponseHeaders(w http.ResponseWriter) {
-	w.Header().Set("Cache-Control", "no-store")
-	applyServerWebBaseSecurityHeaders(w)
+func (s *Server) mutateConfig(saveErrPrefix string, fn func(cfg *config.Config) error) (*config.Config, error) {
+	cfg, err := s.loadMutableConfig()
+	if err != nil {
+		return nil, httpx.Internal("加载配置失败")
+	}
+	if err := fn(cfg); err != nil {
+		return nil, err
+	}
+	if err := s.saveConfig(cfg); err != nil {
+		return nil, httpx.Internal(cmp.Or(saveErrPrefix, "保存配置失败: ") + err.Error())
+	}
+	return cfg, nil
+}
+
+func (s *Server) activeCmdRunner() execx.Runner {
+	if s != nil {
+		return execx.Active(s.snapshotDeps().CmdRunner)
+	}
+	return execx.DefaultRunner{}
+}
+
+func (s *Server) serviceMgr() servicemgr.Manager {
+	return servicemgr.NewSystemd(s.activeCmdRunner())
+}
+
+func (s *Server) resolveServiceConfigPath(service, fallback string) string {
+	if s != nil {
+		if paths := s.snapshotDeps().ServiceConfigPaths; paths != nil {
+			if override := strings.TrimSpace(paths[service]); override != "" {
+				return override
+			}
+		}
+	}
+	return fallback
+}
+
+func (s *Server) canRunSystemctl() bool {
+	if s != nil && s.snapshotDeps().CmdRunner != nil {
+		return true
+	}
+	_, err := exec.LookPath("systemctl")
+	return err == nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -678,15 +680,64 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	httpx.WriteError(w, httpx.NewStatusError(status, msg, nil))
 }
 
-func decodeBodyJSON[T any](w http.ResponseWriter, r *http.Request, maxBytes int64, allowEmpty bool, badReqMsg string) (T, bool) {
-	out, err := httpx.DecodeJSON[T](w, r, maxBytes, allowEmpty)
-	if err == nil {
-		return out, true
+func (s *Server) handle(fn func(*http.Request) (any, error)) http.HandlerFunc {
+	return httpx.HandleWithPrep(applySecurityResponseHeaders, fn)
+}
+
+func handleBody[Req any](allowEmpty bool, badReqMsg string, fn func(*http.Request, Req) (any, error)) http.HandlerFunc {
+	return httpx.HandleBodyWithPrep(applySecurityResponseHeaders, httpx.DefaultMaxBodyBytes, allowEmpty, badReqMsg, fn)
+}
+
+func getRootDiskUsage() (usedStr, totalStr, pctStr string, ok bool) {
+	ds, err := sysinfo.Statfs("/")
+	if err != nil || ds.TotalBytes == 0 {
+		return "", "", "", false
 	}
-	if se, ok := errors.AsType[*httpx.StatusError](err); ok && se.Code == http.StatusRequestEntityTooLarge {
-		writeJSONError(w, http.StatusRequestEntityTooLarge, se.Error())
-		return out, false
+	return sysinfo.FormatDiskBytes(ds.UsedBytes), sysinfo.FormatDiskBytes(ds.TotalBytes), fmt.Sprintf("%d%%", ds.UsedPercent), true
+}
+
+const (
+	defaultPersistFastWait  = 25 * time.Millisecond
+	defaultPersistFlushWait = 500 * time.Millisecond
+)
+
+func tryRunSingleFlight(flag *atomic.Bool, timeout time.Duration, fn func(context.Context)) {
+	fsx.TrySingleFlight(flag, timeout, fn)
+}
+
+type asyncSnapshotWriter struct{ *fsx.AsyncSnapshotWriter }
+
+func newAsyncSnapshotWriter(filePath string, writeFn func(string, []byte) error) *asyncSnapshotWriter {
+	if writeFn == nil {
+		writeFn = writeAtomicFile0600
 	}
-	writeJSONError(w, http.StatusBadRequest, cmp.Or(badReqMsg, err.Error()))
-	return out, false
+	return &asyncSnapshotWriter{AsyncSnapshotWriter: fsx.NewAsyncSnapshotWriter(filePath, writeFn)}
+}
+
+func writeAtomicFile0600(filePath string, data []byte) error {
+	if strings.TrimSpace(filePath) == "" {
+		return nil
+	}
+	return fsx.WriteAtomic0600(filePath, data)
+}
+
+// CleanupStaleServerWebTmpFiles 清理异常中断遗留的过期 .serverweb_*.tmp 临时文件。
+func CleanupStaleServerWebTmpFiles(dir string) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, ".serverweb_*.tmp"))
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, p := range matches {
+		st, sErr := os.Stat(p)
+		if sErr != nil || st.IsDir() {
+			continue
+		}
+		if age := now.Sub(st.ModTime()); age > 2*time.Minute || (st.Size() == 0 && age > 10*time.Second) {
+			_ = os.Remove(p)
+		}
+	}
 }

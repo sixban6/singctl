@@ -116,18 +116,30 @@ func IsBuiltinPCDNTarget(raw string) bool {
 	return IsBuiltinPCDNTag(strings.TrimPrefix(s, "ruleset:"))
 }
 
-// MatchBuiltinPCDNDomain 判断域名是否精确匹配内置防 PCDN 后缀列表（含子域名）。
+var builtinPCDNSuffixSet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(BuiltinPCDNDomainSuffixes))
+	for _, s := range BuiltinPCDNDomainSuffixes {
+		m[s] = struct{}{}
+	}
+	return m
+}()
+
+// MatchBuiltinPCDNDomain 判断域名是否精确匹配内置防 PCDN 后缀列表（含子域名，零分配热路径）。
 func MatchBuiltinPCDNDomain(host string) (matched bool, suffix string) {
-	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	d := strings.TrimSuffix(toLowerASCIIFast(strings.TrimSpace(host)), ".")
 	if d == "" {
 		return false, ""
 	}
-	for _, s := range BuiltinPCDNDomainSuffixes {
-		if d == s || strings.HasSuffix(d, "."+s) {
+	for s := d; ; {
+		if _, ok := builtinPCDNSuffixSet[s]; ok {
 			return true, s
 		}
+		idx := strings.IndexByte(s, '.')
+		if idx < 0 {
+			return false, ""
+		}
+		s = s[idx+1:]
 	}
-	return false, ""
 }
 
 // BuiltinPCDNRuleSetJSON 返回 sing-box v2 源码规则集 JSON（兼容 sing-box 1.10~1.14 编译为 .srs）。

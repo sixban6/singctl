@@ -1,18 +1,23 @@
-// 文件职责：负责上游光猫与 WAN 接入形态探测、厂商被动指纹识别及 OpenWrt PPPoE 桥接光猫免插线辅助接口托管。
+// 文件职责：负责上游光猫探测、多跳追踪、厂商被动指纹识别、OpenWrt PPPoE 桥接光猫辅助接口托管与本地 0600 双槽位凭据保险箱。
 package gateway
 
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
-	"os/exec"
+	"net/url"
+	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,24 +27,13 @@ import (
 )
 
 const (
-	// DefaultModemConsolePort 为按需启动的上游光猫反向代理控制台默认端口。
-	DefaultModemConsolePort = 8091
-	// ModemBridgeUCISection 为 OpenWrt PPPoE 桥接访问光猫独立静态接口 UCI 名称。
-	ModemBridgeUCISection = "singctl_modem"
-
-	ModemAccessRouterNAT   = "router_nat"
-	ModemAccessPPPoEBridge = "pppoe_bridge"
-	ModemAccessSideViaMain = "side_via_main"
-	ModemAccessUnknown     = "unknown"
-
-	WANExitPublic  = "public"
-	WANExitCGNAT   = "cgnat"
-	WANExitPrivate = "private"
-	WANExitUnknown = "unknown"
-
-	DeviceKindModem   = "modem"
-	DeviceKindRouter  = "router"
-	DeviceKindUnknown = "unknown"
+	DefaultModemConsolePort, maxModemCredentialBytes            = 8091, 128
+	ModemBridgeUCISection, defaultModemVaultPath                = "singctl_modem", "/etc/singctl/modem-auth.json"
+	ModemAccessRouterNAT, ModemAccessPPPoEBridge                = "router_nat", "pppoe_bridge"
+	ModemAccessSideViaMain, ModemAccessUnknown                  = "side_via_main", "unknown"
+	WANExitPublic, WANExitCGNAT, WANExitPrivate, WANExitUnknown = "public", "cgnat", "private", "unknown"
+	DeviceKindModem, DeviceKindRouter, DeviceKindUnknown        = "modem", "router", "unknown"
+	ModemCredentialSlotSuper, ModemCredentialSlotUser           = "super", "user"
 )
 
 var (
@@ -48,14 +42,16 @@ var (
 	defaultModemHTTPList = []struct {
 		scheme string
 		port   int
-	}{
-		{"http", 80},
-		{"https", 443},
-		{"http", 8080},
-	}
+	}{{"http", 80}, {"https", 443}, {"http", 8080}}
+	metaRefreshURLRe    = regexp.MustCompile(`(?is)<meta[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["']?[^"']*?url\s*=\s*([^"'>;\s]+)`)
+	ponKeywordRe        = regexp.MustCompile(`(?i)\b(?:epon|gpon|xg-pon|xgs-pon|10g-epon|loid)\b`)
+	huaweiONTModelRe    = regexp.MustCompile(`(?i)\b(?:(?:hg|hs|hn|eg)8\d{3}[a-z0-9]*|k662[a-z0-9]*|b610[a-z0-9]*|v173[a-z0-9]*)\b`)
+	zteONTModelRe       = regexp.MustCompile(`(?i)\b(?:zxhn|f460[a-z0-9]*|f6\d{2}[a-z0-9]*|f7\d{3}[a-z0-9]*|g7\d{3}[a-z0-9]*)\b`)
+	zteTitleRe          = regexp.MustCompile(`(?is)<title[^>]*>[^<]*\bzte\b[^<]*</title>`)
+	fiberhomeONTModelRe = regexp.MustCompile(`(?i)\b(?:fiberhome|hg6\d{3}[a-z0-9]*|an5506[a-z0-9-]*)\b`)
+	modemVaultMu        sync.Mutex
 )
 
-// ModemDeps 显式注入光猫探测与桥接接口托管依赖（nil 自动回退生产实现）。
 type ModemDeps struct {
 	IsOpenWrt    func() bool
 	HasCommand   func(string) bool
@@ -65,8 +61,6 @@ type ModemDeps struct {
 	HTTPProbe    func(ctx context.Context, scheme, ip string, port int) (statusCode int, headers http.Header, bodySnippet string, latencyMs int, err error)
 	ServiceMgr   servicemgr.Manager
 }
-
-// ModemHopInfo 描述探测到的单跳上游私网网关设备。
 type ModemHopInfo struct {
 	Hop        int    `json:"hop"`
 	IP         string `json:"ip"`
@@ -74,8 +68,6 @@ type ModemHopInfo struct {
 	VendorHint string `json:"vendorHint,omitempty"`
 	Online     bool   `json:"online"`
 }
-
-// ModemStatus 描述上游光猫与宽带 WAN 接入探测结果。
 type ModemStatus struct {
 	Supported           bool           `json:"supported"`
 	IsOpenWrt           bool           `json:"isOpenWrt"`
@@ -105,6 +97,31 @@ type ModemStatus struct {
 	SubnetConflict      string         `json:"subnetConflict,omitempty"`
 	DoubleNATHint       string         `json:"doubleNatHint,omitempty"`
 }
+type ModemCredentialSlotSummary struct {
+	Saved     bool   `json:"saved"`
+	Username  string `json:"username,omitempty"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
+}
+type ModemCredentialsSummary struct {
+	Super ModemCredentialSlotSummary `json:"super"`
+	User  ModemCredentialSlotSummary `json:"user"`
+}
+type modemVaultSlotRecord struct {
+	Username  string `json:"username"`
+	Password  string `json:"password"`
+	UpdatedAt string `json:"updatedAt"`
+}
+type modemVaultDisk struct {
+	Super *modemVaultSlotRecord `json:"super,omitempty"`
+	User  *modemVaultSlotRecord `json:"user,omitempty"`
+}
+
+func (d *modemVaultDisk) slotPtr(slot string) **modemVaultSlotRecord {
+	if slot == ModemCredentialSlotSuper {
+		return &d.Super
+	}
+	return &d.User
+}
 
 type resolvedModemDeps struct {
 	isOpenWrt    func() bool
@@ -117,108 +134,30 @@ type resolvedModemDeps struct {
 }
 
 func (d ModemDeps) resolve() resolvedModemDeps {
-	isOW := d.IsOpenWrt
-	if isOW == nil {
-		isOW = isOpenWrtSystem
-	}
-	hasCmd := d.HasCommand
-	if hasCmd == nil {
-		if d.RunCmd != nil {
-			hasCmd = func(string) bool { return true }
-		} else {
-			hasCmd = func(name string) bool {
-				_, err := exec.LookPath(name)
-				return err == nil
-			}
-		}
-	}
-	runCmd := d.RunCmd
-	if runCmd == nil {
-		runCmd = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-			return exec.CommandContext(ctx, name, args...).CombinedOutput()
-		}
-	}
-	localSubnets := d.LocalSubnets
+	isOW, hasCmd, runCmd, mgr := resolveCmdFuncs(d.IsOpenWrt, d.HasCommand, d.RunCmd, d.ServiceMgr)
+	localSubnets, httpProbe, traceHops := d.LocalSubnets, d.HTTPProbe, d.TraceHops
 	if localSubnets == nil {
 		localSubnets = defaultLocalLANSubnets
 	}
-	httpProbe := d.HTTPProbe
 	if httpProbe == nil {
 		httpProbe = defaultModemHTTPProbe
 	}
-	mgr := d.ServiceMgr
-	if mgr == nil {
-		if d.RunCmd == nil && runtime.GOOS == "linux" {
-			mgr = servicemgr.Detect(nil)
-		} else {
-			mgr = servicemgr.NewNoop()
-		}
-	}
-	traceHops := d.TraceHops
 	if traceHops == nil {
-		traceHops = func(c context.Context) []string {
-			return defaultTracePrivateHops(c, hasCmd, runCmd)
-		}
+		traceHops = func(c context.Context) []string { return defaultTracePrivateHops(c, hasCmd, runCmd) }
 	}
-	return resolvedModemDeps{
-		isOpenWrt:    isOW,
-		hasCommand:   hasCmd,
-		runCmd:       runCmd,
-		localSubnets: localSubnets,
-		traceHops:    traceHops,
-		httpProbe:    httpProbe,
-		serviceMgr:   mgr,
-	}
+	return resolvedModemDeps{isOW, hasCmd, runCmd, localSubnets, traceHops, httpProbe, mgr}
 }
-
-// ValidateModemIP 校验自定义上游光猫 IPv4 地址（留空表示自动探测；仅允许 RFC1918 私网单播 IP 且禁止本机/冲突地址）。
 func ValidateModemIP(rawIP string, disallowIPs ...string) (string, error) {
-	trimmed := strings.TrimSpace(rawIP)
-	if trimmed == "" {
-		return "", nil
-	}
-	for i := range len(trimmed) {
-		c := trimmed[i]
-		if c < 0x20 || c == 0x7f {
-			return "", errors.New("光猫 IP 地址包含非法控制字符")
-		}
-	}
-	if strings.ContainsAny(trimmed, ";`$|&<> \t") {
-		return "", fmt.Errorf("光猫 IP 地址 %q 包含非法字符", trimmed)
-	}
-	addr, err := netip.ParseAddr(trimmed)
-	if err != nil || !addr.Is4() {
-		return "", fmt.Errorf("光猫 IP %q 格式无效（必须为合法的 IPv4 地址）", trimmed)
-	}
-	if addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.String() == "255.255.255.255" {
-		return "", fmt.Errorf("光猫 IP %q 不能为回环、组播或广播地址", trimmed)
-	}
-	if cgnatIPv4Prefix.Contains(addr) || !isRFC1918Private(addr) {
-		return "", fmt.Errorf("光猫 IP %q 必须为局域网私网 IPv4 地址（192.168.x.x / 10.x.x.x / 172.16-31.x.x）", trimmed)
-	}
-	for _, dis := range disallowIPs {
-		if d := strings.TrimSpace(dis); d != "" && d == addr.String() {
-			return "", fmt.Errorf("光猫 IP 不能等于本机或主/旁路由网关地址 (%s)", d)
-		}
-	}
-	return addr.String(), nil
+	return validatePrivateLANIPv4("光猫 IP", rawIP, "光猫 IP 不能等于本机或主/旁路由网关地址", disallowIPs...)
 }
 
-type wanProbeSummary struct {
-	up         bool
-	proto      string
-	iface      string
-	physDevice string
-	ip         string
-	gatewayIP  string
-}
+type wanProbeSummary struct{ proto, iface, physDevice, ip, gatewayIP string }
 
 func inspectWAN(ctx context.Context, d resolvedModemDeps) wanProbeSummary {
 	var res wanProbeSummary
 	if d.hasCommand("ifstatus") {
 		if out, err := d.runCmd(ctx, "ifstatus", "wan"); err == nil && len(out) > 0 {
-			var parsed struct {
-				Up          bool   `json:"up"`
+			var p struct {
 				Proto       string `json:"proto"`
 				Device      string `json:"device"`
 				L3Device    string `json:"l3_device"`
@@ -226,20 +165,17 @@ func inspectWAN(ctx context.Context, d resolvedModemDeps) wanProbeSummary {
 					Address string `json:"address"`
 				} `json:"ipv4-address"`
 				Route []struct {
-					Target  string `json:"target"`
-					Mask    int    `json:"mask"`
-					Nexthop string `json:"nexthop"`
+					Target, Nexthop string
+					Mask            int
 				} `json:"route"`
 			}
-			if jErr := json.Unmarshal(out, &parsed); jErr == nil {
-				res.up = parsed.Up
-				res.proto = strings.ToLower(strings.TrimSpace(parsed.Proto))
-				res.physDevice = strings.TrimSpace(parsed.Device)
-				res.iface = cmp.Or(strings.TrimSpace(parsed.L3Device), res.physDevice)
-				if len(parsed.IPv4Address) > 0 {
-					res.ip = strings.TrimSpace(parsed.IPv4Address[0].Address)
+			if json.Unmarshal(out, &p) == nil {
+				res.proto, res.physDevice = strings.ToLower(strings.TrimSpace(p.Proto)), strings.TrimSpace(p.Device)
+				res.iface = cmp.Or(strings.TrimSpace(p.L3Device), res.physDevice)
+				if len(p.IPv4Address) > 0 {
+					res.ip = strings.TrimSpace(p.IPv4Address[0].Address)
 				}
-				for _, rt := range parsed.Route {
+				for _, rt := range p.Route {
 					if rt.Target == "0.0.0.0" && rt.Mask == 0 && rt.Nexthop != "" {
 						res.gatewayIP = strings.TrimSpace(rt.Nexthop)
 						break
@@ -250,42 +186,23 @@ func inspectWAN(ctx context.Context, d resolvedModemDeps) wanProbeSummary {
 	}
 	if d.hasCommand("uci") && d.isOpenWrt() {
 		if res.proto == "" {
-			if p, ok := uciGetTrimmed(ctx, d.runCmd, "network.wan.proto"); ok {
-				res.proto = strings.ToLower(p)
-			}
+			p, _ := uciGetTrimmed(ctx, d.runCmd, "network.wan.proto")
+			res.proto = strings.ToLower(p)
 		}
 		if res.physDevice == "" {
-			if dev, ok := uciGetTrimmed(ctx, d.runCmd, "network.wan.device"); ok && dev != "" {
-				res.physDevice = dev
-			} else if ifn, ok := uciGetTrimmed(ctx, d.runCmd, "network.wan.ifname"); ok && ifn != "" {
-				res.physDevice = ifn
-			}
+			dev, _ := uciGetTrimmed(ctx, d.runCmd, "network.wan.device")
+			ifn, _ := uciGetTrimmed(ctx, d.runCmd, "network.wan.ifname")
+			res.physDevice = cmp.Or(dev, ifn)
 		}
 		if res.iface == "" {
+			res.iface = res.physDevice
 			if res.proto == "pppoe" {
 				res.iface = "pppoe-wan"
-			} else {
-				res.iface = res.physDevice
 			}
 		}
 	}
 	return res
 }
-
-func classifyWANExit(ipStr string) string {
-	addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
-	if err != nil || !addr.Is4() {
-		return WANExitUnknown
-	}
-	if isRFC1918Private(addr) {
-		return WANExitPrivate
-	}
-	if cgnatIPv4Prefix.Contains(addr) {
-		return WANExitCGNAT
-	}
-	return WANExitPublic
-}
-
 func defaultLocalLANSubnets() []netip.Prefix {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -293,49 +210,27 @@ func defaultLocalLANSubnets() []netip.Prefix {
 	}
 	var out []netip.Prefix
 	for _, ifi := range ifaces {
-		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 {
-			continue
-		}
 		lower := strings.ToLower(ifi.Name)
-		if isVirtualTunnelIface(ifi.Name) || strings.Contains(lower, "pppoe") || lower == "eth0.2" {
+		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 || isVirtualTunnelIface(ifi.Name) || strings.Contains(lower, "pppoe") || lower == "eth0.2" {
 			continue
 		}
-		addrs, aErr := ifi.Addrs()
-		if aErr != nil {
-			continue
-		}
+		addrs, _ := ifi.Addrs()
 		for _, a := range addrs {
-			ipNet, ok := a.(*net.IPNet)
-			if !ok || ipNet == nil {
-				continue
+			if ipNet, ok := a.(*net.IPNet); ok && ipNet != nil && ipNet.IP.To4() != nil {
+				ones, bits := ipNet.Mask.Size()
+				if addr, pErr := netip.ParseAddr(ipNet.IP.To4().String()); bits == 32 && ones > 0 && pErr == nil && isRFC1918Private(addr) {
+					out = append(out, netip.PrefixFrom(addr, ones).Masked())
+				}
 			}
-			v4 := ipNet.IP.To4()
-			if v4 == nil {
-				continue
-			}
-			ones, bits := ipNet.Mask.Size()
-			if bits != 32 || ones <= 0 {
-				continue
-			}
-			addr, pErr := netip.ParseAddr(v4.String())
-			if pErr != nil || !isRFC1918Private(addr) {
-				continue
-			}
-			out = append(out, netip.PrefixFrom(addr, ones).Masked())
 		}
 	}
 	return out
 }
 
 type probeEndpointResult struct {
-	ip         string
-	scheme     string
-	port       int
-	adminPort  int
-	latencyMs  int
-	deviceKind string
-	vendorHint string
-	online     bool
+	ip, scheme, deviceKind, vendorHint string
+	port, adminPort, latencyMs         int
+	online                             bool
 }
 
 func probeSingleModemIP(ctx context.Context, ip string, probe func(context.Context, string, string, int) (int, http.Header, string, int, error)) probeEndpointResult {
@@ -345,25 +240,15 @@ func probeSingleModemIP(ctx context.Context, ip string, probe func(context.Conte
 			continue
 		}
 		kind, hint := ClassifyGatewayEndpoint(hdrs, body)
-		res := probeEndpointResult{
-			ip:         ip,
-			scheme:     ep.scheme,
-			port:       ep.port,
-			latencyMs:  ms,
-			deviceKind: kind,
-			vendorHint: hint,
-			online:     true,
-		}
+		res := probeEndpointResult{ip: ip, scheme: ep.scheme, port: ep.port, latencyMs: ms, deviceKind: kind, vendorHint: hint, online: true}
 		if ep.port != 8080 {
 			adminCtx, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
 			aCode, aHdrs, aBody, _, aErr := probe(adminCtx, "http", ip, 8080)
 			cancel()
 			if aErr == nil && aCode > 0 {
 				res.adminPort = 8080
-				aKind, aHint := ClassifyGatewayEndpoint(aHdrs, aBody)
-				if res.deviceKind != DeviceKindModem && aKind == DeviceKindModem {
-					res.deviceKind = aKind
-					res.vendorHint = aHint
+				if aKind, aHint := ClassifyGatewayEndpoint(aHdrs, aBody); res.deviceKind != DeviceKindModem && aKind == DeviceKindModem {
+					res.deviceKind, res.vendorHint = aKind, aHint
 				}
 			}
 		}
@@ -371,7 +256,6 @@ func probeSingleModemIP(ctx context.Context, ip string, probe func(context.Conte
 	}
 	return probeEndpointResult{ip: ip, deviceKind: DeviceKindUnknown}
 }
-
 func findSubnetConflictMessage(modemIP string, subnets []netip.Prefix) string {
 	addr, err := netip.ParseAddr(strings.TrimSpace(modemIP))
 	if err != nil || !addr.Is4() {
@@ -384,117 +268,74 @@ func findSubnetConflictMessage(modemIP string, subnets []netip.Prefix) string {
 	}
 	return ""
 }
-
-// ProbeModemStatus 按需探测宽带 WAN 接入方式、多跳上级链路、真光猫指纹及 PPPoE 桥接可打通状态。
 func ProbeModemStatus(ctx context.Context, gwCfg config.GatewayConfig, topo TopologyInfo, deps ModemDeps) ModemStatus {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	d := deps.resolve()
-	role := gwCfg.EffectiveMode()
-	configured := strings.TrimSpace(gwCfg.ModemIP)
-	isOW := d.isOpenWrt()
-
-	st := ModemStatus{
-		Supported:         isOW || d.hasCommand("ip") || runtime.GOOS == "linux",
-		IsOpenWrt:         isOW,
-		GatewayRole:       role,
-		AccessMode:        ModemAccessUnknown,
-		WANExitType:       WANExitUnknown,
-		ConfiguredModemIP: configured,
-		DeviceKind:        DeviceKindUnknown,
-	}
-
+	ctx, d := cmp.Or(ctx, context.Background()), deps.resolve()
+	role, configured, isOW := gwCfg.EffectiveMode(), strings.TrimSpace(gwCfg.ModemIP), d.isOpenWrt()
+	st := ModemStatus{Supported: isOW || d.hasCommand("ip") || runtime.GOOS == "linux", IsOpenWrt: isOW, GatewayRole: role, AccessMode: ModemAccessUnknown, WANExitType: WANExitUnknown, ConfiguredModemIP: configured, DeviceKind: DeviceKindUnknown}
 	var wan wanProbeSummary
 	if role == ModeMain {
 		wan = inspectWAN(ctx, d)
-		st.WANProto = wan.proto
-		st.WANIface = wan.iface
-		st.WANPhysDevice = wan.physDevice
-		st.WANIP = wan.ip
-		st.WANExitType = classifyWANExit(wan.ip)
+		exitType := WANExitUnknown
+		if addr, err := netip.ParseAddr(strings.TrimSpace(wan.ip)); err == nil && addr.Is4() {
+			exitType = WANExitPublic
+			if isRFC1918Private(addr) {
+				exitType = WANExitPrivate
+			} else if cgnatIPv4Prefix.Contains(addr) {
+				exitType = WANExitCGNAT
+			}
+		}
+		st.WANProto, st.WANIface, st.WANPhysDevice, st.WANIP, st.WANExitType = wan.proto, wan.iface, wan.physDevice, wan.ip, exitType
 	}
-
-	// 识别接入拓扑形态
 	firstHopGW := ""
 	switch {
 	case role == ModeSide:
 		st.AccessMode = ModemAccessSideViaMain
 	case wan.proto == "pppoe":
-		st.AccessMode = ModemAccessPPPoEBridge
-		st.NATLayers = 1
-		st.BridgeHelperCapable = isOW && d.hasCommand("uci") && wan.physDevice != ""
+		st.AccessMode, st.NATLayers, st.BridgeHelperCapable = ModemAccessPPPoEBridge, 1, isOW && d.hasCommand("uci") && wan.physDevice != ""
 	case wan.gatewayIP != "" && isRFC1918AddrStr(wan.gatewayIP) && wan.gatewayIP != topo.LANIP:
-		st.AccessMode = ModemAccessRouterNAT
-		firstHopGW = wan.gatewayIP
+		st.AccessMode, firstHopGW = ModemAccessRouterNAT, wan.gatewayIP
 	case topo.CurrentGatewayIP != "" && isRFC1918AddrStr(topo.CurrentGatewayIP) && topo.CurrentGatewayIP != topo.LANIP:
-		st.AccessMode = ModemAccessRouterNAT
-		firstHopGW = topo.CurrentGatewayIP
+		st.AccessMode, firstHopGW = ModemAccessRouterNAT, topo.CurrentGatewayIP
 	}
-
-	// 读取桥接免插线接口状态
 	if isOW && d.hasCommand("uci") {
 		if helperIP, ok := uciGetTrimmed(ctx, d.runCmd, "network."+ModemBridgeUCISection+".ipaddr"); ok && helperIP != "" {
-			st.BridgeHelperEnabled = true
-			st.BridgeHelperIP = helperIP
+			st.BridgeHelperEnabled, st.BridgeHelperIP = true, helperIP
 		}
 	}
-
-	// 追踪进入公网前的多跳私网网关链（PPPoE 桥接模式无私网中间跳，跳过 traceroute 耗时）
+	isOwnIP := func(s string) bool {
+		return s == topo.LANIP || s == strings.TrimSpace(gwCfg.MainRouterIP) || s == strings.TrimSpace(gwCfg.SideRouterIP)
+	}
 	var tracedHops []string
 	if wan.proto != "pppoe" {
 		for _, ip := range d.traceHops(ctx) {
-			if ip == topo.LANIP || ip == strings.TrimSpace(gwCfg.MainRouterIP) || ip == strings.TrimSpace(gwCfg.SideRouterIP) {
-				continue
-			}
-			if !slices.Contains(tracedHops, ip) {
-				tracedHops = append(tracedHops, ip)
+			if !isOwnIP(ip) {
+				tracedHops = appendUniqueStr(tracedHops, ip)
 			}
 		}
 	}
 	if len(tracedHops) == 0 && firstHopGW != "" {
 		tracedHops = []string{firstHopGW}
 	}
-
-	// 构建候选光猫 IP 列表（先排除本机 LAN / 主旁路由自身 IP）
 	lanPrefix, _ := netip.ParsePrefix(strings.TrimSpace(topo.LANCIDR))
 	var candidates []string
 	addCand := func(raw string, checkLANOverlap bool) {
-		s := strings.TrimSpace(raw)
-		if s == "" || slices.Contains(candidates, s) {
-			return
+		if s := strings.TrimSpace(raw); s != "" && !isOwnIP(s) {
+			if addr, err := netip.ParseAddr(s); err == nil && addr.Is4() && isRFC1918Private(addr) && (!checkLANOverlap || !lanPrefix.IsValid() || !lanPrefix.Contains(addr)) {
+				candidates = appendUniqueStr(candidates, s)
+			}
 		}
-		if s == topo.LANIP || s == strings.TrimSpace(gwCfg.MainRouterIP) || s == strings.TrimSpace(gwCfg.SideRouterIP) {
-			return
-		}
-		addr, err := netip.ParseAddr(s)
-		if err != nil || !addr.Is4() || !isRFC1918Private(addr) {
-			return
-		}
-		if checkLANOverlap && lanPrefix.IsValid() && lanPrefix.Contains(addr) {
-			return
-		}
-		candidates = append(candidates, s)
 	}
-
-	addCand(configured, false)
-	for _, h := range tracedHops {
-		addCand(h, false)
+	for _, x := range append([]string{configured}, append(slices.Clone(tracedHops), firstHopGW)...) {
+		addCand(x, false)
 	}
-	addCand(firstHopGW, false)
 	for _, def := range defaultModemIPOrder {
 		addCand(def, true)
 	}
 	st.CandidateIPs = candidates
-
-	// 选择并发探测列表：有明确私网跳时同时探测所有跳数（用于构建路由链 + 识别真光猫）；无私网跳且手动配置时优先只探配置项
 	probeTargets := candidates
-	if len(tracedHops) == 0 && configured != "" {
-		probeTargets = []string{configured}
-	} else if st.AccessMode == ModemAccessPPPoEBridge && configured != "" {
+	if (len(tracedHops) == 0 || st.AccessMode == ModemAccessPPPoEBridge) && configured != "" {
 		probeTargets = []string{configured}
 	}
-
 	resultByIP := make(map[string]probeEndpointResult, len(probeTargets))
 	if len(probeTargets) > 0 {
 		results := make([]probeEndpointResult, len(probeTargets))
@@ -507,90 +348,61 @@ func ProbeModemStatus(ctx context.Context, gwCfg config.GatewayConfig, topo Topo
 			})
 		}
 		wg.Wait()
-
 		for _, r := range results {
 			resultByIP[r.ip] = r
 		}
 	}
-
 	for i, hopIP := range tracedHops {
 		r := resultByIP[hopIP]
-		kind := cmp.Or(r.deviceKind, DeviceKindUnknown)
-		st.UpstreamHops = append(st.UpstreamHops, ModemHopInfo{
-			Hop:        i + 1,
-			IP:         hopIP,
-			DeviceKind: kind,
-			VendorHint: r.vendorHint,
-			Online:     r.online,
-		})
+		st.UpstreamHops = append(st.UpstreamHops, ModemHopInfo{Hop: i + 1, IP: hopIP, DeviceKind: cmp.Or(r.deviceKind, DeviceKindUnknown), VendorHint: r.vendorHint, Online: r.online})
 	}
 	if st.AccessMode == ModemAccessRouterNAT {
 		st.NATLayers = 1 + max(1, len(st.UpstreamHops))
 	}
-
-	// 选择最优光猫 IP（优先识别确认的真光猫且优先外层跳，自动越过中间家用路由器）
-	detected := selectBestModemIP(tracedHops, candidates, resultByIP, firstHopGW)
-	st.DetectedModemIP = detected
-	st.EffectiveModemIP = cmp.Or(configured, detected)
-
+	st.DetectedModemIP = selectBestModemIP(tracedHops, candidates, resultByIP, firstHopGW)
+	st.EffectiveModemIP = cmp.Or(configured, st.DetectedModemIP)
 	if effRes, ok := resultByIP[st.EffectiveModemIP]; ok && effRes.online {
-		st.Online = true
-		st.Scheme = effRes.scheme
-		st.Port = effRes.port
-		st.AdminPort = effRes.adminPort
-		st.LatencyMs = effRes.latencyMs
-		st.DeviceKind = effRes.deviceKind
-		st.VendorHint = effRes.vendorHint
+		st.Online, st.Scheme, st.Port, st.AdminPort, st.LatencyMs, st.DeviceKind, st.VendorHint = true, effRes.scheme, effRes.port, effRes.adminPort, effRes.latencyMs, effRes.deviceKind, effRes.vendorHint
 	}
-
 	if st.AccessMode == ModemAccessRouterNAT {
 		st.DoubleNATHint = buildMultiNATHint(st.NATLayers, st.UpstreamHops, st.EffectiveModemIP, resultByIP)
 	}
-
 	if st.EffectiveModemIP != "" && (st.AccessMode == ModemAccessPPPoEBridge || st.BridgeHelperEnabled) {
-		subnets := d.localSubnets()
-		if len(subnets) == 0 && lanPrefix.IsValid() {
-			subnets = []netip.Prefix{lanPrefix.Masked()}
-		}
-		st.SubnetConflict = findSubnetConflictMessage(st.EffectiveModemIP, subnets)
+		st.SubnetConflict = findSubnetConflictMessage(st.EffectiveModemIP, effectiveLANSubnets(d.localSubnets, topo.LANCIDR))
 	}
-
 	return st
 }
-
+func effectiveLANSubnets(probe func() []netip.Prefix, lanCIDR string) []netip.Prefix {
+	if subnets := probe(); len(subnets) > 0 {
+		return subnets
+	}
+	if pfx, err := netip.ParsePrefix(strings.TrimSpace(lanCIDR)); err == nil {
+		return []netip.Prefix{pfx.Masked()}
+	}
+	return nil
+}
 func selectBestModemIP(tracedHops, candidates []string, resMap map[string]probeEndpointResult, fallbackGW string) string {
-	// 外层跳优先序（倒序 traceroute 私网跳） + 其余候选 IP
-	ordered := make([]string, 0, len(candidates))
-	for i := len(tracedHops) - 1; i >= 0; i-- {
-		if !slices.Contains(ordered, tracedHops[i]) {
-			ordered = append(ordered, tracedHops[i])
+	revHops := slices.Clone(tracedHops)
+	slices.Reverse(revHops)
+	ordered := make([]string, 0, len(candidates)+len(revHops))
+	for _, list := range [][]string{revHops, candidates} {
+		for _, ip := range list {
+			ordered = appendUniqueStr(ordered, ip)
 		}
 	}
-	for _, c := range candidates {
-		if !slices.Contains(ordered, c) {
-			ordered = append(ordered, c)
-		}
-	}
-
-	for _, ip := range ordered {
-		if r, ok := resMap[ip]; ok && r.online && r.deviceKind == DeviceKindModem {
-			return ip
-		}
-	}
-	for i := len(tracedHops) - 1; i >= 0; i-- {
-		ip := tracedHops[i]
-		if r, ok := resMap[ip]; ok && r.online && r.deviceKind != DeviceKindRouter {
-			return ip
-		}
-	}
-	for _, ip := range ordered {
-		if r, ok := resMap[ip]; ok && r.online && r.deviceKind != DeviceKindRouter {
-			return ip
-		}
-	}
-	for _, ip := range ordered {
-		if r, ok := resMap[ip]; ok && r.online {
-			return ip
+	for _, check := range []struct {
+		list []string
+		pred func(probeEndpointResult) bool
+	}{
+		{ordered, func(r probeEndpointResult) bool { return r.online && r.deviceKind == DeviceKindModem }},
+		{revHops, func(r probeEndpointResult) bool { return r.online && r.deviceKind != DeviceKindRouter }},
+		{ordered, func(r probeEndpointResult) bool { return r.online && r.deviceKind != DeviceKindRouter }},
+		{ordered, func(r probeEndpointResult) bool { return r.online }},
+	} {
+		for _, ip := range check.list {
+			if r, ok := resMap[ip]; ok && check.pred(r) {
+				return ip
+			}
 		}
 	}
 	if len(tracedHops) > 0 {
@@ -598,7 +410,6 @@ func selectBestModemIP(tracedHops, candidates []string, resMap map[string]probeE
 	}
 	return fallbackGW
 }
-
 func buildMultiNATHint(natLayers int, hops []ModemHopInfo, effectiveIP string, resMap map[string]probeEndpointResult) string {
 	if natLayers >= 3 && len(hops) >= 2 {
 		parts := make([]string, 0, len(hops))
@@ -609,8 +420,7 @@ func buildMultiNATHint(natLayers int, hops []ModemHopInfo, effectiveIP string, r
 			}
 			parts = append(parts, desc)
 		}
-		effRes := resMap[effectiveIP]
-		if effRes.deviceKind == DeviceKindModem {
+		if resMap[effectiveIP].deviceKind == DeviceKindModem {
 			return fmt.Sprintf("检测到三层 NAT 串联（本机 → %s），已自动跳过中间路由器并直连最外层真光猫 %s；多层 NAT 会降低 Tailscale P2P 打洞率并阻断 IPv6-PD，建议精简中间路由或将光猫改为桥接。", strings.Join(parts, " → "), effectiveIP)
 		}
 		return fmt.Sprintf("检测到三层 NAT 串联（本机 → %s），当前外层网关为 %s；多层 NAT 可能影响 Tailscale P2P 与 IPv6-PD。", strings.Join(parts, " → "), effectiveIP)
@@ -620,31 +430,15 @@ func buildMultiNATHint(natLayers int, hops []ModemHopInfo, effectiveIP string, r
 	}
 	return "当前由上游光猫进行路由拨号（双层 NAT），可能影响 Tailscale P2P 打洞与 IPv6-PD 前缀下发；可在下方直接登录光猫改为桥接或开启 DMZ。"
 }
-
 func isRFC1918AddrStr(raw string) bool {
 	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
-	return err == nil && addr.Is4() && isRFC1918Private(addr)
+	return err == nil && isRFC1918Private(addr)
 }
-
-func deriveHelperIPForModem(modemAddr netip.Addr) string {
-	o := modemAddr.As4()
-	hostOctet := byte(254)
-	if o[3] == 254 {
-		hostOctet = 253
-	}
-	return netip.AddrFrom4([4]byte{o[0], o[1], o[2], hostOctet}).String()
-}
-
-// ApplyModemBridgeHelper 在 OpenWrt 主路由 PPPoE 桥接模式下安全挂载或移除 WAN 物理口旁路管理接口（defaultroute=0）。
 func ApplyModemBridgeHelper(ctx context.Context, enable bool, modemIP string, topo TopologyInfo, deps ModemDeps) (string, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	d := deps.resolve()
+	ctx, d := cmp.Or(ctx, context.Background()), deps.resolve()
 	if !d.isOpenWrt() || !d.hasCommand("uci") {
 		return "", errors.New("仅支持 OpenWrt / ImmortalWrt 宿主机自动挂载桥接光猫访问接口")
 	}
-
 	if !enable {
 		if d.hasCommand("ifdown") {
 			_, _ = d.runCmd(ctx, "ifdown", ModemBridgeUCISection)
@@ -655,12 +449,11 @@ func ApplyModemBridgeHelper(ctx context.Context, enable bool, modemIP string, to
 			_, _ = d.runCmd(ctx, "uci", "-q", "del_list", fmt.Sprintf("firewall.%s.network=%s", wanZone, ModemBridgeUCISection))
 			_ = runUCICommand(ctx, d.runCmd, "commit", "firewall")
 		}
-		if _, rErr := reloadFirewallModemSoftly(ctx, d); rErr != nil {
+		if _, rErr := reloadFirewallSoftly(ctx, d.hasCommand, d.runCmd, d.serviceMgr, "fw4 reload", "重载 firewall 服务失败"); rErr != nil {
 			return "", rErr
 		}
 		return "已移除 PPPoE 桥接光猫直通接口并恢复原状（WAN 拨号零中断）", nil
 	}
-
 	validModem, err := ValidateModemIP(modemIP, topo.LANIP)
 	if err != nil {
 		return "", err
@@ -668,7 +461,6 @@ func ApplyModemBridgeHelper(ctx context.Context, enable bool, modemIP string, to
 	if validModem == "" {
 		return "", errors.New("请先指定要访问的桥接光猫 IPv4 地址（例如 192.168.1.1 或 192.168.100.1）")
 	}
-
 	wan := inspectWAN(ctx, d)
 	if wan.proto != "pppoe" {
 		return "", fmt.Errorf("当前 WAN 口协议为 %q（非 PPPoE 桥接拨号），无需配置桥接访问辅助接口", cmp.Or(wan.proto, "未知"))
@@ -676,78 +468,289 @@ func ApplyModemBridgeHelper(ctx context.Context, enable bool, modemIP string, to
 	if wan.physDevice == "" {
 		return "", errors.New("未探测到 WAN 物理网卡名，无法挂载桥接光猫访问接口")
 	}
-
-	subnets := d.localSubnets()
-	if len(subnets) == 0 {
-		if pfx, pErr := netip.ParsePrefix(strings.TrimSpace(topo.LANCIDR)); pErr == nil {
-			subnets = []netip.Prefix{pfx.Masked()}
-		}
-	}
-	if conflict := findSubnetConflictMessage(validModem, subnets); conflict != "" {
+	if conflict := findSubnetConflictMessage(validModem, effectiveLANSubnets(d.localSubnets, topo.LANCIDR)); conflict != "" {
 		return "", errors.New(conflict)
 	}
-
-	modemAddr := netip.MustParseAddr(validModem)
-	helperIP := deriveHelperIPForModem(modemAddr)
-
-	uciSteps := [][]string{
-		{"set", "network." + ModemBridgeUCISection + "=interface"},
-		{"set", "network." + ModemBridgeUCISection + ".proto=static"},
-		{"set", "network." + ModemBridgeUCISection + ".device=" + wan.physDevice},
-		{"set", "network." + ModemBridgeUCISection + ".ipaddr=" + helperIP},
-		{"set", "network." + ModemBridgeUCISection + ".netmask=255.255.255.0"},
-		{"set", "network." + ModemBridgeUCISection + ".defaultroute=0"},
-		{"set", "network." + ModemBridgeUCISection + ".peerdns=0"},
-		{"commit", "network"},
+	o, hostOctet := netip.MustParseAddr(validModem).As4(), byte(254)
+	if o[3] == 254 {
+		hostOctet = 253
 	}
-	for _, args := range uciSteps {
-		if uErr := runUCICommand(ctx, d.runCmd, args...); uErr != nil {
-			return "", uErr
-		}
+	helperIP, sec := netip.AddrFrom4([4]byte{o[0], o[1], o[2], hostOctet}).String(), "network."+ModemBridgeUCISection
+	if err := runUCISetAndCommit(ctx, d.runCmd, "network", sec+"=interface", sec+".proto=static", sec+".device="+wan.physDevice, sec+".ipaddr="+helperIP, sec+".netmask=255.255.255.0", sec+".defaultroute=0", sec+".peerdns=0"); err != nil {
+		return "", err
 	}
-
 	if wanZone, ok := findFirewallZoneSection(ctx, d.runCmd, "wan"); ok {
 		netList, _ := uciGetTrimmed(ctx, d.runCmd, fmt.Sprintf("firewall.%s.network", wanZone))
 		if !slices.Contains(strings.Fields(netList), ModemBridgeUCISection) {
-			if aErr := runUCICommand(ctx, d.runCmd, "add_list", fmt.Sprintf("firewall.%s.network=%s", wanZone, ModemBridgeUCISection)); aErr != nil {
-				return "", aErr
+			if err := runUCICommand(ctx, d.runCmd, "add_list", fmt.Sprintf("firewall.%s.network=%s", wanZone, ModemBridgeUCISection)); err != nil {
+				return "", err
 			}
-			if cErr := runUCICommand(ctx, d.runCmd, "commit", "firewall"); cErr != nil {
-				return "", cErr
+			if err := runUCICommand(ctx, d.runCmd, "commit", "firewall"); err != nil {
+				return "", err
 			}
 		}
 	}
-
 	if d.hasCommand("ifup") {
 		_, _ = d.runCmd(ctx, "ifup", ModemBridgeUCISection)
 	}
-	if _, rErr := reloadFirewallModemSoftly(ctx, d); rErr != nil {
+	if _, rErr := reloadFirewallSoftly(ctx, d.hasCommand, d.runCmd, d.serviceMgr, "fw4 reload", "重载 firewall 服务失败"); rErr != nil {
 		return "", rErr
 	}
-
 	return fmt.Sprintf("已挂载桥接光猫直通接口 (%s @ %s -> %s，defaultroute=0 不干扰宽带拨号)", wan.physDevice, helperIP, validModem), nil
 }
-
 func findFirewallZoneSection(ctx context.Context, runCmd func(context.Context, string, ...string) ([]byte, error), targetName string) (string, bool) {
 	for i := range 8 {
 		sec := fmt.Sprintf("@zone[%d]", i)
-		val, ok := uciGetTrimmed(ctx, runCmd, "firewall."+sec+".name")
-		if ok && strings.EqualFold(val, targetName) {
+		if val, ok := uciGetTrimmed(ctx, runCmd, "firewall."+sec+".name"); ok && strings.EqualFold(val, targetName) {
 			return sec, true
 		}
 	}
 	return "", false
 }
-
-func reloadFirewallModemSoftly(ctx context.Context, d resolvedModemDeps) (string, error) {
-	if d.hasCommand("fw4") {
-		if out, err := d.runCmd(ctx, "fw4", "reload"); err != nil {
-			return "", fmt.Errorf("fw4 reload 失败: %w (%s)", err, strings.TrimSpace(string(out)))
+func extractMetaRefreshPath(body, ip string) string {
+	m := metaRefreshURLRe.FindStringSubmatch(body)
+	if len(m) < 2 {
+		return ""
+	}
+	raw := strings.TrimSpace(strings.Trim(m[1], `"'`))
+	u, err := url.Parse(raw)
+	if raw == "" || err != nil || (u.Host != "" && u.Hostname() != ip) {
+		return ""
+	}
+	path := u.EscapedPath()
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	if u.RawQuery != "" {
+		path += "?" + u.RawQuery
+	}
+	return path
+}
+func defaultModemHTTPProbe(ctx context.Context, scheme, ip string, port int) (int, http.Header, string, int, error) {
+	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	cli := &http.Client{Transport: tr, Timeout: 900 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	baseURL, mergedHdrs := fmt.Sprintf("%s://%s:%d", scheme, ip, port), make(http.Header)
+	curURL, bodies, lastCode, totalMS := baseURL+"/", []string(nil), 0, 0
+	for hop := range 3 {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, curURL, nil)
+		var resp *http.Response
+		if err == nil {
+			start := time.Now()
+			if resp, err = cli.Do(req); err == nil {
+				bBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+				_ = resp.Body.Close()
+				code, hdrs, body := resp.StatusCode, resp.Header, string(bBytes)
+				lastCode, totalMS = code, totalMS+max(1, int(time.Since(start).Milliseconds()))
+				for k, vals := range hdrs {
+					for _, v := range vals {
+						mergedHdrs.Add(k, v)
+					}
+				}
+				if body != "" {
+					bodies = append(bodies, body)
+				}
+				nextPath := ""
+				if code >= 300 && code < 400 {
+					if locURL, lErr := url.Parse(strings.TrimSpace(hdrs.Get("Location"))); lErr == nil && (locURL.Host == "" || locURL.Hostname() == ip) && hdrs.Get("Location") != "" {
+						nextPath = cmp.Or(locURL.RequestURI(), "/")
+					}
+				} else if code == http.StatusOK && len(body) < 2048 {
+					nextPath = extractMetaRefreshPath(body, ip)
+				}
+				if nextPath == "" {
+					break
+				}
+				if !strings.HasPrefix(nextPath, "/") {
+					nextPath = "/" + nextPath
+				}
+				if baseURL+nextPath == curURL {
+					break
+				}
+				curURL = baseURL + nextPath
+				continue
+			}
 		}
-		return "fw4 reload", nil
+		if hop == 0 {
+			return 0, nil, "", 0, err
+		}
+		break
 	}
-	if err := d.serviceMgr.Reload(ctx, "firewall"); err != nil {
-		return "", fmt.Errorf("重载 firewall 服务失败: %w", err)
+	return lastCode, mergedHdrs, strings.Join(bodies, "\n"), max(1, totalMS), nil
+}
+func defaultTracePrivateHops(ctx context.Context, hasCmd func(string) bool, runCmd func(context.Context, string, ...string) ([]byte, error)) []string {
+	if !hasCmd("traceroute") {
+		return nil
 	}
-	return "firewall reload", nil
+	tCtx, cancel := context.WithTimeout(ctx, 5500*time.Millisecond)
+	defer cancel()
+	if out, err := runCmd(tCtx, "traceroute", "-n", "-m", "5", "-q", "1", "-w", "1", "223.5.5.5"); len(out) > 0 || err == nil {
+		return ParseTraceroutePrivateHops(string(out))
+	}
+	return nil
+}
+func ParseTraceroutePrivateHops(raw string) []string {
+	var hops []string
+	for line := range strings.SplitSeq(raw, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		if hopNum, err := strconv.Atoi(fields[0]); err != nil || hopNum <= 0 {
+			continue
+		}
+		for _, f := range fields[1:] {
+			addr, err := netip.ParseAddr(strings.Trim(f, "(),:"))
+			if err != nil || !addr.Is4() {
+				continue
+			}
+			if addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() {
+				break
+			}
+			if !isRFC1918Private(addr) {
+				return hops
+			}
+			hops = appendUniqueStr(hops, addr.String())
+			break
+		}
+	}
+	return hops
+}
+func containsAny(s string, subs ...string) bool {
+	return slices.ContainsFunc(subs, func(sub string) bool { return strings.Contains(s, sub) })
+}
+func ClassifyGatewayEndpoint(headers http.Header, body string) (deviceKind string, vendorHint string) {
+	var cookieNames []string
+	for _, raw := range headers.Values("Set-Cookie") {
+		if k, _, ok := strings.Cut(strings.TrimSpace(strings.SplitN(raw, ";", 2)[0]), "="); ok && k != "" {
+			cookieNames = append(cookieNames, strings.ToLower(strings.TrimSpace(k)))
+		}
+	}
+	lowerBody, serverHdr, cookieList := strings.ToLower(body), strings.ToLower(headers.Get("Server")), strings.Join(cookieNames, " ")
+	switch {
+	case strings.Contains(cookieList, "sessionid_r3") || containsAny(lowerBody, "/api/system/routerstatus", "/html/smallguide.html") || (strings.Contains(lowerBody, "/api/system/deviceinfo") && strings.Contains(lowerBody, "isrepeater")):
+		return DeviceKindRouter, "华为家用路由器"
+	case containsAny(lowerBody, "miwifi", "xiaoqiang") || strings.Contains(body, "小米路由器"):
+		return DeviceKindRouter, "小米家用路由器"
+	case containsAny(lowerBody, "asuswrt", "router.asus.com"):
+		return DeviceKindRouter, "华硕家用路由器"
+	case containsAny(lowerBody, "tp-link", "tplink", "ikuai", "mikrotik", "routeros"):
+		return DeviceKindRouter, "上级家用/商用路由器"
+	case containsAny(body, "中国电信智能网关", "天翼网关") || containsAny(lowerBody, "logo_tianyi", "telecomadmin") ||
+		(strings.Contains(body, "中国电信") && (containsAny(lowerBody, "haspots", "/boaform/admin/formlogin", "usereg.asp") || ponKeywordRe.MatchString(lowerBody))) ||
+		(strings.Contains(serverHdr, "boa") && containsAny(lowerBody, "/boaform/admin/formlogin", "usereg.asp")):
+		return DeviceKindModem, "中国电信天翼智能光猫"
+	case containsAny(lowerBody, "cmccadmin") || (strings.Contains(body, "中国移动") && (containsAny(lowerBody, "haspots") || containsAny(body, "智能网关", "宽带网关", "光猫") || ponKeywordRe.MatchString(lowerBody))):
+		return DeviceKindModem, "中国移动定制光猫"
+	case containsAny(lowerBody, "cuadmin") || (strings.Contains(body, "中国联通") && (containsAny(lowerBody, "haspots", "wo-home") || containsAny(body, "网关", "光猫") || ponKeywordRe.MatchString(lowerBody))):
+		return DeviceKindModem, "中国联通定制光猫"
+	case containsAny(lowerBody, "optixstar", "echolife", "ontauthentication", "/asp/getrandcount.asp") || huaweiONTModelRe.MatchString(lowerBody):
+		return DeviceKindModem, "华为 OptiXstar / EchoLife 光猫"
+	case zteONTModelRe.MatchString(lowerBody) || zteTitleRe.MatchString(lowerBody):
+		return DeviceKindModem, "中兴 / ZTE 光猫"
+	case fiberhomeONTModelRe.MatchString(lowerBody) || strings.Contains(body, "烽火"):
+		return DeviceKindModem, "烽火 / FiberHome 光猫"
+	case containsAny(lowerBody, "tewa-", "haspots") || ponKeywordRe.MatchString(lowerBody) || containsAny(body, "天邑", "光猫"):
+		return DeviceKindModem, "运营商定制光猫"
+	case containsAny(lowerBody, "luci", "openwrt", "immortalwrt"):
+		return DeviceKindRouter, "OpenWrt 路由器"
+	default:
+		return DeviceKindUnknown, "标准 Web 网关/光猫"
+	}
+}
+func ModemVaultPath(configPath string) string {
+	trimmed := strings.TrimSpace(configPath)
+	if trimmed == "" {
+		return defaultModemVaultPath
+	}
+	if dir := filepath.Dir(trimmed); dir != "" && dir != "." {
+		return filepath.Join(dir, "modem-auth.json")
+	}
+	return "modem-auth.json"
+}
+func normalizeModemCredentialSlot(raw string) (string, error) {
+	switch s := strings.ToLower(strings.TrimSpace(raw)); s {
+	case ModemCredentialSlotSuper, ModemCredentialSlotUser:
+		return s, nil
+	default:
+		return "", fmt.Errorf("不支持的光猫凭据槽位 %q（仅允许 super 或 user）", raw)
+	}
+}
+func validateModemCredentialField(fieldLabel, val string, required bool) error {
+	if required && val == "" {
+		return fmt.Errorf("请填写%s", fieldLabel)
+	}
+	if len(val) > maxModemCredentialBytes {
+		return fmt.Errorf("%s长度不能超过 %d 字符", fieldLabel, maxModemCredentialBytes)
+	}
+	if strings.ContainsFunc(val, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return fmt.Errorf("%s包含非法控制字符", fieldLabel)
+	}
+	return nil
+}
+func summarizeModemVaultDisk(disk modemVaultDisk) ModemCredentialsSummary {
+	toSummary := func(r *modemVaultSlotRecord) ModemCredentialSlotSummary {
+		if r == nil || r.Username == "" || r.Password == "" {
+			return ModemCredentialSlotSummary{}
+		}
+		return ModemCredentialSlotSummary{Saved: true, Username: r.Username, UpdatedAt: r.UpdatedAt}
+	}
+	return ModemCredentialsSummary{Super: toSummary(disk.Super), User: toSummary(disk.User)}
+}
+func ModemVaultPathOrDefault(vaultPath string) string {
+	return cmp.Or(strings.TrimSpace(vaultPath), defaultModemVaultPath)
+}
+func LoadModemCredentialsSummary(vaultPath string) ModemCredentialsSummary {
+	modemVaultMu.Lock()
+	defer modemVaultMu.Unlock()
+	disk, _ := readJSONFile[modemVaultDisk](ModemVaultPathOrDefault(vaultPath))
+	return summarizeModemVaultDisk(disk)
+}
+func SaveModemCredentialSlot(vaultPath, slot, username, password string, clearSlot bool, now time.Time) (ModemCredentialsSummary, error) {
+	normSlot, err := normalizeModemCredentialSlot(slot)
+	if err != nil {
+		return ModemCredentialsSummary{}, err
+	}
+	targetPath := ModemVaultPathOrDefault(vaultPath)
+	if now.IsZero() {
+		now = time.Now()
+	}
+	modemVaultMu.Lock()
+	defer modemVaultMu.Unlock()
+	disk, _ := readJSONFile[modemVaultDisk](targetPath)
+	slotField := disk.slotPtr(normSlot)
+	if clearSlot {
+		*slotField = nil
+	} else {
+		cleanUser, finalPass := strings.TrimSpace(username), password
+		if finalPass == "" && *slotField != nil {
+			finalPass = (*slotField).Password
+		}
+		for _, chk := range []struct {
+			lbl, v string
+			req    bool
+		}{{"光猫账号", cleanUser, true}, {"光猫密码", password, false}, {"光猫密码", finalPass, true}} {
+			if err := validateModemCredentialField(chk.lbl, chk.v, chk.req); err != nil {
+				return ModemCredentialsSummary{}, err
+			}
+		}
+		*slotField = &modemVaultSlotRecord{Username: cleanUser, Password: finalPass, UpdatedAt: now.UTC().Format(time.RFC3339)}
+	}
+	if err := writeJSON0600(targetPath, disk); err != nil {
+		return ModemCredentialsSummary{}, err
+	}
+	return summarizeModemVaultDisk(disk), nil
+}
+func ReadModemCredentialSecret(vaultPath, slot string) (string, string, error) {
+	normSlot, err := normalizeModemCredentialSlot(slot)
+	if err != nil {
+		return "", "", err
+	}
+	modemVaultMu.Lock()
+	defer modemVaultMu.Unlock()
+	disk, _ := readJSONFile[modemVaultDisk](ModemVaultPathOrDefault(vaultPath))
+	if rec := *disk.slotPtr(normSlot); rec != nil && rec.Username != "" && rec.Password != "" {
+		return rec.Username, rec.Password, nil
+	}
+	return "", "", errors.New("该槽位尚未保存光猫登录凭据")
 }

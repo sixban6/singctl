@@ -1,49 +1,32 @@
 // 文件职责：负责自定义规则与审计黑名单向 sing-box 强类型配置树（*sboption.Document）的编译、锚点注入与在线幂等同步。
-//
-// 架构设计原则：
-//   - 函数式内核（Functional Core）：目标规范化（NormalizeBlockTarget）、规则组编译（compileTypedBlockRules）
-//     等纯变换与磁盘配置同步完全隔离。
-//   - 类型化锚点定位：统一复用 sboption/rule_anchors.go 定位 DNS 与路由插入点，杜绝手写下标扫描分叉。
 package singbox
 
 import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
-	"strings"
-
 	"singctl/internal/config"
 	log "singctl/internal/logger"
 	"singctl/internal/singbox/sboption"
+	"slices"
+	"strings"
 )
 
 func hasAnyCustomRules(cfg *config.Config) bool {
 	if cfg == nil {
 		return false
 	}
-	blocks := EffectiveBlockRules(cfg)
-	return len(blocks) > 0 ||
-		len(cfg.Audit.DirectDevices) > 0 ||
-		len(cfg.CustomRules.Outbounds) > 0 ||
-		len(cfg.CustomRules.DNS) > 0 ||
-		len(cfg.CustomRules.Route) > 0
+	return len(EffectiveBlockRules(cfg)) > 0 || len(cfg.Audit.DirectDevices) > 0 ||
+		len(cfg.CustomRules.Outbounds) > 0 || len(cfg.CustomRules.DNS) > 0 || len(cfg.CustomRules.Route) > 0
 }
-
-// InjectCustomRules 将 singctl.yaml 中声明的 custom_rules 注入到生成的 sing-box 配置中。
-func (g *ConfigGenerator) InjectCustomRules(rawJSON string) (string, error) {
-	return g.InjectCustomRulesForPlatform(rawJSON, "")
-}
-
-// InjectCustomRulesForPlatform 按目标平台注入 custom_rules。
 func (g *ConfigGenerator) InjectCustomRulesForPlatform(rawJSON, platform string) (string, error) {
 	if g == nil || !hasAnyCustomRules(g.config) {
 		return rawJSON, nil
 	}
-
 	doc, err := sboption.ParseDocument([]byte(rawJSON))
 	if err != nil {
 		return "", fmt.Errorf("failed to parse config JSON for custom rules: %w", err)
@@ -57,21 +40,16 @@ func (g *ConfigGenerator) InjectCustomRulesForPlatform(rawJSON, platform string)
 	}
 	return out, nil
 }
-
-// applyCustomRulesToDoc 直接在 *sboption.Document 上注入 custom_rules 与生效黑名单（供单树编译流水线复用）。
 func applyCustomRulesToDoc(cfg *config.Config, doc *sboption.Document, platform string) error {
 	if cfg == nil || doc == nil {
 		return nil
 	}
-	blocks := EffectiveBlockRules(cfg)
-
+	blocks, isIOS := EffectiveBlockRules(cfg), strings.EqualFold(strings.TrimSpace(platform), PlatformIOS)
 	if len(cfg.CustomRules.Outbounds) > 0 {
 		if err := applyCustomOutboundRulesInDoc(doc, cfg.CustomRules.Outbounds); err != nil {
 			return err
 		}
 	}
-
-	isIOS := strings.EqualFold(strings.TrimSpace(platform), PlatformIOS)
 	if !isIOS {
 		for _, b := range blocks {
 			if IsBuiltinPCDNTarget(b.Target) {
@@ -85,79 +63,63 @@ func applyCustomRulesToDoc(cfg *config.Config, doc *sboption.Document, platform 
 			if strings.TrimSpace(b.SourceIP) != "" {
 				continue
 			}
-			norm, _ := NormalizeBlockTarget(b.Target)
-			if strings.HasPrefix(norm, "ruleset:") && strings.TrimSpace(b.RuleSetURL) == "" && !IsBuiltinPCDNTarget(norm) {
+			if norm, _ := NormalizeBlockTarget(b.Target); strings.HasPrefix(norm, "ruleset:") && strings.TrimSpace(b.RuleSetURL) == "" && !IsBuiltinPCDNTarget(norm) {
 				continue
 			}
 			filtered = append(filtered, b)
 		}
 		blocks = filtered
 	}
-
 	syncBlockRuleSetDefinitionsInDoc(doc, nil, blocks, !isIOS)
 	blockDNS, blockRoute := compileTypedBlockRules(blocks)
-
-	customDNS, err := parseCustomDNSRuleMaps(cfg.CustomRules.DNS)
+	customDNS, err := parseCustomRuleMaps("dns", cfg.CustomRules.DNS, sboption.ParseDNSRuleMap)
 	if err != nil {
 		return err
 	}
-	allDNS := append(blockDNS, customDNS...)
-	if len(allDNS) > 0 && doc.DNS != nil {
-		idx := sboption.CustomDNSInsertIndex(doc.DNS.Rules)
-		doc.DNS.Rules = slices.Insert(doc.DNS.Rules, idx, allDNS...)
+	if allDNS := append(blockDNS, customDNS...); len(allDNS) > 0 && doc.DNS != nil {
+		doc.DNS.Rules = slices.Insert(doc.DNS.Rules, sboption.CustomDNSInsertIndex(doc.DNS.Rules), allDNS...)
 	}
-
 	if len(cfg.CustomRules.Route) > 0 && doc.Route != nil {
-		customRoute, rErr := parseCustomRouteRuleMaps(cfg.CustomRules.Route)
+		customRoute, rErr := parseCustomRuleMaps("route", cfg.CustomRules.Route, sboption.ParseRouteRuleMap)
 		if rErr != nil {
 			return rErr
 		}
-		idx := sboption.CustomRouteInsertIndex(doc.Route.Rules)
-		doc.Route.Rules = slices.Insert(doc.Route.Rules, idx, customRoute...)
+		doc.Route.Rules = slices.Insert(doc.Route.Rules, sboption.CustomRouteInsertIndex(doc.Route.Rules), customRoute...)
 	}
 	if len(blockRoute) > 0 && doc.Route != nil {
-		idx := sboption.BlockRouteInsertIndex(doc.Route.Rules)
-		doc.Route.Rules = slices.Insert(doc.Route.Rules, idx, blockRoute...)
+		doc.Route.Rules = slices.Insert(doc.Route.Rules, sboption.BlockRouteInsertIndex(doc.Route.Rules), blockRoute...)
 	}
 	ApplyDirectDevicesToDoc(doc, cfg.Audit.DirectDevices, platform)
 	return nil
 }
-
-func parseCustomDNSRuleMaps(items []map[string]any) ([]sboption.DNSRule, error) {
+func parseCustomRuleMaps[T any](kind string, items []map[string]any, fn func(map[string]any) (T, error)) ([]T, error) {
 	if len(items) == 0 {
 		return nil, nil
 	}
-	out := make([]sboption.DNSRule, 0, len(items))
+	out := make([]T, 0, len(items))
 	for i, m := range items {
-		r, err := sboption.ParseDNSRuleMap(m)
+		r, err := fn(m)
 		if err != nil {
-			return nil, fmt.Errorf("custom_rules.dns[%d]: %w", i, err)
+			return nil, fmt.Errorf("custom_rules.%s[%d]: %w", kind, i, err)
 		}
 		out = append(out, r)
 	}
 	return out, nil
 }
-
-func parseCustomRouteRuleMaps(items []map[string]any) ([]sboption.RouteRule, error) {
-	if len(items) == 0 {
-		return nil, nil
-	}
-	out := make([]sboption.RouteRule, 0, len(items))
-	for i, m := range items {
-		r, err := sboption.ParseRouteRuleMap(m)
-		if err != nil {
-			return nil, fmt.Errorf("custom_rules.route[%d]: %w", i, err)
+func toLowerASCIIFast(s string) string {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c >= 'A' && c <= 'Z') || c >= 0x80 {
+			return strings.ToLower(s)
 		}
-		out = append(out, r)
 	}
-	return out, nil
+	return s
 }
 
 // NormalizeBlockTarget 规范化拉黑目标（去除协议头、端口、首尾通配符与空格），并判定其是否为 IP/CIDR。
 func NormalizeBlockTarget(raw string) (cleaned string, isIPOrCIDR bool) {
 	s := strings.TrimSpace(raw)
-	if strings.HasPrefix(strings.ToLower(s), "ruleset:") {
-		tag := SanitizeRuleSetTag(s[len("ruleset:"):])
+	if len(s) >= 8 && strings.EqualFold(s[:8], "ruleset:") {
+		tag := SanitizeRuleSetTag(s[8:])
 		if tag == "" {
 			return "", false
 		}
@@ -166,35 +128,31 @@ func NormalizeBlockTarget(raw string) (cleaned string, isIPOrCIDR bool) {
 		}
 		return "ruleset:" + tag, false
 	}
-	s = strings.TrimPrefix(s, "||")
-	s = strings.TrimSuffix(s, "^")
+	s = strings.TrimSuffix(strings.TrimPrefix(s, "||"), "^")
 	if idx := strings.Index(s, "://"); idx >= 0 {
 		s = s[idx+3:]
 	}
 	if idx := strings.IndexByte(s, '/'); idx >= 0 {
-		if _, ipNet, err := net.ParseCIDR(s); err == nil && ipNet != nil {
-			return ipNet.String(), true
+		if p, err := netip.ParsePrefix(s); err == nil {
+			return p.Masked().String(), true
 		}
 		s = s[:idx]
 	}
-	if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
-		s = h
+	if strings.IndexByte(s, ':') >= 0 {
+		if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
+			s = h
+		}
 	}
-	s = strings.Trim(s, "[]")
-	s = strings.TrimPrefix(s, "*.")
-	s = strings.TrimPrefix(s, ".")
-	s = strings.ToLower(strings.TrimSpace(s))
+	s = toLowerASCIIFast(strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.Trim(s, "[]"), "*."), ".")))
 	if s == "" {
 		return "", false
 	}
-	if ip := net.ParseIP(s); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			return ip4.String() + "/32", true
+	if addr, err := netip.ParseAddr(s); err == nil {
+		addr = addr.Unmap()
+		if addr.Is4() {
+			return addr.String() + "/32", true
 		}
-		return ip.String() + "/128", true
-	}
-	if _, ipNet, err := net.ParseCIDR(s); err == nil && ipNet != nil {
-		return ipNet.String(), true
+		return addr.String() + "/128", true
 	}
 	return s, false
 }
@@ -205,26 +163,27 @@ func NormalizeSourceIPCIDR(raw string) string {
 	if s == "" {
 		return ""
 	}
-	if _, ipNet, err := net.ParseCIDR(s); err == nil && ipNet != nil {
-		return ipNet.String()
-	}
-	if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
-		s = h
-	}
-	if ip := net.ParseIP(s); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			return ip4.String() + "/32"
+	if strings.IndexByte(s, '/') >= 0 {
+		if p, err := netip.ParsePrefix(s); err == nil {
+			return p.Masked().String()
 		}
-		return ip.String() + "/128"
+	}
+	if strings.IndexByte(s, ':') >= 0 {
+		if h, _, err := net.SplitHostPort(s); err == nil && h != "" {
+			s = h
+		}
+	}
+	if addr, err := netip.ParseAddr(s); err == nil {
+		addr = addr.Unmap()
+		if addr.Is4() {
+			return addr.String() + "/32"
+		}
+		return addr.String() + "/128"
 	}
 	return ""
 }
-
-// SanitizeRuleSetTag 过滤规则集 tag 仅保留字母、数字、连字符与下划线，防路径穿越或命令注入。
 func SanitizeRuleSetTag(raw string) string {
-	raw = strings.ToLower(strings.TrimSpace(raw))
-	raw = strings.TrimSuffix(raw, ".srs")
-	raw = strings.TrimSuffix(raw, ".json")
+	raw = strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".srs"), ".json")
 	var b strings.Builder
 	for _, r := range raw {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
@@ -239,161 +198,120 @@ func SanitizeRuleSetTag(raw string) string {
 	}
 	return out
 }
-
 func compileTypedBlockRules(blocks []config.BlockRule) (dnsRules []sboption.DNSRule, routeRules []sboption.RouteRule) {
 	if len(blocks) == 0 {
 		return nil, nil
 	}
-
 	type groupBucket struct {
-		sourceCIDR string
-		ruleSets   []string
-		domains    []string
-		ipCIDRs    []string
+		sourceCIDR                 string
+		ruleSets, domains, ipCIDRs []string
 	}
 	var groups []*groupBucket
 	bySource := make(map[string]*groupBucket)
-
+	appendUniq := func(s *[]string, v string) {
+		if v != "" && !slices.Contains(*s, v) {
+			*s = append(*s, v)
+		}
+	}
 	for _, b := range blocks {
 		target, isIP := NormalizeBlockTarget(b.Target)
 		if target == "" {
 			continue
 		}
 		srcCIDR := NormalizeSourceIPCIDR(b.SourceIP)
-		bucket, ok := bySource[srcCIDR]
-		if !ok {
+		bucket := bySource[srcCIDR]
+		if bucket == nil {
 			bucket = &groupBucket{sourceCIDR: srcCIDR}
-			bySource[srcCIDR] = bucket
-			groups = append(groups, bucket)
+			bySource[srcCIDR], groups = bucket, append(groups, bucket)
 		}
-		if strings.HasPrefix(target, "ruleset:") {
-			tag := strings.TrimPrefix(target, "ruleset:")
-			if tag != "" && !slices.Contains(bucket.ruleSets, tag) {
-				bucket.ruleSets = append(bucket.ruleSets, tag)
-			}
+		if tag, ok := strings.CutPrefix(target, "ruleset:"); ok {
+			appendUniq(&bucket.ruleSets, tag)
 		} else if isIP {
-			if !slices.Contains(bucket.ipCIDRs, target) {
-				bucket.ipCIDRs = append(bucket.ipCIDRs, target)
-			}
+			appendUniq(&bucket.ipCIDRs, target)
 		} else {
-			if !slices.Contains(bucket.domains, target) {
-				bucket.domains = append(bucket.domains, target)
-			}
+			appendUniq(&bucket.domains, target)
 		}
 	}
-
 	for _, g := range groups {
 		var srcList sboption.Listable[string]
 		if g.sourceCIDR != "" {
 			srcList = sboption.ListOf(g.sourceCIDR)
 		}
 		if len(g.ruleSets) > 0 {
-			dnsRules = append(dnsRules, sboption.DNSRule{
-				Action:       "reject",
-				RuleSet:      sboption.ListOf(g.ruleSets...),
-				SourceIPCIDR: srcList.Clone(),
-			})
-			routeRules = append(routeRules, sboption.RouteRule{
-				Action:       "reject",
-				RuleSet:      sboption.ListOf(g.ruleSets...),
-				SourceIPCIDR: srcList.Clone(),
-			})
+			rs := sboption.ListOf(g.ruleSets...)
+			dnsRules = append(dnsRules, sboption.DNSRule{Action: "reject", RuleSet: rs, SourceIPCIDR: srcList.Clone()})
+			routeRules = append(routeRules, sboption.RouteRule{Action: "reject", RuleSet: rs.Clone(), SourceIPCIDR: srcList.Clone()})
 		}
 		if len(g.domains) > 0 {
-			dnsRules = append(dnsRules, sboption.DNSRule{
-				Action:       "reject",
-				DomainSuffix: sboption.ListOf(g.domains...),
-				SourceIPCIDR: srcList.Clone(),
-			})
-			routeRules = append(routeRules, sboption.RouteRule{
-				Action:       "reject",
-				DomainSuffix: sboption.ListOf(g.domains...),
-				SourceIPCIDR: srcList.Clone(),
-			})
+			ds := sboption.ListOf(g.domains...)
+			dnsRules = append(dnsRules, sboption.DNSRule{Action: "reject", DomainSuffix: ds, SourceIPCIDR: srcList.Clone()})
+			routeRules = append(routeRules, sboption.RouteRule{Action: "reject", DomainSuffix: ds.Clone(), SourceIPCIDR: srcList.Clone()})
 		}
 		if len(g.ipCIDRs) > 0 {
-			routeRules = append(routeRules, sboption.RouteRule{
-				Action:       "reject",
-				IPCIDR:       sboption.ListOf(g.ipCIDRs...),
-				SourceIPCIDR: srcList.Clone(),
-			})
+			routeRules = append(routeRules, sboption.RouteRule{Action: "reject", IPCIDR: sboption.ListOf(g.ipCIDRs...), SourceIPCIDR: srcList.Clone()})
 		}
 	}
 	return dnsRules, routeRules
 }
-
-// SyncBlockRulesInConfigJSON 在不重新拉取远程订阅的前提下，对现有 sing-box config.json 原地幂等同步黑名单阻断规则。
 func SyncBlockRulesInConfigJSON(rawJSON string, oldBlocks, newBlocks []config.BlockRule) (string, error) {
 	doc, err := sboption.ParseDocument([]byte(rawJSON))
 	if err != nil {
 		return "", fmt.Errorf("failed to parse config.json: %w", err)
 	}
-
 	syncBlockRuleSetDefinitionsInDoc(doc, oldBlocks, newBlocks, true)
-
 	oldDNS, oldRoute := compileTypedBlockRules(oldBlocks)
 	newDNS, newRoute := compileTypedBlockRules(newBlocks)
-
 	if doc.DNS != nil {
-		doc.DNS.Rules = removeMatchingDNSRules(doc.DNS.Rules, append(oldDNS, newDNS...))
+		doc.DNS.Rules = removeMatchingRules(doc.DNS.Rules, append(oldDNS, newDNS...))
 		if len(newDNS) > 0 {
-			idx := sboption.CustomDNSInsertIndex(doc.DNS.Rules)
-			doc.DNS.Rules = slices.Insert(doc.DNS.Rules, idx, newDNS...)
+			doc.DNS.Rules = slices.Insert(doc.DNS.Rules, sboption.CustomDNSInsertIndex(doc.DNS.Rules), newDNS...)
 		}
 	}
 	if doc.Route != nil {
-		doc.Route.Rules = removeMatchingRouteRules(doc.Route.Rules, append(oldRoute, newRoute...))
+		doc.Route.Rules = removeMatchingRules(doc.Route.Rules, append(oldRoute, newRoute...))
 		if len(newRoute) > 0 {
-			idx := sboption.BlockRouteInsertIndex(doc.Route.Rules)
-			doc.Route.Rules = slices.Insert(doc.Route.Rules, idx, newRoute...)
+			doc.Route.Rules = slices.Insert(doc.Route.Rules, sboption.BlockRouteInsertIndex(doc.Route.Rules), newRoute...)
 		}
 	}
-
 	return doc.MarshalPretty()
 }
-
 func syncBlockRuleSetDefinitionsInDoc(doc *sboption.Document, oldBlocks, newBlocks []config.BlockRule, allowLocal bool) {
 	if doc.Route == nil {
 		doc.Route = &sboption.RouteOptions{}
 	}
-
-	activeTags := make(map[string]config.BlockRule)
+	activeTags, removedBlockTags := make(map[string]config.BlockRule), make(map[string]bool)
 	var activeOrder []string
 	for _, b := range newBlocks {
-		norm, _ := NormalizeBlockTarget(b.Target)
-		if tag, ok := strings.CutPrefix(norm, "ruleset:"); ok && tag != "" {
-			if _, exists := activeTags[tag]; !exists {
-				activeOrder = append(activeOrder, tag)
+		if norm, _ := NormalizeBlockTarget(b.Target); strings.HasPrefix(norm, "ruleset:") {
+			if tag := strings.TrimPrefix(norm, "ruleset:"); tag != "" {
+				if _, ok := activeTags[tag]; !ok {
+					activeOrder = append(activeOrder, tag)
+				}
+				activeTags[tag] = b
 			}
-			activeTags[tag] = b
 		}
 	}
-
-	removedBlockTags := make(map[string]bool)
 	for _, b := range oldBlocks {
-		norm, _ := NormalizeBlockTarget(b.Target)
-		if tag, ok := strings.CutPrefix(norm, "ruleset:"); ok && strings.HasPrefix(tag, "block-") {
-			if _, stillActive := activeTags[tag]; !stillActive {
-				removedBlockTags[tag] = true
+		if norm, _ := NormalizeBlockTarget(b.Target); strings.HasPrefix(norm, "ruleset:") {
+			if tag := strings.TrimPrefix(norm, "ruleset:"); strings.HasPrefix(tag, "block-") {
+				if _, still := activeTags[tag]; !still {
+					removedBlockTags[tag] = true
+				}
 			}
 		}
 	}
-
-	kept := make([]sboption.RuleSet, 0, len(doc.Route.RuleSet)+len(activeTags))
-	presentTags := make(map[string]bool)
+	kept, presentTags := make([]sboption.RuleSet, 0, len(doc.Route.RuleSet)+len(activeTags)), make(map[string]bool)
 	for _, item := range doc.Route.RuleSet {
 		if removedBlockTags[item.Tag] {
 			continue
 		}
 		if item.Tag == BuiltinPCDNRuleSetTag {
-			if _, stillActive := activeTags[item.Tag]; stillActive {
+			if _, still := activeTags[item.Tag]; still {
 				continue
 			}
 		}
-		presentTags[item.Tag] = true
-		kept = append(kept, item)
+		presentTags[item.Tag], kept = true, append(kept, item)
 	}
-
 	for _, tag := range activeOrder {
 		if presentTags[tag] {
 			continue
@@ -402,118 +320,80 @@ func syncBlockRuleSetDefinitionsInDoc(doc *sboption.Document, oldBlocks, newBloc
 		if allowLocal {
 			localPath := filepath.Join(RuleSetCacheDir(), tag+".srs")
 			if info, err := os.Stat(localPath); err == nil && info.Size() > 16 {
-				kept = append(kept, sboption.RuleSet{
-					Tag:    tag,
-					Type:   "local",
-					Format: "binary",
-					Path:   localPath,
-				})
+				kept = append(kept, sboption.RuleSet{Tag: tag, Type: "local", Format: "binary", Path: localPath})
 				continue
 			}
 		}
 		if tag == BuiltinPCDNRuleSetTag {
 			kept = append(kept, BuiltinPCDNInlineRuleSet())
-			continue
-		}
-		if u := strings.TrimSpace(b.RuleSetURL); u != "" {
-			kept = append(kept, sboption.RuleSet{
-				Tag:    tag,
-				Type:   "remote",
-				Format: "binary",
-				URL:    u,
-			})
+		} else if u := strings.TrimSpace(b.RuleSetURL); u != "" {
+			kept = append(kept, sboption.RuleSet{Tag: tag, Type: "remote", Format: "binary", URL: u})
 		}
 	}
-
-	if len(kept) > 0 {
+	if len(kept) > 0 || (len(removedBlockTags) == 0 && doc.Route.RuleSet != nil) {
 		doc.Route.RuleSet = kept
 	} else if len(removedBlockTags) > 0 {
 		doc.Route.RuleSet = nil
-	} else if doc.Route.RuleSet != nil {
-		doc.Route.RuleSet = kept
 	}
 }
-
-func removeMatchingDNSRules(existing, toRemove []sboption.DNSRule) []sboption.DNSRule {
+func removeMatchingRules[T any](existing, toRemove []T) []T {
 	if len(toRemove) == 0 || len(existing) == 0 {
 		return existing
 	}
-	signatures := make(map[string]bool, len(toRemove))
+	sigs := make(map[string]bool, len(toRemove))
 	for _, r := range toRemove {
 		if sig, err := sboption.CanonicalJSON(r); err == nil {
-			signatures[sig] = true
+			sigs[sig] = true
 		}
 	}
-	kept := make([]sboption.DNSRule, 0, len(existing))
+	kept := make([]T, 0, len(existing))
 	for _, r := range existing {
-		if sig, err := sboption.CanonicalJSON(r); err == nil && signatures[sig] {
+		if sig, err := sboption.CanonicalJSON(r); err == nil && sigs[sig] {
 			continue
 		}
 		kept = append(kept, r)
 	}
 	return kept
 }
-
-func removeMatchingRouteRules(existing, toRemove []sboption.RouteRule) []sboption.RouteRule {
-	if len(toRemove) == 0 || len(existing) == 0 {
-		return existing
-	}
-	signatures := make(map[string]bool, len(toRemove))
-	for _, r := range toRemove {
-		if sig, err := sboption.CanonicalJSON(r); err == nil {
-			signatures[sig] = true
-		}
-	}
-	kept := make([]sboption.RouteRule, 0, len(existing))
-	for _, r := range existing {
-		if sig, err := sboption.CanonicalJSON(r); err == nil && signatures[sig] {
-			continue
-		}
-		kept = append(kept, r)
-	}
-	return kept
-}
-
 func applyCustomOutboundRulesInDoc(doc *sboption.Document, rules []config.OutboundRule) error {
 	if doc == nil || len(doc.Outbounds) == 0 {
 		return nil
 	}
-
 	var allLeafTags []string
 	for _, ob := range doc.Outbounds {
 		if ob.Tag != "" && !isNonLeafOutboundType(ob.Type) {
 			allLeafTags = append(allLeafTags, ob.Tag)
 		}
 	}
-
 	for idx, rule := range rules {
 		targetTag := strings.TrimSpace(rule.Tag)
 		if targetTag == "" {
 			return fmt.Errorf("custom_rules.outbounds[%d]: tag is required", idx)
 		}
-
-		var includeRe, excludeRe *regexp.Regexp
-		var err error
-		if rule.Include != "" {
-			includeRe, err = regexp.Compile(rule.Include)
-			if err != nil {
-				return fmt.Errorf("custom_rules.outbounds[%d] (%s): invalid include regex %q: %w", idx, targetTag, rule.Include, err)
+		compileOpt := func(expr, kind string) (*regexp.Regexp, error) {
+			if expr == "" {
+				return nil, nil
 			}
-		}
-		if rule.Exclude != "" {
-			excludeRe, err = regexp.Compile(rule.Exclude)
+			re, err := regexp.Compile(expr)
 			if err != nil {
-				return fmt.Errorf("custom_rules.outbounds[%d] (%s): invalid exclude regex %q: %w", idx, targetTag, rule.Exclude, err)
+				return nil, fmt.Errorf("custom_rules.outbounds[%d] (%s): invalid %s regex %q: %w", idx, targetTag, kind, expr, err)
 			}
+			return re, nil
 		}
-
+		includeRe, err := compileOpt(rule.Include, "include")
+		if err != nil {
+			return err
+		}
+		excludeRe, err := compileOpt(rule.Exclude, "exclude")
+		if err != nil {
+			return err
+		}
 		obIdx := slices.IndexFunc(doc.Outbounds, func(ob sboption.Outbound) bool { return ob.Tag == targetTag })
 		if obIdx < 0 {
 			log.Warn("custom_rules.outbounds: 未找到目标出站组 [%s]，已跳过", targetTag)
 			continue
 		}
 		targetOb := &doc.Outbounds[obIdx]
-
 		var candidates []string
 		if len(rule.Outbounds) > 0 {
 			for _, o := range rule.Outbounds {
@@ -530,18 +410,13 @@ func applyCustomOutboundRulesInDoc(doc *sboption.Document, rules []config.Outbou
 				}
 			}
 		}
-
 		finalMembers := candidates
 		if (includeRe != nil || excludeRe != nil) && len(candidates) > 0 {
-			filtered := make([]string, 0, len(candidates))
+			var filtered []string
 			for _, name := range candidates {
-				if excludeRe != nil && excludeRe.MatchString(name) {
-					continue
+				if (excludeRe == nil || !excludeRe.MatchString(name)) && (includeRe == nil || includeRe.MatchString(name)) {
+					filtered = append(filtered, name)
 				}
-				if includeRe != nil && !includeRe.MatchString(name) {
-					continue
-				}
-				filtered = append(filtered, name)
 			}
 			if len(filtered) > 0 {
 				finalMembers = filtered
@@ -550,14 +425,12 @@ func applyCustomOutboundRulesInDoc(doc *sboption.Document, rules []config.Outbou
 				log.Warn("⚠️ 自定义出站组 [%s] 过滤规则未匹配到任何节点，已自动回退保留原节点池 (%d 个)", targetTag, len(candidates))
 			}
 		}
-
 		if len(rule.Outbounds) > 0 || includeRe != nil || excludeRe != nil {
 			targetOb.Outbounds = slices.Clone(finalMembers)
 			if targetOb.Default != "" && len(finalMembers) > 0 && !slices.Contains(finalMembers, targetOb.Default) {
 				targetOb.Default = finalMembers[0]
 			}
 		}
-
 		if rule.URL != "" {
 			targetOb.URL = rule.URL
 		}
@@ -578,6 +451,5 @@ func applyCustomOutboundRulesInDoc(doc *sboption.Document, rules []config.Outbou
 			}
 		}
 	}
-
 	return nil
 }

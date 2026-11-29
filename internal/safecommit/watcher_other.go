@@ -5,10 +5,7 @@ package safecommit
 
 import (
 	"os/exec"
-
 	"singctl/internal/common/proc"
 )
 
-func setWatcherDetached(cmd *exec.Cmd) {
-	proc.SetDetachedAttr(cmd)
-}
+func setWatcherDetached(cmd *exec.Cmd) { proc.SetDetachedAttr(cmd) }

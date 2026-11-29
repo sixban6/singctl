@@ -4,10 +4,8 @@ package serverweb
 import (
 	"cmp"
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,33 +17,31 @@ import (
 	"singctl/internal/config"
 )
 
-func resolveBanFilePath(opts Options) string {
-	if opts.BanFilePath != "" {
-		return opts.BanFilePath
+func resolveStateFilePath(override, configPath, name string) string {
+	if override != "" {
+		return override
 	}
-	return ResolveBanFilePath(opts.ConfigPath)
+	if configPath != "" {
+		return filepath.Join(filepath.Dir(configPath), name)
+	}
+	if st, err := os.Stat("/etc/singctl"); err == nil && st.IsDir() {
+		return filepath.Join("/etc/singctl", name)
+	}
+	return ""
+}
+
+func resolveBanFilePath(opts Options) string {
+	return resolveStateFilePath(opts.BanFilePath, opts.ConfigPath, ".serverweb_bans.json")
 }
 
 // ResolveBanFilePath 返回指定配置文件对应的防爆破封禁持久化文件路径。
 func ResolveBanFilePath(configPath string) string {
-	if configPath != "" {
-		return filepath.Join(filepath.Dir(configPath), ".serverweb_bans.json")
-	}
-	if st, err := os.Stat("/etc/singctl"); err == nil && st.IsDir() {
-		return "/etc/singctl/.serverweb_bans.json"
-	}
-	return ""
+	return resolveStateFilePath("", configPath, ".serverweb_bans.json")
 }
 
 // ResolveCLITokenPath 返回本机 root CLI 管理令牌文件路径 (0600)。
 func ResolveCLITokenPath(configPath string) string {
-	if configPath != "" {
-		return filepath.Join(filepath.Dir(configPath), ".serverweb_cli.token")
-	}
-	if st, err := os.Stat("/etc/singctl"); err == nil && st.IsDir() {
-		return "/etc/singctl/.serverweb_cli.token"
-	}
-	return ""
+	return resolveStateFilePath("", configPath, ".serverweb_cli.token")
 }
 
 func ensureCLIToken(tokenPath string) string {
@@ -53,8 +49,7 @@ func ensureCLIToken(tokenPath string) string {
 		return ""
 	}
 	if raw, err := os.ReadFile(tokenPath); err == nil {
-		tok := strings.TrimSpace(string(raw))
-		if len(tok) >= 32 {
+		if tok := strings.TrimSpace(string(raw)); len(tok) >= 32 {
 			_ = os.Chmod(tokenPath, 0600)
 			return tok
 		}
@@ -70,39 +65,6 @@ func ensureCLIToken(tokenPath string) string {
 	}
 	_ = os.Chmod(tokenPath, 0600)
 	return tok
-}
-
-func resolveAuditFilePath(opts Options) string {
-	if opts.AuditFilePath != "" {
-		return opts.AuditFilePath
-	}
-	if opts.ConfigPath != "" {
-		return filepath.Join(filepath.Dir(opts.ConfigPath), ".serverweb_audit.json")
-	}
-	if st, err := os.Stat("/etc/singctl"); err == nil && st.IsDir() {
-		return "/etc/singctl/.serverweb_audit.json"
-	}
-	return ""
-}
-
-func resolveSniffFilePath(opts Options) string {
-	if opts.ConfigPath != "" {
-		return filepath.Join(filepath.Dir(opts.ConfigPath), ".serverweb_sniff.json")
-	}
-	if st, err := os.Stat("/etc/singctl"); err == nil && st.IsDir() {
-		return "/etc/singctl/.serverweb_sniff.json"
-	}
-	return ""
-}
-
-func resolveGeoFilePath(opts Options) string {
-	if opts.ConfigPath != "" {
-		return filepath.Join(filepath.Dir(opts.ConfigPath), ".serverweb_geo_cache.json")
-	}
-	if st, err := os.Stat("/etc/singctl"); err == nil && st.IsDir() {
-		return "/etc/singctl/.serverweb_geo_cache.json"
-	}
-	return ""
 }
 
 func (s *Server) GetUsername() string {
@@ -130,12 +92,8 @@ func (s *Server) GatewayToken() string {
 	return s.gatewayToken
 }
 
-func isLoopbackRemote(remoteAddr string) bool {
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil || host == "" {
-		host = remoteAddr
-	}
-	return isWhitelisted(host)
+func sessionValidLocked(rec SessionRecord, now time.Time) bool {
+	return now.Sub(rec.Created) < sessionAbsoluteTTL && now.Sub(rec.Last) < sessionIdleTTL
 }
 
 func (s *Server) IssueSession() string {
@@ -143,28 +101,20 @@ func (s *Server) IssueSession() string {
 	if _, err := rand.Read(buf); err != nil {
 		return ""
 	}
-	id := hex.EncodeToString(buf)
-	now := time.Now()
+	id, now := hex.EncodeToString(buf), time.Now()
 	s.SessionsMu.Lock()
 	defer s.SessionsMu.Unlock()
-	s.pruneExpiredSessionsLocked(now)
-	s.Sessions[id] = SessionRecord{Created: now, Last: now}
-	return id
-}
-
-func (s *Server) pruneExpiredSessionsLocked(now time.Time) {
-	for id, rec := range s.Sessions {
-		if now.Sub(rec.Created) >= sessionAbsoluteTTL || now.Sub(rec.Last) >= sessionIdleTTL {
-			delete(s.Sessions, id)
+	for k, rec := range s.Sessions {
+		if !sessionValidLocked(rec, now) {
+			delete(s.Sessions, k)
 		}
 	}
 	for len(s.Sessions) >= MaxActiveSessions {
 		var oldestID string
 		var oldestTime time.Time
-		for id, rec := range s.Sessions {
+		for k, rec := range s.Sessions {
 			if oldestID == "" || rec.Last.Before(oldestTime) {
-				oldestID = id
-				oldestTime = rec.Last
+				oldestID, oldestTime = k, rec.Last
 			}
 		}
 		if oldestID == "" {
@@ -172,6 +122,8 @@ func (s *Server) pruneExpiredSessionsLocked(now time.Time) {
 		}
 		delete(s.Sessions, oldestID)
 	}
+	s.Sessions[id] = SessionRecord{Created: now, Last: now}
+	return id
 }
 
 func (s *Server) useSession(id string) bool {
@@ -182,10 +134,7 @@ func (s *Server) useSession(id string) bool {
 	s.SessionsMu.Lock()
 	defer s.SessionsMu.Unlock()
 	rec, ok := s.Sessions[id]
-	if !ok {
-		return false
-	}
-	if now.Sub(rec.Created) >= sessionAbsoluteTTL || now.Sub(rec.Last) >= sessionIdleTTL {
+	if !ok || !sessionValidLocked(rec, now) {
 		delete(s.Sessions, id)
 		return false
 	}
@@ -202,10 +151,7 @@ func (s *Server) sessionAlive(id string) bool {
 	s.SessionsMu.Lock()
 	defer s.SessionsMu.Unlock()
 	rec, ok := s.Sessions[id]
-	if !ok {
-		return false
-	}
-	return now.Sub(rec.Created) < sessionAbsoluteTTL && now.Sub(rec.Last) < sessionIdleTTL
+	return ok && sessionValidLocked(rec, now)
 }
 
 func (s *Server) deleteSession(id string) {
@@ -227,19 +173,9 @@ func (s *Server) setAuthCookie(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookieName); err == nil && s.sessionAlive(c.Value) {
 		return
 	}
-	id := s.IssueSession()
-	if id == "" {
-		return
+	if id := s.IssueSession(); id != "" {
+		httpx.SetSessionCookie(w, sessionCookieName, id, 0, httpx.IsHTTPS(r))
 	}
-	secure := r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    id,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   secure,
-		SameSite: http.SameSiteLaxMode,
-	})
 }
 
 func (s *Server) authorized(r *http.Request) bool {
@@ -249,27 +185,23 @@ func (s *Server) authorized(r *http.Request) bool {
 	if cookie, err := r.Cookie(sessionCookieName); err == nil && s.useSession(cookie.Value) {
 		return true
 	}
-	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		token := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	if token, ok := httpx.BearerToken(r); ok {
 		if s.useSession(token) {
 			return true
 		}
-		if s.cliToken != "" && isLoopbackRemote(r.RemoteAddr) &&
-			subtle.ConstantTimeCompare([]byte(token), []byte(s.cliToken)) == 1 {
+		if s.cliToken != "" && httpx.IsLoopbackHost(httpx.RemoteHost(r)) && httpx.ConstEqual(token, s.cliToken) {
 			return true
 		}
 	}
-	user, pass, ok := r.BasicAuth()
-	if ok && subtle.ConstantTimeCompare([]byte(user), []byte(s.GetUsername())) == 1 {
-		if config.VerifyPassword(s.GetPassword(), pass) {
-			return true
-		}
+	if user, pass, ok := r.BasicAuth(); ok && httpx.ConstEqual(user, s.GetUsername()) {
+		return config.VerifyPassword(s.GetPassword(), pass)
 	}
 	return false
 }
 
 func (s *Server) guard(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		applySecurityResponseHeaders(w)
 		clientIP := s.getClientIPAndSeedGeo(r)
 		if !s.authorized(r) {
 			if s.sniff != nil && clientIP != "" && clientIP != "loopback-direct" {
@@ -281,62 +213,24 @@ func (s *Server) guard(next http.HandlerFunc) http.HandlerFunc {
 		if s.sniff != nil && clientIP != "" && clientIP != "loopback-direct" {
 			s.sniff.MarkTrustedClientIPs(clientIP)
 		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
-				writeJSONError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
-				return
-			}
-			if r.Body != nil {
-				r.Body = http.MaxBytesReader(w, r.Body, httpx.DefaultMaxBodyBytes)
-			}
-		}
-		if strings.HasSuffix(r.URL.Path, "/stream") || r.Header.Get("Upgrade") != "" || strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") {
-			next(w, r)
-			return
-		}
-		httpx.ServeGzip(w, r, next)
+		httpx.GuardWriteAndCompression(w, r, httpx.DefaultMaxBodyBytes, next)
 	}
 }
 
 func (s *Server) getClientIPAndSeedGeo(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil || host == "" {
-		host = r.RemoteAddr
+	host := httpx.RemoteHost(r)
+	gw := s.GatewayToken()
+	gwMatch := gw == "" || httpx.ConstEqual(strings.TrimSpace(r.Header.Get("X-Singctl-Gateway")), gw)
+	if httpx.IsLoopbackHost(host) && gw != "" && !gwMatch {
+		return "loopback-direct"
 	}
-	if isWhitelisted(host) {
-		gw := s.GatewayToken()
-		if gw != "" {
-			gotGW := strings.TrimSpace(r.Header.Get("X-Singctl-Gateway"))
-			if subtle.ConstantTimeCompare([]byte(gotGW), []byte(gw)) == 1 {
-				ip := GetClientIP(r)
-				if s.geo != nil {
-					if country := strings.TrimSpace(r.Header.Get("X-Geo-Country")); country != "" {
-						s.geo.SeedCountry(ip, country)
-					}
-				}
-				return ip
-			}
-			return "loopback-direct"
-		}
-	}
-
 	ip := GetClientIP(r)
-	if s.geo != nil && gwAllowedForGeo(host, s.GatewayToken(), r) {
+	if s.geo != nil && httpx.IsLoopbackHost(host) && gwMatch {
 		if country := strings.TrimSpace(r.Header.Get("X-Geo-Country")); country != "" {
 			s.geo.SeedCountry(ip, country)
 		}
 	}
 	return ip
-}
-
-func gwAllowedForGeo(host, gw string, r *http.Request) bool {
-	if !isWhitelisted(host) {
-		return false
-	}
-	if gw == "" {
-		return true
-	}
-	return subtle.ConstantTimeCompare([]byte(strings.TrimSpace(r.Header.Get("X-Singctl-Gateway"))), []byte(gw)) == 1
 }
 
 func (s *Server) recordAudit(r *http.Request, action string) {
@@ -345,15 +239,13 @@ func (s *Server) recordAudit(r *http.Request, action string) {
 	}
 }
 
-func (s *Server) handleSessionURL(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleSessionURL(r *http.Request) (any, error) {
 	cfg, _ := s.getConfigSnapshot(150 * time.Millisecond)
-	subDomain := ""
-	adminPath := ""
+	var subDomain, adminPath string
 	if cfg != nil {
 		subDomain = cmp.Or(cfg.Server.GetSubstoreDomain(), cfg.Server.GetNodeDomain())
 		adminPath = cfg.Server.GetWebAdminPath()
 	}
-
 	targetURL := ""
 	if subDomain != "" && adminPath != "" {
 		targetURL = fmt.Sprintf("https://%s%s/", subDomain, adminPath)
@@ -362,60 +254,55 @@ func (s *Server) handleSessionURL(w http.ResponseWriter, r *http.Request) {
 		if ni, err := netx.Get(); err == nil && ni.LANIPv4 != "" {
 			lanIP = ni.LANIPv4
 		}
-		_, port, err := net.SplitHostPort(s.opts.Listen)
-		if err != nil || port == "" {
-			port = "8092"
+		port := "8092"
+		if _, p, err := strings.Cut(s.opts.Listen, ":"); err && p != "" {
+			port = p
 		}
 		targetURL = fmt.Sprintf("http://%s:%s/", lanIP, port)
 	}
+	return map[string]string{"url": targetURL}, nil
+}
 
-	writeJSON(w, http.StatusOK, map[string]string{"url": targetURL})
+func writeBanTooManyRequests(w http.ResponseWriter, clientIP string, remaining time.Duration) {
+	mins := int(remaining.Minutes()) + 1
+	w.Header().Set("Retry-After", fmt.Sprintf("%d", int(remaining.Seconds())))
+	writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("密码错误已达 3 次，该 IP (%s) 已被安全封锁，请在 %d 分钟后再试", clientIP, mins))
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	clientIP := s.getClientIPAndSeedGeo(r)
-
 	if remaining, banned := s.limiter.CheckBan(clientIP); banned {
-		mins := int(remaining.Minutes()) + 1
-		w.Header().Set("Retry-After", fmt.Sprintf("%d", int(remaining.Seconds())))
-		writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("密码错误已达 3 次，该 IP (%s) 已被安全封锁，请在 %d 分钟后再试", clientIP, mins))
+		writeBanTooManyRequests(w, clientIP, remaining)
 		return
 	}
 
-	type loginBody struct {
+	body, _ := httpx.DecodeJSON[struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
-	}
-	body, _ := httpx.DecodeJSON[loginBody](w, r, 4096, true)
+	}](w, r, 4096, true)
 
-	user := s.GetUsername()
-	pass := s.GetPassword()
+	user, pass := s.GetUsername(), s.GetPassword()
 	inputUser := strings.TrimSpace(body.Username)
-	userMatch := inputUser == "" || subtle.ConstantTimeCompare([]byte(inputUser), []byte(user)) == 1
+	userMatch := inputUser == "" || httpx.ConstEqual(inputUser, user)
 	passMatch := pass != "" && config.VerifyPassword(pass, body.Password)
 
 	if !userMatch || !passMatch {
 		banned, remaining, fails := s.limiter.RecordFailure(clientIP)
 		if banned {
-			mins := int(remaining.Minutes()) + 1
-			s.recordAudit(r, fmt.Sprintf("连续密码错误 %d 次，触发封锁 %d 分钟", fails, mins))
-			w.Header().Set("Retry-After", fmt.Sprintf("%d", int(remaining.Seconds())))
-			writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("密码错误已达 3 次，该 IP (%s) 已被安全封锁，请在 %d 分钟后再试", clientIP, mins))
+			s.recordAudit(r, fmt.Sprintf("连续密码错误 %d 次，触发封锁 %d 分钟", fails, int(remaining.Minutes())+1))
+			writeBanTooManyRequests(w, clientIP, remaining)
 			return
 		}
-		remainingAttempts := s.limiter.maxAttempts - fails
-		s.recordAudit(r, fmt.Sprintf("登录失败 (密码错误，剩余尝试机会 %d 次)", remainingAttempts))
-		writeJSONError(w, http.StatusUnauthorized, fmt.Sprintf("用户名或密码错误 (还剩 %d 次尝试机会)", remainingAttempts))
+		rem := s.limiter.maxAttempts - fails
+		s.recordAudit(r, fmt.Sprintf("登录失败 (密码错误，剩余尝试机会 %d 次)", rem))
+		writeJSONError(w, http.StatusUnauthorized, fmt.Sprintf("用户名或密码错误 (还剩 %d 次尝试机会)", rem))
 		return
 	}
 
 	s.limiter.RecordSuccess(clientIP)
 	s.setAuthCookie(w, r)
 	s.recordAudit(r, fmt.Sprintf("管理员 [%s] 登录成功", user))
-	writeJSON(w, http.StatusOK, map[string]any{
-		"username": user,
-		"message":  "登录成功",
-	})
+	writeJSON(w, http.StatusOK, map[string]any{"username": user, "message": "登录成功"})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -423,35 +310,22 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
 		s.deleteSession(c.Value)
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     sessionCookieName,
-		Value:    "",
-		Path:     "/",
-		MaxAge:   -1,
-		HttpOnly: true,
-	})
+	httpx.ClearSessionCookie(w, sessionCookieName)
 	writeJSON(w, http.StatusOK, map[string]string{"message": "已安全退出登录"})
 }
 
-func (s *Server) handleUnban(w http.ResponseWriter, r *http.Request) {
-	type reqBody struct {
-		IP       string `json:"ip"`
-		Target   string `json:"target"`
-		Node     string `json:"node"`
-		ViewNode string `json:"viewNode"`
-	}
-	body, ok := decodeBodyJSON[reqBody](w, r, httpx.DefaultMaxBodyBytes, true, "")
-	if !ok {
-		return
-	}
-
+func (s *Server) handleUnban(r *http.Request, body struct {
+	IP       string `json:"ip"`
+	Target   string `json:"target"`
+	Node     string `json:"node"`
+	ViewNode string `json:"viewNode"`
+}) (any, error) {
 	targetIP := cmp.Or(strings.TrimSpace(cmp.Or(body.IP, body.Target)), "all")
 	nodeScope := cmp.Or(strings.TrimSpace(body.Node), "all")
 	viewScope := cmp.Or(strings.TrimSpace(body.ViewNode), nodeScope)
 
 	s.limiter.Unban(targetIP)
-	appliedNodes := 1
-	canonicalTarget := targetIP
+	appliedNodes, canonicalTarget := 1, targetIP
 	if s.sniff != nil {
 		if unblocked, n, err := s.sniff.UnblockTargetForNode(r.Context(), targetIP, nodeScope); err == nil {
 			canonicalTarget = unblocked
@@ -459,8 +333,7 @@ func (s *Server) handleUnban(w http.ResponseWriter, r *http.Request) {
 				appliedNodes = n
 			}
 		} else if targetIP != "all" && targetIP != "*" {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
+			return nil, httpx.BadRequest(err.Error())
 		}
 	}
 
@@ -473,14 +346,41 @@ func (s *Server) handleUnban(w http.ResponseWriter, r *http.Request) {
 	if s.sniff != nil {
 		resp["summary"] = s.sniff.SnapshotForNode(r.Context(), viewScope, false)
 	}
-	writeJSON(w, http.StatusOK, resp)
+	return resp, nil
 }
 
-func (s *Server) handleListBans(w http.ResponseWriter, r *http.Request) {
+func (s *Server) enrichGeo(item map[string]any, ip string) {
+	if s.geo != nil {
+		g := s.geo.Resolve(ip)
+		item["geo"] = g.Geo
+		item["isp"] = g.ISP
+		item["country"] = g.Country
+		item["countryCode"] = g.CountryCode
+		item["flag"] = g.Flag
+	}
+}
+
+func (s *Server) buildEnrichedAuditLogs() []map[string]any {
+	if s.audit == nil {
+		return []map[string]any{}
+	}
+	rawLogs := s.audit.List()
+	logs := make([]map[string]any, 0, len(rawLogs))
+	for _, entry := range rawLogs {
+		item := map[string]any{
+			"time": entry.Time, "action": entry.Action, "ip": entry.IP,
+			"category": ClassifyAuditCategory(entry.Action),
+		}
+		s.enrichGeo(item, entry.IP)
+		logs = append(logs, item)
+	}
+	return logs
+}
+
+func (s *Server) handleListBans(r *http.Request) (any, error) {
 	details := s.limiter.ListBanDetails()
 	banList := make([]map[string]any, 0, len(details))
-	loginFailCount := 0
-	manualSniffCount := 0
+	loginFailCount, manualSniffCount := 0, 0
 	for _, d := range details {
 		if d.Source == BanSourceManualSniff {
 			manualSniffCount++
@@ -488,57 +388,21 @@ func (s *Server) handleListBans(w http.ResponseWriter, r *http.Request) {
 			loginFailCount++
 		}
 		item := map[string]any{
-			"ip":               d.IP,
-			"remainingSeconds": int(d.Remaining.Seconds()),
-			"remainingMinutes": int(d.Remaining.Minutes()) + 1,
-			"remainingText":    FormatDurationCN(d.Remaining),
-			"bannedUntil":      d.BannedUntil.Local().Format("2006-01-02 15:04:05"),
-			"failCount":        d.FailCount,
-			"source":           d.Source,
-			"sourceLabel":      d.SourceLabel,
-			"reason":           d.Reason,
+			"ip": d.IP, "remainingSeconds": int(d.Remaining.Seconds()),
+			"remainingMinutes": int(d.Remaining.Minutes()) + 1, "remainingText": FormatDurationCN(d.Remaining),
+			"bannedUntil": d.BannedUntil.Local().Format("2006-01-02 15:04:05"),
+			"failCount":   d.FailCount, "source": d.Source, "sourceLabel": d.SourceLabel, "reason": d.Reason,
 		}
-		if s.geo != nil {
-			geo := s.geo.Resolve(d.IP)
-			item["geo"] = geo.Geo
-			item["isp"] = geo.ISP
-			item["country"] = geo.Country
-			item["countryCode"] = geo.CountryCode
-			item["flag"] = geo.Flag
-		}
+		s.enrichGeo(item, d.IP)
 		banList = append(banList, item)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"bans":             banList,
-		"loginFailCount":   loginFailCount,
-		"manualSniffCount": manualSniffCount,
-	})
+	return map[string]any{
+		"bans": banList, "loginFailCount": loginFailCount, "manualSniffCount": manualSniffCount,
+	}, nil
 }
 
-func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
-	var rawLogs []AuditEntry
-	if s.audit != nil {
-		rawLogs = s.audit.List()
-	}
-	logs := make([]map[string]any, 0, len(rawLogs))
-	for _, entry := range rawLogs {
-		item := map[string]any{
-			"time":     entry.Time,
-			"action":   entry.Action,
-			"ip":       entry.IP,
-			"category": ClassifyAuditCategory(entry.Action),
-		}
-		if s.geo != nil {
-			geo := s.geo.Resolve(entry.IP)
-			item["geo"] = geo.Geo
-			item["isp"] = geo.ISP
-			item["country"] = geo.Country
-			item["countryCode"] = geo.CountryCode
-			item["flag"] = geo.Flag
-		}
-		logs = append(logs, item)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+func (s *Server) handleListAuditLogs(_ *http.Request) (any, error) {
+	return map[string]any{"logs": s.buildEnrichedAuditLogs()}, nil
 }
 
 func (s *Server) handleUpdateCredentials(w http.ResponseWriter, r *http.Request) {
@@ -547,85 +411,60 @@ func (s *Server) handleUpdateCredentials(w http.ResponseWriter, r *http.Request)
 		NewUsername     string `json:"newUsername"`
 		NewPassword     string `json:"newPassword"`
 	}
-	body, ok := decodeBodyJSON[reqBody](w, r, httpx.DefaultMaxBodyBytes, false, "无效的 JSON 数据")
+	body, ok := httpx.DecodeBody[reqBody](w, r, httpx.DefaultMaxBodyBytes, false, "无效的 JSON 数据", applySecurityResponseHeaders)
 	if !ok {
 		return
 	}
-
-	currentPass := s.GetPassword()
-	if currentPass != "" && !config.VerifyPassword(currentPass, body.CurrentPassword) {
+	if cur := s.GetPassword(); cur != "" && !config.VerifyPassword(cur, body.CurrentPassword) {
 		writeJSONError(w, http.StatusForbidden, "当前管理密码错误，禁止修改")
 		return
 	}
-
-	newPassword := strings.TrimSpace(body.NewPassword)
-	if !validatePasswordRules(newPassword) {
+	newPass := strings.TrimSpace(body.NewPassword)
+	if !validatePasswordRules(newPass) {
 		writeJSONError(w, http.StatusBadRequest, "新管理密码需至少 8 位且必须同时包含大写字母、小写字母和数字")
 		return
 	}
-
-	newUsername := cmp.Or(strings.TrimSpace(body.NewUsername), s.GetUsername())
-	if strings.EqualFold(newUsername, "admin") {
+	newUser := cmp.Or(strings.TrimSpace(body.NewUsername), s.GetUsername())
+	if strings.EqualFold(newUser, "admin") {
 		writeJSONError(w, http.StatusBadRequest, "管理账号禁止使用通用的 admin，请设置个性化用户名")
 		return
 	}
-
-	hashedPassword, err := config.HashPassword(newPassword)
+	hashed, err := config.HashPassword(newPass)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "密码加密失败: "+err.Error())
 		return
 	}
-
-	cfg, err := s.loadMutableConfig()
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "加载配置文件失败: "+err.Error())
+	if _, err := s.mutateConfig("保存配置文件失败: ", func(cfg *config.Config) error {
+		cfg.Server.WebAdmin.Username = newUser
+		cfg.Server.WebAdmin.Password = hashed
+		cfg.Server.WebAdmin.PasswordPendingAck = false
+		return nil
+	}); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
-
-	cfg.Server.WebAdmin.Username = newUsername
-	cfg.Server.WebAdmin.Password = hashedPassword
-	cfg.Server.WebAdmin.PasswordPendingAck = false
-	if err := s.saveConfig(cfg); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "保存配置文件失败: "+err.Error())
-		return
-	}
-
 	s.mu.Lock()
-	s.opts.Username = newUsername
-	s.opts.Password = hashedPassword
-	s.passwordPendingAck = false
+	s.opts.Username, s.opts.Password, s.passwordPendingAck = newUser, hashed, false
 	s.mu.Unlock()
-
 	s.revokeAllSessions()
 	s.setAuthCookie(w, r)
-
-	s.recordAudit(r, fmt.Sprintf("修改管理账号为 [%s] 并更新管理密码", newUsername))
-	writeJSON(w, http.StatusOK, map[string]any{
-		"message":  "账号与密码修改成功，新凭据已生效",
-		"username": newUsername,
-	})
+	s.recordAudit(r, fmt.Sprintf("修改管理账号为 [%s] 并更新管理密码", newUser))
+	writeJSON(w, http.StatusOK, map[string]any{"message": "账号与密码修改成功，新凭据已生效", "username": newUser})
 }
 
-func (s *Server) handleAckCredentials(w http.ResponseWriter, r *http.Request) {
-	if _, ok := decodeBodyJSON[map[string]any](w, r, httpx.DefaultMaxBodyBytes, true, ""); !ok {
-		return
-	}
-	cfg, err := s.loadMutableConfig()
-	if err != nil || cfg == nil {
-		writeJSONError(w, http.StatusInternalServerError, "加载配置文件失败")
-		return
-	}
+func (s *Server) handleAckCredentials(r *http.Request, _ map[string]any) (any, error) {
 	hashedPass := s.GetPassword()
-	if plain := strings.TrimSpace(cfg.Server.WebAdmin.Password); plain != "" && !config.IsHashedPassword(plain) {
-		if h, hashErr := config.HashPassword(plain); hashErr == nil {
-			cfg.Server.WebAdmin.Password = h
-			hashedPass = h
+	if _, err := s.mutateConfig("保存配置文件失败: ", func(cfg *config.Config) error {
+		if plain := strings.TrimSpace(cfg.Server.WebAdmin.Password); plain != "" && !config.IsHashedPassword(plain) {
+			if h, hashErr := config.HashPassword(plain); hashErr == nil {
+				cfg.Server.WebAdmin.Password = h
+				hashedPass = h
+			}
 		}
-	}
-	cfg.Server.WebAdmin.PasswordPendingAck = false
-	if err := s.saveConfig(cfg); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "保存配置文件失败: "+err.Error())
-		return
+		cfg.Server.WebAdmin.PasswordPendingAck = false
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	if hashedPass != "" {
@@ -634,23 +473,23 @@ func (s *Server) handleAckCredentials(w http.ResponseWriter, r *http.Request) {
 	s.passwordPendingAck = false
 	s.mu.Unlock()
 	s.recordAudit(r, "在面板确认已保存初始密码")
-	writeJSON(w, http.StatusOK, map[string]string{"message": "已确认密码保存，密码已单向哈希加密存储"})
+	return map[string]string{"message": "已确认密码保存，密码已单向哈希加密存储"}, nil
 }
 
 func validatePasswordRules(pass string) bool {
 	if len(pass) < 8 {
 		return false
 	}
-	var hasUpper, hasLower, hasDigit bool
+	var up, lo, dig bool
 	for _, r := range pass {
 		switch {
 		case r >= 'A' && r <= 'Z':
-			hasUpper = true
+			up = true
 		case r >= 'a' && r <= 'z':
-			hasLower = true
+			lo = true
 		case r >= '0' && r <= '9':
-			hasDigit = true
+			dig = true
 		}
 	}
-	return hasUpper && hasLower && hasDigit
+	return up && lo && dig
 }

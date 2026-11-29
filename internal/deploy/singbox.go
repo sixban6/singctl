@@ -1,222 +1,280 @@
-// 文件职责：负责服务端 sing-box 实例安装、ACME 证书发现自愈、配置模板渲染与服务生命周期编排。
+// 文件职责：负责服务端 sing-box 实例安装、ACME 证书发现自愈、凭据生成、模板渲染与服务生命周期编排。
 package deploy
 
 import (
 	"bytes"
+	"cmp"
 	"context"
-	"crypto/x509"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
-	"text/template"
-	"time"
-
+	"singctl/internal/common/fsx"
 	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/logger"
 	"singctl/internal/singbox"
+	"singctl/internal/singbox/sboption"
 	"singctl/internal/telemetry"
+	"strings"
+	"text/template"
+	"time"
 )
 
 type SingBoxServer struct {
-	crtPath string
-	keyPath string
-
-	hyUUID     string
-	privateKey string
-	publicKey  string
-	shortID    string
-	cfg             *config.Config
-	ConfigFile      string
-	SkipLoginBanner bool
-
-	hy2Tag         string
-	vrTag          string
-	ShareLinkHy2   string
-	ShareLinkVless string
+	crtPath, keyPath                       string
+	hyUUID, privateKey, publicKey, shortID string
+	cfg                                    *config.Config
+	ConfigFile                             string
+	SkipLoginBanner                        bool
+	hy2Tag, vrTag                          string
+	ShareLinkHy2, ShareLinkVless           string
 }
 
 func NewSingBoxServer(cfg *config.Config) (*SingBoxServer, error) {
 	sbs := &SingBoxServer{cfg: cfg}
-	if err := sbs.init(); err != nil {
-		return nil, err
-	}
-	return sbs, nil
-}
-
-func (sbs *SingBoxServer) init() error {
 	_ = sbs.LoadExistingCredentials()
-
 	sbs.initCaddyCertPath()
 	if err := sbs.initVRParams(); err != nil {
-		return fmt.Errorf("failed to initialize VR parameters: %w", err)
+		return nil, fmt.Errorf("failed to initialize VR parameters: %w", err)
 	}
 	sbs.initTag()
 	sbs.updateShareLinks()
-	return nil
+	return sbs, nil
 }
-
 func (sbs *SingBoxServer) initTag() {
-	tagPrefix := ""
+	prefix := "node"
 	if sbs.cfg != nil {
-		tagPrefix = sbs.cfg.Server.GetNodeTag()
+		prefix = cmp.Or(sbs.cfg.Server.GetNodeTag(), "node")
 	}
-	if tagPrefix == "" {
-		tagPrefix = "node"
-	}
-	sbs.hy2Tag = fmt.Sprintf("sec_%s_hy2", tagPrefix)
-	sbs.vrTag = fmt.Sprintf("sec_%s_vr", tagPrefix)
+	sbs.hy2Tag, sbs.vrTag = "sec_"+prefix+"_hy2", "sec_"+prefix+"_vr"
 }
-
 func (sbs *SingBoxServer) HyUUID() string    { return sbs.hyUUID }
 func (sbs *SingBoxServer) PublicKey() string { return sbs.publicKey }
 func (sbs *SingBoxServer) ShortID() string   { return sbs.shortID }
 func (sbs *SingBoxServer) Hy2Tag() string    { return sbs.hy2Tag }
 func (sbs *SingBoxServer) VrTag() string     { return sbs.vrTag }
-
 func (sbs *SingBoxServer) Hy2Port() int {
 	if sbs != nil && sbs.cfg != nil {
 		return sbs.cfg.Server.GetHy2Port()
 	}
 	return 443
 }
-
 func (sbs *SingBoxServer) VlessPort() int {
 	if sbs != nil && sbs.cfg != nil {
 		return sbs.cfg.Server.GetVlessPort()
 	}
 	return 443
 }
-
-// IsValidPublicACMECert verifies that the certificate file exists, is a valid X.509 PEM certificate,
-// has not expired, and is not issued by Caddy's internal self-signed CA ("Caddy Local Authority").
-func IsValidPublicACMECert(crtPath string) bool {
-	data, err := os.ReadFile(crtPath)
-	if err != nil || len(data) == 0 {
-		return false
+func InspectExistingShareLinks(cfg *config.Config, configFile string) (hy2Link, vlessLink string, hy2Port, vlessPort int) {
+	if cfg == nil {
+		return "", "", 443, 443
 	}
-	block, _ := pem.Decode(data)
-	if block == nil || block.Type != "CERTIFICATE" {
-		return false
+	tagPrefix := cmp.Or(cfg.Server.FastNodeTag(), "node")
+	sbs := &SingBoxServer{cfg: cfg, ConfigFile: configFile, hy2Tag: "sec_" + tagPrefix + "_hy2", vrTag: "sec_" + tagPrefix + "_vr"}
+	_ = sbs.LoadExistingCredentials()
+	return sbs.ShareLinkHy2, sbs.ShareLinkVless, sbs.Hy2Port(), sbs.VlessPort()
+}
+func (sbs *SingBoxServer) updateShareLinks() {
+	nodeDomain := sbs.cfg.Server.GetNodeDomain()
+	sbs.ShareLinkHy2 = fmt.Sprintf("hysteria2://%s@%s:%d/?sni=%s&alpn=h3&insecure=0#%s", sbs.hyUUID, nodeDomain, sbs.Hy2Port(), nodeDomain, sbs.hy2Tag)
+	sbs.ShareLinkVless = fmt.Sprintf("vless://%s@%s:%d?type=tcp&encryption=none&security=reality&pbk=%s&fp=chrome&sni=%s&sid=%s&flow=xtls-rprx-vision#%s", sbs.hyUUID, nodeDomain, sbs.VlessPort(), sbs.publicKey, sbs.cfg.Server.Sni, sbs.shortID, sbs.vrTag)
+}
+func (sbs *SingBoxServer) initVRParams() error {
+	if sbs.hyUUID != "" {
+		if sbs.publicKey == "" && sbs.privateKey != "" {
+			pub, err := deriveRealityPublicKey(sbs.privateKey)
+			if err != nil {
+				return fmt.Errorf("failed to derive reality public key from existing private key: %w", err)
+			}
+			sbs.publicKey = pub
+		}
+		return nil
 	}
-	cert, err := x509.ParseCertificate(block.Bytes)
+	var err error
+	if sbs.hyUUID, err = generateUUIDv4(); err != nil {
+		return fmt.Errorf("failed to generate uuid: %w", err)
+	}
+	if sbs.privateKey, sbs.publicKey, err = generateRealityKeypair(); err != nil {
+		return fmt.Errorf("failed to generate reality keypair locally: %w", err)
+	}
+	if sbs.shortID, err = generateHexRandom(8); err != nil {
+		return fmt.Errorf("failed to generate short id: %w", err)
+	}
+	return nil
+}
+func generateUUIDv4() (string, error) {
+	b, err := randomBytes(16)
 	if err != nil {
-		return false
+		return "", err
 	}
-	if time.Now().After(cert.NotAfter) {
-		return false
-	}
-	issuerCN := strings.ToLower(cert.Issuer.CommonName)
-	issuerOrg := strings.ToLower(strings.Join(cert.Issuer.Organization, " "))
-	if strings.Contains(issuerCN, "caddy local") || strings.Contains(issuerOrg, "caddy local") {
-		return false
-	}
-	return cert.Issuer.String() != cert.Subject.String()
+	b[6], b[8] = (b[6]&0x0f)|0x40, (b[8]&0x3f)|0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
-
-// LookupValidCaddyCert locates a valid, non-self-signed ACME certificate and key for domain under Caddy's storage.
-func LookupValidCaddyCert(domain string) (string, string) {
-	return lookupCaddyCert(domain)
+func generateRealityKeypair() (string, string, error) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return "", "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(priv.Bytes()), base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()), nil
 }
-
+func deriveRealityPublicKey(privateKey string) (string, error) {
+	privBytes, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(privateKey))
+	if err != nil {
+		return "", err
+	}
+	priv, err := ecdh.X25519().NewPrivateKey(privBytes)
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes()), nil
+}
+func generateHexRandom(byteLen int) (string, error) {
+	b, err := randomBytes(byteLen)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+func SetRealityHandshakePort(rawJSON string, port int) (string, error) {
+	doc, err := sboption.ParseDocument([]byte(rawJSON))
+	if err != nil {
+		return "", err
+	}
+	for i := range doc.Inbounds {
+		if ib := &doc.Inbounds[i]; ib.TLS != nil && ib.TLS.Reality != nil && ib.TLS.Reality.Handshake != nil {
+			ib.TLS.Reality.Handshake.ServerPort = port
+		}
+	}
+	return doc.MarshalPretty()
+}
+func (sbs *SingBoxServer) LoadExistingCredentials() error {
+	configFile := cmp.Or(sbs.ConfigFile, constant.SingBoxConfigFile)
+	data, err := os.ReadFile(configFile)
+	if err != nil {
+		return fmt.Errorf("read existing config: %w", err)
+	}
+	var raw struct {
+		Inbounds []struct {
+			Users []struct {
+				UUID string `json:"uuid"`
+			} `json:"users"`
+			TLS struct {
+				ServerName string `json:"server_name"`
+				Reality    struct {
+					PrivateKey string   `json:"private_key"`
+					ShortID    []string `json:"short_id"`
+				} `json:"reality"`
+			} `json:"tls"`
+		} `json:"inbounds"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("parse existing config: %w", err)
+	}
+	for _, ib := range raw.Inbounds {
+		if len(ib.Users) == 0 || ib.Users[0].UUID == "" {
+			continue
+		}
+		sbs.hyUUID = ib.Users[0].UUID
+		if ib.TLS.ServerName != "" && sbs.cfg != nil && sbs.cfg.Server.Sni == "" {
+			sbs.cfg.Server.Sni = ib.TLS.ServerName
+		}
+		if sbs.privateKey = ib.TLS.Reality.PrivateKey; sbs.privateKey != "" {
+			pub, err := deriveRealityPublicKey(sbs.privateKey)
+			if err != nil {
+				return fmt.Errorf("derive public key from existing private key: %w", err)
+			}
+			sbs.publicKey = pub
+		}
+		if len(ib.TLS.Reality.ShortID) > 0 {
+			sbs.shortID = ib.TLS.Reality.ShortID[0]
+		}
+		sbs.updateShareLinks()
+		logger.Info("Loaded existing credentials from %s", configFile)
+		return nil
+	}
+	return fmt.Errorf("no credentials found in existing sing-box config")
+}
+func IsValidPublicACMECert(crtPath string) bool {
+	cert := parseLeafPEMCert(crtPath)
+	if cert == nil || time.Now().After(cert.NotAfter) {
+		return false
+	}
+	issuer := strings.ToLower(cert.Issuer.CommonName + " " + strings.Join(cert.Issuer.Organization, " "))
+	return !strings.Contains(issuer, "caddy local") && cert.Issuer.String() != cert.Subject.String()
+}
+func LookupValidCaddyCert(domain string) (string, string) { return lookupCaddyCert(domain) }
 func lookupCaddyCert(domain string) (string, string) {
 	basePath := "/var/lib/caddy/.local/share/caddy/certificates"
 	if _, err := os.Stat("/var/lib/caddy"); os.IsNotExist(err) {
 		return "", ""
 	}
-
-	parts := strings.Split(domain, ".")
-	var wildcardNames []string
-	if len(parts) >= 2 {
-		wildcardNames = append(wildcardNames, "wildcard_."+strings.Join(parts[1:], "."))
+	names := []string{domain}
+	if parts := strings.Split(domain, "."); len(parts) >= 2 {
+		names = append(names, "wildcard_."+strings.Join(parts[1:], "."))
 	}
-
 	dirs, err := os.ReadDir(basePath)
 	if err != nil {
 		return "", ""
 	}
 	for _, d := range dirs {
-		if !d.IsDir() {
+		if !d.IsDir() || strings.EqualFold(d.Name(), "local") || strings.EqualFold(d.Name(), "pki") {
 			continue
 		}
-		dirNameLower := strings.ToLower(d.Name())
-		if dirNameLower == "local" || dirNameLower == "pki" {
-			continue
-		}
-		crtPath := filepath.Join(basePath, d.Name(), domain, domain+".crt")
-		keyPath := filepath.Join(basePath, d.Name(), domain, domain+".key")
-		if _, err := os.Stat(crtPath); err == nil {
-			if _, err := os.Stat(keyPath); err == nil && IsValidPublicACMECert(crtPath) {
-				return crtPath, keyPath
-			}
-		}
-
-		for _, wName := range wildcardNames {
-			wCrt := filepath.Join(basePath, d.Name(), wName, wName+".crt")
-			wKey := filepath.Join(basePath, d.Name(), wName, wName+".key")
-			if _, err := os.Stat(wCrt); err == nil {
-				if _, err := os.Stat(wKey); err == nil && IsValidPublicACMECert(wCrt) {
-					return wCrt, wKey
+		for _, name := range names {
+			crt, key := filepath.Join(basePath, d.Name(), name, name+".crt"), filepath.Join(basePath, d.Name(), name, name+".key")
+			if _, e1 := os.Stat(crt); e1 == nil {
+				if _, e2 := os.Stat(key); e2 == nil && IsValidPublicACMECert(crt) {
+					return crt, key
 				}
 			}
 		}
 	}
 	return "", ""
 }
-
 func findCaddyCertForDomain(domain string) (string, string) {
-	basePath := "/var/lib/caddy/.local/share/caddy/certificates"
-	fallbackCrt := filepath.Join(basePath, "acme-v02.api.letsencrypt.org-directory", domain, domain+".crt")
-	fallbackKey := filepath.Join(basePath, "acme-v02.api.letsencrypt.org-directory", domain, domain+".key")
-
+	basePath := "/var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory"
+	fbCrt, fbKey := filepath.Join(basePath, domain, domain+".crt"), filepath.Join(basePath, domain, domain+".key")
 	if _, err := os.Stat("/var/lib/caddy"); os.IsNotExist(err) {
-		return fallbackCrt, fallbackKey
+		return fbCrt, fbKey
 	}
-
 	if crt, key := lookupCaddyCert(domain); crt != "" {
 		return crt, key
 	}
-
 	logger.Info("Waiting for Caddy to generate public ACME certificates for %s...", domain)
 	for range 60 {
-		time.Sleep(1 * time.Second)
+		time.Sleep(time.Second)
 		if crt, key := lookupCaddyCert(domain); crt != "" {
 			logger.Success("Found valid ACME certificate at %s", crt)
 			return crt, key
 		}
 	}
-	return fallbackCrt, fallbackKey
+	return fbCrt, fbKey
 }
-
-// SyncHysteria2CertIfNeeded inspects /etc/sing-box/config.json and heals the Hysteria2 certificate_path
-// if it points to a deleted/expired/local self-signed cert while a valid Caddy ACME cert is available.
 func SyncHysteria2CertIfNeeded(cfg *config.Config) (bool, string, error) {
 	cfgFile := constant.SingBoxConfigFile
 	rawBytes, err := os.ReadFile(cfgFile)
 	if err != nil {
 		return false, "", nil
 	}
-
 	var doc map[string]any
-	if err := json.Unmarshal(rawBytes, &doc); err != nil {
+	if json.Unmarshal(rawBytes, &doc) != nil {
 		return false, "", nil
 	}
-
 	inbounds, ok := doc["inbounds"].([]any)
 	if !ok {
 		return false, "", nil
 	}
-
 	domain := ""
 	if cfg != nil {
 		domain = cfg.Server.GetNodeDomain()
 	}
-
-	changed := false
+	var changed bool
 	var healMsg string
 	for _, ibAny := range inbounds {
 		ib, ok := ibAny.(map[string]any)
@@ -234,52 +292,34 @@ func SyncHysteria2CertIfNeeded(cfg *config.Config) (bool, string, error) {
 		if domain == "" {
 			continue
 		}
-
-		validCrt, validKey := lookupCaddyCert(domain)
-		if validCrt == "" || validKey == "" {
-			continue
-		}
-
-		if curCrt != validCrt || !IsValidPublicACMECert(curCrt) {
-			tlsObj["certificate_path"] = validCrt
-			tlsObj["key_path"] = validKey
-			changed = true
-			healMsg = fmt.Sprintf("Hysteria2 证书路径已自动修复同步至有效 ACME 证书 (%s)", domain)
+		if validCrt, validKey := lookupCaddyCert(domain); validCrt != "" && validKey != "" && (curCrt != validCrt || !IsValidPublicACMECert(curCrt)) {
+			tlsObj["certificate_path"], tlsObj["key_path"] = validCrt, validKey
+			changed, healMsg = true, fmt.Sprintf("Hysteria2 证书路径已自动修复同步至有效 ACME 证书 (%s)", domain)
 		}
 		if _, hasMasq := ib["masquerade"]; !hasMasq {
 			if st, err := os.Stat("/var/www/mask-site"); err == nil && st.IsDir() {
-				ib["masquerade"] = "file:///var/www/mask-site"
-				changed = true
-				if healMsg == "" {
-					healMsg = "已为 Hysteria2 补齐 HTTP/3 静态伪装站回落配置 (masquerade)"
-				}
+				ib["masquerade"], changed = "file:///var/www/mask-site", true
+				healMsg = cmp.Or(healMsg, "已为 Hysteria2 补齐 HTTP/3 静态伪装站回落配置 (masquerade)")
 			}
 		}
 	}
-
 	if !changed {
 		return false, "", nil
 	}
-
 	outBytes, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return false, "", err
 	}
-
 	tmpPath := cfgFile + ".tmp"
-	if err := os.WriteFile(tmpPath, outBytes, 0600); err != nil {
+	if err := fsx.WriteAtomic0600(tmpPath, outBytes); err != nil {
 		return false, "", err
 	}
-	_ = os.Chmod(tmpPath, 0600)
-
-	sbBin := constant.SingBoxInstallDir
-	if _, err := os.Stat(sbBin); err == nil {
-		if out, cErr := exec.Command(sbBin, "check", "-c", tmpPath).CombinedOutput(); cErr != nil {
+	if _, err := os.Stat(constant.SingBoxInstallDir); err == nil {
+		if out, cErr := exec.Command(constant.SingBoxInstallDir, "check", "-c", tmpPath).CombinedOutput(); cErr != nil {
 			_ = os.Remove(tmpPath)
 			return false, "", fmt.Errorf("sing-box check failed: %s", strings.TrimSpace(string(out)))
 		}
 	}
-
 	if err := os.Rename(tmpPath, cfgFile); err != nil {
 		_ = os.Remove(tmpPath)
 		return false, "", err
@@ -288,16 +328,10 @@ func SyncHysteria2CertIfNeeded(cfg *config.Config) (bool, string, error) {
 	_ = serviceMgr().Restart(context.Background(), "sing-box")
 	return true, healMsg, nil
 }
-
 func (sbs *SingBoxServer) initCaddyCertPath() {
-	nodeDomain := sbs.cfg.Server.GetNodeDomain()
-	sbs.crtPath, sbs.keyPath = findCaddyCertForDomain(nodeDomain)
+	sbs.crtPath, sbs.keyPath = findCaddyCertForDomain(sbs.cfg.Server.GetNodeDomain())
 }
-
-func (sbs *SingBoxServer) RefreshCaddyCertPath() {
-	sbs.initCaddyCertPath()
-}
-
+func (sbs *SingBoxServer) RefreshCaddyCertPath() { sbs.initCaddyCertPath() }
 func (sbs *SingBoxServer) SetConfig(cfg *config.Config) {
 	if cfg != nil {
 		sbs.cfg = cfg
@@ -310,7 +344,6 @@ Description=sing-box service
 Documentation=https://sing-box.sagernet.org
 After=network.target nss-lookup.target network-online.target
 Wants=network-online.target
-
 [Service]
 Type=simple
 ExecStart=%s run -c %s
@@ -318,60 +351,43 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=10s
 LimitNOFILE=infinity
-
 [Install]
 WantedBy=multi-user.target
 `
 
 func (sbs *SingBoxServer) ensureSystemdService() error {
 	servicePath := constant.SingBoxSystemdService
-	expectedContent := fmt.Sprintf(singboxServiceContentTemplate, constant.SingBoxInstallDir, constant.SingBoxConfigFile)
-	shouldWrite := false
-
-	if existing, err := os.ReadFile(servicePath); os.IsNotExist(err) {
-		logger.Info("sing-box.service not found, creating it...")
-		shouldWrite = true
-	} else if err != nil {
+	expected := fmt.Sprintf(singboxServiceContentTemplate, constant.SingBoxInstallDir, constant.SingBoxConfigFile)
+	if existing, err := os.ReadFile(servicePath); err == nil && string(existing) == expected {
+		return nil
+	} else if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to check service file state: %w", err)
-	} else if string(existing) != expectedContent {
-		logger.Info("sing-box.service content is outdated, updating it...")
-		shouldWrite = true
 	}
-
-	if shouldWrite {
-		if err := os.WriteFile(servicePath, []byte(expectedContent), 0644); err != nil {
-			return fmt.Errorf("failed to write sing-box.service: %w", err)
-		}
-		logger.Info("Reloading systemd daemon...")
-		if err := serviceMgr().DaemonReload(context.Background()); err != nil {
-			return fmt.Errorf("failed to daemon-reload: %w", err)
-		}
-		logger.Success("sing-box.service is ready at %s", servicePath)
+	if err := os.WriteFile(servicePath, []byte(expected), 0644); err != nil {
+		return fmt.Errorf("failed to write sing-box.service: %w", err)
 	}
+	if err := serviceMgr().DaemonReload(context.Background()); err != nil {
+		return fmt.Errorf("failed to daemon-reload: %w", err)
+	}
+	logger.Success("sing-box.service is ready at %s", servicePath)
 	return nil
 }
-
-func (sbs *SingBoxServer) DeploySingbox() error {
-	logger.Info("Starting Sing-box Server deployment...")
-	logger.Info("Installing/Updating sing-box core...")
-	sb := singbox.New(sbs.cfg)
-	if err := sb.Install(); err != nil {
-		return fmt.Errorf("failed to install sing-box: %w", err)
-	}
-	logger.Info("Rendering and saving sing-box config.json...")
+func (sbs *SingBoxServer) applyConfigAndRestart() error {
 	if err := sbs.renderSingboxConfig(); err != nil {
 		return fmt.Errorf("failed to render config: %w", err)
 	}
 	if err := sbs.ensureSystemdService(); err != nil {
 		return err
 	}
-	logger.Info("Restarting sing-box service...")
-	ctx := context.Background()
-	if err := serviceMgr().Enable(ctx, "sing-box"); err != nil {
-		return fmt.Errorf("failed to enable sing-box service: %w", err)
+	return restartUnit("sing-box", false, true)
+}
+func (sbs *SingBoxServer) DeploySingbox() error {
+	logger.Info("Starting Sing-box Server deployment...")
+	if err := singbox.New(sbs.cfg).Install(); err != nil {
+		return fmt.Errorf("failed to install sing-box: %w", err)
 	}
-	if err := serviceMgr().Restart(ctx, "sing-box"); err != nil {
-		return fmt.Errorf("failed to restart sing-box service: %w", err)
+	if err := sbs.applyConfigAndRestart(); err != nil {
+		return err
 	}
 	sbs.updateShareLinks()
 	if !sbs.SkipLoginBanner {
@@ -379,123 +395,68 @@ func (sbs *SingBoxServer) DeploySingbox() error {
 	}
 	return nil
 }
-
 func (sbs *SingBoxServer) RegenerateCredentials() error {
-	sbs.hyUUID = ""
-	sbs.privateKey = ""
-	sbs.publicKey = ""
-	sbs.shortID = ""
+	sbs.hyUUID, sbs.privateKey, sbs.publicKey, sbs.shortID = "", "", "", ""
 	if err := sbs.initVRParams(); err != nil {
 		return err
 	}
 	sbs.updateShareLinks()
 	return nil
 }
-
 func (sbs *SingBoxServer) ResetCredentials() error {
 	logger.Info("Resetting sing-box server credentials...")
 	if _, err := os.Stat(constant.SingBoxInstallDir); os.IsNotExist(err) {
-		logger.Info("sing-box binary not found, installing...")
-		sb := singbox.New(sbs.cfg)
-		if err := sb.Install(); err != nil {
+		if err := singbox.New(sbs.cfg).Install(); err != nil {
 			return fmt.Errorf("failed to install sing-box: %w", err)
 		}
 	}
 	if err := sbs.RegenerateCredentials(); err != nil {
 		return fmt.Errorf("failed to regenerate credentials: %w", err)
 	}
-	logger.Info("Rendering and saving new sing-box config.json...")
-	if err := sbs.renderSingboxConfig(); err != nil {
-		return fmt.Errorf("failed to render config: %w", err)
-	}
-	if err := sbs.ensureSystemdService(); err != nil {
+	if err := sbs.applyConfigAndRestart(); err != nil {
 		return err
-	}
-	logger.Info("Restarting sing-box service...")
-	ctx := context.Background()
-	if err := serviceMgr().Enable(ctx, "sing-box"); err != nil {
-		return fmt.Errorf("failed to enable sing-box service: %w", err)
-	}
-	if err := serviceMgr().Restart(ctx, "sing-box"); err != nil {
-		return fmt.Errorf("failed to restart sing-box service: %w", err)
 	}
 	sbs.ShowLoginInfo()
 	return nil
 }
-
 func (sbs *SingBoxServer) ShowLoginInfo() {
 	logger.Success("Sing-box 服务端核心部署完成！")
-	fmt.Println("\n┌────────────────────────────────────────────────────────────┐")
-	fmt.Println("│               🚀 服务端节点分享与客户端导入                │")
-	fmt.Println("└────────────────────────────────────────────────────────────┘")
-	fmt.Printf("\n【1】Hysteria 2 节点 (端口: %d / QUIC UDP)\n", sbs.Hy2Port())
-	fmt.Printf("• 分享链接: %s\n", sbs.ShareLinkHy2)
-	fmt.Printf("\n【2】VLESS Reality 节点 (端口: %d / TCP Reality)\n", sbs.VlessPort())
-	fmt.Printf("• 分享链接: %s\n", sbs.ShareLinkVless)
-	fmt.Println("────────────────────────────────────────────────────────────")
-	fmt.Println()
+	fmt.Printf("\n┌────────────────────────────────────────────────────────────┐\n│               🚀 服务端节点分享与客户端导入                │\n└────────────────────────────────────────────────────────────┘\n")
+	fmt.Printf("\n【1】Hysteria 2 节点 (端口: %d / QUIC UDP)\n• 分享链接: %s\n", sbs.Hy2Port(), sbs.ShareLinkHy2)
+	fmt.Printf("\n【2】VLESS Reality 节点 (端口: %d / TCP Reality)\n• 分享链接: %s\n────────────────────────────────────────────────────────────\n\n", sbs.VlessPort(), sbs.ShareLinkVless)
 }
-
 func (sbs *SingBoxServer) PreviewServerConfig() (string, error) {
 	tmplData, err := TemplateFiles.ReadFile("templates/server_config.json")
 	if err != nil {
 		return "", fmt.Errorf("could not read embedded sing-box template: %w", err)
 	}
-
 	t, err := template.New("singbox_config").Parse(string(tmplData))
 	if err != nil {
 		return "", fmt.Errorf("failed to parse sing-box template: %w", err)
-	}
-
-	type tmplContext struct {
-		HyUUID                 string
-		SBDomain               string
-		CertPath               string
-		KeyPath                string
-		RealityPrivateKey      string
-		RealityShortID         string
-		Sni                    string
-		RealityHandshakeServer string
-		RealityHandshakePort   int
-		TelemetrySecret        string
 	}
 	cfgDir := constant.SingBoxConfigDir
 	if sbs.ConfigFile != "" {
 		cfgDir = filepath.Dir(sbs.ConfigFile)
 	}
 	telemetrySecret, _ := telemetry.EnsureSecret(cfgDir)
-	sbDomain := sbs.cfg.Server.GetNodeDomain()
-	sni := sbs.cfg.Server.Sni
-	handshakeServer := sni
-	handshakePort := 443
+	sbDomain, sni := sbs.cfg.Server.GetNodeDomain(), sbs.cfg.Server.Sni
+	handshakeServer, handshakePort := sni, 443
 	if sbDomain != "" && strings.EqualFold(strings.TrimSpace(sni), strings.TrimSpace(sbDomain)) {
-		handshakeServer = "127.0.0.1"
-		handshakePort = 9443
+		handshakeServer, handshakePort = "127.0.0.1", 9443
 	}
-	ctx := tmplContext{
-		HyUUID:                 sbs.hyUUID,
-		SBDomain:               sbDomain,
-		CertPath:               sbs.crtPath,
-		KeyPath:                sbs.keyPath,
-		RealityPrivateKey:      sbs.privateKey,
-		RealityShortID:         sbs.shortID,
-		Sni:                    sni,
-		RealityHandshakeServer: handshakeServer,
-		RealityHandshakePort:   handshakePort,
-		TelemetrySecret:        telemetrySecret,
-	}
-
 	var buf bytes.Buffer
-	if err := t.Execute(&buf, ctx); err != nil {
+	if err := t.Execute(&buf, struct {
+		HyUUID, SBDomain, CertPath, KeyPath, RealityPrivateKey, RealityShortID, Sni, RealityHandshakeServer string
+		RealityHandshakePort                                                                                int
+		TelemetrySecret                                                                                     string
+	}{sbs.hyUUID, sbDomain, sbs.crtPath, sbs.keyPath, sbs.privateKey, sbs.shortID, sni, handshakeServer, handshakePort, telemetrySecret}); err != nil {
 		return "", fmt.Errorf("failed to execute sing-box template: %w", err)
 	}
 	rendered := buf.String()
 	if handshakePort != 443 {
-		patched, patchErr := setRealityHandshakePort(rendered, handshakePort)
-		if patchErr != nil {
-			return "", fmt.Errorf("failed to apply reality handshake port: %w", patchErr)
+		if rendered, err = SetRealityHandshakePort(rendered, handshakePort); err != nil {
+			return "", fmt.Errorf("failed to apply reality handshake port: %w", err)
 		}
-		rendered = patched
 	}
 	if sbs.cfg != nil {
 		if compiled, applyErr := ApplyWarpRoutingWithProtectedDomains([]byte(rendered), sbs.cfg.Server.WarpRouting, CollectServerProtectedDomains(sbs.cfg)); applyErr == nil {
@@ -504,7 +465,6 @@ func (sbs *SingBoxServer) PreviewServerConfig() (string, error) {
 	}
 	return rendered, nil
 }
-
 func (sbs *SingBoxServer) renderSingboxConfig() error {
 	content, err := sbs.PreviewServerConfig()
 	if err != nil {
@@ -513,17 +473,12 @@ func (sbs *SingBoxServer) renderSingboxConfig() error {
 	if err := os.MkdirAll(constant.SingBoxConfigDir, 0755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(constant.SingBoxConfigFile, []byte(content), 0600); err != nil {
-		return err
-	}
-	return ensureFilePermissions(constant.SingBoxConfigFile, 0600)
+	return fsx.WriteAtomic0600(constant.SingBoxConfigFile, []byte(content))
 }
-
 func UninstallSingbox() error {
 	logger.Info("Uninstalling sing-box server...")
 	_ = serviceMgr().RemoveUnit(context.Background(), servicemgrUnitSpec("sing-box", constant.SingBoxSystemdService))
-	exe := constant.SingBoxInstallDir
-	if err := os.Remove(exe); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(constant.SingBoxInstallDir); err != nil && !os.IsNotExist(err) {
 		logger.Warn("Failed to remove sing-box executable: %v", err)
 	}
 	if err := os.RemoveAll(constant.SingBoxConfigDir); err != nil {

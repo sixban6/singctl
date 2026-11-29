@@ -15,72 +15,33 @@ import (
 )
 
 func TestNotifyReadyPipe_NeverClosesNonFIFOFileDescriptor(t *testing.T) {
-	// 1. Regular file FD MUST NOT be written to or closed by NotifyReadyPipe!
-	regPath := filepath.Join(t.TempDir(), "regular.txt")
-	regFile, err := os.OpenFile(regPath, os.O_CREATE|os.O_RDWR, 0600)
+	regFile, err := os.OpenFile(filepath.Join(t.TempDir(), "regular.txt"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer regFile.Close()
-
 	proc.NotifyReadyPipe(int(regFile.Fd()))
 	proc.NotifyReadyPipeResult(int(regFile.Fd()), false)
-
-	// Verify regFile FD is still open and valid (Fstat succeeds and size is 0)
 	var st syscall.Stat_t
-	if err := syscall.Fstat(int(regFile.Fd()), &st); err != nil {
-		t.Fatalf("NotifyReadyPipe closed a non-FIFO regular file descriptor: %v", err)
-	}
-	if st.Size != 0 {
-		t.Fatalf("NotifyReadyPipe wrote %d bytes to regular file", st.Size)
-	}
-
-	// Invalid negative FD must be safe no-op
 	proc.NotifyReadyPipe(-1)
 	proc.NotifyReadyPipe(999999)
-
-	// 2. Real pipe FD writes ready byte 1 and unblocks WaitReadyPipe
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
+	r, w, _ := os.Pipe()
 	defer r.Close()
-
 	go proc.NotifyReadyPipe(int(w.Fd()))
-	if err := proc.WaitReadyPipe(r, 2*time.Second); err != nil {
-		t.Fatalf("WaitReadyPipe failed on valid FIFO signal: %v", err)
-	}
-
-	// 3. Closed write-end without ready byte returns ErrChildExited
-	r2, w2, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
+	e1 := proc.WaitReadyPipe(r, 2*time.Second)
+	r2, w2, _ := os.Pipe()
 	defer r2.Close()
 	_ = w2.Close()
-	if err := proc.WaitReadyPipe(r2, time.Second); !errors.Is(err, proc.ErrChildExited) {
-		t.Fatalf("expected ErrChildExited on immediate pipe EOF, got %v", err)
-	}
-
-	// 4. NotifyReadyPipeResult(fd, false) sends failure byte 0 -> ErrChildExited
-	r3, w3, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
+	e2 := proc.WaitReadyPipe(r2, time.Second)
+	r3, w3, _ := os.Pipe()
 	defer r3.Close()
 	go proc.NotifyReadyPipeResult(int(w3.Fd()), false)
-	if err := proc.WaitReadyPipe(r3, time.Second); !errors.Is(err, proc.ErrChildExited) {
-		t.Fatalf("expected ErrChildExited on byte 0, got %v", err)
-	}
-
-	// 5. Timeout when child hangs without signaling
-	r4, w4, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
+	e3 := proc.WaitReadyPipe(r3, time.Second)
+	r4, w4, _ := os.Pipe()
 	defer r4.Close()
 	defer w4.Close()
-	if err := proc.WaitReadyPipe(r4, 40*time.Millisecond); err == nil || errors.Is(err, proc.ErrChildExited) {
-		t.Fatalf("expected timeout error, got %v", err)
+	e4 := proc.WaitReadyPipe(r4, 40*time.Millisecond)
+	if syscall.Fstat(int(regFile.Fd()), &st) != nil || st.Size != 0 || e1 != nil || !errors.Is(e2, proc.ErrChildExited) || !errors.Is(e3, proc.ErrChildExited) || e4 == nil || errors.Is(e4, proc.ErrChildExited) {
+		t.Fatalf("pipe assertions failed: (%v,%v,%v,%v)", e1, e2, e3, e4)
 	}
 }

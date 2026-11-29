@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"singctl/internal/common/execx"
 	"singctl/internal/config"
 	"singctl/internal/platform/servicemgr"
 	"singctl/internal/updater"
@@ -28,14 +29,16 @@ const (
 	legacyLogPath     = "/tmp/singctl-serverweb.log"
 )
 
+func defaultSystemdMgr() servicemgr.Manager {
+	return servicemgr.NewSystemd(execx.DefaultRunner{})
+}
+
 // InstallService installs, enables and starts the singctl-ui systemd service.
 func InstallService(cfgPath string) error {
 	if runtime.GOOS != "linux" {
 		return fmt.Errorf("singctl-ui service installation is only supported on Linux (current: %s)", runtime.GOOS)
 	}
-
 	cleanupLegacyProcessAndUnit()
-
 	exePath, err := updater.ResolveExecutablePath()
 	if err != nil {
 		return fmt.Errorf("resolve executable path: %w", err)
@@ -43,12 +46,10 @@ func InstallService(cfgPath string) error {
 	if realExe, err := filepath.EvalSymlinks(exePath); err == nil {
 		exePath = updater.SanitizeExecutablePath(realExe)
 	}
-
 	absCfg := cmp.Or(strings.TrimSpace(cfgPath), "/etc/singctl/singctl.yaml")
 	if resolved, err := filepath.Abs(absCfg); err == nil {
 		absCfg = resolved
 	}
-
 	content := fmt.Sprintf(`[Unit]
 Description=SingCtl Server Admin UI
 After=network.target caddy.service
@@ -65,16 +66,11 @@ LimitNOFILE=65535
 WantedBy=multi-user.target
 `, exePath, absCfg)
 
-	mgr := servicemgr.NewSystemd(defaultServiceCmdRunner{})
-	spec := servicemgr.UnitSpec{
-		Name:        ServiceName,
-		SystemdPath: systemdUnitPath,
-		SystemdBody: content,
-	}
-	if err := mgr.InstallUnit(context.Background(), spec); err != nil {
+	if err := defaultSystemdMgr().InstallUnit(context.Background(), servicemgr.UnitSpec{
+		Name: ServiceName, SystemdPath: systemdUnitPath, SystemdBody: content,
+	}); err != nil {
 		return err
 	}
-
 	waitForReady(resolveListenAddr(absCfg), 3*time.Second)
 	return nil
 }
@@ -85,7 +81,7 @@ func StopService() error {
 	if _, err := os.Stat(systemdUnitPath); err != nil {
 		return nil
 	}
-	return servicemgr.NewSystemd(defaultServiceCmdRunner{}).Stop(context.Background(), ServiceName)
+	return defaultSystemdMgr().Stop(context.Background(), ServiceName)
 }
 
 // RestartService restarts the singctl-ui systemd service if installed.
@@ -94,27 +90,22 @@ func RestartService() error {
 	if _, err := os.Stat(systemdUnitPath); err != nil {
 		return nil
 	}
-	return servicemgr.NewSystemd(defaultServiceCmdRunner{}).Restart(context.Background(), ServiceName)
+	return defaultSystemdMgr().Restart(context.Background(), ServiceName)
 }
 
 // UninstallService stops and removes the singctl-ui systemd service.
 func UninstallService() error {
 	cleanupLegacyProcessAndUnit()
 	if runtime.GOOS == "linux" {
-		_ = servicemgr.NewSystemd(defaultServiceCmdRunner{}).RemoveUnit(context.Background(), servicemgr.UnitSpec{
-			Name:        ServiceName,
-			SystemdPath: systemdUnitPath,
-		})
+		_ = defaultSystemdMgr().RemoveUnit(context.Background(), servicemgr.UnitSpec{Name: ServiceName, SystemdPath: systemdUnitPath})
 	}
 	return nil
 }
 
 // IsRunning checks whether singctl-ui is active via systemd or listening on its configured address.
 func IsRunning(cfgPath ...string) bool {
-	if runtime.GOOS == "linux" {
-		if servicemgr.NewSystemd(defaultServiceCmdRunner{}).IsActive(context.Background(), ServiceName) {
-			return true
-		}
+	if runtime.GOOS == "linux" && defaultSystemdMgr().IsActive(context.Background(), ServiceName) {
+		return true
 	}
 	cfg := ""
 	if len(cfgPath) > 0 {
@@ -140,8 +131,7 @@ func resolveListenAddr(cfgPath string) string {
 func waitForReady(listenAddr string, maxWait time.Duration) {
 	deadline := time.Now().Add(maxWait)
 	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", listenAddr, 300*time.Millisecond)
-		if err == nil {
+		if conn, err := net.DialTimeout("tcp", listenAddr, 300*time.Millisecond); err == nil {
 			_ = conn.Close()
 			return
 		}
@@ -152,27 +142,22 @@ func waitForReady(listenAddr string, maxWait time.Duration) {
 func cleanupLegacyProcessAndUnit() {
 	if runtime.GOOS == "linux" {
 		if _, err := os.Stat(legacyUnitPath); err == nil {
-			_ = servicemgr.NewSystemd(defaultServiceCmdRunner{}).RemoveUnit(context.Background(), servicemgr.UnitSpec{
-				Name:        "singctl-serverweb.service",
-				SystemdPath: legacyUnitPath,
+			_ = defaultSystemdMgr().RemoveUnit(context.Background(), servicemgr.UnitSpec{
+				Name: "singctl-serverweb.service", SystemdPath: legacyUnitPath,
 			})
 		}
 	}
-
-	data, err := os.ReadFile(legacyStatePath)
-	if err == nil {
+	if data, err := os.ReadFile(legacyStatePath); err == nil {
 		var st struct {
 			Pid int `json:"pid"`
 		}
 		if json.Unmarshal(data, &st) == nil && st.Pid > 0 {
 			if proc, err := os.FindProcess(st.Pid); err == nil {
 				_ = proc.Signal(syscall.SIGTERM)
-				deadline := time.Now().Add(2 * time.Second)
-				for time.Now().Before(deadline) {
+				for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
 					if proc.Signal(syscall.Signal(0)) != nil {
 						break
 					}
-					time.Sleep(100 * time.Millisecond)
 				}
 				_ = proc.Kill()
 			}

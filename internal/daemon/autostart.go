@@ -36,6 +36,9 @@ const (
 	defaultBootRetryAttempts   = 3
 	defaultBootRetryDelay      = 3 * time.Second
 	unsafeAutoStartPathChars   = " \t\r\n\x00;|&$`'\"\\<>(){}*?!"
+
+	procdUnitTemplate = "#!/bin/sh /etc/rc.common\n\nSTART=%d\nUSE_PROCD=1\n\nstart_service() {\n    \"%s\" --config \"%s\" dm boot-init >/dev/null 2>&1 || true\n}\n"
+	systemdUnitTmpl   = "[Unit]\nDescription=SingCtl Boot Autostart and Power-Loss Recovery\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\nExecStart=\"%s\" --config \"%s\" dm boot-init --worker\nRemainAfterExit=yes\n\n[Install]\nWantedBy=multi-user.target\n"
 )
 
 // AutoStartStatus 描述路由器开机自启动与掉电恢复的当前受控状态。
@@ -84,6 +87,23 @@ type BootInitDeps struct {
 	RetryDelay             time.Duration
 }
 
+type initHostDescriptor struct {
+	unitSuffix string
+	newMgr     func(dir string) servicemgr.Manager
+}
+
+var initHostDescriptors = map[string]initHostDescriptor{
+	"procd":   {unitSuffix: "", newMgr: func(dir string) servicemgr.Manager { return servicemgr.NewProcd(nil, dir) }},
+	"systemd": {unitSuffix: ".service", newMgr: func(dir string) servicemgr.Manager { return servicemgr.NewSystemdWithDir(nil, dir) }},
+}
+
+func ctxOrBg(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 func validateAutoStartAbsPath(label, raw string) (string, error) {
 	v := strings.TrimSpace(raw)
 	if v == "" {
@@ -113,37 +133,12 @@ func BuildAutoStartUnitSpec(exePath, cfgPath string) (servicemgr.UnitSpec, error
 	if err != nil {
 		return servicemgr.UnitSpec{}, err
 	}
-
-	procdBody := fmt.Sprintf(`#!/bin/sh /etc/rc.common
-
-START=%d
-USE_PROCD=1
-
-start_service() {
-    "%s" --config "%s" dm boot-init >/dev/null 2>&1 || true
-}
-`, AutoStartProcdOrder, exe, cfg)
-
-	systemdBody := fmt.Sprintf(`[Unit]
-Description=SingCtl Boot Autostart and Power-Loss Recovery
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart="%s" --config "%s" dm boot-init --worker
-RemainAfterExit=yes
-
-[Install]
-WantedBy=multi-user.target
-`, exe, cfg)
-
 	return servicemgr.UnitSpec{
 		Name:        AutoStartServiceName,
 		ProcdPath:   "/etc/init.d/" + AutoStartServiceName,
-		ProcdBody:   procdBody,
+		ProcdBody:   fmt.Sprintf(procdUnitTemplate, AutoStartProcdOrder, exe, cfg),
 		SystemdPath: "/etc/systemd/system/" + AutoStartServiceName + ".service",
-		SystemdBody: systemdBody,
+		SystemdBody: fmt.Sprintf(systemdUnitTmpl, exe, cfg),
 		BootOnly:    true,
 	}, nil
 }
@@ -156,6 +151,25 @@ func pathExists(p string) bool {
 	return err == nil
 }
 
+func detectAutoStartInitKind(deps AutoStartDeps, goos, rcCommon, systemdRun string) string {
+	switch {
+	case strings.TrimSpace(deps.ProcdInitDir) != "" || pathExists(rcCommon):
+		return "procd"
+	case strings.TrimSpace(deps.SystemdUnitDir) != "" || pathExists(systemdRun):
+		return "systemd"
+	case deps.ServiceMgr != nil && deps.ServiceMgr.Kind() == servicemgr.InitProcd:
+		return "procd"
+	case deps.ServiceMgr != nil && deps.ServiceMgr.Kind() == servicemgr.InitSystemd:
+		return "systemd"
+	case goos == "linux" && servicemgr.IsOpenWrt():
+		return "procd"
+	case goos == "linux":
+		return "systemd"
+	default:
+		return "unsupported"
+	}
+}
+
 func resolveAutoStartHost(deps AutoStartDeps) (initKind, unitPath string, mgr servicemgr.Manager, supported bool) {
 	goos := cmp.Or(strings.TrimSpace(deps.GOOS), runtime.GOOS)
 	procdDir := cmp.Or(strings.TrimSpace(deps.ProcdInitDir), "/etc/init.d")
@@ -163,52 +177,27 @@ func resolveAutoStartHost(deps AutoStartDeps) (initKind, unitPath string, mgr se
 	rcCommon := cmp.Or(strings.TrimSpace(deps.RcCommonPath), "/etc/rc.common")
 	systemdRun := cmp.Or(strings.TrimSpace(deps.SystemdRunDir), "/run/systemd/system")
 
-	detectKind := func() string {
-		if strings.TrimSpace(deps.ProcdInitDir) != "" || pathExists(rcCommon) {
-			return "procd"
-		}
-		if strings.TrimSpace(deps.SystemdUnitDir) != "" || pathExists(systemdRun) {
-			return "systemd"
-		}
-		if deps.ServiceMgr != nil {
-			switch deps.ServiceMgr.Kind() {
-			case servicemgr.InitProcd:
-				return "procd"
-			case servicemgr.InitSystemd:
-				return "systemd"
-			}
-		}
-		if goos == "linux" {
-			if servicemgr.IsOpenWrt() {
-				return "procd"
-			}
-			return "systemd"
-		}
-		return "unsupported"
-	}
-
-	if deps.ServiceMgr != nil {
-		if deps.ServiceMgr.Kind() == servicemgr.InitUnknown {
-			return "unsupported", "", deps.ServiceMgr, false
-		}
-		kind := detectKind()
-		if kind == "procd" {
-			return "procd", filepath.Join(procdDir, AutoStartServiceName), deps.ServiceMgr, true
-		}
-		if kind == "systemd" {
-			return "systemd", filepath.Join(systemdDir, AutoStartServiceName+".service"), deps.ServiceMgr, true
-		}
+	if deps.ServiceMgr != nil && deps.ServiceMgr.Kind() == servicemgr.InitUnknown {
 		return "unsupported", "", deps.ServiceMgr, false
 	}
-
-	if goos != "linux" {
+	kind := detectAutoStartInitKind(deps, goos, rcCommon, systemdRun)
+	desc, ok := initHostDescriptors[kind]
+	if !ok || (deps.ServiceMgr == nil && goos != "linux") {
+		if deps.ServiceMgr != nil {
+			return "unsupported", "", deps.ServiceMgr, false
+		}
 		return "unsupported", "", servicemgr.NewNoop(), false
 	}
-	kind := detectKind()
+
+	dir := systemdDir
 	if kind == "procd" {
-		return "procd", filepath.Join(procdDir, AutoStartServiceName), servicemgr.NewProcd(nil, procdDir), true
+		dir = procdDir
 	}
-	return "systemd", filepath.Join(systemdDir, AutoStartServiceName+".service"), servicemgr.NewSystemdWithDir(nil, systemdDir), true
+	unitPath = filepath.Join(dir, AutoStartServiceName+desc.unitSuffix)
+	if deps.ServiceMgr != nil {
+		return kind, unitPath, deps.ServiceMgr, true
+	}
+	return kind, unitPath, desc.newMgr(dir), true
 }
 
 func resolveAutoStartLowMemory(cfg *config.Config, deps AutoStartDeps) bool {
@@ -228,29 +217,25 @@ func resolveAutoStartLowMemory(cfg *config.Config, deps AutoStartDeps) bool {
 }
 
 func formatAutoStartSummary(st AutoStartStatus) string {
-	if !st.Supported {
+	switch {
+	case !st.Supported:
 		return "当前宿主机环境不支持 procd/systemd 开机自启服务管理"
-	}
-	if !st.ConfigEnabled {
+	case !st.ConfigEnabled:
 		return "已在配置中关闭开机自启动与掉电恢复"
-	}
-	if st.Enabled {
-		if st.LowMemory {
-			return "已启用（低内存单进程合体模式：掉电重启后自动恢复 sing-box 与内嵌 WebUI）"
-		}
+	case st.Enabled && st.LowMemory:
+		return "已启用（低内存单进程合体模式：掉电重启后自动恢复 sing-box 与内嵌 WebUI）"
+	case st.Enabled:
 		return "已启用（标准模式：掉电重启后自动恢复 sing-box、看门狗与 WebUI）"
-	}
-	if st.ServiceInstalled {
+	case st.ServiceInstalled:
 		return "服务脚本已存在但尚未激活 rc.d/systemd 开机启动"
+	default:
+		return "配置允许开机自启，等待写入系统启动服务脚本"
 	}
-	return "配置允许开机自启，等待写入系统启动服务脚本"
 }
 
 // InspectAutoStartStatus 返回当前路由器开机自启动的配置状态与底层服务托管状态。
 func InspectAutoStartStatus(ctx context.Context, cfg *config.Config, deps AutoStartDeps) AutoStartStatus {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = ctxOrBg(ctx)
 	initKind, unitPath, mgr, supported := resolveAutoStartHost(deps)
 	configEnabled := cfg == nil || cfg.Watchdog.IsAutoStartEnabled()
 	lowMem := resolveAutoStartLowMemory(cfg, deps)
@@ -259,13 +244,12 @@ func InspectAutoStartStatus(ctx context.Context, cfg *config.Config, deps AutoSt
 		mode = "unified_low_memory"
 	}
 
-	serviceEnabled := supported && mgr != nil && mgr.IsEnabled(ctx, AutoStartServiceName)
-	unitExists := supported && unitPath != "" && pathExists(unitPath)
-	serviceInstalled := unitExists || serviceEnabled || (supported && mgr != nil && mgr.IsActive(ctx, AutoStartServiceName))
-	if !supported {
+	var serviceEnabled, serviceInstalled bool
+	if supported {
+		serviceEnabled = mgr != nil && mgr.IsEnabled(ctx, AutoStartServiceName)
+		serviceInstalled = (unitPath != "" && pathExists(unitPath)) || serviceEnabled || (mgr != nil && mgr.IsActive(ctx, AutoStartServiceName))
+	} else {
 		unitPath = ""
-		serviceInstalled = false
-		serviceEnabled = false
 	}
 
 	st := AutoStartStatus{
@@ -293,10 +277,8 @@ func resolveAutoStartExecAndConfig(deps AutoStartDeps) (string, string, error) {
 		}
 		exePath = resolved
 	}
-	cfgPath := strings.TrimSpace(deps.ConfigPath)
-	if cfgPath == "" {
-		cfgPath = "/etc/singctl/singctl.yaml"
-	} else if abs, err := filepath.Abs(cfgPath); err == nil {
+	cfgPath := cmp.Or(strings.TrimSpace(deps.ConfigPath), "/etc/singctl/singctl.yaml")
+	if abs, err := filepath.Abs(cfgPath); err == nil {
 		cfgPath = abs
 	}
 	return exePath, cfgPath, nil
@@ -304,9 +286,7 @@ func resolveAutoStartExecAndConfig(deps AutoStartDeps) (string, string, error) {
 
 // ReconcileAutoStart 根据 enabled 布尔值在宿主 init 系统中安装启用或彻底禁用移除 singctl-autostart。
 func ReconcileAutoStart(ctx context.Context, cfg *config.Config, enabled bool, deps AutoStartDeps) (AutoStartStatus, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = ctxOrBg(ctx)
 	if cfg != nil {
 		cfg.Watchdog.SetAutoStart(enabled)
 	}
@@ -315,40 +295,38 @@ func ReconcileAutoStart(ctx context.Context, cfg *config.Config, enabled bool, d
 		return InspectAutoStartStatus(ctx, cfg, deps), nil
 	}
 
-	spec := servicemgr.UnitSpec{Name: AutoStartServiceName, BootOnly: true}
-	if initKind == "procd" && unitPath != "" {
-		spec.ProcdPath = unitPath
-	} else if initKind == "systemd" && unitPath != "" {
-		spec.SystemdPath = unitPath
+	assignUnitPath := func(spec *servicemgr.UnitSpec) {
+		if initKind == "procd" && unitPath != "" {
+			spec.ProcdPath = unitPath
+		} else if initKind == "systemd" && unitPath != "" {
+			spec.SystemdPath = unitPath
+		}
 	}
 
-	if enabled {
-		exePath, cfgPath, err := resolveAutoStartExecAndConfig(deps)
-		if err != nil {
-			return AutoStartStatus{}, err
-		}
-		built, err := BuildAutoStartUnitSpec(exePath, cfgPath)
-		if err != nil {
-			return AutoStartStatus{}, err
-		}
-		if spec.ProcdPath != "" {
-			built.ProcdPath = spec.ProcdPath
-		}
-		if spec.SystemdPath != "" {
-			built.SystemdPath = spec.SystemdPath
-		}
-		if err := mgr.InstallUnit(ctx, built); err != nil {
-			return AutoStartStatus{}, fmt.Errorf("install %s: %w", AutoStartServiceName, err)
-		}
-		if err := mgr.Enable(ctx, AutoStartServiceName); err != nil {
-			return AutoStartStatus{}, fmt.Errorf("enable %s: %w", AutoStartServiceName, err)
-		}
-	} else {
+	if !enabled {
+		spec := servicemgr.UnitSpec{Name: AutoStartServiceName, BootOnly: true}
+		assignUnitPath(&spec)
 		if err := mgr.RemoveUnit(ctx, spec); err != nil {
 			return AutoStartStatus{}, fmt.Errorf("remove %s: %w", AutoStartServiceName, err)
 		}
+		return InspectAutoStartStatus(ctx, cfg, deps), nil
 	}
 
+	exePath, cfgPath, err := resolveAutoStartExecAndConfig(deps)
+	if err != nil {
+		return AutoStartStatus{}, err
+	}
+	built, err := BuildAutoStartUnitSpec(exePath, cfgPath)
+	if err != nil {
+		return AutoStartStatus{}, err
+	}
+	assignUnitPath(&built)
+	if err := mgr.InstallUnit(ctx, built); err != nil {
+		return AutoStartStatus{}, fmt.Errorf("install %s: %w", AutoStartServiceName, err)
+	}
+	if err := mgr.Enable(ctx, AutoStartServiceName); err != nil {
+		return AutoStartStatus{}, fmt.Errorf("enable %s: %w", AutoStartServiceName, err)
+	}
 	return InspectAutoStartStatus(ctx, cfg, deps), nil
 }
 
@@ -357,16 +335,14 @@ func EnsureAutoStartFromConfig(ctx context.Context, cfg *config.Config, configPa
 	if runtime.GOOS != "linux" {
 		return
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = ctxOrBg(ctx)
 	deps := AutoStartDeps{ConfigPath: configPath}
 	st := InspectAutoStartStatus(ctx, cfg, deps)
 	if !st.Supported {
 		return
 	}
 	desired := cfg == nil || cfg.Watchdog.IsAutoStartEnabled()
-	if (desired && st.ServiceInstalled && st.ServiceEnabled) || (!desired && !st.ServiceInstalled && !st.ServiceEnabled) {
+	if desired == (st.ServiceInstalled && st.ServiceEnabled) && (desired || (!st.ServiceInstalled && !st.ServiceEnabled)) {
 		return
 	}
 	if _, err := ReconcileAutoStart(ctx, cfg, desired, deps); err != nil {
@@ -380,19 +356,14 @@ func EnsureAutoStartFromConfig(ctx context.Context, cfg *config.Config, configPa
 
 func defaultWaitNetworkReady(ctx context.Context) error {
 	deadline := time.Now().Add(defaultBootNetWaitTimeout)
-	for {
-		if hasNonLoopbackIPv4OrV6Up() {
-			return nil
-		}
-		if !time.Now().Before(deadline) {
-			return nil
-		}
+	for !hasNonLoopbackIPv4OrV6Up() && time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(defaultBootNetPollInterval):
 		}
 	}
+	return nil
 }
 
 func hasNonLoopbackIPv4OrV6Up() bool {
@@ -405,7 +376,7 @@ func hasNonLoopbackIPv4OrV6Up() bool {
 			continue
 		}
 		addrs, err := iface.Addrs()
-		if err != nil || len(addrs) == 0 {
+		if err != nil {
 			continue
 		}
 		for _, a := range addrs {
@@ -417,136 +388,117 @@ func hasNonLoopbackIPv4OrV6Up() bool {
 	return false
 }
 
+type bootProbes struct {
+	sbCfgExists  bool
+	isSBRunning  func() bool
+	isDMRunning  func() bool
+	isWebRunning func() bool
+	lowMem       bool
+}
+
+func resolveBootProbes(deps BootInitDeps) bootProbes {
+	sbCfgPath := cmp.Or(strings.TrimSpace(deps.SingBoxConfigPath), constant.SingBoxConfigFile)
+	p := bootProbes{
+		sbCfgExists:  pathExists(sbCfgPath),
+		isSBRunning:  IsSingBoxRunning,
+		isDMRunning:  IsDaemonRunning,
+		isWebRunning: func() bool { return false },
+		lowMem:       IsLowMemoryDevice(),
+	}
+	if deps.SingBoxConfigExists != nil {
+		p.sbCfgExists = deps.SingBoxConfigExists()
+	}
+	if deps.IsSingBoxRunning != nil {
+		p.isSBRunning = deps.IsSingBoxRunning
+	}
+	if deps.IsDaemonRunning != nil {
+		p.isDMRunning = deps.IsDaemonRunning
+	}
+	if deps.IsStandaloneWebRunning != nil {
+		p.isWebRunning = deps.IsStandaloneWebRunning
+	}
+	if deps.IsLowMemory != nil {
+		p.lowMem = deps.IsLowMemory()
+	}
+	return p
+}
+
 // IsBootInitSatisfied 快速判断当前节点的服务运行态是否已满足自启动要求（已运行时 1ms 返回 true，零开销）。
 func IsBootInitSatisfied(cfg *config.Config, deps BootInitDeps) bool {
 	if cfg != nil && !cfg.Watchdog.IsAutoStartEnabled() {
 		return true
 	}
-	sbCfgPath := cmp.Or(strings.TrimSpace(deps.SingBoxConfigPath), constant.SingBoxConfigFile)
-	sbCfgExists := pathExists(sbCfgPath)
-	if deps.SingBoxConfigExists != nil {
-		sbCfgExists = deps.SingBoxConfigExists()
+	p := resolveBootProbes(deps)
+	if (cfg == nil || cfg.NeedsSingBox()) && p.sbCfgExists {
+		return p.isSBRunning() && p.isDMRunning() && (p.lowMem || p.isWebRunning())
 	}
-	isSBRunning := IsSingBoxRunning
-	if deps.IsSingBoxRunning != nil {
-		isSBRunning = deps.IsSingBoxRunning
+	if p.lowMem {
+		return p.isDMRunning()
 	}
-	isDMRunning := IsDaemonRunning
-	if deps.IsDaemonRunning != nil {
-		isDMRunning = deps.IsDaemonRunning
-	}
-	lowMem := IsLowMemoryDevice()
-	if deps.IsLowMemory != nil {
-		lowMem = deps.IsLowMemory()
-	}
-	isWebRunning := func() bool { return false }
-	if deps.IsStandaloneWebRunning != nil {
-		isWebRunning = deps.IsStandaloneWebRunning
-	}
+	return p.isWebRunning()
+}
 
-	needSingBox := cfg == nil || cfg.NeedsSingBox()
-	if needSingBox && sbCfgExists {
-		return isSBRunning() && isDMRunning() && (lowMem || isWebRunning())
+func startSingBoxWithRetry(ctx context.Context, deps BootInitDeps) error {
+	if deps.StartSingBox == nil {
+		return nil
 	}
-	if lowMem {
-		return isDMRunning()
+	attempts := cmp.Or(deps.RetryAttempts, defaultBootRetryAttempts)
+	retryDelay := cmp.Or(deps.RetryDelay, defaultBootRetryDelay)
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if err := deps.StartSingBox(ctx); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		if attempt < attempts {
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
 	}
-	return isWebRunning()
+	return lastErr
 }
 
 // RunBootInit 执行路由器冷启/掉电后的幂等恢复序列。
 func RunBootInit(ctx context.Context, cfg *config.Config, deps BootInitDeps) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if cfg != nil && !cfg.Watchdog.IsAutoStartEnabled() {
+	ctx = ctxOrBg(ctx)
+	if (cfg != nil && !cfg.Watchdog.IsAutoStartEnabled()) || IsBootInitSatisfied(cfg, deps) {
 		return nil
 	}
-	if IsBootInitSatisfied(cfg, deps) {
-		return nil
-	}
-
-	waitNet := deps.WaitNetworkReady
-	if waitNet == nil {
-		waitNet = defaultWaitNetworkReady
+	waitNet := defaultWaitNetworkReady
+	if deps.WaitNetworkReady != nil {
+		waitNet = deps.WaitNetworkReady
 	}
 	if err := waitNet(ctx); err != nil && ctx.Err() != nil {
 		return err
 	}
 
-	sbCfgPath := cmp.Or(strings.TrimSpace(deps.SingBoxConfigPath), constant.SingBoxConfigFile)
-	sbCfgExists := pathExists(sbCfgPath)
-	if deps.SingBoxConfigExists != nil {
-		sbCfgExists = deps.SingBoxConfigExists()
-	}
-	isSBRunning := IsSingBoxRunning
-	if deps.IsSingBoxRunning != nil {
-		isSBRunning = deps.IsSingBoxRunning
-	}
-	isDMRunning := IsDaemonRunning
-	if deps.IsDaemonRunning != nil {
-		isDMRunning = deps.IsDaemonRunning
-	}
-	lowMem := IsLowMemoryDevice()
-	if deps.IsLowMemory != nil {
-		lowMem = deps.IsLowMemory()
-	}
-	isWebRunning := func() bool { return false }
-	if deps.IsStandaloneWebRunning != nil {
-		isWebRunning = deps.IsStandaloneWebRunning
-	}
-
+	p := resolveBootProbes(deps)
 	reconcileMainRouterVLANState(ctx, cfg)
 
-	needSingBox := cfg == nil || cfg.NeedsSingBox()
-	if !needSingBox || !sbCfgExists {
-		if lowMem {
-			if !isDMRunning() && deps.StartDaemon != nil {
-				return deps.StartDaemon(ctx)
-			}
-			return nil
+	if !((cfg == nil || cfg.NeedsSingBox()) && p.sbCfgExists) {
+		if p.lowMem && !p.isDMRunning() && deps.StartDaemon != nil {
+			return deps.StartDaemon(ctx)
 		}
-		if !isWebRunning() && deps.StartWeb != nil {
+		if !p.lowMem && !p.isWebRunning() && deps.StartWeb != nil {
 			return deps.StartWeb(ctx)
 		}
 		return nil
 	}
 
 	var sbErr error
-	if !isSBRunning() || !isDMRunning() {
-		if deps.StartSingBox != nil {
-			attempts := deps.RetryAttempts
-			if attempts <= 0 {
-				attempts = defaultBootRetryAttempts
-			}
-			retryDelay := deps.RetryDelay
-			if retryDelay <= 0 {
-				retryDelay = defaultBootRetryDelay
-			}
-			for attempt := 1; attempt <= attempts; attempt++ {
-				if err := deps.StartSingBox(ctx); err == nil {
-					sbErr = nil
-					break
-				} else {
-					sbErr = err
-				}
-				if attempt < attempts {
-					timer := time.NewTimer(retryDelay)
-					select {
-					case <-ctx.Done():
-						timer.Stop()
-						return ctx.Err()
-					case <-timer.C:
-					}
-				}
-			}
-		}
-		if sbErr != nil && !isDMRunning() && deps.StartDaemon != nil {
+	if !p.isSBRunning() || !p.isDMRunning() {
+		sbErr = startSingBoxWithRetry(ctx, deps)
+		if sbErr != nil && !p.isDMRunning() && deps.StartDaemon != nil {
 			_ = deps.StartDaemon(ctx)
 		}
 	}
-
-	if !lowMem && !isWebRunning() && deps.StartWeb != nil {
+	if !p.lowMem && !p.isWebRunning() && deps.StartWeb != nil {
 		if wErr := deps.StartWeb(ctx); wErr != nil && sbErr == nil {
 			sbErr = wErr
 		}
@@ -583,14 +535,11 @@ func SpawnDetachedBootInitWorker(exePath, cfgPath, logPath string) error {
 		cmd.Stdin = nullFile
 		defer nullFile.Close()
 	}
-
-	targetLog := cmp.Or(strings.TrimSpace(logPath), DefaultBootInitLog)
-	if logFile, err := fsx.OpenCappedAppendFile(targetLog, MaxLowMemDaemonLogBytes, 0600); err == nil {
+	if logFile, err := fsx.OpenCappedAppendFile(cmp.Or(strings.TrimSpace(logPath), DefaultBootInitLog), MaxLowMemDaemonLogBytes, 0600); err == nil {
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
 		defer logFile.Close()
 	}
-
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("spawn boot-init worker: %w", err)
 	}

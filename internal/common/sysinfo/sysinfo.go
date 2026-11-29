@@ -6,81 +6,46 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
-	// LowMemoryThresholdBytes 定义低内存设备总物理内存自动激活阈值（512 MiB，覆盖 256MB/512MB 软硬路由）。
-	LowMemoryThresholdBytes = 512 * 1024 * 1024
-	// UltraLowMemoryThresholdBytes 定义超小内存设备总物理内存阈值（288 MiB，覆盖 224MB/256MB 极限内存路由）。
-	UltraLowMemoryThresholdBytes = 288 * 1024 * 1024
-	// LowMemoryAvailableThresholdBytes 定义无线驱动等内核预留后的低可用物理内存阈值（256 MiB，如 MT7986 512M 路由实剩 ~205MiB）。
+	LowMemoryThresholdBytes          = 512 * 1024 * 1024
+	UltraLowMemoryThresholdBytes     = 288 * 1024 * 1024
 	LowMemoryAvailableThresholdBytes = 256 * 1024 * 1024
-	// LowFlashTotalThresholdBytes 定义小闪存路由器总容量阈值（160 MiB，覆盖 128 MB NAND 实际 ~83-100 MB /overlay 设备）。
-	LowFlashTotalThresholdBytes uint64 = 160 * 1024 * 1024
-	// LowFlashAvailThresholdBytes 定义小闪存路由器可用空间阈值（64 MiB）。
-	LowFlashAvailThresholdBytes uint64 = 64 * 1024 * 1024
+	LowFlashTotalThresholdBytes      = uint64(160 * 1024 * 1024)
+	LowFlashAvailThresholdBytes      = uint64(64 * 1024 * 1024)
 )
 
-// DiskSpace 汇总挂载点的总容量、空闲、非特权可用容量与使用率。
 type DiskSpace struct {
-	TotalBytes  uint64
-	FreeBytes   uint64
-	AvailBytes  uint64
-	UsedBytes   uint64
-	UsedPercent int
+	TotalBytes, FreeBytes, AvailBytes, UsedBytes uint64
+	UsedPercent                                  int
 }
 
-// MemInfo 汇总 /proc/meminfo 解析出的物理内存与交换分区字节数。
 type MemInfo struct {
-	TotalBytes     uint64
-	FreeBytes      uint64
-	AvailableBytes uint64
-	BuffersBytes   uint64
-	CachedBytes    uint64
-	SwapTotalBytes uint64
-	SwapFreeBytes  uint64
+	TotalBytes, FreeBytes, AvailableBytes, BuffersBytes, CachedBytes, SwapTotalBytes, SwapFreeBytes uint64
 }
 
-// IsLowMemoryRAM 判断给定总物理内存字节数是否属于低内存设备（0 表示未知，返回 false）。
 func IsLowMemoryRAM(totalBytes uint64) bool {
 	return totalBytes > 0 && totalBytes <= LowMemoryThresholdBytes
 }
-
-// IsUltraLowMemoryRAM 判断给定总物理内存字节数是否属于 <= 288 MiB 超小内存设备（0 表示未知，返回 false）。
 func IsUltraLowMemoryRAM(totalBytes uint64) bool {
 	return totalBytes > 0 && totalBytes <= UltraLowMemoryThresholdBytes
 }
-
-// IsLowMemoryMemInfo 综合总内存（<= 512 MiB）与可用内存（<= 256 MiB）判定是否为低内存运行环境。
 func IsLowMemoryMemInfo(mi MemInfo) bool {
-	if IsLowMemoryRAM(mi.TotalBytes) {
-		return true
-	}
-	return mi.AvailableBytes > 0 && mi.AvailableBytes <= LowMemoryAvailableThresholdBytes
+	return IsLowMemoryRAM(mi.TotalBytes) || (mi.AvailableBytes > 0 && mi.AvailableBytes <= LowMemoryAvailableThresholdBytes)
 }
-
-// IsLowMemoryHost 读取当前宿主机 /proc/meminfo 判断是否处于低内存设备环境。
 func IsLowMemoryHost() bool {
 	mi, err := ReadMemInfo()
-	if err != nil {
-		return false
-	}
-	return IsLowMemoryMemInfo(mi)
+	return err == nil && IsLowMemoryMemInfo(mi)
 }
-
-// IsLowFlashSpace 判断给定磁盘空间快照是否满足小闪存设备阈值（总容量 <= 160 MiB 或可用空间 <= 64 MiB；0 表示未知）。
 func IsLowFlashSpace(ds DiskSpace) bool {
-	if ds.TotalBytes > 0 && ds.TotalBytes <= LowFlashTotalThresholdBytes {
-		return true
-	}
-	return ds.AvailBytes > 0 && ds.AvailBytes <= LowFlashAvailThresholdBytes
+	return (ds.TotalBytes > 0 && ds.TotalBytes <= LowFlashTotalThresholdBytes) || (ds.AvailBytes > 0 && ds.AvailBytes <= LowFlashAvailThresholdBytes)
 }
 
-// IsLowFlashHostWithDeps 使用可注入的发行版与磁盘探测依赖判断是否为小闪存宿主机：
-//   - OpenWrt 宿主机：优先检测 /overlay（不可读或零值时回退 /），按 IsLowFlashSpace 综合总容量与可用空间判定；
-//   - 非 OpenWrt Linux 宿主机：仅当 / 根分区总容量 <= 160 MiB 时判定为嵌入式小闪存，避免普通 20GB VPS 剩余空间紧张时误判。
 func IsLowFlashHostWithDeps(isOpenWrt func() bool, statfs func(string) (DiskSpace, error)) bool {
 	if isOpenWrt == nil {
 		isOpenWrt = IsOpenWrt
@@ -91,29 +56,20 @@ func IsLowFlashHostWithDeps(isOpenWrt func() bool, statfs func(string) (DiskSpac
 	if isOpenWrt() {
 		ds, err := statfs("/overlay")
 		if err != nil || (ds.TotalBytes == 0 && ds.AvailBytes == 0) {
-			ds, err = statfs("/")
-			if err != nil {
+			if ds, err = statfs("/"); err != nil {
 				return false
 			}
 		}
 		return IsLowFlashSpace(ds)
 	}
 	ds, err := statfs("/")
-	if err != nil {
-		return false
-	}
-	return ds.TotalBytes > 0 && ds.TotalBytes <= LowFlashTotalThresholdBytes
+	return err == nil && ds.TotalBytes > 0 && ds.TotalBytes <= LowFlashTotalThresholdBytes
 }
 
-// IsLowFlashHost 判断当前 Linux 宿主机是否属于小闪存嵌入式/软路由设备（非 Linux 平台恒返回 false）。
 func IsLowFlashHost() bool {
-	if runtime.GOOS != "linux" {
-		return false
-	}
-	return IsLowFlashHostWithDeps(IsOpenWrt, Statfs)
+	return runtime.GOOS == "linux" && IsLowFlashHostWithDeps(IsOpenWrt, Statfs)
 }
 
-// TotalRAMBytes 返回当前 Linux 宿主机的总物理内存字节数（非 Linux 或不可读时返回 0）。
 func TotalRAMBytes() uint64 {
 	mi, err := ReadMemInfo()
 	if err != nil {
@@ -122,87 +78,40 @@ func TotalRAMBytes() uint64 {
 	return mi.TotalBytes
 }
 
-// IsOpenWrt 判断当前 Linux 宿主机是否运行 OpenWrt / ImmortalWrt 固件。
-func IsOpenWrt() bool {
-	if runtime.GOOS != "linux" {
-		return false
-	}
-	return IsOpenWrtAt("/")
-}
+var isOpenWrtOnce = sync.OnceValue(func() bool { return runtime.GOOS == "linux" && IsOpenWrtAt("/") })
 
-// IsOpenWrtAt 在给定根目录前缀下检测 OpenWrt 标识文件（便于离线单元测试）。
-func IsOpenWrtAt(root string) bool {
+func IsOpenWrt() bool    { return isOpenWrtOnce() }
+func IsDebian() bool     { return runtime.GOOS == "linux" && IsDebianAt("/") }
+func IsRHELFamily() bool { return runtime.GOOS == "linux" && IsRHELFamilyAt("/") }
+
+func matchDistroAt(root string, markers, keywords []string) bool {
 	if root == "" {
 		root = "/"
 	}
-	if _, err := os.Stat(filepath.Join(root, "etc", "openwrt_release")); err == nil {
-		return true
-	}
-	if _, err := os.Stat(filepath.Join(root, "etc", "openwrt_version")); err == nil {
-		return true
-	}
-	if raw, err := os.ReadFile(filepath.Join(root, "etc", "os-release")); err == nil {
-		return strings.Contains(strings.ToLower(string(raw)), "openwrt")
-	}
-	return false
-}
-
-// IsDebian 判断当前 Linux 宿主机是否为 Debian / Ubuntu 系列发行版。
-func IsDebian() bool {
-	if runtime.GOOS != "linux" {
-		return false
-	}
-	return IsDebianAt("/")
-}
-
-// IsDebianAt 在给定根目录前缀下检测 Debian / Ubuntu 发行版特征。
-func IsDebianAt(root string) bool {
-	if root == "" {
-		root = "/"
-	}
-	if _, err := os.Stat(filepath.Join(root, "etc", "debian_version")); err == nil {
-		return true
-	}
-	if raw, err := os.ReadFile(filepath.Join(root, "etc", "os-release")); err == nil {
-		lower := strings.ToLower(string(raw))
-		return strings.Contains(lower, "debian") || strings.Contains(lower, "ubuntu")
-	}
-	return false
-}
-
-// IsRHELFamily 判断当前 Linux 宿主机是否为 Rocky / AlmaLinux / RHEL / CentOS / Fedora 系发行版。
-func IsRHELFamily() bool {
-	if runtime.GOOS != "linux" {
-		return false
-	}
-	return IsRHELFamilyAt("/")
-}
-
-// IsRHELFamilyAt 在给定根目录前缀下检测 Rocky / RHEL 系发行版特征（便于离线单元测试）。
-func IsRHELFamilyAt(root string) bool {
-	if root == "" {
-		root = "/"
-	}
-	if IsOpenWrtAt(root) {
-		return false
-	}
-	for _, marker := range []string{"rocky-release", "redhat-release", "almalinux-release", "centos-release", "fedora-release"} {
-		if _, err := os.Stat(filepath.Join(root, "etc", marker)); err == nil {
+	for _, m := range markers {
+		if _, err := os.Stat(filepath.Join(root, "etc", m)); err == nil {
 			return true
 		}
 	}
 	if raw, err := os.ReadFile(filepath.Join(root, "etc", "os-release")); err == nil {
 		lower := strings.ToLower(string(raw))
-		return strings.Contains(lower, "rocky") ||
-			strings.Contains(lower, "rhel") ||
-			strings.Contains(lower, "almalinux") ||
-			strings.Contains(lower, "centos") ||
-			strings.Contains(lower, "fedora")
+		return slices.ContainsFunc(keywords, func(kw string) bool { return strings.Contains(lower, kw) })
 	}
 	return false
 }
 
-// ReadMemInfo 读取并解析 Linux /proc/meminfo。
+func IsOpenWrtAt(root string) bool {
+	return matchDistroAt(root, []string{"openwrt_release", "openwrt_version"}, []string{"openwrt"})
+}
+func IsDebianAt(root string) bool {
+	return matchDistroAt(root, []string{"debian_version"}, []string{"debian", "ubuntu"})
+}
+func IsRHELFamilyAt(root string) bool {
+	return !IsOpenWrtAt(root) && matchDistroAt(root,
+		[]string{"rocky-release", "redhat-release", "almalinux-release", "centos-release", "fedora-release"},
+		[]string{"rocky", "rhel", "almalinux", "centos", "fedora"})
+}
+
 func ReadMemInfo() (MemInfo, error) {
 	if runtime.GOOS != "linux" {
 		return MemInfo{}, os.ErrNotExist
@@ -214,7 +123,6 @@ func ReadMemInfo() (MemInfo, error) {
 	return ParseMemInfo(string(raw)), nil
 }
 
-// ParseMemInfo 解析 /proc/meminfo 文本；若旧内核缺少 MemAvailable 则回退为 MemFree+Buffers+Cached。
 func ParseMemInfo(raw string) MemInfo {
 	var m MemInfo
 	var hasAvail bool
@@ -227,23 +135,22 @@ func ParseMemInfo(raw string) MemInfo {
 		if err != nil {
 			continue
 		}
-		bytesVal := kb * 1024
+		v := kb * 1024
 		switch fields[0] {
 		case "MemTotal:":
-			m.TotalBytes = bytesVal
+			m.TotalBytes = v
 		case "MemFree:":
-			m.FreeBytes = bytesVal
+			m.FreeBytes = v
 		case "MemAvailable:":
-			m.AvailableBytes = bytesVal
-			hasAvail = true
+			m.AvailableBytes, hasAvail = v, true
 		case "Buffers:":
-			m.BuffersBytes = bytesVal
+			m.BuffersBytes = v
 		case "Cached:":
-			m.CachedBytes = bytesVal
+			m.CachedBytes = v
 		case "SwapTotal:":
-			m.SwapTotalBytes = bytesVal
+			m.SwapTotalBytes = v
 		case "SwapFree:":
-			m.SwapFreeBytes = bytesVal
+			m.SwapFreeBytes = v
 		}
 	}
 	if !hasAvail {
@@ -252,7 +159,6 @@ func ParseMemInfo(raw string) MemInfo {
 	return m
 }
 
-// FormatBytes 将累计字节数格式化为易读单位（B / KB / MB / GB / TB）。
 func FormatBytes(b int64) string {
 	const (
 		KB = 1024
@@ -274,7 +180,6 @@ func FormatBytes(b int64) string {
 	}
 }
 
-// FormatDiskBytes 将磁盘容量字节格式化为紧凑短字符串（如 512M / 1.5G / 25G / 1.2T）。
 func FormatDiskBytes(b uint64) string {
 	const (
 		KB = 1024.0
@@ -286,10 +191,9 @@ func FormatDiskBytes(b uint64) string {
 	switch {
 	case fb >= TB:
 		return fmt.Sprintf("%.1fT", fb/TB)
+	case fb >= 10*GB:
+		return fmt.Sprintf("%.0fG", fb/GB)
 	case fb >= GB:
-		if fb/GB >= 10 {
-			return fmt.Sprintf("%.0fG", fb/GB)
-		}
 		return fmt.Sprintf("%.1fG", fb/GB)
 	case fb >= MB:
 		return fmt.Sprintf("%.0fM", fb/MB)
@@ -298,7 +202,6 @@ func FormatDiskBytes(b uint64) string {
 	}
 }
 
-// FormatRate 将每秒字节速率（B/s）折算为比特率文本（bps / Kbps / Mbps / Gbps）。
 func FormatRate(bps int64) string {
 	bits := float64(bps) * 8
 	switch {

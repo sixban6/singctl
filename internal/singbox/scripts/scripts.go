@@ -27,6 +27,15 @@ var openWrtStartMain string
 //go:embed openwrt_stop_main.sh
 var openWrtStopMain string
 
+//go:embed linux_common.sh
+var linuxCommon string
+
+//go:embed linux_start_common.sh
+var linuxStartCommon string
+
+//go:embed linux_stop_common.sh
+var linuxStopCommon string
+
 //go:embed start_singbox_debian.sh
 var startScriptDebian string
 
@@ -68,12 +77,20 @@ type linuxDistroScriptProvider struct {
 // linuxScriptRegistry 以声明式注册表映射 Linux 发行版启停脚本策略（OCP：新增发行版仅需注册一行，不改动既有分支）。
 var linuxScriptRegistry = map[LinuxScriptDistro]linuxDistroScriptProvider{
 	LinuxDistroDebian: {
-		start: func() string { return startScriptDebian },
-		stop:  func() string { return stopScriptDebian },
+		start: func() string {
+			return assembleLinuxScript("Debian sing-box TProxy模式 配置脚本", "配置和启动 sing-box TProxy模式 代理服务", "Debian/Ubuntu (使用 iptables/nftables + systemd)", linuxStartCommon, startScriptDebian)
+		},
+		stop: func() string {
+			return assembleLinuxScript("Debian sing-box TProxy模式 停止脚本", "停止 sing-box TProxy模式 代理服务并清理规则", "Debian/Ubuntu", linuxStopCommon, stopScriptDebian)
+		},
 	},
 	LinuxDistroRocky: {
-		start: func() string { return startScriptRocky },
-		stop:  func() string { return stopScriptRocky },
+		start: func() string {
+			return assembleLinuxScript("Rocky/RHEL sing-box TProxy模式 配置脚本", "配置和启动 Rocky Linux / AlmaLinux / RHEL / CentOS / Fedora sing-box TProxy 代理服务", "RHEL 系 (使用 nftables/iptables + firewalld + systemd)", linuxStartCommon, startScriptRocky)
+		},
+		stop: func() string {
+			return assembleLinuxScript("Rocky/RHEL sing-box TProxy模式 停止脚本", "停止 Rocky Linux / AlmaLinux / RHEL / CentOS / Fedora sing-box 服务并清理规则", "RHEL 系 (nftables/iptables + firewalld + systemd)", linuxStopCommon, stopScriptRocky)
+		},
 	},
 	LinuxDistroOpenWrt: {
 		start: func() string { return GetOpenWrtStartScript(DetectOpenWrtFirewallBackend()) },
@@ -108,8 +125,7 @@ func ResolveOpenWrtFirewallBackend(osRelease, openwrtRelease string, hasNFT bool
 	if !hasNFT {
 		return BackendIPTables
 	}
-	major := parseOpenWrtMajorVersion(osRelease, openwrtRelease)
-	if major > 0 && major <= 22 {
+	if major := parseOpenWrtMajorVersion(osRelease, openwrtRelease); major > 0 && major <= 22 {
 		return BackendIPTables
 	}
 	return BackendNFTables
@@ -128,28 +144,26 @@ func hasNFTBinary() bool {
 }
 
 func parseOpenWrtMajorVersion(osRelease, openwrtRelease string) int {
-	if v := parseKeyMajorVersion(osRelease, "VERSION"); v > 0 {
-		return v
+	for _, probe := range []struct{ raw, key string }{
+		{osRelease, "VERSION"},
+		{osRelease, "VERSION_ID"},
+		{openwrtRelease, "DISTRIB_RELEASE"},
+	} {
+		if v := parseKeyMajorVersion(probe.raw, probe.key); v > 0 {
+			return v
+		}
 	}
-	if v := parseKeyMajorVersion(osRelease, "VERSION_ID"); v > 0 {
-		return v
-	}
-	return parseKeyMajorVersion(openwrtRelease, "DISTRIB_RELEASE")
+	return 0
 }
 
 func parseKeyMajorVersion(raw, key string) int {
 	prefix := key + "="
 	for line := range strings.SplitSeq(raw, "\n") {
-		trimmed := strings.TrimSpace(line)
-		val, ok := strings.CutPrefix(trimmed, prefix)
+		val, ok := strings.CutPrefix(strings.TrimSpace(line), prefix)
 		if !ok {
 			continue
 		}
 		val = strings.Trim(strings.TrimSpace(val), `"'`)
-		if val == "" {
-			continue
-		}
-		// 兼容 R21.10 / v23.05 等自定义固件版本前缀，仅当后跟数字时剥离前缀
 		if len(val) >= 2 && (val[0] == 'R' || val[0] == 'r' || val[0] == 'v' || val[0] == 'V') && val[1] >= '0' && val[1] <= '9' {
 			val = val[1:]
 		}
@@ -157,74 +171,71 @@ func parseKeyMajorVersion(raw, key string) int {
 		for end < len(val) && val[end] >= '0' && val[end] <= '9' {
 			end++
 		}
-		if end == 0 {
-			continue
-		}
-		major, err := strconv.Atoi(val[:end])
-		if err == nil && major > 0 {
-			return major
+		if end > 0 {
+			if major, err := strconv.Atoi(val[:end]); err == nil && major > 0 {
+				return major
+			}
 		}
 	}
 	return 0
 }
 
-func resolveOpenWrtBackend(backend OpenWrtFirewallBackend) (OpenWrtFirewallBackend, string) {
-	if snippet, ok := openWrtFWBackends[backend]; ok {
-		return backend, snippet
-	}
-	return BackendNFTables, openWrtFWBackends[BackendNFTables]
-}
-
-func assembleOpenWrtScript(title, purpose string, backend OpenWrtFirewallBackend, mainSnippet string) string {
-	resolvedBackend, fwSnippet := resolveOpenWrtBackend(backend)
+func joinShellSections(header string, sections ...string) string {
 	var b strings.Builder
-	b.WriteString("#!/bin/sh\n\n")
-	b.WriteString("#################################################\n")
-	b.WriteString("# 描述: " + title + " (" + string(resolvedBackend) + ")\n")
-	b.WriteString("# 用途: " + purpose + "\n")
-	b.WriteString("#################################################\n\n")
-	b.WriteString(strings.TrimSpace(openWrtCommon))
-	b.WriteString("\n\n")
-	b.WriteString(strings.TrimSpace(fwSnippet))
-	b.WriteString("\n\n")
-	b.WriteString(strings.TrimSpace(mainSnippet))
+	b.WriteString(header)
+	for _, sec := range sections {
+		b.WriteString("\n\n")
+		b.WriteString(strings.TrimSpace(sec))
+	}
 	b.WriteByte('\n')
 	return b.String()
 }
 
+func assembleLinuxScript(title, purpose, system, modeCommon, distroSnippet string) string {
+	header := "#!/bin/sh\n\n#################################################\n" +
+		"# 描述: " + title + "\n" +
+		"# 用途: " + purpose + "\n" +
+		"# 系统: " + system + "\n" +
+		"#################################################"
+	return joinShellSections(header, linuxCommon, modeCommon, distroSnippet)
+}
+
+func assembleOpenWrtScript(title, purpose string, backend OpenWrtFirewallBackend, mainSnippet string) string {
+	fwSnippet, ok := openWrtFWBackends[backend]
+	if !ok {
+		backend, fwSnippet = BackendNFTables, openWrtFWBackends[BackendNFTables]
+	}
+	header := "#!/bin/sh\n\n#################################################\n" +
+		"# 描述: " + title + " (" + string(backend) + ")\n" +
+		"# 用途: " + purpose + "\n" +
+		"#################################################"
+	return joinShellSections(header, openWrtCommon, fwSnippet, mainSnippet)
+}
+
 // GetOpenWrtStartScript 按指定防火墙后端在内存中装配完整的单文件 OpenWrt 启动脚本。
 func GetOpenWrtStartScript(backend OpenWrtFirewallBackend) string {
-	return assembleOpenWrtScript(
-		"OpenWrt sing-box TProxy模式 配置脚本",
-		"配置和启动 sing-box TProxy模式 代理服务",
-		backend,
-		openWrtStartMain,
-	)
+	return assembleOpenWrtScript("OpenWrt sing-box TProxy模式 配置脚本", "配置和启动 sing-box TProxy模式 代理服务", backend, openWrtStartMain)
 }
 
 // GetOpenWrtStopScript 按指定防火墙后端在内存中装配完整的单文件 OpenWrt 停止脚本。
 func GetOpenWrtStopScript(backend OpenWrtFirewallBackend) string {
-	return assembleOpenWrtScript(
-		"OpenWrt sing-box TProxy模式 停止脚本",
-		"停止 sing-box 服务并清理防火墙规则与策略路由",
-		backend,
-		openWrtStopMain,
-	)
+	return assembleOpenWrtScript("OpenWrt sing-box TProxy模式 停止脚本", "停止 sing-box 服务并清理防火墙规则与策略路由", backend, openWrtStopMain)
 }
 
 // WriteStartScript 将当前系统匹配的启动脚本以可执行权限写入指定路径。
-func WriteStartScript(path string) error {
-	return writeScriptFile(path, GetStartScript())
-}
+func WriteStartScript(path string) error { return writeScriptFile(path, GetStartScript()) }
 
 // WriteStopScript 将当前系统匹配的停止脚本以可执行权限写入指定路径。
-func WriteStopScript(path string) error {
-	return writeScriptFile(path, GetStopScript())
-}
+func WriteStopScript(path string) error { return writeScriptFile(path, GetStopScript()) }
 
 // GetStartScript 返回当前操作系统对应的启动脚本内容。
 func GetStartScript() string {
 	return GetStartScriptForDistro(runtime.GOOS, DetectLinuxScriptDistro())
+}
+
+// GetStopScript 返回当前操作系统对应的停止脚本内容。
+func GetStopScript() string {
+	return GetStopScriptForDistro(runtime.GOOS, DetectLinuxScriptDistro())
 }
 
 // GetStartScriptForTarget 按指定操作系统与是否为 Debian 系发行版返回对应启动脚本内容（保持既有向后兼容签名）。
@@ -238,40 +249,35 @@ func GetStartScriptForTarget(goos string, debian bool) string {
 
 // GetStartScriptForDistro 按指定操作系统与声明式 Linux 发行版返回对应启动脚本内容。
 func GetStartScriptForDistro(goos string, distro LinuxScriptDistro) string {
-	switch cmp.Or(goos, runtime.GOOS) {
-	case "darwin":
-		return startScriptDarwin
-	case "windows":
-		return startScriptWindows
-	case "linux":
-		if p, ok := linuxScriptRegistry[distro]; ok {
-			return p.start()
-		}
-		return linuxScriptRegistry[LinuxDistroOpenWrt].start()
-	default:
-		return linuxScriptRegistry[LinuxDistroOpenWrt].start()
-	}
-}
-
-// GetStopScript 返回当前操作系统对应的停止脚本内容。
-func GetStopScript() string {
-	return GetStopScriptForDistro(runtime.GOOS, DetectLinuxScriptDistro())
+	return selectScriptByOS(goos, distro, true)
 }
 
 // GetStopScriptForDistro 按指定操作系统与声明式 Linux 发行版返回对应停止脚本内容。
 func GetStopScriptForDistro(goos string, distro LinuxScriptDistro) string {
+	return selectScriptByOS(goos, distro, false)
+}
+
+func selectScriptByOS(goos string, distro LinuxScriptDistro, isStart bool) string {
 	switch cmp.Or(goos, runtime.GOOS) {
 	case "darwin":
+		if isStart {
+			return startScriptDarwin
+		}
 		return stopScriptDarwin
 	case "windows":
-		return stopScriptWindows
-	case "linux":
-		if p, ok := linuxScriptRegistry[distro]; ok {
-			return p.stop()
+		if isStart {
+			return startScriptWindows
 		}
-		return linuxScriptRegistry[LinuxDistroOpenWrt].stop()
+		return stopScriptWindows
 	default:
-		return linuxScriptRegistry[LinuxDistroOpenWrt].stop()
+		p, ok := linuxScriptRegistry[distro]
+		if !ok {
+			p = linuxScriptRegistry[LinuxDistroOpenWrt]
+		}
+		if isStart {
+			return p.start()
+		}
+		return p.stop()
 	}
 }
 
@@ -308,11 +314,13 @@ func DetectLinuxScriptDistro() LinuxScriptDistro {
 		}
 		return false
 	}
-	hasOpenWrt := anyExists("/etc/openwrt_release", "/etc/openwrt_version")
-	hasDebian := anyExists("/etc/debian_version", "/etc/apt/sources.list")
-	hasRHEL := anyExists("/etc/rocky-release", "/etc/redhat-release", "/etc/almalinux-release")
 	osRelease, _ := os.ReadFile("/etc/os-release")
-	return ResolveLinuxScriptDistro(string(osRelease), hasOpenWrt, hasDebian, hasRHEL)
+	return ResolveLinuxScriptDistro(
+		string(osRelease),
+		anyExists("/etc/openwrt_release", "/etc/openwrt_version"),
+		anyExists("/etc/debian_version", "/etc/apt/sources.list"),
+		anyExists("/etc/rocky-release", "/etc/redhat-release", "/etc/almalinux-release"),
+	)
 }
 
 func writeScriptFile(path, content string) error {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,7 +14,6 @@ import (
 	"singctl/internal/common/sysinfo"
 )
 
-// InterfaceCandidate 抽象网卡及其 IPv4 地址列表（便于纯内存单元测试）。
 type InterfaceCandidate struct {
 	Name      string
 	Up        bool
@@ -21,27 +21,20 @@ type InterfaceCandidate struct {
 	IPv4Addrs []string
 }
 
-// GetPrimaryLANIPv4 获取本机首选局域网（RFC1918 私网）IPv4 地址；无可用内网地址时安全回退 "127.0.0.1"。
 func GetPrimaryLANIPv4() string {
 	if sysinfo.IsOpenWrt() {
 		if ip := getOpenWrtPrimaryLANIP(); ip != "" {
 			return ip
 		}
 	}
-
 	preferredDev := getDefaultRouteDevice()
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return "127.0.0.1"
 	}
-
 	candidates := make([]InterfaceCandidate, 0, len(ifaces))
 	for _, ifc := range ifaces {
-		cand := InterfaceCandidate{
-			Name:     ifc.Name,
-			Up:       ifc.Flags&net.FlagUp != 0,
-			Loopback: ifc.Flags&net.FlagLoopback != 0,
-		}
+		cand := InterfaceCandidate{Name: ifc.Name, Up: ifc.Flags&net.FlagUp != 0, Loopback: ifc.Flags&net.FlagLoopback != 0}
 		addrs, _ := ifc.Addrs()
 		for _, addr := range addrs {
 			var ip net.IP
@@ -62,54 +55,31 @@ func GetPrimaryLANIPv4() string {
 	return SelectPrimaryLANIPv4(candidates, preferredDev)
 }
 
-// SelectPrimaryLANIPv4 从网卡候选列表中筛选最佳 RFC1918 局域网 IPv4 地址。
 func SelectPrimaryLANIPv4(candidates []InterfaceCandidate, preferredDev string) string {
 	for _, c := range candidates {
-		if !c.Up || c.Loopback {
-			continue
-		}
-		if strings.EqualFold(c.Name, "br-lan") {
+		if c.Up && !c.Loopback && strings.EqualFold(c.Name, "br-lan") {
 			if ip := firstRFC1918IPv4(c.IPv4Addrs); ip != "" {
 				return ip
 			}
 		}
 	}
-
 	if preferredDev != "" && !isIgnoredLANInterface(preferredDev) {
 		for _, c := range candidates {
-			if !c.Up || c.Loopback || c.Name != preferredDev {
-				continue
-			}
-			if ip := firstRFC1918IPv4(c.IPv4Addrs); ip != "" {
-				return ip
+			if c.Up && !c.Loopback && c.Name == preferredDev {
+				if ip := firstRFC1918IPv4(c.IPv4Addrs); ip != "" {
+					return ip
+				}
 			}
 		}
 	}
-
-	var fallbackRFC1918 string
+	var allAddrs []string
 	for _, c := range candidates {
-		if !c.Up || c.Loopback || isIgnoredLANInterface(c.Name) {
-			continue
-		}
-		for _, raw := range c.IPv4Addrs {
-			ip := net.ParseIP(strings.TrimSpace(raw))
-			if ip == nil {
-				continue
-			}
-			ip4 := ip.To4()
-			if ip4 == nil || !IsPrivateIP(ip4.String()) {
-				continue
-			}
-			if ip4[0] == 192 && ip4[1] == 168 {
-				return ip4.String()
-			}
-			if fallbackRFC1918 == "" {
-				fallbackRFC1918 = ip4.String()
-			}
+		if c.Up && !c.Loopback && !isIgnoredLANInterface(c.Name) {
+			allAddrs = append(allAddrs, c.IPv4Addrs...)
 		}
 	}
-	if fallbackRFC1918 != "" {
-		return fallbackRFC1918
+	if ip := firstRFC1918IPv4(allAddrs); ip != "" {
+		return ip
 	}
 	return "127.0.0.1"
 }
@@ -121,18 +91,21 @@ func firstRFC1918IPv4(addrs []string) string {
 		if ip == nil {
 			continue
 		}
-		ip4 := ip.To4()
-		if ip4 == nil || !IsPrivateIP(ip4.String()) {
-			continue
-		}
-		if ip4[0] == 192 && ip4[1] == 168 {
-			return ip4.String()
-		}
-		if fallback == "" {
-			fallback = ip4.String()
+		if ip4 := ip.To4(); ip4 != nil && IsPrivateIP(ip4.String()) {
+			if ip4[0] == 192 && ip4[1] == 168 {
+				return ip4.String()
+			}
+			if fallback == "" {
+				fallback = ip4.String()
+			}
 		}
 	}
 	return fallback
+}
+
+var ignoredLANPrefixes = []string{
+	"tun", "tap", "utun", "tailscale", "ts", "wg", "docker", "br-", "veth",
+	"virbr", "cni", "flannel", "cali", "pppoe", "ppp", "zt", "ham", "sit", "ip6tnl", "gre",
 }
 
 func isIgnoredLANInterface(name string) bool {
@@ -140,29 +113,14 @@ func isIgnoredLANInterface(name string) bool {
 	if n == "" || n == "lo" {
 		return true
 	}
-	if n == "br-lan" {
-		return false
-	}
-	for _, p := range []string{
-		"tun", "tap", "utun", "tailscale", "ts", "wg",
-		"docker", "br-", "veth", "virbr", "cni", "flannel", "cali",
-		"pppoe", "ppp", "zt", "ham", "sit", "ip6tnl", "gre",
-	} {
-		if strings.HasPrefix(n, p) {
-			return true
-		}
-	}
-	return false
+	return n != "br-lan" && slices.ContainsFunc(ignoredLANPrefixes, func(p string) bool { return strings.HasPrefix(n, p) })
 }
 
 func getOpenWrtPrimaryLANIP() string {
 	if _, err := exec.LookPath("uci"); err == nil {
 		if out, err := execx.Output(context.Background(), 1500*time.Millisecond, "uci", "-q", "get", "network.lan.ipaddr"); err == nil {
 			for field := range strings.FieldsSeq(strings.TrimSpace(string(out))) {
-				ipStr, _, hasSlash := strings.Cut(field, "/")
-				if !hasSlash {
-					ipStr = field
-				}
+				ipStr, _, _ := strings.Cut(field, "/")
 				if ip := net.ParseIP(ipStr); ip != nil && ip.To4() != nil && IsPrivateIP(ip.To4().String()) {
 					return ip.To4().String()
 				}
@@ -179,14 +137,11 @@ func getOpenWrtPrimaryLANIP() string {
 	return ""
 }
 
-// ParseUbusLANStatusIP 从 OpenWrt `ubus call network.interface.lan status` JSON 中提取首个私网 IPv4。
 func ParseUbusLANStatusIP(raw []byte) string {
 	var status struct {
-		IPv4Address []struct {
-			Address string `json:"address"`
-		} `json:"ipv4-address"`
+		IPv4Address []struct{ Address string } `json:"ipv4-address"`
 	}
-	if err := json.Unmarshal(raw, &status); err != nil {
+	if json.Unmarshal(raw, &status) != nil {
 		return ""
 	}
 	for _, item := range status.IPv4Address {
@@ -206,10 +161,8 @@ func getDefaultRouteDevice() string {
 		return ""
 	}
 	fields := strings.Fields(string(out))
-	for i := 0; i+1 < len(fields); i++ {
-		if fields[i] == "dev" {
-			return fields[i+1]
-		}
+	if i := slices.Index(fields, "dev"); i >= 0 && i+1 < len(fields) {
+		return fields[i+1]
 	}
 	return ""
 }

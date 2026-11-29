@@ -6,8 +6,6 @@ import (
 	"slices"
 )
 
-// Document 表示一份完整的 sing-box 配置文档，核心编译骨架字段强类型可见，
-// 其余未知顶层键（如 ntp、certificate）保存在 Extra 中实现 100% 无损往返。
 type Document struct {
 	Log          *LogOptions                `json:"log,omitempty"`
 	DNS          *DNSOptions                `json:"dns,omitempty"`
@@ -21,23 +19,18 @@ type Document struct {
 	Extra        map[string]json.RawMessage `json:"-"`
 }
 
-var knownDocumentKeys = map[string]bool{
-	"log": true, "dns": true, "inbounds": true, "outbounds": true,
-	"endpoints": true, "route": true, "experimental": true, "services": true, "http_clients": true,
-}
+var knownDocumentKeys = keySet("log", "dns", "inbounds", "outbounds", "endpoints", "route", "experimental", "services", "http_clients")
 
 func (d *Document) UnmarshalJSON(data []byte) error {
-	type plain Document
+	type p Document
 	*d = Document{}
-	return unmarshalEnvelope(data, (*plain)(d), knownDocumentKeys, &d.Extra)
+	return unmarshalEnvelope(data, (*p)(d), knownDocumentKeys, &d.Extra)
 }
-
 func (d Document) MarshalJSON() ([]byte, error) {
-	type plain Document
-	return marshalEnvelope(plain(d), knownDocumentKeys, d.Extra)
+	type p Document
+	return marshalEnvelope(p(d), knownDocumentKeys, d.Extra)
 }
 
-// ParseDocument 解析 JSON 字节流为保真 Document。
 func ParseDocument(raw []byte) (*Document, error) {
 	var doc Document
 	if err := json.Unmarshal(raw, &doc); err != nil {
@@ -46,19 +39,14 @@ func ParseDocument(raw []byte) (*Document, error) {
 	return &doc, nil
 }
 
-// MarshalCompact 输出紧凑 JSON 字符串。
 func (d *Document) MarshalCompact() (string, error) {
 	if d == nil {
 		return "{}", nil
 	}
 	b, err := json.Marshal(d)
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
+	return string(b), err
 }
 
-// MarshalPretty 输出 2 空格缩进的 JSON 字符串。
 func (d *Document) MarshalPretty() (string, error) {
 	if d == nil {
 		return "{}", nil
@@ -70,7 +58,6 @@ func (d *Document) MarshalPretty() (string, error) {
 	return PrettyBytes(b)
 }
 
-// LogOptions 描述 sing-box log 配置段。
 type LogOptions struct {
 	Disabled  *bool                      `json:"disabled,omitempty"`
 	Level     string                     `json:"level,omitempty"`
@@ -79,20 +66,18 @@ type LogOptions struct {
 	Extra     map[string]json.RawMessage `json:"-"`
 }
 
-var knownLogKeys = map[string]bool{"disabled": true, "level": true, "output": true, "timestamp": true}
+var knownLogKeys = keySet("disabled", "level", "output", "timestamp")
 
 func (o *LogOptions) UnmarshalJSON(data []byte) error {
-	type plain LogOptions
+	type p LogOptions
 	*o = LogOptions{}
-	return unmarshalEnvelope(data, (*plain)(o), knownLogKeys, &o.Extra)
+	return unmarshalEnvelope(data, (*p)(o), knownLogKeys, &o.Extra)
 }
-
 func (o LogOptions) MarshalJSON() ([]byte, error) {
-	type plain LogOptions
-	return marshalEnvelope(plain(o), knownLogKeys, o.Extra)
+	type p LogOptions
+	return marshalEnvelope(p(o), knownLogKeys, o.Extra)
 }
 
-// Inbound 描述 sing-box 入站监听骨架（含服务端 TLS/Reality 结构化配置），其余字段保存在 Extra 中。
 type Inbound struct {
 	Type       string                     `json:"type,omitempty"`
 	Tag        string                     `json:"tag,omitempty"`
@@ -102,22 +87,18 @@ type Inbound struct {
 	Extra      map[string]json.RawMessage `json:"-"`
 }
 
-var knownInboundKeys = map[string]bool{
-	"type": true, "tag": true, "listen": true, "listen_port": true, "tls": true,
-}
+var knownInboundKeys = keySet("type", "tag", "listen", "listen_port", "tls")
 
 func (ib *Inbound) UnmarshalJSON(data []byte) error {
-	type plain Inbound
+	type p Inbound
 	*ib = Inbound{}
-	return unmarshalEnvelope(data, (*plain)(ib), knownInboundKeys, &ib.Extra)
+	return unmarshalEnvelope(data, (*p)(ib), knownInboundKeys, &ib.Extra)
 }
-
 func (ib Inbound) MarshalJSON() ([]byte, error) {
-	type plain Inbound
-	return marshalEnvelope(plain(ib), knownInboundKeys, ib.Extra)
+	type p Inbound
+	return marshalEnvelope(p(ib), knownInboundKeys, ib.Extra)
 }
 
-// InboundTLSOptions 描述入站 TLS 与 Reality 配置骨架。
 type InboundTLSOptions struct {
 	Enabled         *bool                      `json:"enabled,omitempty"`
 	ServerName      string                     `json:"server_name,omitempty"`
@@ -128,23 +109,18 @@ type InboundTLSOptions struct {
 	Extra           map[string]json.RawMessage `json:"-"`
 }
 
-var knownInboundTLSKeys = map[string]bool{
-	"enabled": true, "server_name": true, "alpn": true,
-	"certificate_path": true, "key_path": true, "reality": true,
-}
+var knownInboundTLSKeys = keySet("enabled", "server_name", "alpn", "certificate_path", "key_path", "reality")
 
 func (t *InboundTLSOptions) UnmarshalJSON(data []byte) error {
-	type plain InboundTLSOptions
+	type p InboundTLSOptions
 	*t = InboundTLSOptions{}
-	return unmarshalEnvelope(data, (*plain)(t), knownInboundTLSKeys, &t.Extra)
+	return unmarshalEnvelope(data, (*p)(t), knownInboundTLSKeys, &t.Extra)
 }
-
 func (t InboundTLSOptions) MarshalJSON() ([]byte, error) {
-	type plain InboundTLSOptions
-	return marshalEnvelope(plain(t), knownInboundTLSKeys, t.Extra)
+	type p InboundTLSOptions
+	return marshalEnvelope(p(t), knownInboundTLSKeys, t.Extra)
 }
 
-// RealityOptions 描述服务端 VLESS Reality TLS 子配置。
 type RealityOptions struct {
 	Enabled    *bool                      `json:"enabled,omitempty"`
 	Handshake  *RealityHandshake          `json:"handshake,omitempty"`
@@ -153,42 +129,36 @@ type RealityOptions struct {
 	Extra      map[string]json.RawMessage `json:"-"`
 }
 
-var knownRealityKeys = map[string]bool{
-	"enabled": true, "handshake": true, "private_key": true, "short_id": true,
-}
+var knownRealityKeys = keySet("enabled", "handshake", "private_key", "short_id")
 
 func (r *RealityOptions) UnmarshalJSON(data []byte) error {
-	type plain RealityOptions
+	type p RealityOptions
 	*r = RealityOptions{}
-	return unmarshalEnvelope(data, (*plain)(r), knownRealityKeys, &r.Extra)
+	return unmarshalEnvelope(data, (*p)(r), knownRealityKeys, &r.Extra)
 }
-
 func (r RealityOptions) MarshalJSON() ([]byte, error) {
-	type plain RealityOptions
-	return marshalEnvelope(plain(r), knownRealityKeys, r.Extra)
+	type p RealityOptions
+	return marshalEnvelope(p(r), knownRealityKeys, r.Extra)
 }
 
-// RealityHandshake 描述 Reality 偷取目标握手端点。
 type RealityHandshake struct {
 	Server     string                     `json:"server,omitempty"`
 	ServerPort int                        `json:"server_port,omitempty"`
 	Extra      map[string]json.RawMessage `json:"-"`
 }
 
-var knownRealityHandshakeKeys = map[string]bool{"server": true, "server_port": true}
+var knownRealityHandshakeKeys = keySet("server", "server_port")
 
 func (h *RealityHandshake) UnmarshalJSON(data []byte) error {
-	type plain RealityHandshake
+	type p RealityHandshake
 	*h = RealityHandshake{}
-	return unmarshalEnvelope(data, (*plain)(h), knownRealityHandshakeKeys, &h.Extra)
+	return unmarshalEnvelope(data, (*p)(h), knownRealityHandshakeKeys, &h.Extra)
 }
-
 func (h RealityHandshake) MarshalJSON() ([]byte, error) {
-	type plain RealityHandshake
-	return marshalEnvelope(plain(h), knownRealityHandshakeKeys, h.Extra)
+	type p RealityHandshake
+	return marshalEnvelope(p(h), knownRealityHandshakeKeys, h.Extra)
 }
 
-// Outbound 描述策略组（selector/urltest）或底层代理节点出站骨架，协议私有字段保存在 Extra 中。
 type Outbound struct {
 	Type                      string                     `json:"type,omitempty"`
 	Tag                       string                     `json:"tag,omitempty"`
@@ -203,76 +173,64 @@ type Outbound struct {
 	Extra                     map[string]json.RawMessage `json:"-"`
 }
 
-var knownOutboundKeys = map[string]bool{
-	"type": true, "tag": true, "server": true, "server_port": true, "outbounds": true,
-	"default": true, "url": true, "interval": true, "tolerance": true, "interrupt_exist_connections": true,
-}
+var knownOutboundKeys = keySet("type", "tag", "server", "server_port", "outbounds", "default", "url", "interval", "tolerance", "interrupt_exist_connections")
 
 func (o *Outbound) UnmarshalJSON(data []byte) error {
-	type plain Outbound
+	type p Outbound
 	*o = Outbound{}
-	return unmarshalEnvelope(data, (*plain)(o), knownOutboundKeys, &o.Extra)
+	return unmarshalEnvelope(data, (*p)(o), knownOutboundKeys, &o.Extra)
 }
-
 func (o Outbound) MarshalJSON() ([]byte, error) {
-	type plain Outbound
-	return marshalEnvelope(plain(o), knownOutboundKeys, o.Extra)
+	type p Outbound
+	return marshalEnvelope(p(o), knownOutboundKeys, o.Extra)
 }
 
-// Clone 深拷贝 Outbound（零 JSON 往返）。
 func (o Outbound) Clone() Outbound {
 	cp := o
 	if o.Outbounds != nil {
 		cp.Outbounds = slices.Clone(o.Outbounds)
 	}
-	if o.InterruptExistConnections != nil {
-		cp.InterruptExistConnections = new(*o.InterruptExistConnections)
-	}
+	cp.InterruptExistConnections = clonePtr(o.InterruptExistConnections)
 	cp.Extra = CloneRawMap(o.Extra)
 	return cp
 }
 
-// Endpoint 描述 sing-box endpoints（如 Tailscale/WireGuard）条目骨架。
 type Endpoint struct {
 	Type  string                     `json:"type,omitempty"`
 	Tag   string                     `json:"tag,omitempty"`
 	Extra map[string]json.RawMessage `json:"-"`
 }
 
-var knownEndpointKeys = map[string]bool{"type": true, "tag": true}
+var knownEndpointKeys = keySet("type", "tag")
 
 func (e *Endpoint) UnmarshalJSON(data []byte) error {
-	type plain Endpoint
+	type p Endpoint
 	*e = Endpoint{}
-	return unmarshalEnvelope(data, (*plain)(e), knownEndpointKeys, &e.Extra)
+	return unmarshalEnvelope(data, (*p)(e), knownEndpointKeys, &e.Extra)
 }
-
 func (e Endpoint) MarshalJSON() ([]byte, error) {
-	type plain Endpoint
-	return marshalEnvelope(plain(e), knownEndpointKeys, e.Extra)
+	type p Endpoint
+	return marshalEnvelope(p(e), knownEndpointKeys, e.Extra)
 }
 
-// ExperimentalOptions 描述 sing-box experimental 配置段。
 type ExperimentalOptions struct {
 	ClashAPI  *ClashAPIOptions           `json:"clash_api,omitempty"`
 	CacheFile *CacheFileOptions          `json:"cache_file,omitempty"`
 	Extra     map[string]json.RawMessage `json:"-"`
 }
 
-var knownExperimentalKeys = map[string]bool{"clash_api": true, "cache_file": true}
+var knownExperimentalKeys = keySet("clash_api", "cache_file")
 
 func (e *ExperimentalOptions) UnmarshalJSON(data []byte) error {
-	type plain ExperimentalOptions
+	type p ExperimentalOptions
 	*e = ExperimentalOptions{}
-	return unmarshalEnvelope(data, (*plain)(e), knownExperimentalKeys, &e.Extra)
+	return unmarshalEnvelope(data, (*p)(e), knownExperimentalKeys, &e.Extra)
 }
-
 func (e ExperimentalOptions) MarshalJSON() ([]byte, error) {
-	type plain ExperimentalOptions
-	return marshalEnvelope(plain(e), knownExperimentalKeys, e.Extra)
+	type p ExperimentalOptions
+	return marshalEnvelope(p(e), knownExperimentalKeys, e.Extra)
 }
 
-// ClashAPIOptions 描述 experimental.clash_api 配置段。
 type ClashAPIOptions struct {
 	ExternalController       string                     `json:"external_controller,omitempty"`
 	ExternalUI               string                     `json:"external_ui,omitempty"`
@@ -283,24 +241,18 @@ type ClashAPIOptions struct {
 	Extra                    map[string]json.RawMessage `json:"-"`
 }
 
-var knownClashAPIKeys = map[string]bool{
-	"external_controller": true, "external_ui": true,
-	"external_ui_download_url": true, "external_ui_download_detour": true,
-	"secret": true, "default_mode": true,
-}
+var knownClashAPIKeys = keySet("external_controller", "external_ui", "external_ui_download_url", "external_ui_download_detour", "secret", "default_mode")
 
 func (c *ClashAPIOptions) UnmarshalJSON(data []byte) error {
-	type plain ClashAPIOptions
+	type p ClashAPIOptions
 	*c = ClashAPIOptions{}
-	return unmarshalEnvelope(data, (*plain)(c), knownClashAPIKeys, &c.Extra)
+	return unmarshalEnvelope(data, (*p)(c), knownClashAPIKeys, &c.Extra)
 }
-
 func (c ClashAPIOptions) MarshalJSON() ([]byte, error) {
-	type plain ClashAPIOptions
-	return marshalEnvelope(plain(c), knownClashAPIKeys, c.Extra)
+	type p ClashAPIOptions
+	return marshalEnvelope(p(c), knownClashAPIKeys, c.Extra)
 }
 
-// CacheFileOptions 描述 experimental.cache_file 配置段。
 type CacheFileOptions struct {
 	Enabled     *bool                      `json:"enabled,omitempty"`
 	Path        string                     `json:"path,omitempty"`
@@ -311,23 +263,18 @@ type CacheFileOptions struct {
 	Extra       map[string]json.RawMessage `json:"-"`
 }
 
-var knownCacheFileKeys = map[string]bool{
-	"enabled": true, "path": true, "cache_id": true,
-	"store_fakeip": true, "store_rdrc": true, "store_dns": true,
-}
+var knownCacheFileKeys = keySet("enabled", "path", "cache_id", "store_fakeip", "store_rdrc", "store_dns")
 
 func (c *CacheFileOptions) UnmarshalJSON(data []byte) error {
-	type plain CacheFileOptions
+	type p CacheFileOptions
 	*c = CacheFileOptions{}
-	return unmarshalEnvelope(data, (*plain)(c), knownCacheFileKeys, &c.Extra)
+	return unmarshalEnvelope(data, (*p)(c), knownCacheFileKeys, &c.Extra)
 }
-
 func (c CacheFileOptions) MarshalJSON() ([]byte, error) {
-	type plain CacheFileOptions
-	return marshalEnvelope(plain(c), knownCacheFileKeys, c.Extra)
+	type p CacheFileOptions
+	return marshalEnvelope(p(c), knownCacheFileKeys, c.Extra)
 }
 
-// Service 描述 sing-box 1.14+ services 条目骨架。
 type Service struct {
 	Type      string                     `json:"type,omitempty"`
 	Tag       string                     `json:"tag,omitempty"`
@@ -337,35 +284,32 @@ type Service struct {
 	Extra     map[string]json.RawMessage `json:"-"`
 }
 
-var knownServiceKeys = map[string]bool{"type": true, "tag": true, "listen": true, "secret": true, "dashboard": true}
+var knownServiceKeys = keySet("type", "tag", "listen", "secret", "dashboard")
 
 func (s *Service) UnmarshalJSON(data []byte) error {
-	type plain Service
+	type p Service
 	*s = Service{}
-	return unmarshalEnvelope(data, (*plain)(s), knownServiceKeys, &s.Extra)
+	return unmarshalEnvelope(data, (*p)(s), knownServiceKeys, &s.Extra)
 }
-
 func (s Service) MarshalJSON() ([]byte, error) {
-	type plain Service
-	return marshalEnvelope(plain(s), knownServiceKeys, s.Extra)
+	type p Service
+	return marshalEnvelope(p(s), knownServiceKeys, s.Extra)
 }
 
-// HTTPClient 描述 sing-box 1.14+ http_clients 条目骨架。
 type HTTPClient struct {
 	Tag    string                     `json:"tag,omitempty"`
 	Detour string                     `json:"detour,omitempty"`
 	Extra  map[string]json.RawMessage `json:"-"`
 }
 
-var knownHTTPClientKeys = map[string]bool{"tag": true, "detour": true}
+var knownHTTPClientKeys = keySet("tag", "detour")
 
 func (h *HTTPClient) UnmarshalJSON(data []byte) error {
-	type plain HTTPClient
+	type p HTTPClient
 	*h = HTTPClient{}
-	return unmarshalEnvelope(data, (*plain)(h), knownHTTPClientKeys, &h.Extra)
+	return unmarshalEnvelope(data, (*p)(h), knownHTTPClientKeys, &h.Extra)
 }
-
 func (h HTTPClient) MarshalJSON() ([]byte, error) {
-	type plain HTTPClient
-	return marshalEnvelope(plain(h), knownHTTPClientKeys, h.Extra)
+	type p HTTPClient
+	return marshalEnvelope(p(h), knownHTTPClientKeys, h.Extra)
 }

@@ -9,61 +9,18 @@ import (
 )
 
 func TestBuildGitHubDownloadCandidates(t *testing.T) {
-	cases := []struct {
-		name      string
-		rawURL    string
-		mirrorURL string
-		want      []string
+	for _, tc := range []struct {
+		raw, mirror string
+		want        []string
 	}{
-		{
-			name:      "raw_github_uses_configured_mirror_first",
-			rawURL:    "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt",
-			mirrorURL: "https://gh-proxy.com/",
-			want: []string{
-				"https://gh-proxy.com/https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt",
-				"https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt",
-			},
-		},
-		{
-			name:      "github_repo_raw_uses_configured_mirror",
-			rawURL:    "https://github.com/example/rules/raw/main/ad.srs",
-			mirrorURL: "https://mirror.example.com",
-			want: []string{
-				"https://mirror.example.com/https://github.com/example/rules/raw/main/ad.srs",
-				"https://github.com/example/rules/raw/main/ad.srs",
-			},
-		},
-		{
-			name:      "already_mirrored_url_not_double_prefixed",
-			rawURL:    "https://gh-proxy.com/https://raw.githubusercontent.com/a/b/main/c.srs",
-			mirrorURL: "https://gh-proxy.com",
-			want: []string{
-				"https://gh-proxy.com/https://raw.githubusercontent.com/a/b/main/c.srs",
-			},
-		},
-		{
-			name:      "non_github_url_never_prefixed",
-			rawURL:    "https://anti-ad.net/anti-ad-for-smartdns.conf",
-			mirrorURL: "https://gh-proxy.com",
-			want: []string{
-				"https://anti-ad.net/anti-ad-for-smartdns.conf",
-			},
-		},
-		{
-			name:      "empty_or_official_mirror_direct_only",
-			rawURL:    "https://raw.githubusercontent.com/a/b/main/c.srs",
-			mirrorURL: "https://github.com",
-			want: []string{
-				"https://raw.githubusercontent.com/a/b/main/c.srs",
-			},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := netx.BuildGitHubDownloadCandidates(tc.rawURL, tc.mirrorURL)
-			if !slices.Equal(got, tc.want) {
-				t.Fatalf("BuildGitHubDownloadCandidates(%q, %q) = %v, want %v", tc.rawURL, tc.mirrorURL, got, tc.want)
-			}
-		})
+		{"https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt", "https://gh-proxy.com/", []string{"https://gh-proxy.com/https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt", "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt"}},
+		{"https://github.com/example/rules/raw/main/ad.srs", "https://mirror.example.com", []string{"https://mirror.example.com/https://github.com/example/rules/raw/main/ad.srs", "https://github.com/example/rules/raw/main/ad.srs"}},
+		{"https://gh-proxy.com/https://raw.githubusercontent.com/a/b/main/c.srs", "https://gh-proxy.com", []string{"https://gh-proxy.com/https://raw.githubusercontent.com/a/b/main/c.srs"}},
+		{"https://anti-ad.net/anti-ad-for-smartdns.conf", "https://gh-proxy.com", []string{"https://anti-ad.net/anti-ad-for-smartdns.conf"}},
+		{"https://raw.githubusercontent.com/a/b/main/c.srs", "https://github.com", []string{"https://raw.githubusercontent.com/a/b/main/c.srs"}},
+	} {
+		if got := netx.BuildGitHubDownloadCandidates(tc.raw, tc.mirror); !slices.Equal(got, tc.want) {
+			t.Fatalf("(%q,%q)=%v want %v", tc.raw, tc.mirror, got, tc.want)
+		}
 	}
 }

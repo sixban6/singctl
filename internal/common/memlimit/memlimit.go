@@ -4,6 +4,7 @@ package memlimit
 import (
 	"os"
 	"runtime/debug"
+	"slices"
 	"strings"
 
 	"singctl/internal/common/sysinfo"
@@ -11,7 +12,6 @@ import (
 
 const mib = 1024 * 1024
 
-// Role 标识当前进程是否为需要启用 Go 软内存上限治理的常驻守护角色。
 type Role uint8
 
 const (
@@ -20,29 +20,25 @@ const (
 	RoleDaemonOrWeb
 )
 
-// DetectDaemonRole 从命令行参数中零堆分配识别当前进程是否处于常驻守护角色。
+var valueFlags = []string{"-c", "--config", "-l", "--listen", "-p", "--password", "-u", "--username", "--user", "--dir", "--host"}
+
 func DetectDaemonRole(args []string) Role {
 	if len(args) <= 1 {
 		return RoleNone
 	}
-
 	var pos [3]string
 	var nPos int
-	skipNextValue := false
-
-	for i := 1; i < len(args); i++ {
-		arg := args[i]
-		if skipNextValue {
-			skipNextValue = false
+	skipNext := false
+	for _, arg := range args[1:] {
+		if skipNext {
+			skipNext = false
 			continue
 		}
 		if arg == "" || arg == "--" {
 			continue
 		}
 		if strings.HasPrefix(arg, "-") {
-			if !strings.Contains(arg, "=") && takesValueFlag(arg) {
-				skipNextValue = true
-			}
+			skipNext = !strings.Contains(arg, "=") && slices.Contains(valueFlags, arg)
 			continue
 		}
 		if nPos < len(pos) {
@@ -50,11 +46,9 @@ func DetectDaemonRole(args []string) Role {
 		}
 		nPos++
 	}
-
 	if nPos == 0 {
 		return RoleNone
 	}
-
 	switch pos[0] {
 	case "dm", "daemon":
 		if nPos >= 2 && pos[1] == "start" {
@@ -66,10 +60,10 @@ func DetectDaemonRole(args []string) Role {
 		}
 	case "sr", "server":
 		if nPos == 2 {
-			switch pos[1] {
-			case "sub":
+			if pos[1] == "sub" {
 				return RoleSubHub
-			case "ui", "web", "w":
+			}
+			if pos[1] == "ui" || pos[1] == "web" || pos[1] == "w" {
 				return RoleDaemonOrWeb
 			}
 		}
@@ -77,88 +71,56 @@ func DetectDaemonRole(args []string) Role {
 	return RoleNone
 }
 
-func takesValueFlag(flag string) bool {
-	switch flag {
-	case "-c", "--config", "-l", "--listen", "-p", "--password", "-u", "--username", "--user", "--dir", "--host":
-		return true
-	default:
-		return false
-	}
+func ParseMeminfoTotalBytes(raw string) uint64 { return sysinfo.ParseMemInfo(raw).TotalBytes }
+
+var memLimitTiers = []struct {
+	maxRAM             uint64
+	subHubMB, daemonMB int64
+}{
+	{sysinfo.UltraLowMemoryThresholdBytes, 14, 14},
+	{sysinfo.LowMemoryThresholdBytes, 24, 28},
+	{1024 * mib, 32, 48},
+	{2048 * mib, 48, 64},
 }
 
-// ParseMeminfoTotalBytes 从 /proc/meminfo 文本中提取 MemTotal 字节数（委托 sysinfo.ParseMemInfo）。
-func ParseMeminfoTotalBytes(raw string) uint64 {
-	return sysinfo.ParseMemInfo(raw).TotalBytes
-}
-
-// ComputeSoftMemoryLimit 按守护角色与宿主机总物理内存计算自适应 Go 软内存上限（字节）。
 func ComputeSoftMemoryLimit(role Role, totalRAMBytes uint64) int64 {
 	if role == RoleNone {
 		return 0
 	}
+	pick := func(subMB, dmMB int64) int64 {
+		if role == RoleSubHub {
+			return subMB * mib
+		}
+		return dmMB * mib
+	}
 	if totalRAMBytes == 0 {
-		if role == RoleSubHub {
-			return 48 * mib
-		}
-		return 64 * mib
+		return pick(48, 64)
 	}
-
-	switch {
-	case totalRAMBytes <= sysinfo.UltraLowMemoryThresholdBytes:
-		return 14 * mib
-	case totalRAMBytes <= sysinfo.LowMemoryThresholdBytes:
-		if role == RoleSubHub {
-			return 24 * mib
+	for _, t := range memLimitTiers {
+		if totalRAMBytes <= t.maxRAM {
+			return pick(t.subHubMB, t.daemonMB)
 		}
-		return 28 * mib
-	case totalRAMBytes <= 1024*mib:
-		if role == RoleSubHub {
-			return 32 * mib
-		}
-		return 48 * mib
-	case totalRAMBytes <= 2048*mib:
-		if role == RoleSubHub {
-			return 48 * mib
-		}
-		return 64 * mib
-	default:
-		if role == RoleSubHub {
-			return 64 * mib
-		}
-		return 96 * mib
 	}
+	return pick(64, 96)
 }
 
-// ComputeGCPercent 按守护角色与宿主机总物理内存计算自适应 GOGC 百分比（RoleNone 返回 0 表示不干预）。
 func ComputeGCPercent(role Role, totalRAMBytes uint64) int {
 	if role == RoleNone {
 		return 0
 	}
-	if totalRAMBytes == 0 {
-		return 100
-	}
-	switch {
-	case totalRAMBytes <= sysinfo.UltraLowMemoryThresholdBytes:
+	if totalRAMBytes > 0 && totalRAMBytes <= sysinfo.UltraLowMemoryThresholdBytes {
 		return 25
-	case totalRAMBytes <= sysinfo.LowMemoryThresholdBytes:
-		return 50
-	default:
-		return 100
 	}
+	if totalRAMBytes > 0 && totalRAMBytes <= sysinfo.LowMemoryThresholdBytes {
+		return 50
+	}
+	return 100
 }
 
-// ApplyRuntimeLimits 允许注入环境变量读取、内存探测、SetMemoryLimit 与 SetGCPercent 回调（独立尊重显式 GOMEMLIMIT / GOGC）。
-func ApplyRuntimeLimits(
-	args []string,
-	getenv func(string) string,
-	readMemTotal func() uint64,
-	setLimit func(int64) int64,
-	setGCPercent func(int) int,
-) (appliedLimit int64, appliedGC int) {
+func ApplyRuntimeLimits(args []string, getenv func(string) string, readMemTotal func() uint64, setLimit func(int64) int64, setGCPercent func(int) int) (appliedLimit int64, appliedGC int) {
 	if getenv == nil {
 		return 0, 0
 	}
-
 	role := DetectDaemonRole(args)
 	if role == RoleNone && getenv("SINGCTL_WEB_BACKGROUND") == "1" {
 		role = RoleDaemonOrWeb
@@ -166,25 +128,21 @@ func ApplyRuntimeLimits(
 	if role == RoleNone {
 		return 0, 0
 	}
-
-	hasExplicitMemLimit := strings.TrimSpace(getenv("GOMEMLIMIT")) != ""
-	hasExplicitGOGC := strings.TrimSpace(getenv("GOGC")) != ""
-	if (hasExplicitMemLimit || setLimit == nil) && (hasExplicitGOGC || setGCPercent == nil) {
+	hasMem, hasGC := strings.TrimSpace(getenv("GOMEMLIMIT")) != "", strings.TrimSpace(getenv("GOGC")) != ""
+	if (hasMem || setLimit == nil) && (hasGC || setGCPercent == nil) {
 		return 0, 0
 	}
-
 	var totalRAM uint64
 	if readMemTotal != nil {
 		totalRAM = readMemTotal()
 	}
-
-	if !hasExplicitMemLimit && setLimit != nil {
+	if !hasMem && setLimit != nil {
 		if limit := ComputeSoftMemoryLimit(role, totalRAM); limit > 0 {
 			setLimit(limit)
 			appliedLimit = limit
 		}
 	}
-	if !hasExplicitGOGC && setGCPercent != nil {
+	if !hasGC && setGCPercent != nil {
 		if gc := ComputeGCPercent(role, totalRAM); gc > 0 {
 			setGCPercent(gc)
 			appliedGC = gc
@@ -193,25 +151,12 @@ func ApplyRuntimeLimits(
 	return appliedLimit, appliedGC
 }
 
-// ApplyForArgs 允许注入环境变量读取、内存探测与 SetMemoryLimit 回调以完成可测治理（向后兼容四参数契约）。
-func ApplyForArgs(
-	args []string,
-	getenv func(string) string,
-	readMemTotal func() uint64,
-	setLimit func(int64) int64,
-) int64 {
+func ApplyForArgs(args []string, getenv func(string) string, readMemTotal func() uint64, setLimit func(int64) int64) int64 {
 	limit, _ := ApplyRuntimeLimits(args, getenv, readMemTotal, setLimit, nil)
 	return limit
 }
 
-// ApplyDefault 根据命令行参数与宿主机真实物理内存自动应用 Go 软内存上限与 GOGC 回收步调。
 func ApplyDefault(args []string) int64 {
-	limit, _ := ApplyRuntimeLimits(
-		args,
-		os.Getenv,
-		sysinfo.TotalRAMBytes,
-		debug.SetMemoryLimit,
-		debug.SetGCPercent,
-	)
+	limit, _ := ApplyRuntimeLimits(args, os.Getenv, sysinfo.TotalRAMBytes, debug.SetMemoryLimit, debug.SetGCPercent)
 	return limit
 }

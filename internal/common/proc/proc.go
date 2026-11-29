@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -207,13 +208,111 @@ func WaitExit(pid int, timeout time.Duration) bool {
 	return !IsAlive(pid)
 }
 
-// PgrepMatch 采用两级策略检查是否存在指定名称的进程（兼容 OpenWrt BusyBox `pgrep -x` 漏匹配怪癖）。
+var pgrepPIDCache sync.Map // key: procRoot+"|"+name -> int pid
+
+// PgrepMatch 采用两级策略检查是否存在指定名称的进程（Linux 走零子进程 /proc 扫描+PID 缓存，其余 Unix 回退 pgrep）。
 func PgrepMatch(name string) bool {
 	if runtime.GOOS == "windows" || strings.TrimSpace(name) == "" {
 		return false
+	}
+	if runtime.GOOS == "linux" {
+		return PgrepMatchInProcRoot("/proc", name)
 	}
 	if execx.Run(context.Background(), execx.DefaultProbeTimeout, "pgrep", "-x", name) == nil {
 		return true
 	}
 	return execx.Run(context.Background(), execx.DefaultProbeTimeout, "pgrep", name) == nil
+}
+
+// PgrepMatchInProcRoot 在指定 proc 根目录（生产为 "/proc"）通过纯 Go 读取精确匹配进程，避免 fork/exec pgrep。
+func PgrepMatchInProcRoot(procRoot, name string) bool {
+	target := strings.TrimSpace(name)
+	if procRoot == "" || target == "" {
+		return false
+	}
+	cacheKey := procRoot + "|" + target
+	if cached, ok := pgrepPIDCache.Load(cacheKey); ok {
+		if pidStr, isStr := cached.(string); isStr && procDirMatchesName(procRoot, pidStr, target) {
+			return true
+		}
+		pgrepPIDCache.Delete(cacheKey)
+	}
+
+	dir, err := os.Open(procRoot)
+	if err != nil {
+		return false
+	}
+	names, err := dir.Readdirnames(-1)
+	_ = dir.Close()
+	if err != nil {
+		return false
+	}
+	for _, entry := range names {
+		if !isASCIIAllDigits(entry) {
+			continue
+		}
+		if procDirMatchesName(procRoot, entry, target) {
+			pgrepPIDCache.Store(cacheKey, entry)
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func procDirMatchesName(procRoot, pidStr, target string) bool {
+	pidDir := filepath.Join(procRoot, pidStr)
+	// 1. 先检查 comm（<15 字节最快路径）
+	commRaw, commErr := os.ReadFile(filepath.Join(pidDir, "comm"))
+	comm := strings.TrimRight(string(commRaw), "\r\n")
+	commMatched := commErr == nil && comm == target
+	if !commMatched {
+		shouldCheckCmdline := commErr != nil ||
+			(len(target) > 15 && len(comm) == 15 && strings.HasPrefix(target, comm)) ||
+			comm == "busybox" || comm == "sh" || comm == "ash" || comm == "bash"
+		if !shouldCheckCmdline {
+			return false
+		}
+		cmdRaw, cmdErr := os.ReadFile(filepath.Join(pidDir, "cmdline"))
+		if cmdErr != nil || !cmdlineMatchesName(cmdRaw, target) {
+			return false
+		}
+	}
+	// 2. 排除 Z 僵尸进程
+	if statRaw, err := os.ReadFile(filepath.Join(pidDir, "stat")); err == nil {
+		if i := bytes.LastIndexByte(statRaw, ')'); i >= 0 && i+2 < len(statRaw) && statRaw[i+2] == 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+func cmdlineMatchesName(raw []byte, target string) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	// 优先匹配 argv[0] 基名或整条命令行子串（与 pgrep / pgrep -x 两级语义对齐）
+	first := raw
+	if idx := bytes.IndexByte(raw, 0); idx >= 0 {
+		first = raw[:idx]
+	}
+	if len(first) > 0 {
+		base := filepath.Base(string(first))
+		if base == target {
+			return true
+		}
+	}
+	s := strings.ReplaceAll(string(raw), "\x00", " ")
+	return strings.Contains(s, target)
 }

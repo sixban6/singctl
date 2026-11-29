@@ -1,26 +1,35 @@
-// 文件职责：负责服务端 Caddy 网关部署、Caddyfile 模板渲染、原子语法校验与回滚以及动态伪装站生成。
+// 文件职责：负责服务端 Caddy 网关部署、Caddyfile 模板渲染、原子校验回滚、伪装站生成与 APT/dpkg 解耦。
 package deploy
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
-	"strconv"
-	"strings"
-	"text/template"
-
+	"runtime"
+	"singctl/internal/common/fsx"
 	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/deploy/masksite"
 	"singctl/internal/logger"
+	"slices"
+	"strings"
+	"text/template"
 )
 
-// UninstallCaddy uninstalls Caddy and removes its configuration
+const (
+	caddyStandaloneSystemdUnitPath = "/etc/systemd/system/caddy.service"
+	caddyAptSourceListPath         = "/etc/apt/sources.list.d/caddy-stable.list"
+	caddyAptKeyringPath            = "/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
+	caddyBinaryPath                = "/usr/bin/caddy"
+	caddyDpkgDivertPath            = "/usr/bin/caddy.dpkg-dist"
+	caddyDpkgInfoDir               = "/var/lib/dpkg/info"
+)
+
 func UninstallCaddy() error {
 	logger.Info("Uninstalling Caddy...")
 	if err := runEmbeddedScript("uninstall_caddy.sh"); err != nil {
@@ -30,50 +39,32 @@ func UninstallCaddy() error {
 	logger.Success("Caddy uninstallation completed.")
 	return nil
 }
-
-// RestartCaddy restarts the caddy systemd service
 func RestartCaddy() error {
 	logger.Info("Restarting Caddy service...")
-	ctx := context.Background()
-	mgr := serviceMgr()
-	_ = mgr.DaemonReload(ctx)
-	if err := mgr.Enable(ctx, "caddy"); err != nil {
-		return fmt.Errorf("failed to enable caddy: %w", err)
-	}
-	if err := mgr.Restart(ctx, "caddy"); err != nil {
-		return fmt.Errorf("failed to restart caddy: %w", err)
-	}
-	return nil
+	return restartUnit("caddy", true, true)
 }
-
-// SyncCaddyfile checks if Caddy is installed, renders Caddyfile with current cfg, and reloads Caddy only if changed or inactive.
+func finalizeCaddyMaintenance() { CleanupLegacyCaddyMtlsDir(); DetachCaddyFromApt() }
 func SyncCaddyfile(cfg *config.Config) error {
 	targetPath := caddyfilePath()
 	if _, err := os.Stat(targetPath); os.IsNotExist(err) {
 		return nil
 	}
-	effectiveCfg := prepareRuntimeCaddyConfig(cfg)
-	content, err := PreviewCaddyfile(effectiveCfg)
+	content, err := PreviewCaddyfile(prepareRuntimeCaddyConfig(cfg))
 	if err != nil {
 		return fmt.Errorf("failed to render Caddyfile: %w", err)
 	}
 	existing, rErr := os.ReadFile(targetPath)
 	changed := rErr != nil || string(existing) != content
-	var (
-		prev    []byte
-		hadPrev bool
-	)
+	var prev []byte
+	var hadPrev bool
 	if changed {
-		prev, hadPrev, err = writeCaddyfileAtomically(targetPath, content)
-		if err != nil {
+		if prev, hadPrev, err = writeCaddyfileAtomically(targetPath, content); err != nil {
 			return err
 		}
 	}
-	ctx := context.Background()
-	mgr := serviceMgr()
+	ctx, mgr := context.Background(), serviceMgr()
 	if !changed && mgr.IsActive(ctx, "caddy") {
-		CleanupLegacyCaddyMtlsDir()
-		DetachCaddyFromApt()
+		finalizeCaddyMaintenance()
 		return nil
 	}
 	if err := mgr.Reload(ctx, "caddy"); err != nil {
@@ -84,12 +75,9 @@ func SyncCaddyfile(cfg *config.Config) error {
 			return rErr
 		}
 	}
-	CleanupLegacyCaddyMtlsDir()
-	DetachCaddyFromApt()
+	finalizeCaddyMaintenance()
 	return nil
 }
-
-// RotateCloudflareToken renders Caddyfile with updated configuration and restarts Caddy
 func RotateCloudflareToken(cfg *config.Config) error {
 	logger.Info("Rendering and saving Caddyfile with new Cloudflare API token...")
 	prev, hadPrev, err := renderCaddyfileWithBackup(cfg)
@@ -100,13 +88,10 @@ func RotateCloudflareToken(cfg *config.Config) error {
 		rollbackCaddyfile(caddyfilePath(), prev, hadPrev)
 		return err
 	}
-	CleanupLegacyCaddyMtlsDir()
-	DetachCaddyFromApt()
+	finalizeCaddyMaintenance()
 	logger.Success("Cloudflare API token rotated and Caddy restarted successfully.")
 	return nil
 }
-
-// RegenerateMaskSite creates and writes a brand new randomized camouflage site to constant.MaskSiteDir.
 func RegenerateMaskSite() (*masksite.SiteMeta, error) {
 	logger.Info("Generating new randomized camouflage blog...")
 	meta, err := masksite.GenerateAndWrite(constant.MaskSiteDir)
@@ -116,391 +101,344 @@ func RegenerateMaskSite() (*masksite.SiteMeta, error) {
 	logger.Success("Generated unique camouflage blog: '%s' by %s (%s)", meta.BlogTitle, meta.AuthorName, meta.Category)
 	return meta, nil
 }
-
-// FormatIPForCaddy formats an IP for use in Caddy addresses (wrapping IPv6 in brackets).
 func FormatIPForCaddy(ip string) string {
-	trimmed := strings.TrimSpace(ip)
-	if strings.Contains(trimmed, ":") && !strings.HasPrefix(trimmed, "[") {
-		return fmt.Sprintf("[%s]", trimmed)
+	t := strings.TrimSpace(ip)
+	if strings.Contains(t, ":") && !strings.HasPrefix(t, "[") {
+		return "[" + t + "]"
 	}
-	return trimmed
+	return t
 }
-
-// StripIPBrackets removes brackets from IPv6 address if present.
-func StripIPBrackets(ip string) string {
-	return strings.Trim(strings.TrimSpace(ip), "[]")
-}
-
-// DeployCaddy handles the installation and configuration of Caddy + Cloudflare DNS plugin
-func DeployCaddy(cfg *config.Config) error {
-	return DeployCaddyWithOutput(cfg, nil)
-}
-
-// DeployCaddyWithOutput installs and configures Caddy, routing install script output to out when non-nil.
+func StripIPBrackets(ip string) string     { return strings.Trim(strings.TrimSpace(ip), "[]") }
+func DeployCaddy(cfg *config.Config) error { return DeployCaddyWithOutput(cfg, nil) }
 func DeployCaddyWithOutput(cfg *config.Config, out io.Writer) error {
 	logger.Info("Starting Caddy deployment...")
-
-	// 1. Install Caddy & Cloudflare plugin via script
-	if err := installCaddyWithOutput(out); err != nil {
+	if err := runEmbeddedScriptWithIO("install_caddy.sh", nil, out); err != nil {
 		return fmt.Errorf("caddy installation failed: %w", err)
 	}
-
-	// Auto-detect server public IP if not explicitly configured (only when using standard port 443,
-	// since shared-IP NAT VPSs on custom ports do not own port 80/443 for IP ACME HTTP-01/TLS-ALPN-01 challenges)
 	if cfg != nil && cfg.Server.ServerIP == "" && cfg.Server.GetHy2Port() == 443 && cfg.Server.GetVlessPort() == 443 {
 		if ip := config.DiscoverPublicIP(); ip != "" {
-			logger.Info("Auto-detected server public IP for ACME IP certificate: %s", ip)
 			cfg.Server.ServerIP = ip
 		}
 	}
-
-	// 2. Ensure mask site webroot and rich dynamic camouflage blog exist
 	if err := os.MkdirAll(constant.MaskSiteDir, 0755); err != nil {
 		return fmt.Errorf("failed to create mask site root: %w", err)
 	}
 	indexPath := filepath.Join(constant.MaskSiteDir, "index.html")
-	needRegen := false
-	if _, err := os.Stat(indexPath); os.IsNotExist(err) {
-		needRegen = true
-	} else if data, err := os.ReadFile(indexPath); err == nil {
-		// Automatically replace tiny placeholder stubs (e.g. "<html><body>ok</body></html>")
-		// or the old static hardcoded template with a unique randomized blog.
-		contentStr := strings.TrimSpace(string(data))
-		if len(contentStr) < 512 || strings.Contains(contentStr, "Alex Chen") || strings.Contains(contentStr, "DevNotes | Systems, Architecture") {
-			needRegen = true
-		}
-	}
-
-	if needRegen {
-		logger.Info("Generating randomized camouflage fallback blog for Caddy...")
-		meta, err := masksite.GenerateAndWrite(constant.MaskSiteDir)
-		if err != nil {
-			logger.Warn("Failed to generate random camouflage site: %v, falling back to embedded template", err)
-			maskHTML, rErr := TemplateFiles.ReadFile("templates/mask_index.html")
-			if rErr == nil {
+	data, statErr := os.ReadFile(indexPath)
+	cStr := strings.TrimSpace(string(data))
+	if statErr != nil || len(cStr) < 512 || strings.Contains(cStr, "Alex Chen") || strings.Contains(cStr, "DevNotes | Systems, Architecture") {
+		if meta, err := masksite.GenerateAndWrite(constant.MaskSiteDir); err != nil {
+			if maskHTML, rErr := TemplateFiles.ReadFile("templates/mask_index.html"); rErr == nil {
 				_ = os.WriteFile(indexPath, maskHTML, 0644)
 			}
 		} else {
 			logger.Success("Camouflage fallback blog ready: '%s' by %s (%s)", meta.BlogTitle, meta.AuthorName, meta.Category)
 		}
 	}
-
-	// Also ensure legacy /var/www/html exists
 	_ = os.MkdirAll("/var/www/html", 0755)
-
-	// 3. Render and save Caddyfile
-	logger.Info("Rendering and saving Caddyfile...")
 	prev, hadPrev, err := renderCaddyfileWithBackup(cfg)
 	if err != nil {
 		return err
 	}
-
-	// 4. Restart Caddy
 	if err := RestartCaddy(); err != nil {
 		rollbackCaddyfile(caddyfilePath(), prev, hadPrev)
 		return err
 	}
-	CleanupLegacyCaddyMtlsDir()
-	DetachCaddyFromApt()
-
+	finalizeCaddyMaintenance()
 	logger.Success("Caddy deployment completed successfully.")
 	return nil
 }
-
-func installCaddyWithOutput(out io.Writer) error {
-	return runEmbeddedScriptWithIO("install_caddy.sh", nil, out)
+func normalizeLeadingPath(raw, fallback string) string {
+	p := cmp.Or(strings.TrimSpace(raw), fallback)
+	if p == "" {
+		return ""
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return strings.TrimSuffix(p, "/")
 }
-
-// PreviewCaddyfile renders the Caddyfile template with cfg and returns the result as a string.
-// It is exported for use in tests.
 func PreviewCaddyfile(cfg *config.Config) (string, error) {
 	tmplData, err := TemplateFiles.ReadFile("templates/caddyfile.tpl")
 	if err != nil {
 		return "", fmt.Errorf("could not read embedded Caddyfile template: %w", err)
 	}
-
 	t, err := template.New("caddyfile").Parse(string(tmplData))
 	if err != nil {
 		return "", fmt.Errorf("failed to parse caddyfile template: %w", err)
 	}
-
-	hy2Port := 443
-	vlessPort := 443
-
-	type tmplContext struct {
-		NodeDomain        string
-		SubstoreDomain    string
-		CFDNSKey          string
-		Sni               string
-		Hy2Port           int
-		VlessPort         int
-		SSKey             string
-		ServerIP          string
-		ServerIPFormatted string
-		TerminalPath      string
-		TerminalPort      int
-		SSHTunnelPath     string
-		SSHTunnelPort     int
-		MtlsCA            string
-		AdminPath         string
-		AdminPort         int
-		AdminGatewayToken string
-		ACMEEmail         string
-	}
-
-	nodeDomain := ""
-	substoreDomain := ""
-	cfDNSKey := ""
-	sni := ""
-	serverIPRaw := ""
-	terminalPath := ""
-	terminalPort := 18080
-	sshTunnelPath := ""
-	sshTunnelPort := 18081
-	mtlsCA := ""
-	adminPath := ""
-	adminPort := 8092
+	tc := struct {
+		NodeDomain, SubstoreDomain, CFDNSKey, Sni string
+		Hy2Port, VlessPort                        int
+		SSKey, ServerIP, ServerIPFormatted        string
+		TerminalPath                              string
+		TerminalPort                              int
+		SSHTunnelPath                             string
+		SSHTunnelPort                             int
+		MtlsCA, AdminPath                         string
+		AdminPort                                 int
+		AdminGatewayToken, ACMEEmail              string
+	}{Hy2Port: 443, VlessPort: 443, TerminalPort: 18080, SSHTunnelPort: 18081, AdminPort: 8092}
 	if cfg != nil {
-		hy2Port = cfg.Server.GetHy2Port()
-		vlessPort = cfg.Server.GetVlessPort()
-		nodeDomain = cfg.Server.GetNodeDomain()
-		substoreDomain = cfg.Server.GetSubstoreDomain()
-		if substoreDomain == "" {
-			substoreDomain = nodeDomain
-		}
-		cfDNSKey = cfg.Server.CFDNSKey
-		sni = cfg.Server.Sni
-		serverIPRaw = cfg.Server.ServerIP
-
+		tc.Hy2Port, tc.VlessPort = cfg.Server.GetHy2Port(), cfg.Server.GetVlessPort()
+		tc.NodeDomain = cfg.Server.GetNodeDomain()
+		tc.SubstoreDomain = cmp.Or(cfg.Server.GetSubstoreDomain(), tc.NodeDomain)
+		tc.CFDNSKey, tc.Sni = cfg.Server.CFDNSKey, cfg.Server.Sni
+		tc.ServerIP, tc.ServerIPFormatted = StripIPBrackets(cfg.Server.ServerIP), FormatIPForCaddy(cfg.Server.ServerIP)
 		if cfg.Server.WebAdmin.Enabled || cfg.Server.WebAdmin.Path != "" {
-			adminPath = cfg.Server.GetWebAdminPath()
-			adminPort = cfg.Server.GetWebAdminPort()
+			tc.AdminPath, tc.AdminPort = cfg.Server.GetWebAdminPath(), cfg.Server.GetWebAdminPort()
 		}
-
 		if cfg.Server.WebTerminal.Enabled {
-			terminalPath = strings.TrimSpace(cfg.Server.WebTerminal.Path)
-			if terminalPath != "" && !strings.HasPrefix(terminalPath, "/") {
-				terminalPath = "/" + terminalPath
-			}
-			terminalPath = strings.TrimSuffix(terminalPath, "/")
-
-			if cfg.Server.WebTerminal.Port > 0 {
-				terminalPort = cfg.Server.WebTerminal.Port
-			}
-
-			sshTunnelPath = strings.TrimSpace(cfg.Server.WebTerminal.SSHTunnelPath)
-			if sshTunnelPath == "" {
-				sshTunnelPath = "/ssh-ws"
-			}
-			if !strings.HasPrefix(sshTunnelPath, "/") {
-				sshTunnelPath = "/" + sshTunnelPath
-			}
-			sshTunnelPath = strings.TrimSuffix(sshTunnelPath, "/")
-
-			if cfg.Server.WebTerminal.SSHTunnelPort > 0 {
-				sshTunnelPort = cfg.Server.WebTerminal.SSHTunnelPort
-			}
-
-			mtlsCA = NormalizeMtlsCAPath(cfg.Server.WebTerminal.MtlsCA)
+			tc.TerminalPath = normalizeLeadingPath(cfg.Server.WebTerminal.Path, "")
+			tc.TerminalPort = cmp.Or(cfg.Server.WebTerminal.Port, 18080)
+			tc.SSHTunnelPath = normalizeLeadingPath(cfg.Server.WebTerminal.SSHTunnelPath, "/ssh-ws")
+			tc.SSHTunnelPort = cmp.Or(cfg.Server.WebTerminal.SSHTunnelPort, 18081)
+			tc.MtlsCA = NormalizeMtlsCAPath(cfg.Server.WebTerminal.MtlsCA)
 		}
 	}
-
-	ssKey := ""
-	keyFile := filepath.Join(constant.SubStoreDir, "key")
-	if keyBytes, err := os.ReadFile(keyFile); err == nil {
-		ssKey = strings.TrimSpace(string(keyBytes))
+	if keyBytes, err := os.ReadFile(filepath.Join(constant.SubStoreDir, "key")); err == nil {
+		tc.SSKey = strings.TrimSpace(string(keyBytes))
 	}
-
-	domainForEmail := substoreDomain
-	if domainForEmail == "" {
-		domainForEmail = nodeDomain
-	}
-	acmeEmail := "admin@example.com"
-	if domainForEmail != "" {
-		parts := strings.Split(strings.TrimSpace(domainForEmail), ".")
-		if len(parts) >= 2 {
-			acmeEmail = "admin@" + strings.Join(parts[len(parts)-2:], ".")
+	tc.ACMEEmail = "admin@example.com"
+	if dom := cmp.Or(tc.SubstoreDomain, tc.NodeDomain); dom != "" {
+		if parts := strings.Split(strings.TrimSpace(dom), "."); len(parts) >= 2 {
+			tc.ACMEEmail = "admin@" + strings.Join(parts[len(parts)-2:], ".")
 		} else {
-			acmeEmail = "admin@" + domainForEmail
+			tc.ACMEEmail = "admin@" + dom
 		}
 	}
-
-	ctx := tmplContext{
-		NodeDomain:        nodeDomain,
-		SubstoreDomain:    substoreDomain,
-		CFDNSKey:          cfDNSKey,
-		Sni:               sni,
-		Hy2Port:           hy2Port,
-		VlessPort:         vlessPort,
-		SSKey:             ssKey,
-		ServerIP:          StripIPBrackets(serverIPRaw),
-		ServerIPFormatted: FormatIPForCaddy(serverIPRaw),
-		TerminalPath:      terminalPath,
-		TerminalPort:      terminalPort,
-		SSHTunnelPath:     sshTunnelPath,
-		SSHTunnelPort:     sshTunnelPort,
-		MtlsCA:            mtlsCA,
-		AdminPath:         adminPath,
-		AdminPort:         adminPort,
-		AdminGatewayToken: config.DeriveGatewayToken(adminPath),
-		ACMEEmail:         acmeEmail,
-	}
-
+	tc.AdminGatewayToken = config.DeriveGatewayToken(tc.AdminPath)
 	var buf bytes.Buffer
-	if err := t.Execute(&buf, ctx); err != nil {
+	if err := t.Execute(&buf, tc); err != nil {
 		return "", fmt.Errorf("failed to execute caddyfile template: %w", err)
 	}
 	return buf.String(), nil
 }
-
-func caddyfilePath() string {
-	return filepath.Join(caddyConfigDir(), "Caddyfile")
-}
-
-// PrepareRuntimeCaddyConfig resolves/heals the mTLS trust_pool CA before disk write and degrades
-// cleanly if the CA file is absent on disk, keeping PreviewCaddyfile itself 100% pure.
+func caddyfilePath() string { return filepath.Join(caddyConfigDir(), "Caddyfile") }
 func PrepareRuntimeCaddyConfig(cfg *config.Config) *config.Config {
 	return prepareRuntimeCaddyConfig(cfg)
 }
-
 func prepareRuntimeCaddyConfig(cfg *config.Config) *config.Config {
 	if cfg == nil || !cfg.Server.WebTerminal.Enabled {
 		return cfg
 	}
 	resolvedCA, ready, err := EnsureCaddyMtlsTrustPool(cfg.Server.WebTerminal.MtlsCA)
 	if err != nil || !ready {
-		logger.Warn("检测到 web_terminal 已启用但 mTLS 根证书 (%s) 缺失，已临时跳过 Web 终端路由以保障 Caddy 网关正常运行；请执行 'singctl sr term install' 补齐证书", resolvedCA)
-		effective := *cfg
-		effective.Server.WebTerminal.Enabled = false
-		return &effective
+		logger.Warn("检测到 web_terminal 已启用但 mTLS 根证书 (%s) 缺失，已临时跳过 Web 终端路由以保障 Caddy 网关正常运行", resolvedCA)
+		eff := *cfg
+		eff.Server.WebTerminal.Enabled = false
+		return &eff
 	}
 	if strings.TrimSpace(cfg.Server.WebTerminal.MtlsCA) != resolvedCA && resolvedCA != "" {
-		effective := *cfg
-		effective.Server.WebTerminal.MtlsCA = resolvedCA
-		return &effective
+		eff := *cfg
+		eff.Server.WebTerminal.MtlsCA = resolvedCA
+		return &eff
 	}
 	return cfg
 }
-
-func renderCaddyfileWithBackup(cfg *config.Config) (prev []byte, hadPrev bool, err error) {
-	effectiveCfg := prepareRuntimeCaddyConfig(cfg)
-	content, err := PreviewCaddyfile(effectiveCfg)
+func renderCaddyfileWithBackup(cfg *config.Config) ([]byte, bool, error) {
+	content, err := PreviewCaddyfile(prepareRuntimeCaddyConfig(cfg))
 	if err != nil {
 		return nil, false, err
 	}
 	return writeCaddyfileAtomically(caddyfilePath(), content)
 }
-
 func writeCaddyfileAtomically(targetPath, content string) (prev []byte, hadPrev bool, err error) {
 	if existing, rErr := os.ReadFile(targetPath); rErr == nil {
-		prev = existing
-		hadPrev = true
+		prev, hadPrev = existing, true
 	}
-
 	dir := filepath.Dir(targetPath)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return prev, hadPrev, err
 	}
-
 	if hadPrev {
 		bakPath := targetPath + ".bak"
-		if wErr := writeFileAtomicWithMode(bakPath, prev, 0640); wErr == nil {
+		if fsx.WriteAtomic(bakPath, prev, 0640) == nil {
 			_ = applyCaddyfileOwnership(bakPath)
 		}
 	}
-
-	tmp, err := os.CreateTemp(dir, ".Caddyfile.tmp.*")
+	tmpPath, cleanup, err := writeTempFile(dir, ".Caddyfile.tmp.*", 0640, content)
 	if err != nil {
 		return prev, hadPrev, err
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
 	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
+		if cleanup != nil {
+			cleanup()
 		}
 	}()
-
-	if err := tmp.Chmod(0640); err != nil {
-		_ = tmp.Close()
-		return prev, hadPrev, err
-	}
-	if _, err := tmp.WriteString(content); err != nil {
-		_ = tmp.Close()
-		return prev, hadPrev, err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return prev, hadPrev, err
-	}
-	if err := tmp.Close(); err != nil {
-		return prev, hadPrev, err
-	}
 	if err := applyCaddyfileOwnership(tmpPath); err != nil {
 		return prev, hadPrev, err
 	}
-
 	if caddyBin, lookErr := exec.LookPath("caddy"); lookErr == nil {
 		if out, vErr := exec.Command(caddyBin, "validate", "--config", tmpPath, "--adapter", "caddyfile").CombinedOutput(); vErr != nil {
 			return prev, hadPrev, fmt.Errorf("caddyfile validate failed: %s (%w)", strings.TrimSpace(string(out)), vErr)
 		}
 	}
-
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		return prev, hadPrev, err
 	}
-	cleanup = false
-	if err := applyCaddyfileOwnership(targetPath); err != nil {
-		return prev, hadPrev, err
-	}
-	return prev, hadPrev, nil
+	cleanup = nil
+	return prev, hadPrev, applyCaddyfileOwnership(targetPath)
 }
-
 func rollbackCaddyfile(targetPath string, prev []byte, hadPrev bool) {
 	if !hadPrev {
 		return
 	}
 	logger.Warn("Caddy 启动或重载失败，正在自动回滚上一份有效 Caddyfile...")
-	if err := writeFileAtomicWithMode(targetPath, prev, 0640); err == nil {
+	if fsx.WriteAtomic(targetPath, prev, 0640) == nil {
 		_ = applyCaddyfileOwnership(targetPath)
 		_ = RestartCaddy()
 	}
 }
-
 func applyCaddyfileOwnership(path string) error {
-	if os.Geteuid() == 0 {
-		if _, err := lookupCaddyGID(); err == nil {
-			return secureCaddyfile(path)
-		}
-	}
-	return ensureFilePermissions(path, 0640)
-}
-
-func secureCaddyfile(path string) error {
-	gid, err := lookupCaddyGID()
-	if err != nil {
+	if err := chownCaddyGroup(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if err := os.Chown(path, 0, gid); err != nil {
-		return fmt.Errorf("set ownership root:caddy for %s failed: %w", path, err)
-	}
 	return ensureFilePermissions(path, 0640)
 }
 
-func lookupCaddyGID() (int, error) {
-	if u, err := user.Lookup("caddy"); err == nil {
-		gid, convErr := strconv.Atoi(u.Gid)
-		if convErr == nil {
-			return gid, nil
+// --- APT/dpkg decoupling ---
+func BuildStandaloneCaddyServiceUnit() string {
+	return `[Unit]
+Description=Caddy (Custom build with Cloudflare DNS & Layer4, managed by singctl)
+Documentation=https://caddyserver.com/docs/
+After=network.target network-online.target
+Requires=network-online.target
+[Service]
+Type=notify
+User=caddy
+Group=caddy
+ExecStart=/usr/bin/caddy run --environ --config /etc/caddy/Caddyfile
+ExecReload=/usr/bin/caddy reload --config /etc/caddy/Caddyfile --force
+TimeoutStopSec=5s
+LimitNOFILE=1048576
+PrivateTmp=true
+ProtectSystem=full
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+[Install]
+WantedBy=multi-user.target
+`
+}
+func NeutralizeCaddyDpkgMetadata(dpkgInfoDir string) error {
+	if strings.TrimSpace(dpkgInfoDir) == "" {
+		return nil
+	}
+	if info, err := os.Stat(dpkgInfoDir); err != nil || !info.IsDir() {
+		return nil
+	}
+	if conffiles := filepath.Join(dpkgInfoDir, "caddy.conffiles"); func() bool { _, err := os.Stat(conffiles); return err == nil }() {
+		if err := os.WriteFile(conffiles, []byte{}, 0644); err != nil {
+			return fmt.Errorf("truncate %s: %w", conffiles, err)
 		}
 	}
-	g, err := user.LookupGroup("caddy")
-	if err != nil {
-		return 0, fmt.Errorf("lookup caddy user/group failed: %w", err)
+	noop := []byte("#!/bin/sh\nexit 0\n")
+	for _, ext := range []string{"prerm", "postrm"} {
+		p := filepath.Join(dpkgInfoDir, "caddy."+ext)
+		if _, err := os.Stat(p); err == nil {
+			if err := os.WriteFile(p, noop, 0755); err != nil {
+				return fmt.Errorf("neutralize %s: %w", p, err)
+			}
+		}
 	}
-	gid, err := strconv.Atoi(g.Gid)
-	if err != nil {
-		return 0, fmt.Errorf("parse caddy gid %q failed: %w", g.Gid, err)
+	return nil
+}
+func isCaddyRegisteredInDpkg() bool {
+	if _, err := exec.LookPath("dpkg-query"); err != nil {
+		return false
 	}
-	return gid, nil
+	out, err := exec.Command("dpkg-query", "-W", "-f=${Status}", "caddy").Output()
+	st := strings.TrimSpace(string(out))
+	return err == nil && st != "" && !strings.Contains(st, "not-installed")
+}
+func hasLegacyCaddyAptArtifacts() bool {
+	return slices.ContainsFunc([]string{caddyAptSourceListPath, caddyAptKeyringPath}, func(p string) bool { _, err := os.Stat(p); return err == nil }) || isCaddyRegisteredInDpkg()
+}
+func ensureCaddySystemUserAndDirs() {
+	if _, err := exec.LookPath("groupadd"); err == nil {
+		_ = exec.Command("groupadd", "--system", "caddy").Run()
+	}
+	if _, err := exec.LookPath("id"); err == nil && exec.Command("id", "-u", "caddy").Run() != nil {
+		if _, uErr := exec.LookPath("useradd"); uErr == nil {
+			_ = exec.Command("useradd", "--system", "--gid", "caddy", "--create-home", "--home-dir", "/var/lib/caddy", "--shell", "/usr/sbin/nologin", "--comment", "Caddy web server", "caddy").Run()
+		}
+	}
+	_ = os.MkdirAll("/etc/caddy", 0755)
+	_ = os.MkdirAll("/var/lib/caddy", 0750)
+	_ = exec.Command("chown", "-R", "caddy:caddy", "/var/lib/caddy").Run()
+}
+func ensureStandaloneCaddySystemdUnit() error {
+	if fi, err := os.Lstat(caddyStandaloneSystemdUnitPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		_ = os.Remove(caddyStandaloneSystemdUnitPath)
+	}
+	unit := BuildStandaloneCaddyServiceUnit()
+	if existing, err := os.ReadFile(caddyStandaloneSystemdUnitPath); err == nil && string(existing) == unit {
+		return nil
+	}
+	return writeFileAtomic(caddyStandaloneSystemdUnitPath, []byte(unit), 0644)
+}
+func backupKeepFile(path string, perm os.FileMode) string {
+	keep := path + ".singctl-keep"
+	if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
+		_ = os.WriteFile(keep, data, perm)
+	}
+	return keep
+}
+func restoreOrCleanKeepFile(path, keep string, perm os.FileMode) {
+	if info, err := os.Stat(path); err != nil || info.Size() == 0 {
+		if _, kErr := os.Stat(keep); kErr == nil {
+			_ = os.Rename(keep, path)
+			_ = os.Chmod(path, perm)
+		}
+		return
+	}
+	_ = os.Remove(keep)
+}
+func DetachCaddyFromApt() {
+	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
+		return
+	}
+	if !hasLegacyCaddyAptArtifacts() {
+		if _, err := os.Stat(caddyBinaryPath); err == nil {
+			_ = ensureStandaloneCaddySystemdUnit()
+		}
+		return
+	}
+	logger.Info("检测到遗留的 Caddy APT/dpkg 账面记录或第三方源，正在执行零停机独立化收口...")
+	ensureCaddySystemUserAndDirs()
+	binKeep, cfPath := backupKeepFile(caddyBinaryPath, 0755), caddyfilePath()
+	cfKeep := backupKeepFile(cfPath, 0644)
+	_ = ensureStandaloneCaddySystemdUnit()
+	if isCaddyRegisteredInDpkg() {
+		_ = exec.Command("apt-mark", "unhold", "caddy").Run()
+		diverted := false
+		if _, err := exec.LookPath("dpkg-divert"); err == nil {
+			diverted = exec.Command("dpkg-divert", "--local", "--divert", caddyDpkgDivertPath, "--add", caddyBinaryPath).Run() == nil
+		}
+		_ = NeutralizeCaddyDpkgMetadata(caddyDpkgInfoDir)
+		_ = exec.Command("dpkg", "--purge", "caddy").Run()
+		if diverted {
+			_ = exec.Command("dpkg-divert", "--local", "--remove", caddyBinaryPath).Run()
+		}
+		_ = os.Remove(caddyDpkgDivertPath)
+	}
+	restoreOrCleanKeepFile(caddyBinaryPath, binKeep, 0755)
+	restoreOrCleanKeepFile(cfPath, cfKeep, 0644)
+	_ = ensureStandaloneCaddySystemdUnit()
+	ctx, mgr := context.Background(), serviceMgr()
+	_ = mgr.DaemonReload(ctx)
+	_ = mgr.Enable(ctx, "caddy")
+	removedRepo := os.Remove(caddyAptSourceListPath) == nil
+	_ = os.Remove(caddyAptKeyringPath)
+	if matches, err := filepath.Glob("/var/lib/apt/lists/*caddy*"); err == nil {
+		for _, m := range matches {
+			_ = os.Remove(m)
+			removedRepo = true
+		}
+	}
+	if removedRepo {
+		if _, err := exec.LookPath("apt-get"); err == nil {
+			_ = exec.Command("apt-get", "update", "-qq").Run()
+		}
+	}
+	logger.Success("已清理 Caddy APT/dpkg 遗留账面记录，网关现由 singctl 独立托管")
 }

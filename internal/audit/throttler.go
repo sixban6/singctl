@@ -1,4 +1,4 @@
-// 文件职责：管理客户端审计“限速不拉黑”策略的防自锁校验、双栈韧性 DNS 解析缓存与 nftables/iptables 双后端自动分派。
+// 文件职责：管理客户端审计“限速不拉黑”策略的防自锁校验、双栈 DNS 缓存及 nftables/iptables 双后端下发。
 package audit
 
 import (
@@ -10,87 +10,73 @@ import (
 	"net/url"
 	"os/exec"
 	"runtime"
+	"singctl/internal/common/execx"
+	"singctl/internal/common/netx"
+	"singctl/internal/config"
+	"singctl/internal/singbox"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"singctl/internal/common/netx"
-	"singctl/internal/common/execx"
-	"singctl/internal/config"
-	"singctl/internal/singbox"
 )
 
 const (
-	// ThrottleNFTTable 是审计“限速不拉黑”专用的隔离 nftables 表名（绝不修改 fw4 或 sing-box 现有表）。
-	ThrottleNFTTable = "singctl_audit_throttle"
-
-	// DefaultThrottleDNSCacheTTL 定义域名解析公网 IP 缓存的有效期，用于在后台定期刷新遇到瞬时 DNS 抖动时无感兜底。
+	ThrottleNFTTable           = "singctl_audit_throttle"
+	ThrottleIPTablesChain      = "SINGCTL_AUDIT_THROTTLE"
 	DefaultThrottleDNSCacheTTL = 30 * time.Minute
-
-	MinThrottleRateKBps = 1
-	MaxThrottleRateKBps = 102400
-
-	throttleIPv4LookupTimeout = 3 * time.Second
-	throttleIPv6LookupTimeout = 1500 * time.Millisecond
+	MinThrottleRateKBps        = 1
+	MaxThrottleRateKBps        = 102400
+	throttleIPv4LookupTimeout  = 3 * time.Second
+	throttleIPv6LookupTimeout  = 1500 * time.Millisecond
+	throttleAvgPacketBytes     = 1400
+	xtLimitMaxPPS              = 10000
+	xtLimitMinBurst            = 5
 )
 
-// ThrottleApplyResult 记录限速规则在内核防火墙层的下发结果。
 type ThrottleApplyResult struct {
 	Applied     bool   `json:"applied"`
 	ActiveRules int    `json:"activeRules"`
 	ActiveIPs   int    `json:"activeIps"`
 	Message     string `json:"message,omitempty"`
 }
-
-type resolvedThrottleLine struct {
+type throttleDest struct {
 	expr string
 	isV6 bool
-	port int
-	rate int
 }
-
+type resolvedThrottleLine struct {
+	expr       string
+	isV6       bool
+	port, rate int
+}
 type throttleBackend interface {
 	Name() string
 	Apply(ctx context.Context, lines []resolvedThrottleLine) error
 	Clear(ctx context.Context) error
 }
-
 type throttleDNSCacheEntry struct {
 	addrs     []netip.Addr
 	updatedAt time.Time
 }
-
-// ThrottleDNSCache 维护按目标域名隔离的并发安全公网 IP 缓存，抵御周期性刷新中的瞬时 DNS 抖动。
 type ThrottleDNSCache struct {
 	mu      sync.RWMutex
 	ttl     time.Duration
 	entries map[string]throttleDNSCacheEntry
 }
 
-// NewThrottleDNSCache 创建一个并发安全的限速域名公网 IP 缓存（ttl<=0 时回退默认 30 分钟）。
 func NewThrottleDNSCache(ttl time.Duration) *ThrottleDNSCache {
 	if ttl <= 0 {
 		ttl = DefaultThrottleDNSCacheTTL
 	}
-	return &ThrottleDNSCache{
-		ttl:     ttl,
-		entries: make(map[string]throttleDNSCacheEntry),
-	}
+	return &ThrottleDNSCache{ttl: ttl, entries: make(map[string]throttleDNSCacheEntry)}
 }
-
 func (c *ThrottleDNSCache) set(host string, addrs []netip.Addr, now time.Time) {
-	if c == nil || host == "" || len(addrs) == 0 {
-		return
+	if c != nil && host != "" && len(addrs) > 0 {
+		c.mu.Lock()
+		c.entries[strings.ToLower(host)] = throttleDNSCacheEntry{addrs: slices.Clone(addrs), updatedAt: now}
+		c.mu.Unlock()
 	}
-	c.mu.Lock()
-	c.entries[strings.ToLower(host)] = throttleDNSCacheEntry{
-		addrs:     slices.Clone(addrs),
-		updatedAt: now,
-	}
-	c.mu.Unlock()
 }
-
 func (c *ThrottleDNSCache) get(host string, now time.Time) ([]netip.Addr, bool) {
 	if c == nil || host == "" {
 		return nil, false
@@ -98,10 +84,7 @@ func (c *ThrottleDNSCache) get(host string, now time.Time) ([]netip.Addr, bool) 
 	c.mu.RLock()
 	ent, ok := c.entries[strings.ToLower(host)]
 	c.mu.RUnlock()
-	if !ok || len(ent.addrs) == 0 {
-		return nil, false
-	}
-	if now.Sub(ent.updatedAt) >= c.ttl {
+	if !ok || len(ent.addrs) == 0 || now.Sub(ent.updatedAt) >= c.ttl {
 		return nil, false
 	}
 	return slices.Clone(ent.addrs), true
@@ -109,7 +92,6 @@ func (c *ThrottleDNSCache) get(host string, now time.Time) ([]netip.Addr, bool) 
 
 var defaultThrottleDNSCache = NewThrottleDNSCache(DefaultThrottleDNSCacheTTL)
 
-// NormalizeThrottleTarget 规范化并安全校验待限速的目标（仅允许单域名、公网 IP 或严苛掩码 CIDR）。
 func NormalizeThrottleTarget(cfg *config.Config, rawTarget string, port int) (normalized string, isIP bool, err error) {
 	if port < 0 || port > 65535 {
 		return "", false, fmt.Errorf("无效的目标端口: %d (范围 0~65535)", port)
@@ -124,16 +106,12 @@ func NormalizeThrottleTarget(cfg *config.Config, rawTarget string, port int) (no
 	if strings.Contains(trimmed, "*") {
 		return "", false, fmt.Errorf("限速目标不支持通配符 (%s)，请填写具体域名或公网 IP", rawTarget)
 	}
-
 	safeNorm, isIP, err := ValidateTargetSafety(cfg, trimmed)
 	if err != nil {
 		return "", false, err
 	}
-	normalized = strings.TrimSuffix(strings.TrimSuffix(safeNorm, "/32"), "/128")
-	return normalized, isIP, nil
+	return stripSingleHostCIDR(safeNorm), isIP, nil
 }
-
-// UpsertThrottleRule 新增或更新 cfg.Audit.Throttles 中的匹配规则（按目标与端口去重）。
 func UpsertThrottleRule(cfg *config.Config, rule config.AuditThrottleRule) (config.AuditThrottleRule, error) {
 	if cfg == nil {
 		return config.AuditThrottleRule{}, fmt.Errorf("配置不能为空")
@@ -145,17 +123,10 @@ func UpsertThrottleRule(cfg *config.Config, rule config.AuditThrottleRule) (conf
 	if err != nil {
 		return config.AuditThrottleRule{}, err
 	}
-	rule.Target = norm
-	if strings.TrimSpace(rule.CreatedAt) == "" {
-		rule.CreatedAt = time.Now().Format("2006-01-02 15:04:05")
-	}
-
+	rule.Target, rule.CreatedAt = norm, cmp.Or(strings.TrimSpace(rule.CreatedAt), time.Now().Format("2006-01-02 15:04:05"))
 	for i, existing := range cfg.Audit.Throttles {
-		existingNorm := normalizeStoredThrottleTarget(existing.Target)
-		if strings.EqualFold(existingNorm, norm) && existing.Port == rule.Port {
-			if rule.Comment == "" {
-				rule.Comment = existing.Comment
-			}
+		if strings.EqualFold(normalizeStoredThrottleTarget(existing.Target), norm) && existing.Port == rule.Port {
+			rule.Comment = cmp.Or(rule.Comment, existing.Comment)
 			cfg.Audit.Throttles[i] = rule
 			return rule, nil
 		}
@@ -163,8 +134,6 @@ func UpsertThrottleRule(cfg *config.Config, rule config.AuditThrottleRule) (conf
 	cfg.Audit.Throttles = append(cfg.Audit.Throttles, rule)
 	return rule, nil
 }
-
-// RemoveThrottleRule 从 cfg.Audit.Throttles 移除匹配的限速规则。
 func RemoveThrottleRule(cfg *config.Config, target string, port int) bool {
 	if cfg == nil || len(cfg.Audit.Throttles) == 0 {
 		return false
@@ -173,27 +142,18 @@ func RemoveThrottleRule(cfg *config.Config, target string, port int) bool {
 	if norm == "" {
 		return false
 	}
-	removed := false
-	next := make([]config.AuditThrottleRule, 0, len(cfg.Audit.Throttles))
-	for _, r := range cfg.Audit.Throttles {
-		if strings.EqualFold(normalizeStoredThrottleTarget(r.Target), norm) && (port < 0 || r.Port == port) {
-			removed = true
-			continue
-		}
-		next = append(next, r)
-	}
-	cfg.Audit.Throttles = next
-	return removed
+	before := len(cfg.Audit.Throttles)
+	cfg.Audit.Throttles = slices.DeleteFunc(cfg.Audit.Throttles, func(r config.AuditThrottleRule) bool {
+		return strings.EqualFold(normalizeStoredThrottleTarget(r.Target), norm) && (port < 0 || r.Port == port)
+	})
+	return len(cfg.Audit.Throttles) != before
 }
-
 func normalizeStoredThrottleTarget(raw string) string {
-	norm, _ := singbox.NormalizeBlockTarget(raw)
-	if norm == "" {
-		return strings.ToLower(strings.TrimSpace(raw))
+	if norm, _ := singbox.NormalizeBlockTarget(raw); norm != "" {
+		return stripSingleHostCIDR(norm)
 	}
-	return strings.TrimSuffix(strings.TrimSuffix(norm, "/32"), "/128")
+	return strings.ToLower(strings.TrimSpace(raw))
 }
-
 func matchThrottleRateKBps(cfg *config.Config, target string, port int) int {
 	if cfg == nil || len(cfg.Audit.Throttles) == 0 {
 		return 0
@@ -203,14 +163,10 @@ func matchThrottleRateKBps(cfg *config.Config, target string, port int) int {
 		return 0
 	}
 	targetAddr, addrErr := netip.ParseAddr(normTarget)
-
 	bestWildcardRate := 0
 	for _, rule := range cfg.Audit.Throttles {
-		if rule.RateKBps <= 0 {
-			continue
-		}
 		ruleTarget := normalizeStoredThrottleTarget(rule.Target)
-		if ruleTarget == "" {
+		if rule.RateKBps <= 0 || ruleTarget == "" {
 			continue
 		}
 		matched := false
@@ -234,7 +190,6 @@ func matchThrottleRateKBps(cfg *config.Config, target string, port int) int {
 	return bestWildcardRate
 }
 
-// ThrottlerDeps 定义上行限速执行器的可替换外部依赖（nil 字段自动回退生产默认实现）。
 type ThrottlerDeps struct {
 	LookupIPs   func(ctx context.Context, host string) ([]netip.Addr, error)
 	LookupNetIP func(ctx context.Context, network, host string) ([]netip.Addr, error)
@@ -247,8 +202,6 @@ type ThrottlerDeps struct {
 	CacheTTL    time.Duration
 	Cache       *ThrottleDNSCache
 }
-
-// Throttler 负责将 audit.throttles 编译并幂等下发到 Linux nftables 或 iptables/ip6tables 隔离限速表/链。
 type Throttler struct {
 	lookupIPs     func(ctx context.Context, host string) ([]netip.Addr, error)
 	lookupNetIP   func(ctx context.Context, network, host string) ([]netip.Addr, error)
@@ -262,124 +215,92 @@ type Throttler struct {
 	customNFTOnly bool
 }
 
-// NewThrottlerWithDeps 基于给定依赖创建限速执行器（未注入字段自动回退默认实现）。
 func NewThrottlerWithDeps(deps ThrottlerDeps) *Throttler {
-	def := NewThrottler()
+	t := NewThrottler()
 	if deps.LookupNetIP != nil {
-		def.lookupNetIP = deps.LookupNetIP
+		t.lookupNetIP = deps.LookupNetIP
 	}
 	if deps.LookupIPs != nil {
-		def.lookupIPs = deps.LookupIPs
-	} else {
-		def.lookupIPs = def.lookupSplitDualStack
+		t.lookupIPs = deps.LookupIPs
 	}
 	if deps.RunNFT != nil {
-		def.runNFT = deps.RunNFT
+		t.runNFT = deps.RunNFT
 	}
 	if deps.DeleteNFT != nil {
-		def.deleteNFT = deps.DeleteNFT
+		t.deleteNFT = deps.DeleteNFT
 	}
 	if deps.LookPath != nil {
-		def.lookPath = deps.LookPath
+		t.lookPath = deps.LookPath
 	}
 	if deps.RunCmd != nil {
-		def.runCmd = deps.RunCmd
+		t.runCmd = deps.RunCmd
 	}
-	if strings.TrimSpace(deps.GOOS) != "" {
-		def.goos = strings.TrimSpace(deps.GOOS)
-	}
+	t.goos = cmp.Or(strings.TrimSpace(deps.GOOS), t.goos)
 	if deps.Now != nil {
-		def.now = deps.Now
+		t.now = deps.Now
 	}
 	if deps.Cache != nil {
-		def.cache = deps.Cache
+		t.cache = deps.Cache
 	} else if deps.CacheTTL > 0 {
-		def.cache = NewThrottleDNSCache(deps.CacheTTL)
+		t.cache = NewThrottleDNSCache(deps.CacheTTL)
 	}
-	// 仅显式注入了旧式 nft 回调而未注入 LookPath/RunCmd 时，保持单后端兼容（保障历史单测在非 Linux 上直走 mock）。
-	if (deps.RunNFT != nil || deps.DeleteNFT != nil) && deps.LookPath == nil && deps.RunCmd == nil {
-		def.customNFTOnly = true
-	}
-	return def
+	t.customNFTOnly = (deps.RunNFT != nil || deps.DeleteNFT != nil) && deps.LookPath == nil && deps.RunCmd == nil
+	return t
 }
-
-// NewThrottler 创建默认限速执行器（支持双栈分离 DNS 解析 + 30 分钟缓存 + nftables/iptables 自动探测）。
 func NewThrottler() *Throttler {
 	t := &Throttler{
-		lookupNetIP: net.DefaultResolver.LookupNetIP,
-		runNFT:      defaultRunNFT,
-		deleteNFT:   defaultDeleteNFT,
-		lookPath:    exec.LookPath,
+		lookupNetIP: net.DefaultResolver.LookupNetIP, runNFT: defaultRunNFT, deleteNFT: defaultDeleteNFT, lookPath: exec.LookPath,
 		runCmd: func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			return exec.CommandContext(ctx, name, execx.WithXtablesWait(name, args)...).CombinedOutput()
 		},
-		goos:  runtime.GOOS,
-		now:   time.Now,
-		cache: NewThrottleDNSCache(DefaultThrottleDNSCacheTTL),
+		goos: runtime.GOOS, now: time.Now, cache: NewThrottleDNSCache(DefaultThrottleDNSCacheTTL),
 	}
 	t.lookupIPs = t.lookupSplitDualStack
 	return t
 }
-
 func (t *Throttler) lookupSplitDualStack(ctx context.Context, host string) ([]netip.Addr, error) {
 	resolver := t.lookupNetIP
 	if resolver == nil {
 		resolver = net.DefaultResolver.LookupNetIP
 	}
-
-	var (
-		v4Addrs []netip.Addr
-		v4Err   error
-		v6Addrs []netip.Addr
-		v6Err   error
-		wg      sync.WaitGroup
-	)
-
-	// 优先查询 IPv4（3s 超时，失败自动重试 1 次），避免慢/SERVFAIL 的 AAAA 查询拖垮整条解析。
-	wg.Go(func() {
-		for attempt := range 2 {
-			if ctx.Err() != nil {
-				v4Err = ctx.Err()
-				return
+	var v4Addrs, v6Addrs []netip.Addr
+	var v4Err, v6Err error
+	var wg sync.WaitGroup
+	for _, probe := range []struct {
+		net     string
+		tries   int
+		timeout time.Duration
+		addrs   *[]netip.Addr
+		err     *error
+	}{
+		{"ip4", 2, throttleIPv4LookupTimeout, &v4Addrs, &v4Err},
+		{"ip6", 1, throttleIPv6LookupTimeout, &v6Addrs, &v6Err},
+	} {
+		wg.Go(func() {
+			for range probe.tries {
+				if ctx.Err() != nil {
+					*probe.err = ctx.Err()
+					return
+				}
+				qCtx, cancel := context.WithTimeout(ctx, probe.timeout)
+				addrs, err := resolver(qCtx, probe.net, host)
+				cancel()
+				if *probe.err = err; err == nil && len(addrs) > 0 {
+					*probe.addrs, *probe.err = addrs, nil
+					return
+				}
 			}
-			qCtx, cancel := context.WithTimeout(ctx, throttleIPv4LookupTimeout)
-			addrs, err := resolver(qCtx, "ip4", host)
-			cancel()
-			if err == nil && len(addrs) > 0 {
-				v4Addrs = addrs
-				v4Err = nil
-				return
-			}
-			v4Err = err
-			if attempt == 0 && ctx.Err() != nil {
-				return
-			}
-		}
-	})
-
-	// 并发短超时（1.5s）补充查询 IPv6，超时或 SERVFAIL 不阻塞也不导致整次解析失败。
-	wg.Go(func() {
-		if ctx.Err() != nil {
-			v6Err = ctx.Err()
-			return
-		}
-		qCtx, cancel := context.WithTimeout(ctx, throttleIPv6LookupTimeout)
-		defer cancel()
-		v6Addrs, v6Err = resolver(qCtx, "ip6", host)
-	})
-
+		})
+	}
 	wg.Wait()
-
-	merged := make([]netip.Addr, 0, len(v4Addrs)+len(v6Addrs))
-	seen := make(map[netip.Addr]struct{}, len(v4Addrs)+len(v6Addrs))
+	merged, seen := make([]netip.Addr, 0, len(v4Addrs)+len(v6Addrs)), make(map[netip.Addr]struct{}, len(v4Addrs)+len(v6Addrs))
 	for _, list := range [][]netip.Addr{v4Addrs, v6Addrs} {
 		for _, a := range list {
 			u := a.Unmap()
-			if _, dup := seen[u]; dup {
-				continue
+			if _, dup := seen[u]; !dup {
+				seen[u] = struct{}{}
+				merged = append(merged, u)
 			}
-			seen[u] = struct{}{}
-			merged = append(merged, u)
 		}
 	}
 	if len(merged) == 0 {
@@ -387,7 +308,6 @@ func (t *Throttler) lookupSplitDualStack(ctx context.Context, host string) ([]ne
 	}
 	return merged, nil
 }
-
 func (t *Throttler) hasBinary(name string) bool {
 	lp := t.lookPath
 	if lp == nil {
@@ -396,23 +316,6 @@ func (t *Throttler) hasBinary(name string) bool {
 	_, err := lp(name)
 	return err == nil
 }
-
-func (t *Throttler) selectBackend() (throttleBackend, error) {
-	if t.customNFTOnly {
-		return &nftThrottleBackend{runNFT: t.runNFT, deleteNFT: t.deleteNFT}, nil
-	}
-	if t.goos != "linux" {
-		return nil, fmt.Errorf("内核限速仅支持 Linux/OpenWrt 环境")
-	}
-	if t.hasBinary("nft") {
-		return &nftThrottleBackend{runNFT: t.runNFT, deleteNFT: t.deleteNFT}, nil
-	}
-	if t.hasBinary("iptables") {
-		return &iptablesThrottleBackend{runCmd: t.runCmd, hasBinary: t.hasBinary}, nil
-	}
-	return nil, fmt.Errorf("未检测到 nft 或 iptables 命令，跳过内核限速规则下发")
-}
-
 func (t *Throttler) resolveThrottleLines(ctx context.Context, cfg *config.Config) ([]resolvedThrottleLine, int, int) {
 	if cfg == nil || len(cfg.Audit.Throttles) == 0 {
 		return nil, 0, 0
@@ -421,14 +324,9 @@ func (t *Throttler) resolveThrottleLines(ctx context.Context, cfg *config.Config
 	if t != nil && t.now != nil {
 		nowFn = t.now
 	}
-	now := nowFn()
-
-	protectedIPs := collectProtectedPublicIPs(cfg)
+	now, protectedIPs := nowFn(), collectProtectedPublicIPs(cfg)
 	var lines []resolvedThrottleLine
-	seenTargets := make(map[string]struct{})
-	activeRules := 0
-	activeIPs := 0
-
+	seenTargets, activeRules, activeIPs := make(map[string]struct{}), 0, 0
 	for _, rule := range cfg.Audit.Throttles {
 		if rule.RateKBps < MinThrottleRateKBps || rule.RateKBps > MaxThrottleRateKBps {
 			continue
@@ -437,40 +335,16 @@ func (t *Throttler) resolveThrottleLines(ctx context.Context, cfg *config.Config
 		if err != nil {
 			continue
 		}
-
-		var destExprs []struct {
-			expr string
-			isV6 bool
-		}
+		var dests []throttleDest
 		if isIP {
-			prefix, ok := parseAuditIPPrefix(norm)
-			if !ok {
-				continue
-			}
-			if prefix.IsSingleIP() {
-				addr := prefix.Addr()
-				if slices.Contains(protectedIPs, addr) {
-					continue
-				}
-				destExprs = append(destExprs, struct {
-					expr string
-					isV6 bool
-				}{expr: addr.String(), isV6: addr.Is6()})
-			} else {
-				overlapsProtected := false
-				for _, pIP := range protectedIPs {
-					if prefix.Contains(pIP) {
-						overlapsProtected = true
-						break
+			if prefix, ok := parseAuditIPPrefix(norm); ok {
+				if prefix.IsSingleIP() {
+					if addr := prefix.Addr(); !slices.Contains(protectedIPs, addr) {
+						dests = append(dests, throttleDest{addr.String(), addr.Is6()})
 					}
+				} else if !slices.ContainsFunc(protectedIPs, prefix.Contains) {
+					dests = append(dests, throttleDest{prefix.String(), prefix.Addr().Is6()})
 				}
-				if overlapsProtected {
-					continue
-				}
-				destExprs = append(destExprs, struct {
-					expr string
-					isV6 bool
-				}{expr: prefix.String(), isV6: prefix.Addr().Is6()})
 			}
 		} else if t != nil && t.lookupIPs != nil {
 			addrs, lookupErr := t.lookupIPs(ctx, norm)
@@ -481,53 +355,35 @@ func (t *Throttler) resolveThrottleLines(ctx context.Context, cfg *config.Config
 				validAddrs = filterPublicThrottleAddrs(cached, protectedIPs)
 			}
 			for _, addr := range validAddrs {
-				destExprs = append(destExprs, struct {
-					expr string
-					isV6 bool
-				}{expr: addr.String(), isV6: addr.Is6()})
+				dests = append(dests, throttleDest{addr.String(), addr.Is6()})
 			}
 		}
-
-		if len(destExprs) == 0 {
+		if len(dests) == 0 {
 			continue
 		}
 		activeRules++
-		for _, de := range destExprs {
+		for _, de := range dests {
 			dedupKey := fmt.Sprintf("%s|%d|%d", de.expr, rule.Port, rule.RateKBps)
-			if _, dup := seenTargets[dedupKey]; dup {
-				continue
+			if _, dup := seenTargets[dedupKey]; !dup {
+				seenTargets[dedupKey] = struct{}{}
+				activeIPs++
+				lines = append(lines, resolvedThrottleLine{de.expr, de.isV6, rule.Port, rule.RateKBps})
 			}
-			seenTargets[dedupKey] = struct{}{}
-			activeIPs++
-			lines = append(lines, resolvedThrottleLine{
-				expr: de.expr,
-				isV6: de.isV6,
-				port: rule.Port,
-				rate: rule.RateKBps,
-			})
 		}
 	}
-
 	if activeRules == 0 || len(lines) == 0 {
 		return nil, 0, 0
 	}
 	return lines, activeRules, activeIPs
 }
-
-func filterPublicThrottleAddrs(addrs []netip.Addr, protectedIPs []netip.Addr) []netip.Addr {
+func filterPublicThrottleAddrs(addrs, protectedIPs []netip.Addr) []netip.Addr {
 	if len(addrs) == 0 {
 		return nil
 	}
 	out := make([]netip.Addr, 0, len(addrs))
 	for _, raw := range addrs {
 		addr := raw.Unmap()
-		if _, ok := directIPPublicAddr(addr.String()); !ok {
-			continue
-		}
-		if slices.Contains(protectedIPs, addr) {
-			continue
-		}
-		if !slices.Contains(out, addr) {
+		if _, ok := directIPPublicAddr(addr.String()); ok && !slices.Contains(protectedIPs, addr) && !slices.Contains(out, addr) {
 			out = append(out, addr)
 		}
 	}
@@ -536,8 +392,6 @@ func filterPublicThrottleAddrs(addrs []netip.Addr, protectedIPs []netip.Addr) []
 	})
 	return out
 }
-
-// Apply 编译并将 cfg.Audit.Throttles 幂等下发到内核防火墙（自动优先 nftables，无 nft 时降级至 iptables/ip6tables）；无规则时自动清理。
 func (t *Throttler) Apply(ctx context.Context, cfg *config.Config) ThrottleApplyResult {
 	if t == nil {
 		t = NewThrottler()
@@ -545,49 +399,29 @@ func (t *Throttler) Apply(ctx context.Context, cfg *config.Config) ThrottleApply
 	lines, rules, ips := t.resolveThrottleLines(ctx, cfg)
 	if rules == 0 || len(lines) == 0 {
 		if cfg != nil && len(cfg.Audit.Throttles) > 0 {
-			return ThrottleApplyResult{
-				Applied:     false,
-				ActiveRules: 0,
-				ActiveIPs:   0,
-				Message:     "限速策略已保存，暂未解析到可下发的公网 IP（后台将定期重试解析）",
-			}
+			return ThrottleApplyResult{Message: "限速策略已保存，暂未解析到可下发的公网 IP（后台将定期重试解析）"}
 		}
 		if err := t.clearActiveBackend(ctx); err != nil {
-			return ThrottleApplyResult{Applied: false, Message: err.Error()}
+			return ThrottleApplyResult{Message: err.Error()}
 		}
-		return ThrottleApplyResult{
-			Applied:     true,
-			ActiveRules: 0,
-			ActiveIPs:   0,
-			Message:     "已清理全部上行限速规则",
-		}
+		return ThrottleApplyResult{Applied: true, Message: "已清理全部上行限速规则"}
 	}
-
-	backend, err := t.selectBackend()
-	if err != nil {
-		return ThrottleApplyResult{
-			Applied:     false,
-			ActiveRules: rules,
-			ActiveIPs:   ips,
-			Message:     err.Error(),
-		}
+	var backend throttleBackend
+	switch {
+	case t.customNFTOnly, t.goos == "linux" && t.hasBinary("nft"):
+		backend = &nftThrottleBackend{runNFT: t.runNFT, deleteNFT: t.deleteNFT}
+	case t.goos != "linux":
+		return ThrottleApplyResult{ActiveRules: rules, ActiveIPs: ips, Message: "内核限速仅支持 Linux/OpenWrt 环境"}
+	case t.hasBinary("iptables"):
+		backend = &iptablesThrottleBackend{runCmd: t.runCmd, hasBinary: t.hasBinary}
+	default:
+		return ThrottleApplyResult{ActiveRules: rules, ActiveIPs: ips, Message: "未检测到 nft 或 iptables 命令，跳过内核限速规则下发"}
 	}
 	if err := backend.Apply(ctx, lines); err != nil {
-		return ThrottleApplyResult{
-			Applied:     false,
-			ActiveRules: rules,
-			ActiveIPs:   ips,
-			Message:     err.Error(),
-		}
+		return ThrottleApplyResult{ActiveRules: rules, ActiveIPs: ips, Message: err.Error()}
 	}
-	return ThrottleApplyResult{
-		Applied:     true,
-		ActiveRules: rules,
-		ActiveIPs:   ips,
-		Message:     fmt.Sprintf("已下发 %d 条内核限速策略 (覆盖 %d 个公网目标 IP, %s)", rules, ips, backend.Name()),
-	}
+	return ThrottleApplyResult{Applied: true, ActiveRules: rules, ActiveIPs: ips, Message: fmt.Sprintf("已下发 %d 条内核限速策略 (覆盖 %d 个公网目标 IP, %s)", rules, ips, backend.Name())}
 }
-
 func (t *Throttler) clearActiveBackend(ctx context.Context) error {
 	if t.customNFTOnly {
 		if t.deleteNFT != nil {
@@ -604,31 +438,20 @@ func (t *Throttler) clearActiveBackend(ctx context.Context) error {
 		}
 	}
 	if t.hasBinary("iptables") {
-		ipt := &iptablesThrottleBackend{runCmd: t.runCmd, hasBinary: t.hasBinary}
-		if err := ipt.Clear(ctx); err != nil {
-			return err
-		}
+		return (&iptablesThrottleBackend{runCmd: t.runCmd, hasBinary: t.hasBinary}).Clear(ctx)
 	}
 	return nil
 }
-
-// ApplyThrottleRules 使用默认执行器（含 30 分钟公网 IP 韧性缓存与双后端自动探测）将 cfg.Audit.Throttles 同步至内核防火墙。
 func ApplyThrottleRules(ctx context.Context, cfg *config.Config) ThrottleApplyResult {
-	return NewThrottlerWithDeps(ThrottlerDeps{
-		Cache: defaultThrottleDNSCache,
-	}).Apply(ctx, cfg)
+	return NewThrottlerWithDeps(ThrottlerDeps{Cache: defaultThrottleDNSCache}).Apply(ctx, cfg)
 }
-
 func collectProtectedPublicIPs(cfg *config.Config) []netip.Addr {
 	var out []netip.Addr
 	appendIP := func(raw string) {
-		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
-		if err != nil {
-			return
-		}
-		addr = addr.Unmap()
-		if !slices.Contains(out, addr) {
-			out = append(out, addr)
+		if addr, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil {
+			if u := addr.Unmap(); !slices.Contains(out, u) {
+				out = append(out, u)
+			}
 		}
 	}
 	for _, bIP := range ProtectedBootstrapIPs {
@@ -646,4 +469,172 @@ func collectProtectedPublicIPs(cfg *config.Config) []netip.Addr {
 		}
 	}
 	return out
+}
+func CalcThrottlePPS(rateKBps int) (pps int, burst int) {
+	rateKBps = max(MinThrottleRateKBps, rateKBps)
+	pps = min(max(1, (rateKBps*1024)/throttleAvgPacketBytes), xtLimitMaxPPS)
+	return pps, min(max(xtLimitMinBurst, pps), xtLimitMaxPPS)
+}
+
+type iptablesThrottleBackend struct {
+	runCmd    func(ctx context.Context, name string, args ...string) ([]byte, error)
+	hasBinary func(name string) bool
+}
+
+func (b *iptablesThrottleBackend) Name() string {
+	return "iptables"
+}
+func (b *iptablesThrottleBackend) Apply(ctx context.Context, lines []resolvedThrottleLine) error {
+	var v4, v6 []resolvedThrottleLine
+	for _, ln := range lines {
+		if ln.isV6 {
+			v6 = append(v6, ln)
+		} else {
+			v4 = append(v4, ln)
+		}
+	}
+	if len(v4) > 0 {
+		if err := b.applyFamily(ctx, "iptables", v4); err != nil {
+			return err
+		}
+	} else {
+		b.clearFamily(ctx, "iptables")
+	}
+	if b.hasBinary("ip6tables") {
+		if len(v6) > 0 {
+			_ = b.applyFamily(ctx, "ip6tables", v6)
+		} else {
+			b.clearFamily(ctx, "ip6tables")
+		}
+	}
+	return nil
+}
+func (b *iptablesThrottleBackend) Clear(ctx context.Context) error {
+	for _, bin := range []string{"iptables", "ip6tables"} {
+		if b.hasBinary(bin) {
+			b.clearFamily(ctx, bin)
+		}
+	}
+	return nil
+}
+func (b *iptablesThrottleBackend) applyFamily(ctx context.Context, bin string, lines []resolvedThrottleLine) error {
+	if out, err := b.runCmd(ctx, bin, "-N", ThrottleIPTablesChain); err != nil && !strings.Contains(strings.ToLower(string(out)), "already exists") {
+		if _, fErr := b.runCmd(ctx, bin, "-F", ThrottleIPTablesChain); fErr != nil {
+			return fmt.Errorf("%s 创建限速隔离链失败: %v (%s)", bin, err, strings.TrimSpace(string(out)))
+		}
+	}
+	runStep := func(errMsg string, args ...string) error {
+		if out, err := b.runCmd(ctx, bin, args...); err != nil {
+			return fmt.Errorf("%s %s: %v (%s)", bin, errMsg, err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	for _, s := range []struct {
+		msg  string
+		args []string
+	}{{"清空限速隔离链失败", []string{"-F", ThrottleIPTablesChain}}, {"写入回环豁免规则失败", []string{"-A", ThrottleIPTablesChain, "-o", "lo", "-j", "RETURN"}}} {
+		if err := runStep(s.msg, s.args...); err != nil {
+			return err
+		}
+	}
+	for _, ln := range lines {
+		pps, burst := CalcThrottlePPS(ln.rate)
+		limitExpr, burstExpr := fmt.Sprintf("%d/sec", pps), strconv.Itoa(burst)
+		for _, proto := range []string{"tcp", "udp"} {
+			base := []string{"-A", ThrottleIPTablesChain, "-d", ln.expr, "-p", proto}
+			if ln.port > 0 {
+				base = append(base, "--dport", strconv.Itoa(ln.port))
+			}
+			if err := runStep("写入限速放行规则失败", append(slices.Clone(base), "-m", "limit", "--limit", limitExpr, "--limit-burst", burstExpr, "-j", "ACCEPT")...); err != nil {
+				return err
+			}
+			if err := runStep("写入限速超限丢弃规则失败", append(slices.Clone(base), "-j", "DROP")...); err != nil {
+				return err
+			}
+		}
+	}
+	for _, hook := range []string{"FORWARD", "OUTPUT"} {
+		if _, err := b.runCmd(ctx, bin, "-C", hook, "-j", ThrottleIPTablesChain); err != nil {
+			if err := runStep(fmt.Sprintf("挂载 %s 限速钩子失败", hook), "-I", hook, "1", "-j", ThrottleIPTablesChain); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+func (b *iptablesThrottleBackend) clearFamily(ctx context.Context, bin string) {
+	for _, hook := range []string{"FORWARD", "OUTPUT"} {
+		for range 8 {
+			if _, err := b.runCmd(ctx, bin, "-C", hook, "-j", ThrottleIPTablesChain); err != nil {
+				break
+			}
+			_, _ = b.runCmd(ctx, bin, "-D", hook, "-j", ThrottleIPTablesChain)
+		}
+	}
+	_, _ = b.runCmd(ctx, bin, "-F", ThrottleIPTablesChain)
+	_, _ = b.runCmd(ctx, bin, "-X", ThrottleIPTablesChain)
+}
+
+type nftThrottleBackend struct {
+	runNFT    func(ctx context.Context, script string) error
+	deleteNFT func(ctx context.Context) error
+}
+
+func (b *nftThrottleBackend) Name() string {
+	return "nftables"
+}
+func (b *nftThrottleBackend) Apply(ctx context.Context, lines []resolvedThrottleLine) error {
+	if b.runNFT == nil {
+		return fmt.Errorf("未配置 nftables 执行器")
+	}
+	return b.runNFT(ctx, renderThrottleNFTScript(lines))
+}
+func (b *nftThrottleBackend) Clear(ctx context.Context) error {
+	if b.deleteNFT == nil {
+		return nil
+	}
+	return b.deleteNFT(ctx)
+}
+func defaultRunNFT(ctx context.Context, script string) error {
+	nftBin, err := exec.LookPath("nft")
+	if err != nil {
+		return fmt.Errorf("未检测到 nft 命令，跳过内核限速规则下发")
+	}
+	cmd := exec.CommandContext(ctx, nftBin, "-f", "-")
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("nft 执行失败: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+func defaultDeleteNFT(ctx context.Context) error {
+	nftBin, err := exec.LookPath("nft")
+	if err != nil {
+		return nil
+	}
+	if out, err := exec.CommandContext(ctx, nftBin, "delete", "table", "inet", ThrottleNFTTable).CombinedOutput(); err != nil {
+		if msg := strings.TrimSpace(string(out)); !strings.Contains(msg, "No such file or directory") && !strings.Contains(msg, "does not exist") {
+			return fmt.Errorf("清理 nftables 限速表失败: %v (%s)", err, msg)
+		}
+	}
+	return nil
+}
+func renderThrottleNFTScript(lines []resolvedThrottleLine) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "add table inet %s\nflush table inet %s\ntable inet %s {\n  chain prerouting {\n    type filter hook prerouting priority -160; policy accept;\n    iifname \"lo\" return\n", ThrottleNFTTable, ThrottleNFTTable, ThrottleNFTTable)
+	for _, ln := range lines {
+		family, burst, portClause := "ip", min(max(16, ln.rate*3), 256), ""
+		if ln.isV6 {
+			family = "ip6"
+		}
+		if ln.port > 0 {
+			portClause = fmt.Sprintf(" th dport %d", ln.port)
+		}
+		fmt.Fprintf(&sb, "    %s daddr %s meta l4proto { tcp, udp }%s limit rate over %d kbytes/second burst %d kbytes drop\n", family, ln.expr, portClause, ln.rate, burst)
+	}
+	sb.WriteString("  }\n}\n")
+	return sb.String()
 }

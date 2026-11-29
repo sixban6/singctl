@@ -11,11 +11,7 @@ import (
 )
 
 func TestNetxLite_DefaultSpeedTestReturnsFriendlyError(t *testing.T) {
-	err := netx.RunSpeedTest()
-	if err == nil {
-		t.Fatal("expected lite RunSpeedTest to return friendly unsupported error")
-	}
-	if !strings.Contains(err.Error(), "SingCtl -lite") {
-		t.Fatalf("expected SingCtl -lite message, got: %v", err)
+	if err := netx.RunSpeedTest(); err == nil || !strings.Contains(err.Error(), "SingCtl -lite") {
+		t.Fatalf("expected SingCtl -lite error, got: %v", err)
 	}
 }

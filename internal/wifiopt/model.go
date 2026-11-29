@@ -3,7 +3,6 @@ package wifiopt
 
 import (
 	"errors"
-
 	"singctl/internal/common/socktune"
 )
 
@@ -22,36 +21,36 @@ var (
 
 // RadioInfo 描述单个 OpenWrt 无线射频设备（2.4G 或 5G）的配置与实时运行状态。
 type RadioInfo struct {
-	Device          string   `json:"device"`
-	Driver          string   `json:"driver"` // mtwifi / mac80211
-	Phy             string   `json:"phy,omitzero"`
-	Band            string   `json:"band"` // 2g / 5g / 6g
-	Hardware        string   `json:"hardware,omitzero"`
-	Disabled        bool     `json:"disabled"`
-	Up              bool     `json:"up"`
-	Channel         string   `json:"channel"`                  // UCI 配置值，如 "auto" / "1" / "149"
-	CurrentChannel  int      `json:"currentChannel,omitzero"`  // 实测工作信道
-	FrequencyGHz    string   `json:"frequencyGhz,omitzero"`    // 如 "2.412" / "5.745"
-	HTMode          string   `json:"htmode"`                   // 如 "HE20" / "HE40" / "HE80" / "HE160"
-	Country         string   `json:"country,omitzero"`         // 如 "AU" / "CN" / "US"
-	TxPowerPct      int      `json:"txPowerPct"`               // UCI txpower 百分比或 dBm
-	TxPowerDBm      int      `json:"txPowerDbm,omitzero"`      // 实测 dBm
-	BitRateMbps     float64  `json:"bitRateMbps,omitzero"`     // 理论 PHY 上限
-	MuBeamformer    bool     `json:"muBeamformer"`
-	WHNAT           bool     `json:"whnat"`
-	OverlappingCh   bool     `json:"overlappingChannel"`       // 2.4G 非正交重叠信道
-	DFSChannel      bool     `json:"dfsChannel"`               // 5G DFS 雷达信道
-	SupportedModes  []string `json:"supportedModes,omitzero"`  // 可选频宽列表
-	RecommendChs    []int    `json:"recommendChannels,omitzero"`
-	InterfaceCount    int     `json:"interfaceCount"`
-	ClientCount       int     `json:"clientCount"`
-	RxPackets         uint64  `json:"rxPackets"`
-	RxErrors          uint64  `json:"rxErrors"`
-	RxDropped         uint64  `json:"rxDropped"`
-	TxPackets         uint64  `json:"txPackets"`
-	TxDropped         uint64  `json:"txDropped"`
-	RxErrorRatePct    float64 `json:"rxErrorRatePct"`
-	PacketLossRatePct float64 `json:"packetLossRatePct"`
+	Device            string   `json:"device"`
+	Driver            string   `json:"driver"` // mtwifi / mac80211
+	Phy               string   `json:"phy,omitzero"`
+	Band              string   `json:"band"` // 2g / 5g / 6g
+	Hardware          string   `json:"hardware,omitzero"`
+	Disabled          bool     `json:"disabled"`
+	Up                bool     `json:"up"`
+	Channel           string   `json:"channel"`                 // UCI 配置值，如 "auto" / "1" / "149"
+	CurrentChannel    int      `json:"currentChannel,omitzero"` // 实测工作信道
+	FrequencyGHz      string   `json:"frequencyGhz,omitzero"`   // 如 "2.412" / "5.745"
+	HTMode            string   `json:"htmode"`                  // 如 "HE20" / "HE40" / "HE80" / "HE160"
+	Country           string   `json:"country,omitzero"`        // 如 "AU" / "CN" / "US"
+	TxPowerPct        int      `json:"txPowerPct"`              // UCI txpower 百分比或 dBm
+	TxPowerDBm        int      `json:"txPowerDbm,omitzero"`     // 实测 dBm
+	BitRateMbps       float64  `json:"bitRateMbps,omitzero"`    // 理论 PHY 上限
+	MuBeamformer      bool     `json:"muBeamformer"`
+	WHNAT             bool     `json:"whnat"`
+	OverlappingCh     bool     `json:"overlappingChannel"`      // 2.4G 非正交重叠信道
+	DFSChannel        bool     `json:"dfsChannel"`              // 5G DFS 雷达信道
+	SupportedModes    []string `json:"supportedModes,omitzero"` // 可选频宽列表
+	RecommendChs      []int    `json:"recommendChannels,omitzero"`
+	InterfaceCount    int      `json:"interfaceCount"`
+	ClientCount       int      `json:"clientCount"`
+	RxPackets         uint64   `json:"rxPackets"`
+	RxErrors          uint64   `json:"rxErrors"`
+	RxDropped         uint64   `json:"rxDropped"`
+	TxPackets         uint64   `json:"txPackets"`
+	TxDropped         uint64   `json:"txDropped"`
+	RxErrorRatePct    float64  `json:"rxErrorRatePct"`
+	PacketLossRatePct float64  `json:"packetLossRatePct"`
 }
 
 // SSIDInfo 描述单个无线 AP 接口（wifi-iface）及其运行统计（绝不含明文密钥）。

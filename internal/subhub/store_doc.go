@@ -10,97 +10,82 @@ import (
 	"strings"
 )
 
-// subStoreDoc 表示 /etc/sub-store/sub-store.json 的强类型根模型，未知顶层字段保存在 Extra 中。
 type subStoreDoc struct {
 	Subs        []subRecord                `json:"subs"`
 	Collections []collectionRecord         `json:"collections"`
 	Extra       map[string]json.RawMessage `json:"-"`
 }
 
-var knownSubStoreDocKeys = map[string]bool{"subs": true, "collections": true}
+var (
+	knownSubStoreDocKeys = map[string]bool{"subs": true, "collections": true}
+	knownSubRecordKeys   = map[string]bool{"name": true, "displayName": true, "display-name": true, "source": true, "url": true, "content": true, "remark": true, "enabled": true, "userAgent": true, "ua": true, "proxyMode": true}
+	knownCollectionKeys  = map[string]bool{"name": true, "displayName": true, "subscriptions": true, "subs": true}
+)
 
 func newEmptySubStoreDoc() *subStoreDoc {
-	return &subStoreDoc{
-		Subs:        []subRecord{},
-		Collections: []collectionRecord{},
-	}
+	return &subStoreDoc{Subs: []subRecord{}, Collections: []collectionRecord{}}
 }
-
-func (d *subStoreDoc) UnmarshalJSON(data []byte) error {
-	var typed struct {
-		Subs        []subRecord        `json:"subs"`
-		Collections []collectionRecord `json:"collections"`
-	}
-	if err := json.Unmarshal(data, &typed); err != nil {
-		return err
+func unmarshalWithExtra(data []byte, target any, known map[string]bool) (map[string]json.RawMessage, error) {
+	if err := json.Unmarshal(data, target); err != nil {
+		return nil, err
 	}
 	var rawMap map[string]json.RawMessage
 	if err := json.Unmarshal(data, &rawMap); err != nil {
-		return err
-	}
-	for k := range knownSubStoreDocKeys {
-		delete(rawMap, k)
-	}
-	d.Subs = typed.Subs
-	if d.Subs == nil {
-		d.Subs = []subRecord{}
-	}
-	d.Collections = typed.Collections
-	if d.Collections == nil {
-		d.Collections = []collectionRecord{}
-	}
-	if len(rawMap) > 0 {
-		d.Extra = rawMap
-	} else {
-		d.Extra = nil
-	}
-	return nil
-}
-
-func (d subStoreDoc) MarshalJSON() ([]byte, error) {
-	subs := d.Subs
-	if subs == nil {
-		subs = []subRecord{}
-	}
-	cols := d.Collections
-	if cols == nil {
-		cols = []collectionRecord{}
-	}
-	baseBytes, err := json.Marshal(struct {
-		Subs        []subRecord        `json:"subs"`
-		Collections []collectionRecord `json:"collections"`
-	}{
-		Subs:        subs,
-		Collections: cols,
-	})
-	if err != nil {
 		return nil, err
 	}
-	if len(d.Extra) == 0 {
-		return baseBytes, nil
+	for k := range known {
+		delete(rawMap, k)
+	}
+	if len(rawMap) == 0 {
+		return nil, nil
+	}
+	return rawMap, nil
+}
+func marshalWithExtra(base any, extra map[string]json.RawMessage, known map[string]bool) ([]byte, error) {
+	baseBytes, err := json.Marshal(base)
+	if err != nil || len(extra) == 0 {
+		return baseBytes, err
 	}
 	var merged map[string]json.RawMessage
 	if err := json.Unmarshal(baseBytes, &merged); err != nil {
 		return nil, err
 	}
-	for k, v := range d.Extra {
-		if !knownSubStoreDocKeys[k] && len(v) > 0 {
+	for k, v := range extra {
+		if !known[k] && len(v) > 0 {
 			merged[k] = v
 		}
 	}
 	return json.Marshal(merged)
 }
-
-// Clone 零序列化深拷贝整个 subStoreDoc。
+func nonNilSlice[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+func (d *subStoreDoc) UnmarshalJSON(data []byte) error {
+	var typed struct {
+		Subs        []subRecord        `json:"subs"`
+		Collections []collectionRecord `json:"collections"`
+	}
+	extra, err := unmarshalWithExtra(data, &typed, knownSubStoreDocKeys)
+	if err != nil {
+		return err
+	}
+	d.Subs, d.Collections, d.Extra = nonNilSlice(typed.Subs), nonNilSlice(typed.Collections), extra
+	return nil
+}
+func (d subStoreDoc) MarshalJSON() ([]byte, error) {
+	return marshalWithExtra(struct {
+		Subs        []subRecord        `json:"subs"`
+		Collections []collectionRecord `json:"collections"`
+	}{nonNilSlice(d.Subs), nonNilSlice(d.Collections)}, d.Extra, knownSubStoreDocKeys)
+}
 func (d *subStoreDoc) Clone() *subStoreDoc {
 	if d == nil {
 		return newEmptySubStoreDoc()
 	}
-	out := &subStoreDoc{
-		Subs:        make([]subRecord, len(d.Subs)),
-		Collections: make([]collectionRecord, len(d.Collections)),
-		Extra:       cloneRawMessages(d.Extra),
-	}
+	out := &subStoreDoc{Subs: make([]subRecord, len(d.Subs)), Collections: make([]collectionRecord, len(d.Collections)), Extra: cloneRawMessages(d.Extra)}
 	for i := range d.Subs {
 		out.Subs[i] = d.Subs[i].Clone()
 	}
@@ -110,7 +95,6 @@ func (d *subStoreDoc) Clone() *subStoreDoc {
 	return out
 }
 
-// subRecord 描述单条本地或远程订阅源记录，单点输出标准 displayName 并自动吸收历史遗留的 display-name。
 type subRecord struct {
 	Name        string                     `json:"name"`
 	DisplayName string                     `json:"displayName,omitempty"`
@@ -123,12 +107,6 @@ type subRecord struct {
 	LegacyUA    string                     `json:"ua,omitempty"`
 	ProxyMode   string                     `json:"proxyMode,omitempty"`
 	Extra       map[string]json.RawMessage `json:"-"`
-}
-
-var knownSubRecordKeys = map[string]bool{
-	"name": true, "displayName": true, "display-name": true,
-	"source": true, "url": true, "content": true, "remark": true,
-	"enabled": true, "userAgent": true, "ua": true, "proxyMode": true,
 }
 
 func (r *subRecord) UnmarshalJSON(data []byte) error {
@@ -145,55 +123,17 @@ func (r *subRecord) UnmarshalJSON(data []byte) error {
 		LegacyUA          string `json:"ua"`
 		ProxyMode         string `json:"proxyMode"`
 	}
-	if err := json.Unmarshal(data, &aux); err != nil {
+	extra, err := unmarshalWithExtra(data, &aux, knownSubRecordKeys)
+	if err != nil {
 		return err
 	}
-	var rawMap map[string]json.RawMessage
-	if err := json.Unmarshal(data, &rawMap); err != nil {
-		return err
-	}
-	for k := range knownSubRecordKeys {
-		delete(rawMap, k)
-	}
-	*r = subRecord{
-		Name:        aux.Name,
-		DisplayName: cmp.Or(aux.DisplayName, aux.LegacyDisplayName),
-		Source:      aux.Source,
-		URL:         aux.URL,
-		Content:     aux.Content,
-		Remark:      aux.Remark,
-		Enabled:     aux.Enabled,
-		UserAgent:   aux.UserAgent,
-		LegacyUA:    aux.LegacyUA,
-		ProxyMode:   aux.ProxyMode,
-	}
-	if len(rawMap) > 0 {
-		r.Extra = rawMap
-	}
+	*r = subRecord{Name: aux.Name, DisplayName: cmp.Or(aux.DisplayName, aux.LegacyDisplayName), Source: aux.Source, URL: aux.URL, Content: aux.Content, Remark: aux.Remark, Enabled: aux.Enabled, UserAgent: aux.UserAgent, LegacyUA: aux.LegacyUA, ProxyMode: aux.ProxyMode, Extra: extra}
 	return nil
 }
-
 func (r subRecord) MarshalJSON() ([]byte, error) {
 	type plain subRecord
-	baseBytes, err := json.Marshal(plain(r))
-	if err != nil {
-		return nil, err
-	}
-	if len(r.Extra) == 0 {
-		return baseBytes, nil
-	}
-	var merged map[string]json.RawMessage
-	if err := json.Unmarshal(baseBytes, &merged); err != nil {
-		return nil, err
-	}
-	for k, v := range r.Extra {
-		if !knownSubRecordKeys[k] && len(v) > 0 {
-			merged[k] = v
-		}
-	}
-	return json.Marshal(merged)
+	return marshalWithExtra(plain(r), r.Extra, knownSubRecordKeys)
 }
-
 func (r subRecord) Clone() subRecord {
 	cp := r
 	if r.Enabled != nil {
@@ -202,11 +142,7 @@ func (r subRecord) Clone() subRecord {
 	cp.Extra = cloneRawMessages(r.Extra)
 	return cp
 }
-
-func (r subRecord) isEnabled() bool {
-	return r.Enabled == nil || *r.Enabled
-}
-
+func (r subRecord) isEnabled() bool { return r.Enabled == nil || *r.Enabled }
 func (r subRecord) effectiveSourceType() string {
 	if r.Source != "" {
 		return r.Source
@@ -216,27 +152,19 @@ func (r subRecord) effectiveSourceType() string {
 	}
 	return "local"
 }
-
-func (r subRecord) fetchOptions() (uaStrategy, proxyMode string) {
+func (r subRecord) fetchOptions() (string, string) {
 	ua := strings.TrimSpace(r.UserAgent)
-	if ua == "" && strings.TrimSpace(r.LegacyUA) != "" {
-		if !strings.Contains(strings.ToLower(r.LegacyUA), "mozilla/") {
-			ua = strings.TrimSpace(r.LegacyUA)
-		}
+	if ua == "" && strings.TrimSpace(r.LegacyUA) != "" && !strings.Contains(strings.ToLower(r.LegacyUA), "mozilla/") {
+		ua = strings.TrimSpace(r.LegacyUA)
 	}
 	return cmp.Or(ua, "auto"), normalizeProxyMode(r.ProxyMode)
 }
 
-// collectionRecord 描述聚合订阅集合（如 "all"）。
 type collectionRecord struct {
 	Name          string                     `json:"name"`
 	DisplayName   string                     `json:"displayName,omitempty"`
 	Subscriptions []string                   `json:"subscriptions"`
 	Extra         map[string]json.RawMessage `json:"-"`
-}
-
-var knownCollectionKeys = map[string]bool{
-	"name": true, "displayName": true, "subscriptions": true, "subs": true,
 }
 
 func (c *collectionRecord) UnmarshalJSON(data []byte) error {
@@ -246,66 +174,28 @@ func (c *collectionRecord) UnmarshalJSON(data []byte) error {
 		Subscriptions []string `json:"subscriptions"`
 		LegacySubs    []string `json:"subs"`
 	}
-	if err := json.Unmarshal(data, &aux); err != nil {
+	extra, err := unmarshalWithExtra(data, &aux, knownCollectionKeys)
+	if err != nil {
 		return err
-	}
-	var rawMap map[string]json.RawMessage
-	if err := json.Unmarshal(data, &rawMap); err != nil {
-		return err
-	}
-	for k := range knownCollectionKeys {
-		delete(rawMap, k)
 	}
 	subs := aux.Subscriptions
 	if len(subs) == 0 && len(aux.LegacySubs) > 0 {
 		subs = aux.LegacySubs
 	}
-	if subs == nil {
-		subs = []string{}
-	}
-	*c = collectionRecord{
-		Name:          aux.Name,
-		DisplayName:   aux.DisplayName,
-		Subscriptions: subs,
-	}
-	if len(rawMap) > 0 {
-		c.Extra = rawMap
-	}
+	*c = collectionRecord{Name: aux.Name, DisplayName: aux.DisplayName, Subscriptions: nonNilSlice(subs), Extra: extra}
 	return nil
 }
-
 func (c collectionRecord) MarshalJSON() ([]byte, error) {
 	cp := c
-	if cp.Subscriptions == nil {
-		cp.Subscriptions = []string{}
-	}
+	cp.Subscriptions = nonNilSlice(cp.Subscriptions)
 	type plain collectionRecord
-	baseBytes, err := json.Marshal(plain(cp))
-	if err != nil {
-		return nil, err
-	}
-	if len(c.Extra) == 0 {
-		return baseBytes, nil
-	}
-	var merged map[string]json.RawMessage
-	if err := json.Unmarshal(baseBytes, &merged); err != nil {
-		return nil, err
-	}
-	for k, v := range c.Extra {
-		if !knownCollectionKeys[k] && len(v) > 0 {
-			merged[k] = v
-		}
-	}
-	return json.Marshal(merged)
+	return marshalWithExtra(plain(cp), c.Extra, knownCollectionKeys)
 }
-
 func (c collectionRecord) Clone() collectionRecord {
 	cp := c
-	cp.Subscriptions = slices.Clone(c.Subscriptions)
-	cp.Extra = cloneRawMessages(c.Extra)
+	cp.Subscriptions, cp.Extra = slices.Clone(c.Subscriptions), cloneRawMessages(c.Extra)
 	return cp
 }
-
 func cloneRawMessages(src map[string]json.RawMessage) map[string]json.RawMessage {
 	if len(src) == 0 {
 		return nil
@@ -317,16 +207,18 @@ func cloneRawMessages(src map[string]json.RawMessage) map[string]json.RawMessage
 	return dst
 }
 
-// MergeServerNodeContent 将当前 VPS 的新节点链接幂等合并至多行本地订阅内容中：
-// 替换同属当前 VPS（按域名 / SNI+Tag / Tag 匹配）的旧链接，完整保留其他集群节点并严格去重。
+// MergeServerNodeContent 将当前 VPS 的新节点链接幂等合并至多行本地订阅内容中。
 func MergeServerNodeContent(existingContent, newURI, nodeDomain, targetTag, expectedScheme string) string {
 	newURI = strings.TrimSpace(newURI)
 	if newURI == "" {
 		return existingContent
 	}
-
-	var resultLines []string
-	replaced := false
+	resultLines, seen, replaced := []string{}, make(map[string]bool), false
+	addLine := func(l string) {
+		if !seen[l] {
+			seen[l], resultLines = true, append(resultLines, l)
+		}
+	}
 	for rawLine := range strings.SplitSeq(strings.ReplaceAll(existingContent, "\r\n", "\n"), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
@@ -334,68 +226,49 @@ func MergeServerNodeContent(existingContent, newURI, nodeDomain, targetTag, expe
 		}
 		if line == newURI || isURIForServer(line, nodeDomain, targetTag, expectedScheme) {
 			if !replaced {
-				resultLines = append(resultLines, newURI)
+				addLine(newURI)
 				replaced = true
 			}
 		} else {
-			resultLines = append(resultLines, line)
+			addLine(line)
 		}
 	}
 	if !replaced {
-		resultLines = append(resultLines, newURI)
+		addLine(newURI)
 	}
-
-	finalLines := make([]string, 0, len(resultLines))
-	seen := make(map[string]bool, len(resultLines))
-	for _, l := range resultLines {
-		if !seen[l] {
-			seen[l] = true
-			finalLines = append(finalLines, l)
-		}
-	}
-	return strings.Join(finalLines, "\n")
+	return strings.Join(resultLines, "\n")
 }
-
 func isURIForServer(nodeURI, rawDomain, targetTag, expectedScheme string) bool {
-	nodeURI = strings.TrimSpace(nodeURI)
-	currentDomain := strings.ToLower(strings.TrimSpace(rawDomain))
+	nodeURI, currentDomain := strings.TrimSpace(nodeURI), strings.ToLower(strings.TrimSpace(rawDomain))
 	if nodeURI == "" || currentDomain == "" {
 		return false
 	}
-
 	if u, err := url.Parse(nodeURI); err == nil {
 		if u.Scheme != "" && expectedScheme != "" && !strings.EqualFold(u.Scheme, expectedScheme) {
 			return false
 		}
-		if uHost := strings.ToLower(u.Hostname()); uHost != "" {
-			if uHost == currentDomain {
-				return true
-			}
-			if strings.ToLower(u.Query().Get("sni")) == currentDomain && targetTag != "" && u.Fragment == targetTag {
-				return true
-			}
+		if uHost := strings.ToLower(u.Hostname()); uHost != "" && (uHost == currentDomain || (strings.ToLower(u.Query().Get("sni")) == currentDomain && targetTag != "" && u.Fragment == targetTag)) {
+			return true
 		}
 		if targetTag != "" && u.Fragment == targetTag {
 			return true
 		}
 	}
-
 	lower := strings.ToLower(nodeURI)
 	if expectedScheme != "" && !strings.HasPrefix(lower, strings.ToLower(expectedScheme)+"://") {
 		return false
 	}
-	if strings.Contains(lower, "@"+currentDomain+":") ||
-		strings.Contains(lower, "@"+currentDomain+"/") ||
-		strings.Contains(lower, "@"+currentDomain+"?") {
-		return true
+	for _, marker := range []string{"@" + currentDomain + ":", "@" + currentDomain + "/", "@" + currentDomain + "?"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
 	}
 	return targetTag != "" && (strings.HasSuffix(nodeURI, "#"+targetTag) || strings.Contains(nodeURI, "#"+targetTag+"?"))
 }
 
 // ReconcileAllCollection 清理遗留的 "Auto" 集合，并将指定订阅源名称幂等合入 "all" 集合。
 func ReconcileAllCollection(cols []collectionRecord, subNames []string) []collectionRecord {
-	cleaned := make([]collectionRecord, 0, len(cols)+1)
-	foundAll := false
+	cleaned, foundAll := make([]collectionRecord, 0, len(cols)+1), false
 	for _, col := range cols {
 		if col.Name == "Auto" {
 			continue
@@ -412,11 +285,7 @@ func ReconcileAllCollection(cols []collectionRecord, subNames []string) []collec
 		cleaned = append(cleaned, cp)
 	}
 	if !foundAll {
-		cleaned = append(cleaned, collectionRecord{
-			Name:          DefaultCollectionName,
-			DisplayName:   DefaultCollectionName,
-			Subscriptions: slices.Clone(subNames),
-		})
+		cleaned = append(cleaned, collectionRecord{Name: DefaultCollectionName, DisplayName: DefaultCollectionName, Subscriptions: slices.Clone(subNames)})
 	}
 	return cleaned
 }

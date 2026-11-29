@@ -25,16 +25,9 @@ import (
 	"time"
 )
 
-var (
-	ansiEscapeRe  = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
-	doctorScoreRe = regexp.MustCompile(`综合健康指数:\s*(\d+)\s*/\s*100`)
-	versionLineRe = regexp.MustCompile(`SingCtl\s+(v[0-9]+\.[0-9]+\.[0-9]+[^\s]*)`)
-)
+var ansiEscapeRe, doctorScoreRe, versionLineRe = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`), regexp.MustCompile(`综合健康指数:\s*(\d+)\s*/\s*100`), regexp.MustCompile(`SingCtl\s+(v[0-9]+\.[0-9]+\.[0-9]+[^\s]*)`)
 
-// RunnerFunc executes a shell script on a remote fleet node and returns stdout and SSH RTT in ms.
 type RunnerFunc func(ctx context.Context, node Node, script string) (stdout string, latencyMs int, err error)
-
-// NodeActionResult captures the outcome of a fleet operation on a single node.
 type NodeActionResult struct {
 	ID             string   `json:"id"`
 	Name           string   `json:"name"`
@@ -47,8 +40,6 @@ type NodeActionResult struct {
 	Output         string   `json:"output,omitempty"`
 	Protocols      []string `json:"protocols,omitempty"`
 }
-
-// Manager coordinates concurrent operations across fleet nodes and syncs endpoints into SubHub.
 type Manager struct {
 	Store         *Store
 	SubStore      *subhub.Store
@@ -61,42 +52,78 @@ type Manager struct {
 	probeMu       sync.Mutex
 }
 
-// NewManager creates a Fleet Manager backed by fleetStore and subStore.
 func NewManager(fleetStore *Store, subStore *subhub.Store) *Manager {
 	cfgPath := ""
 	if fleetStore != nil && fleetStore.FilePath != "" {
-		cand := filepath.Join(filepath.Dir(fleetStore.FilePath), "singctl.yaml")
-		if _, err := os.Stat(cand); err == nil {
+		if cand := filepath.Join(filepath.Dir(fleetStore.FilePath), "singctl.yaml"); func() bool { _, err := os.Stat(cand); return err == nil }() {
 			cfgPath = cand
 		}
 	}
-	return &Manager{
-		Store:      fleetStore,
-		SubStore:   subStore,
-		ConfigPath: cfgPath,
-		CFClient:   NewCloudflareDNSClient(),
-		GeoProber:  DefaultGeoProber,
-		HTTPProber: DefaultHTTPSProber,
-		Runner:     DefaultSSHRunner,
-	}
+	return &Manager{Store: fleetStore, SubStore: subStore, ConfigPath: cfgPath, CFClient: NewCloudflareDNSClient(), GeoProber: DefaultGeoProber, HTTPProber: DefaultHTTPSProber, Runner: DefaultSSHRunner}
 }
-
 func (m *Manager) loadMasterConfig() *config.Config {
 	p := strings.TrimSpace(m.ConfigPath)
 	if p == "" && m.Store != nil && m.Store.FilePath != "" {
 		p = filepath.Join(filepath.Dir(m.Store.FilePath), "singctl.yaml")
 	}
-	if p == "" {
-		p = "/etc/singctl/singctl.yaml"
+	if cfg, err := config.Load(cmp.Or(p, "/etc/singctl/singctl.yaml")); err == nil && cfg != nil {
+		return cfg
 	}
-	cfg, err := config.Load(p)
-	if err != nil || cfg == nil {
-		return &config.Config{}
-	}
-	return cfg
+	return &config.Config{}
 }
-
-// DefaultSSHRunner connects via either OpenSSH config alias or native Go crypto/ssh.
+func selectFleetNodes(nodes []Node, targetIDs []string, enabledOnlyWhenEmpty bool) []Node {
+	var want map[string]bool
+	if len(targetIDs) > 0 {
+		want = make(map[string]bool, len(targetIDs))
+		for _, id := range targetIDs {
+			want[strings.TrimSpace(id)] = true
+		}
+	}
+	var out []Node
+	for _, n := range nodes {
+		if (want != nil && want[n.ID]) || (want == nil && (!enabledOnlyWhenEmpty || n.Enabled)) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+func runBoundedFleetFanout[T any](items []Node, limit int, fn func(Node) T) []T {
+	results := make([]T, len(items))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, limit)
+	for i, n := range items {
+		wg.Go(func() { sem <- struct{}{}; defer func() { <-sem }(); results[i] = fn(n) })
+	}
+	wg.Wait()
+	return results
+}
+func parseSingctlVersionRaw(raw string) string {
+	clean := ansiEscapeRe.ReplaceAllString(raw, "")
+	if m := versionLineRe.FindStringSubmatch(clean); len(m) > 1 {
+		return m[1]
+	}
+	return ""
+}
+func remoteShellCmd(user string) string {
+	if user != "" && user != "root" {
+		return "sudo -n sh -s"
+	}
+	return "sh -s"
+}
+func extractKVVal(out, prefix string) string {
+	for line := range strings.SplitSeq(out, "\n") {
+		if after, ok := strings.CutPrefix(strings.TrimSpace(line), prefix); ok {
+			return strings.TrimSpace(after)
+		}
+	}
+	return ""
+}
+func sshExecErr(action, stdout string, errBuf *bytes.Buffer, rtt int, err error) (string, int, error) {
+	if errMsg := strings.TrimSpace(errBuf.String()); errMsg != "" {
+		return stdout, rtt, fmt.Errorf("%s: %s", action, truncateLine(errMsg, 200))
+	}
+	return stdout, rtt, fmt.Errorf("%s: %w", action, err)
+}
 func DefaultSSHRunner(ctx context.Context, node Node, script string) (string, int, error) {
 	start := time.Now()
 	if node.AuthType == AuthSSHAlias {
@@ -104,47 +131,25 @@ func DefaultSSHRunner(ctx context.Context, node Node, script string) (string, in
 		if err := ValidateHostTarget(alias); err != nil {
 			return "", 0, err
 		}
-		target := alias
-		effUser := strings.TrimSpace(node.User)
+		target, effUser := alias, strings.TrimSpace(node.User)
 		if before, _, hasAt := strings.Cut(alias, "@"); hasAt {
 			effUser = before
 		} else if effUser != "" {
 			target = effUser + "@" + alias
 		}
-		remoteSh := "sh -s"
-		if effUser != "" && effUser != "root" {
-			remoteSh = "sudo -n sh -s"
-		}
-		cmd := exec.CommandContext(ctx, "ssh",
-			"-o", "BatchMode=yes",
-			"-o", "ConnectTimeout=10",
-			"--", target,
-			remoteSh,
-		)
-		cmd.Stdin = strings.NewReader(script)
+		cmd := exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", target, remoteShellCmd(effUser))
 		var outBuf, errBuf bytes.Buffer
-		cmd.Stdout = &outBuf
-		cmd.Stderr = &errBuf
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(script), &outBuf, &errBuf
 		err := cmd.Run()
 		rtt := int(time.Since(start).Milliseconds())
 		if err != nil {
-			errMsg := strings.TrimSpace(errBuf.String())
-			if errMsg != "" {
-				return outBuf.String(), rtt, fmt.Errorf("SSH 执行失败: %s", truncateLine(errMsg, 200))
-			}
-			return outBuf.String(), rtt, fmt.Errorf("SSH 连接失败: %w", err)
+			return sshExecErr("SSH 执行失败", outBuf.String(), &errBuf, rtt, err)
 		}
 		return outBuf.String(), rtt, nil
 	}
-
 	if err := ValidateHostTarget(node.Host); err != nil {
 		return "", 0, err
 	}
-	port := node.Port
-	if port <= 0 {
-		port = 22
-	}
-
 	var authMethods []ssh.AuthMethod
 	switch node.AuthType {
 	case AuthKeyFile, AuthInlineKey:
@@ -162,40 +167,28 @@ func DefaultSSHRunner(ctx context.Context, node Node, script string) (string, in
 			return "", 0, errors.New("未配置 SSH 密码")
 		}
 		pw := node.Password
-		authMethods = append(authMethods,
-			ssh.Password(pw),
-			ssh.KeyboardInteractive(func(name, instruction string, questions []string, echos []bool) ([]string, error) {
-				ans := make([]string, len(questions))
-				for i := range questions {
-					ans[i] = pw
-				}
-				return ans, nil
-			}),
-		)
+		authMethods = append(authMethods, ssh.Password(pw), ssh.KeyboardInteractive(func(_, _ string, q []string, _ []bool) ([]string, error) {
+			ans := make([]string, len(q))
+			for i := range q {
+				ans[i] = pw
+			}
+			return ans, nil
+		}))
 	default:
 		return "", 0, fmt.Errorf("未知认证类型: %s", node.AuthType)
 	}
-
-	addr := net.JoinHostPort(strings.TrimSpace(node.Host), strconv.Itoa(port))
-	dialer := net.Dialer{Timeout: 10 * time.Second}
-	rawConn, err := dialer.DialContext(ctx, "tcp", addr)
+	addr := net.JoinHostPort(strings.TrimSpace(node.Host), strconv.Itoa(validPortOr(node.Port, 22)))
+	rawConn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return "", 0, fmt.Errorf("TCP 连接 %s 失败: %w", addr, err)
 	}
 	rtt := int(time.Since(start).Milliseconds())
-
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = rawConn.SetDeadline(deadline)
-	} else {
-		_ = rawConn.SetDeadline(time.Now().Add(90 * time.Second))
+	dl := time.Now().Add(90 * time.Second)
+	if ctxDL, ok := ctx.Deadline(); ok {
+		dl = ctxDL
 	}
-
-	sshCfg := &ssh.ClientConfig{
-		User:            cmp.Or(node.User, "root"),
-		Auth:            authMethods,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         10 * time.Second,
-	}
+	_ = rawConn.SetDeadline(dl)
+	sshCfg := &ssh.ClientConfig{User: cmp.Or(node.User, "root"), Auth: authMethods, HostKeyCallback: ssh.InsecureIgnoreHostKey(), Timeout: 10 * time.Second}
 	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
 	if err != nil {
 		_ = rawConn.Close()
@@ -203,28 +196,15 @@ func DefaultSSHRunner(ctx context.Context, node Node, script string) (string, in
 	}
 	client := ssh.NewClient(sshConn, chans, reqs)
 	defer client.Close()
-
 	sess, err := client.NewSession()
 	if err != nil {
 		return "", rtt, fmt.Errorf("创建 SSH 会话失败: %w", err)
 	}
 	defer sess.Close()
-
 	var outBuf, errBuf bytes.Buffer
-	sess.Stdout = &outBuf
-	sess.Stderr = &errBuf
-	sess.Stdin = strings.NewReader(script)
-
-	execCmd := "sh -s"
-	if sshCfg.User != "root" {
-		execCmd = "sudo -n sh -s"
-	}
-	if err := sess.Run(execCmd); err != nil {
-		errMsg := strings.TrimSpace(errBuf.String())
-		if errMsg != "" {
-			return outBuf.String(), rtt, fmt.Errorf("远程命令执行失败: %s", truncateLine(errMsg, 200))
-		}
-		return outBuf.String(), rtt, fmt.Errorf("远程命令执行失败: %w", err)
+	sess.Stdout, sess.Stderr, sess.Stdin = &outBuf, &errBuf, strings.NewReader(script)
+	if err := sess.Run(remoteShellCmd(sshCfg.User)); err != nil {
+		return sshExecErr("远程命令执行失败", outBuf.String(), &errBuf, rtt, err)
 	}
 	return outBuf.String(), rtt, nil
 }
@@ -257,14 +237,9 @@ SUB_B64=""
 if [ -f /etc/sub-store/sub-store.json ]; then
   SUB_B64=$(base64 /etc/sub-store/sub-store.json | tr -d '\r\n')
 fi
-printf "SINGCTL_VER=%s\n" "$VER"
-printf "SINGCTL_LOAD=%s\n" "$LOAD"
-printf "SINGCTL_MEM=%s\n" "$MEM"
-printf "SINGCTL_CC=%s\n" "$CC"
-printf "SINGCTL_SUB_B64=%s\n" "$SUB_B64"
+printf "SINGCTL_VER=%s\nSINGCTL_LOAD=%s\nSINGCTL_MEM=%s\nSINGCTL_CC=%s\nSINGCTL_SUB_B64=%s\n" "$VER" "$LOAD" "$MEM" "$CC" "$SUB_B64"
 `
 
-// SyncNode probes a single worker node, updates its runtime telemetry, and syncs its proxy URIs into SubHub.
 func (m *Manager) SyncNode(ctx context.Context, id string) NodeActionResult {
 	node, ok, err := m.Store.Get(id)
 	if err != nil || !ok {
@@ -272,133 +247,57 @@ func (m *Manager) SyncNode(ctx context.Context, id string) NodeActionResult {
 	}
 	return m.syncNodeObj(ctx, node)
 }
-
 func (m *Manager) syncNodeObj(ctx context.Context, node Node) NodeActionResult {
-	runner := m.Runner
-	if runner == nil {
-		runner = DefaultSSHRunner
-	}
-
 	callCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-
-	out, rtt, err := runner(callCtx, node, remoteProbeScript)
+	out, rtt, err := m.runner()(callCtx, node, remoteProbeScript)
 	nowStr := time.Now().Format(time.RFC3339)
 	if err != nil {
-		_, _ = m.Store.UpdateRuntimeState(node.ID, func(n *Node) {
-			n.Online = false
-			n.LastError = err.Error()
-			n.LastSyncAt = nowStr
-		})
-		return NodeActionResult{
-			ID:        node.ID,
-			Name:      node.Name,
-			Success:   false,
-			LatencyMs: rtt,
-			Message:   err.Error(),
-		}
+		_, _ = m.Store.UpdateRuntimeState(node.ID, func(n *Node) { n.Online, n.LastError, n.LastSyncAt = false, err.Error(), nowStr })
+		return NodeActionResult{ID: node.ID, Name: node.Name, LatencyMs: rtt, Message: err.Error()}
 	}
-
-	var verStr, loadStr, memStr, ccStr, subB64 string
+	kv := make(map[string]string, 5)
 	for line := range strings.SplitSeq(out, "\n") {
-		line = strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(line, "SINGCTL_VER="):
-			rawVer := ansiEscapeRe.ReplaceAllString(strings.TrimPrefix(line, "SINGCTL_VER="), "")
-			if m := versionLineRe.FindStringSubmatch(rawVer); len(m) > 1 {
-				verStr = m[1]
-			}
-		case strings.HasPrefix(line, "SINGCTL_LOAD="):
-			loadStr = strings.TrimSpace(strings.TrimPrefix(line, "SINGCTL_LOAD="))
-		case strings.HasPrefix(line, "SINGCTL_MEM="):
-			memStr = strings.TrimSpace(strings.TrimPrefix(line, "SINGCTL_MEM="))
-		case strings.HasPrefix(line, "SINGCTL_CC="):
-			ccStr = strings.TrimSpace(strings.TrimPrefix(line, "SINGCTL_CC="))
-		case strings.HasPrefix(line, "SINGCTL_SUB_B64="):
-			subB64 = strings.TrimSpace(strings.TrimPrefix(line, "SINGCTL_SUB_B64="))
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok && strings.HasPrefix(k, "SINGCTL_") {
+			kv[k] = strings.TrimSpace(v)
 		}
 	}
-
-	memPct, _ := strconv.ParseFloat(memStr, 64)
-	bbr := strings.EqualFold(ccStr, "bbr")
-
-	uris, protos := extractAutoURIsFromSubStoreB64(subB64)
-	syncedCount := len(uris)
-
+	verStr := parseSingctlVersionRaw(kv["SINGCTL_VER"])
+	memPct, _ := strconv.ParseFloat(kv["SINGCTL_MEM"], 64)
+	uris, protos := extractAutoURIsFromSubStoreB64(kv["SINGCTL_SUB_B64"])
 	if m.SubStore != nil {
 		srcName := SubHubSourceName(node.ID)
 		if node.Enabled && len(uris) > 0 {
-			enabled := true
-			_, upsertErr := m.SubStore.UpsertSource(ctx, subhub.SourceUpsertInput{
-				Name:        srcName,
-				DisplayName: fmt.Sprintf("🌐 [舰队] %s", node.Name),
-				Source:      "local",
-				Content:     strings.Join(uris, "\n"),
-				Remark:      fmt.Sprintf("自动同步自子节点 %s (%s)", node.Name, node.ID),
-				Enabled:     &enabled,
-			})
-			if upsertErr != nil {
-				err = fmt.Errorf("写入主控 SubHub 失败: %w", upsertErr)
+			if _, uErr := m.SubStore.UpsertSource(ctx, subhub.SourceUpsertInput{
+				Name: srcName, DisplayName: fmt.Sprintf("🌐 [舰队] %s", node.Name), Source: "local",
+				Content: strings.Join(uris, "\n"), Remark: fmt.Sprintf("自动同步自子节点 %s (%s)", node.Name, node.ID), Enabled: new(true),
+			}); uErr != nil {
+				return NodeActionResult{ID: node.ID, Name: node.Name, LatencyMs: rtt, Message: fmt.Sprintf("写入主控 SubHub 失败: %v", uErr)}
 			}
 		} else if !node.Enabled {
 			_ = m.SubStore.DeleteSource(srcName)
 		}
 	}
-
-	if err != nil {
-		return NodeActionResult{
-			ID:        node.ID,
-			Name:      node.Name,
-			Success:   false,
-			LatencyMs: rtt,
-			Message:   err.Error(),
-		}
-	}
-
 	inferredDomain := extractFirstURIHost(uris)
-	inferredHy2Port := extractProtocolURIPort(uris, "hysteria2://", "hy2://")
-	inferredVlessPort := extractProtocolURIPort(uris, "vless://")
-
+	inferredHy2Port, inferredVlessPort := extractProtocolURIPort(uris, "hysteria2://", "hy2://"), extractProtocolURIPort(uris, "vless://")
 	_, _ = m.Store.UpdateRuntimeState(node.ID, func(n *Node) {
-		n.Online = true
-		n.LastError = ""
-		n.LastSyncAt = nowStr
-		n.LatencyMs = rtt
-		if verStr != "" {
-			n.SingctlVersion = verStr
-		}
-		if n.Domain == "" && inferredDomain != "" {
-			n.Domain = inferredDomain
-		}
+		n.Online, n.LastError, n.LastSyncAt, n.LatencyMs = true, "", nowStr, rtt
+		n.SingctlVersion = cmp.Or(verStr, n.SingctlVersion)
+		n.Domain = cmp.Or(n.Domain, inferredDomain)
 		if n.Hy2Port == 0 && inferredHy2Port > 0 && inferredHy2Port != 443 {
 			n.Hy2Port = inferredHy2Port
 		}
 		if n.VlessPort == 0 && inferredVlessPort > 0 && inferredVlessPort != 443 {
 			n.VlessPort = inferredVlessPort
 		}
-		n.CPULoad = loadStr
-		n.MemPercent = memPct
-		n.BBREnabled = bbr
-		n.SyncedNodes = syncedCount
-		n.Protocols = protos
+		n.CPULoad, n.MemPercent, n.BBREnabled, n.SyncedNodes, n.Protocols = kv["SINGCTL_LOAD"], memPct, strings.EqualFold(kv["SINGCTL_CC"], "bbr"), len(uris), protos
 	})
-
-	msg := fmt.Sprintf("在线 (%d ms)，已同步 %d 个协议节点至主订阅", rtt, syncedCount)
-	if syncedCount == 0 {
-		msg = fmt.Sprintf("在线 (%d ms)，远端暂未读取到自动生成节点", rtt)
+	msg := fmt.Sprintf("在线 (%d ms)，远端暂未读取到自动生成节点", rtt)
+	if len(uris) > 0 {
+		msg = fmt.Sprintf("在线 (%d ms)，已同步 %d 个协议节点至主订阅", rtt, len(uris))
 	}
-	return NodeActionResult{
-		ID:             node.ID,
-		Name:           node.Name,
-		Success:        true,
-		LatencyMs:      rtt,
-		SingctlVersion: verStr,
-		SyncedNodes:    syncedCount,
-		Protocols:      protos,
-		Message:        msg,
-	}
+	return NodeActionResult{ID: node.ID, Name: node.Name, Success: true, LatencyMs: rtt, SingctlVersion: verStr, SyncedNodes: len(uris), Protocols: protos, Message: msg}
 }
-
 func extractAutoURIsFromSubStoreB64(b64 string) ([]string, []string) {
 	if b64 == "" {
 		return nil, nil
@@ -408,12 +307,9 @@ func extractAutoURIsFromSubStoreB64(b64 string) ([]string, []string) {
 		return nil, nil
 	}
 	var doc struct {
-		Subs []struct {
-			Name    string `json:"name"`
-			Content string `json:"content"`
-		} `json:"subs"`
+		Subs []struct{ Name, Content string } `json:"subs"`
 	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	if json.Unmarshal(raw, &doc) != nil {
 		return nil, nil
 	}
 	var uris []string
@@ -423,220 +319,112 @@ func extractAutoURIsFromSubStoreB64(b64 string) ([]string, []string) {
 			continue
 		}
 		for line := range strings.SplitSeq(sub.Content, "\n") {
-			u := strings.TrimSpace(line)
-			if u == "" {
-				continue
-			}
-			uris = append(uris, u)
-			switch {
-			case strings.HasPrefix(strings.ToLower(u), "hysteria2://"), strings.HasPrefix(strings.ToLower(u), "hy2://"):
-				protoSet["Hysteria2"] = true
-			case strings.HasPrefix(strings.ToLower(u), "vless://"):
-				protoSet["VLESS-Reality"] = true
+			if u := strings.TrimSpace(line); u != "" {
+				uris = append(uris, u)
+				lower := strings.ToLower(u)
+				if strings.HasPrefix(lower, "hysteria2://") || strings.HasPrefix(lower, "hy2://") {
+					protoSet["Hysteria2"] = true
+				} else if strings.HasPrefix(lower, "vless://") {
+					protoSet["VLESS-Reality"] = true
+				}
 			}
 		}
 	}
 	var protos []string
-	if protoSet["Hysteria2"] {
-		protos = append(protos, "Hysteria2")
-	}
-	if protoSet["VLESS-Reality"] {
-		protos = append(protos, "VLESS-Reality")
+	for _, name := range []string{"Hysteria2", "VLESS-Reality"} {
+		if protoSet[name] {
+			protos = append(protos, name)
+		}
 	}
 	return uris, protos
 }
-
-// RunAcross executes an action concurrently across targetIDs (or all nodes when targetIDs is empty).
 func (m *Manager) RunAcross(ctx context.Context, action string, targetIDs []string) ([]NodeActionResult, error) {
 	nodes, err := m.Store.List()
 	if err != nil {
 		return nil, err
 	}
-	var selected []Node
-	if len(targetIDs) == 0 {
-		selected = nodes
-	} else {
-		want := make(map[string]bool, len(targetIDs))
-		for _, id := range targetIDs {
-			want[strings.TrimSpace(id)] = true
-		}
-		for _, n := range nodes {
-			if want[n.ID] {
-				selected = append(selected, n)
-			}
-		}
-	}
+	selected := selectFleetNodes(nodes, targetIDs, false)
 	if len(selected) == 0 {
 		return []NodeActionResult{}, nil
 	}
-
-	results := make([]NodeActionResult, len(selected))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 6) // bounded concurrency
-
-	for i, n := range selected {
-		wg.Add(1)
-		go func(idx int, node Node) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			switch action {
-			case "sync":
-				results[idx] = m.syncNodeObj(ctx, node)
-			case "probe":
-				results[idx] = m.probeNodeActionObj(ctx, node)
-			case "doctor":
-				results[idx] = m.doctorNodeObj(ctx, node)
-			case "reset":
-				results[idx] = m.resetNodeObj(ctx, node)
-			case "update":
-				results[idx] = m.updateNodeObj(ctx, node)
-			default:
-				results[idx] = NodeActionResult{
-					ID:      node.ID,
-					Name:    node.Name,
-					Success: false,
-					Message: "未知舰队指令: " + action,
-				}
-			}
-		}(i, n)
+	handlers := map[string]func(context.Context, Node) NodeActionResult{
+		"sync":   m.syncNodeObj,
+		"probe":  m.probeNodeActionObj,
+		"doctor": m.doctorNodeObj,
+		"reset":  m.resetNodeObj,
+		"update": m.updateNodeObj,
 	}
-	wg.Wait()
-	return results, nil
+	return runBoundedFleetFanout(selected, 6, func(node Node) NodeActionResult {
+		if fn := handlers[action]; fn != nil {
+			return fn(ctx, node)
+		}
+		return NodeActionResult{ID: node.ID, Name: node.Name, Message: "未知舰队指令: " + action}
+	}), nil
 }
-
 func (m *Manager) runner() RunnerFunc {
 	if m.Runner != nil {
 		return m.Runner
 	}
 	return DefaultSSHRunner
 }
-
 func (m *Manager) doctorNodeObj(ctx context.Context, node Node) NodeActionResult {
-	runner := m.runner()
 	callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-
-	out, rtt, err := runner(callCtx, node, "printf 'SINGCTL_VER=%s\\n' \"$(singctl version 2>&1 | tr '\\n' ' ' || true)\"; singctl sr doctor 2>&1")
+	out, rtt, err := m.runner()(callCtx, node, "printf 'SINGCTL_VER=%s\\n' \"$(singctl version 2>&1 | tr '\\n' ' ' || true)\"; singctl sr doctor 2>&1")
 	var verStr string
-	var filteredLines []string
+	var filtered []string
 	for line := range strings.SplitSeq(out, "\n") {
 		if after, ok := strings.CutPrefix(strings.TrimSpace(line), "SINGCTL_VER="); ok {
-			rawVer := ansiEscapeRe.ReplaceAllString(after, "")
-			if m := versionLineRe.FindStringSubmatch(rawVer); len(m) > 1 {
-				verStr = m[1]
-			}
+			verStr = parseSingctlVersionRaw(after)
 			continue
 		}
-		filteredLines = append(filteredLines, line)
+		filtered = append(filtered, line)
 	}
-	clean := strings.TrimSpace(ansiEscapeRe.ReplaceAllString(strings.Join(filteredLines, "\n"), ""))
+	clean := strings.TrimSpace(ansiEscapeRe.ReplaceAllString(strings.Join(filtered, "\n"), ""))
 	if err != nil {
-		_, _ = m.Store.UpdateRuntimeState(node.ID, func(n *Node) {
-			n.Online = false
-			n.LastError = err.Error()
-		})
-		return NodeActionResult{
-			ID:        node.ID,
-			Name:      node.Name,
-			Success:   false,
-			LatencyMs: rtt,
-			Message:   err.Error(),
-			Output:    clean,
-		}
+		_, _ = m.Store.UpdateRuntimeState(node.ID, func(n *Node) { n.Online, n.LastError = false, err.Error() })
+		return NodeActionResult{ID: node.ID, Name: node.Name, LatencyMs: rtt, Message: err.Error(), Output: clean}
 	}
-
 	score := 0
 	if match := doctorScoreRe.FindStringSubmatch(clean); len(match) > 1 {
 		score, _ = strconv.Atoi(match[1])
 	}
 	summary := fmt.Sprintf("健康指数 %d / 100", score)
 	_, _ = m.Store.UpdateRuntimeState(node.ID, func(n *Node) {
-		n.Online = true
-		n.LastError = ""
-		n.LatencyMs = rtt
-		if verStr != "" {
-			n.SingctlVersion = verStr
-		}
+		n.Online, n.LastError, n.LatencyMs = true, "", rtt
+		n.SingctlVersion = cmp.Or(verStr, n.SingctlVersion)
 		if score > 0 {
-			n.DoctorScore = score
-			n.DoctorSummary = summary
+			n.DoctorScore, n.DoctorSummary = score, summary
 		}
 	})
-	return NodeActionResult{
-		ID:          node.ID,
-		Name:        node.Name,
-		Success:     true,
-		LatencyMs:   rtt,
-		DoctorScore: score,
-		Message:     fmt.Sprintf("%s (RTT %d ms)", summary, rtt),
-		Output:      clean,
-	}
+	return NodeActionResult{ID: node.ID, Name: node.Name, Success: true, LatencyMs: rtt, DoctorScore: score, Message: fmt.Sprintf("%s (RTT %d ms)", summary, rtt), Output: clean}
 }
-
+func (m *Manager) runCommandAndSync(ctx context.Context, node Node, timeout time.Duration, script, errPrefix string, formatSuccess func(NodeActionResult) string) NodeActionResult {
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	_, rtt, err := m.runner()(callCtx, node, script)
+	cancel()
+	if err != nil {
+		return NodeActionResult{ID: node.ID, Name: node.Name, LatencyMs: rtt, Message: errPrefix + err.Error()}
+	}
+	syncRes := m.syncNodeObj(ctx, node)
+	if syncRes.Success {
+		syncRes.Message = formatSuccess(syncRes)
+	}
+	return syncRes
+}
 func (m *Manager) resetNodeObj(ctx context.Context, node Node) NodeActionResult {
-	runner := m.runner()
-	callCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-
-	_, rtt, err := runner(callCtx, node, "set -e\nsingctl sr reset sb >/dev/null 2>&1\nsingctl sr sync >/dev/null 2>&1\n")
-	if err != nil {
-		return NodeActionResult{
-			ID:        node.ID,
-			Name:      node.Name,
-			Success:   false,
-			LatencyMs: rtt,
-			Message:   "远端重置节点凭证失败: " + err.Error(),
-		}
-	}
-	syncRes := m.syncNodeObj(ctx, node)
-	if syncRes.Success {
-		syncRes.Message = fmt.Sprintf("凭证已轮换并自动回传 %d 个新节点至主订阅", syncRes.SyncedNodes)
-	}
-	return syncRes
+	return m.runCommandAndSync(ctx, node, 60*time.Second, "set -e\nsingctl sr reset sb >/dev/null 2>&1\nsingctl sr sync >/dev/null 2>&1\n", "远端重置节点凭证失败: ",
+		func(r NodeActionResult) string {
+			return fmt.Sprintf("凭证已轮换并自动回传 %d 个新节点至主订阅", r.SyncedNodes)
+		})
 }
-
 func (m *Manager) updateNodeObj(ctx context.Context, node Node) NodeActionResult {
-	runner := m.runner()
-	callCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-
-	script := `
-set -e
-singctl update self >/dev/null 2>&1
-if [ -f /etc/sing-box/sec_block.nft ] && command -v nft >/dev/null 2>&1; then
-  singctl fw enable >/dev/null 2>&1 || true
-fi
-if systemctl list-unit-files singctl-sub.service >/dev/null 2>&1; then
-  systemctl restart singctl-sub >/dev/null 2>&1 || true
-fi
-singctl sr ui restart >/dev/null 2>&1 || true
-`
-	_, rtt, err := runner(callCtx, node, script)
-	if err != nil {
-		return NodeActionResult{
-			ID:        node.ID,
-			Name:      node.Name,
-			Success:   false,
-			LatencyMs: rtt,
-			Message:   "远端升级失败: " + err.Error(),
-		}
-	}
-	syncRes := m.syncNodeObj(ctx, node)
-	if syncRes.Success {
-		syncRes.Message = fmt.Sprintf("已升级至 %s 并同步状态", cmp.Or(syncRes.SingctlVersion, "最新版"))
-	}
-	return syncRes
+	const script = "set -e\nsingctl update self >/dev/null 2>&1\n[ -f /etc/sing-box/sec_block.nft ] && command -v nft >/dev/null 2>&1 && singctl fw enable >/dev/null 2>&1 || true\nsystemctl list-unit-files singctl-sub.service >/dev/null 2>&1 && systemctl restart singctl-sub >/dev/null 2>&1 || true\nsingctl sr ui restart >/dev/null 2>&1 || true\n"
+	return m.runCommandAndSync(ctx, node, 90*time.Second, script, "远端升级失败: ",
+		func(r NodeActionResult) string {
+			return fmt.Sprintf("已升级至 %s 并同步状态", cmp.Or(r.SingctlVersion, "最新版"))
+		})
 }
-
-// RemoveNode removes a node from fleet.yaml, cleans up its SubHub source entry, and deletes any auto-managed Cloudflare DNS record matching the node IP.
-func (m *Manager) RemoveNode(id string) error {
-	_, err := m.RemoveNodeWithOptions(context.Background(), id, false)
-	return err
-}
-
-// RemoveNodeWithOptions removes a node and optionally preserves its Cloudflare DNS record when keepDNS is true.
 func (m *Manager) RemoveNodeWithOptions(ctx context.Context, id string, keepDNS bool) (dnsDeleted bool, err error) {
 	existing, hasNode, _ := m.Store.Get(id)
 	if err := m.Store.Delete(id); err != nil {
@@ -646,32 +434,24 @@ func (m *Manager) RemoveNodeWithOptions(ctx context.Context, id string, keepDNS 
 		_ = m.SubStore.DeleteSource(SubHubSourceName(id))
 	}
 	if !keepDNS && hasNode && existing.DNSAutoManaged && existing.Domain != "" && existing.Host != "" && m.CFClient != nil {
-		masterCfg := m.loadMasterConfig()
-		cfKey := cmp.Or(strings.TrimSpace(masterCfg.Server.CFDNSKey), strings.TrimSpace(os.Getenv("CF_DNS_API_TOKEN")))
-		if cfKey != "" {
+		if cfKey := cmp.Or(strings.TrimSpace(m.loadMasterConfig().Server.CFDNSKey), strings.TrimSpace(os.Getenv("CF_DNS_API_TOKEN"))); cfKey != "" {
 			dCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			deleted, _ := m.CFClient.DeleteNodeDNSIfMatching(dCtx, cfKey, existing.Domain, existing.Host)
+			dnsDeleted, _ = m.CFClient.DeleteNodeDNSIfMatching(dCtx, cfKey, existing.Domain, existing.Host)
 			cancel()
-			dnsDeleted = deleted
 		}
 	}
 	return dnsDeleted, nil
 }
-
 func extractFirstURIHost(uris []string) string {
 	for _, raw := range uris {
-		u, err := url.Parse(strings.TrimSpace(raw))
-		if err != nil || u.Host == "" {
-			continue
-		}
-		h := u.Hostname()
-		if h != "" && net.ParseIP(h) == nil {
-			return strings.ToLower(h)
+		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && u.Host != "" {
+			if h := u.Hostname(); h != "" && net.ParseIP(h) == nil {
+				return strings.ToLower(h)
+			}
 		}
 	}
 	return ""
 }
-
 func extractProtocolURIPort(uris []string, schemePrefixes ...string) int {
 	for _, raw := range uris {
 		trimmed := strings.TrimSpace(raw)
@@ -683,22 +463,16 @@ func extractProtocolURIPort(uris []string, schemePrefixes ...string) int {
 				break
 			}
 		}
-		if !matched {
-			continue
-		}
-		u, err := url.Parse(trimmed)
-		if err != nil || u.Host == "" {
-			continue
-		}
-		if pStr := u.Port(); pStr != "" {
-			if p, err := strconv.Atoi(pStr); err == nil && p > 0 && p <= 65535 {
-				return p
+		if matched {
+			if u, err := url.Parse(trimmed); err == nil && u.Host != "" {
+				if p, err := strconv.Atoi(u.Port()); err == nil && p > 0 && p <= 65535 {
+					return p
+				}
 			}
 		}
 	}
 	return 0
 }
-
 func truncateLine(s string, maxLen int) string {
 	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " | ")
 	if len(s) > maxLen {
@@ -706,7 +480,6 @@ func truncateLine(s string, maxLen int) string {
 	}
 	return s
 }
-
 func normalizeFleetTargetHost(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -718,8 +491,5 @@ func normalizeFleetTargetHost(raw string) string {
 	if host, _, err := net.SplitHostPort(s); err == nil {
 		s = host
 	}
-	s = strings.TrimPrefix(s, "[")
-	s = strings.TrimSuffix(s, "]")
-	s = strings.TrimSuffix(s, ".")
-	return strings.ToLower(strings.TrimSpace(s))
+	return strings.ToLower(strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(s, "["), "]"), ".")))
 }

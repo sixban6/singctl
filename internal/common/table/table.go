@@ -18,13 +18,10 @@ const (
 	AlignRight
 )
 
-// StringDisplayWidth 剥离 ANSI 控制序列后按东亚字符宽度标准计算终端显示列宽。
 func StringDisplayWidth(s string) int {
-	clean := ansiRegex.ReplaceAllString(s, "")
-	return runewidth.StringWidth(clean)
+	return runewidth.StringWidth(ansiRegex.ReplaceAllString(s, ""))
 }
 
-// TruncateWidth 按显示列宽安全截断字符串并附加 "..."（不截断半个 UTF-8 或双宽汉字）。
 func TruncateWidth(s string, maxWidth int) string {
 	if maxWidth <= 0 {
 		return ""
@@ -39,7 +36,6 @@ func TruncateWidth(s string, maxWidth int) string {
 	return runewidth.Truncate(clean, maxWidth, "...")
 }
 
-// PadString 按指定对齐方式补齐空格以达到目标显示列宽。
 func PadString(s string, targetWidth int, align Alignment) string {
 	w := StringDisplayWidth(s)
 	if w >= targetWidth {
@@ -51,8 +47,7 @@ func PadString(s string, targetWidth int, align Alignment) string {
 		return strings.Repeat(" ", pad) + s
 	case AlignCenter:
 		left := pad / 2
-		right := pad - left
-		return strings.Repeat(" ", left) + s + strings.Repeat(" ", right)
+		return strings.Repeat(" ", left) + s + strings.Repeat(" ", pad-left)
 	default:
 		return s + strings.Repeat(" ", pad)
 	}
@@ -65,20 +60,12 @@ type Table struct {
 }
 
 func New(headers ...string) *Table {
-	return &Table{
-		Headers: headers,
-		Rows:    make([][]string, 0),
-		Aligns:  make([]Alignment, len(headers)),
-	}
+	return &Table{Headers: headers, Rows: [][]string{}, Aligns: make([]Alignment, len(headers))}
 }
 
 func (t *Table) AddRow(cells ...string) {
 	row := make([]string, len(t.Headers))
-	for i := range len(t.Headers) {
-		if i < len(cells) {
-			row[i] = cells[i]
-		}
-	}
+	copy(row, cells)
 	t.Rows = append(t.Rows, row)
 }
 
@@ -88,21 +75,29 @@ func (t *Table) SetAlign(colIdx int, align Alignment) {
 	}
 }
 
+func writeBorder(sb *strings.Builder, colWidths []int, left, mid, right string) {
+	sb.WriteString(left)
+	for i, w := range colWidths {
+		sb.WriteString(strings.Repeat("─", w))
+		if i < len(colWidths)-1 {
+			sb.WriteString(mid)
+		}
+	}
+	sb.WriteString(right + "\n")
+}
+
 func (t *Table) Render() string {
 	colCount := len(t.Headers)
 	if colCount == 0 {
 		return ""
 	}
-
 	colWidths := make([]int, colCount)
 	for i, h := range t.Headers {
 		colWidths[i] = max(colWidths[i], StringDisplayWidth(h))
 	}
 	for _, row := range t.Rows {
-		for i, cell := range row {
-			if i < colCount {
-				colWidths[i] = max(colWidths[i], StringDisplayWidth(cell))
-			}
+		for i := range min(colCount, len(row)) {
+			colWidths[i] = max(colWidths[i], StringDisplayWidth(row[i]))
 		}
 	}
 	for i := range colWidths {
@@ -110,34 +105,20 @@ func (t *Table) Render() string {
 	}
 
 	var sb strings.Builder
-	sb.WriteString("┌")
-	for i, w := range colWidths {
-		sb.WriteString(strings.Repeat("─", w))
-		if i < colCount-1 {
-			sb.WriteString("┬")
-		}
-	}
-	sb.WriteString("┐\n│")
+	writeBorder(&sb, colWidths, "┌", "┬", "┐")
+	sb.WriteString("│")
 	for i, h := range t.Headers {
 		sb.WriteString(" " + PadString(h, colWidths[i]-2, AlignCenter) + " │")
 	}
-	sb.WriteString("\n├")
-	for i, w := range colWidths {
-		sb.WriteString(strings.Repeat("─", w))
-		if i < colCount-1 {
-			sb.WriteString("┼")
-		}
-	}
-	sb.WriteString("┤\n")
-
+	sb.WriteString("\n")
+	writeBorder(&sb, colWidths, "├", "┼", "┤")
 	for _, row := range t.Rows {
 		sb.WriteString("│")
 		for i := range colCount {
-			val := ""
+			val, align := "", AlignLeft
 			if i < len(row) {
 				val = row[i]
 			}
-			align := AlignLeft
 			if i < len(t.Aligns) {
 				align = t.Aligns[i]
 			}
@@ -145,14 +126,6 @@ func (t *Table) Render() string {
 		}
 		sb.WriteString("\n")
 	}
-
-	sb.WriteString("└")
-	for i, w := range colWidths {
-		sb.WriteString(strings.Repeat("─", w))
-		if i < colCount-1 {
-			sb.WriteString("┴")
-		}
-	}
-	sb.WriteString("┘\n")
+	writeBorder(&sb, colWidths, "└", "┴", "┘")
 	return sb.String()
 }

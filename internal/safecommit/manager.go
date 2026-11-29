@@ -1,4 +1,4 @@
-// 文件职责：提供远端安全回滚保险丝（Safe Commit）的状态机、0600 内存盘快照、脱离进程组看门狗调度与幂等原子回滚。
+// 文件职责：提供远端安全回滚保险丝（Safe Commit）状态机、0600 内存盘快照、脱离进程组看门狗与幂等原子回滚。
 package safecommit
 
 import (
@@ -12,25 +12,23 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"singctl/internal/common/fsx"
+	"singctl/internal/common/proc"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"singctl/internal/common/fsx"
 )
 
 const (
-	// DefaultStateDir 为默认安全回滚状态与快照根目录（落盘内存盘 /tmp，零闪存磨损）。
-	DefaultStateDir = "/tmp/singctl-safecommit"
-	// DefaultTTLSec 为未指定 TTL 时的默认倒计时秒数（3 分钟）。
-	DefaultTTLSec = 180
-	// MinTTLSec 为允许的最小回滚倒计时秒数（1 分钟）。
-	MinTTLSec = 60
-	// MaxTTLSec 为允许的最大回滚倒计时秒数（10 分钟）。
-	MaxTTLSec = 600
-
+	DefaultStateDir      = "/tmp/singctl-safecommit"
+	DefaultTTLSec        = 180
+	MinTTLSec            = 60
+	MaxTTLSec            = 600
 	stateFileName        = "state.json"
 	lastRollbackFileName = "last_rollback.json"
 	watchLogFileName     = "watch.log"
@@ -38,13 +36,10 @@ const (
 )
 
 var (
-	// ErrInvalidTTL 表示 ArmRequest.TTLSec 超出 [MinTTLSec, MaxTTLSec] 范围。
-	ErrInvalidTTL = errors.New("safecommit TTL must be between 60 and 600 seconds")
-	// ErrTokenMismatch 表示 Confirm 提供的令牌与当前激活保险丝令牌不匹配。
+	ErrInvalidTTL    = errors.New("safecommit TTL must be between 60 and 600 seconds")
 	ErrTokenMismatch = errors.New("safecommit token mismatch")
 )
 
-// State 记录当前激活态安全回滚保险丝的元数据与快照映射。
 type State struct {
 	Token             string            `json:"token"`
 	Reason            string            `json:"reason,omitzero"`
@@ -57,8 +52,6 @@ type State struct {
 	DNSEngine         string            `json:"dnsEngine,omitzero"`
 	Snapshots         map[string]string `json:"snapshots,omitzero"`
 }
-
-// RollbackRecord 记录一次安全回滚的执行结果与动作清单。
 type RollbackRecord struct {
 	Token        string   `json:"token,omitzero"`
 	Reason       string   `json:"reason,omitzero"`
@@ -68,8 +61,6 @@ type RollbackRecord struct {
 	Actions      []string `json:"actions,omitzero"`
 	Error        string   `json:"error,omitzero"`
 }
-
-// StatusReport 汇总安全回滚保险丝实时只读状态与 tailscaled OOM 免疫状态。
 type StatusReport struct {
 	Active       bool            `json:"active"`
 	State        *State          `json:"state,omitzero"`
@@ -77,8 +68,6 @@ type StatusReport struct {
 	LastRollback *RollbackRecord `json:"lastRollback,omitzero"`
 	TailscaleOOM OOMShieldStatus `json:"tailscaleOom"`
 }
-
-// ArmRequest 定义启动或续期安全回滚保险丝所需的快照与服务基线状态。
 type ArmRequest struct {
 	TTLSec            int               `json:"ttlSec"`
 	Reason            string            `json:"reason"`
@@ -87,52 +76,38 @@ type ArmRequest struct {
 	DNSEngine         string            `json:"dnsEngine"`
 	SnapshotFiles     map[string]string `json:"snapshotFiles"`
 }
-
-// RollbackOps 封装回滚阶段需要调用的外部服务恢复回调，严禁直接硬编码宿主服务管理器命令。
 type RollbackOps struct {
-	StopSingBox          func(ctx context.Context) error
-	StartOrReloadSingBox func(ctx context.Context) error
-	DisableFirewall      func(ctx context.Context) error
-	ReloadFirewall       func(ctx context.Context) error
+	StopSingBox           func(ctx context.Context) error
+	StartOrReloadSingBox  func(ctx context.Context) error
+	DisableFirewall       func(ctx context.Context) error
+	ReloadFirewall        func(ctx context.Context) error
 	ReloadDNS             func(ctx context.Context, engine string) error
 	ReloadOpenWrtNetwork  func(ctx context.Context) error
 	ReloadOpenWrtWireless func(ctx context.Context) error
 	OnRolledBack          func(rec RollbackRecord)
 }
-
-// ManagerOptions 封装 Safe Commit 管理器全部可注入依赖（零值回退生产默认实现）。
 type ManagerOptions struct {
-	StateDir      string
-	ProcRoot      string
-	NowFunc       func() time.Time
-	SpawnWatcher  func(token string) (int, error)
-	KillWatcher   func(pid int) error
-	WatchInterval time.Duration
-	RollbackOps   RollbackOps
+	StateDir, ProcRoot string
+	NowFunc            func() time.Time
+	SpawnWatcher       func(token string) (int, error)
+	KillWatcher        func(pid int) error
+	WatchInterval      time.Duration
+	RollbackOps        RollbackOps
 }
-
-// Manager 管理安全回滚保险丝的启动、确认解除、看门狗巡检与幂等回滚。
 type Manager struct {
-	mu            sync.Mutex
-	stateDir      string
-	procRoot      string
-	now           func() time.Time
-	spawnWatcher  func(token string) (int, error)
-	killWatcher   func(pid int) error
-	watchInterval time.Duration
-	ops           RollbackOps
+	mu                 sync.Mutex
+	stateDir, procRoot string
+	now                func() time.Time
+	spawnWatcher       func(token string) (int, error)
+	killWatcher        func(pid int) error
+	watchInterval      time.Duration
+	ops                RollbackOps
 }
 
-// NewManager 创建带显式依赖注入的 Safe Commit 管理器实例。
 func NewManager(opts ManagerOptions) *Manager {
 	m := &Manager{
-		stateDir:      cmp.Or(strings.TrimSpace(opts.StateDir), DefaultStateDir),
-		procRoot:      strings.TrimSpace(opts.ProcRoot),
-		now:           opts.NowFunc,
-		spawnWatcher:  opts.SpawnWatcher,
-		killWatcher:   opts.KillWatcher,
-		watchInterval: opts.WatchInterval,
-		ops:           opts.RollbackOps,
+		stateDir: cmp.Or(strings.TrimSpace(opts.StateDir), DefaultStateDir), procRoot: strings.TrimSpace(opts.ProcRoot),
+		now: opts.NowFunc, spawnWatcher: opts.SpawnWatcher, killWatcher: opts.KillWatcher, watchInterval: opts.WatchInterval, ops: opts.RollbackOps,
 	}
 	if m.now == nil {
 		m.now = time.Now
@@ -148,21 +123,14 @@ func NewManager(opts ManagerOptions) *Manager {
 	}
 	return m
 }
-
-// Arm 启动（或安全续期覆盖）安全回滚保险丝并备份已有配置文件。
 func (m *Manager) Arm(ctx context.Context, req ArmRequest) (*State, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-
-	ttl := req.TTLSec
-	if ttl == 0 {
-		ttl = DefaultTTLSec
-	}
+	ttl := cmp.Or(req.TTLSec, DefaultTTLSec)
 	if ttl < MinTTLSec || ttl > MaxTTLSec {
 		return nil, fmt.Errorf("%w: got %d", ErrInvalidTTL, req.TTLSec)
 	}
-
 	sortedNames := slices.Sorted(maps.Keys(req.SnapshotFiles))
 	for _, name := range sortedNames {
 		if err := validateSnapshotName(name); err != nil {
@@ -172,101 +140,43 @@ func (m *Manager) Arm(ctx context.Context, req ArmRequest) (*State, error) {
 			return nil, fmt.Errorf("snapshot %q: %w", name, err)
 		}
 	}
-
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
 	if err := m.ensureStateDir(); err != nil {
 		return nil, err
 	}
-
-	prevState, _ := m.readStateFile()
+	prevState, _ := readJSONFile[State](m.statePath())
 	nowUnix := m.now().Unix()
-	inheritPrevBaseline := prevState != nil && prevState.Token != "" && nowUnix < prevState.DeadlineUnix
-
 	token, err := generateRandomToken()
 	if err != nil {
 		return nil, fmt.Errorf("generate token: %w", err)
 	}
-
 	snapDir := filepath.Join(m.stateDir, snapshotsDirName, token)
-	snapshots := make(map[string]string, len(sortedNames))
-	for _, name := range sortedNames {
-		srcPath := filepath.Clean(strings.TrimSpace(req.SnapshotFiles[name]))
-		var raw []byte
-		inherited := false
-		if inheritPrevBaseline && prevState.Snapshots[name] == srcPath {
-			prevSnapFile := filepath.Join(m.stateDir, snapshotsDirName, prevState.Token, name)
-			if prevRaw, rErr := os.ReadFile(prevSnapFile); rErr == nil {
-				raw = prevRaw
-				inherited = true
-			}
-		}
-		if !inherited {
-			info, statErr := os.Stat(srcPath)
-			if errors.Is(statErr, os.ErrNotExist) {
-				continue
-			}
-			if statErr != nil {
-				_ = os.RemoveAll(snapDir)
-				return nil, fmt.Errorf("stat snapshot source %s: %w", srcPath, statErr)
-			}
-			if info.IsDir() {
-				_ = os.RemoveAll(snapDir)
-				return nil, fmt.Errorf("snapshot source %s is a directory", srcPath)
-			}
-
-			var readErr error
-			raw, readErr = os.ReadFile(srcPath)
-			if readErr != nil {
-				_ = os.RemoveAll(snapDir)
-				return nil, fmt.Errorf("read snapshot source %s: %w", srcPath, readErr)
-			}
-		}
-		if mkErr := os.MkdirAll(snapDir, 0700); mkErr != nil {
-			_ = os.RemoveAll(snapDir)
-			return nil, fmt.Errorf("mkdir snapshot dir: %w", mkErr)
-		}
-		_ = os.Chmod(snapDir, 0700)
-		dstPath := filepath.Join(snapDir, name)
-		if wErr := fsx.WriteAtomic0600(dstPath, raw); wErr != nil {
-			_ = os.RemoveAll(snapDir)
-			return nil, fmt.Errorf("write snapshot %s: %w", name, wErr)
-		}
-		snapshots[name] = srcPath
+	snapshots, err := m.stageSnapshots(sortedNames, req.SnapshotFiles, snapDir, prevState, prevState != nil && prevState.Token != "" && nowUnix < prevState.DeadlineUnix)
+	if err != nil {
+		_ = os.RemoveAll(snapDir)
+		return nil, err
 	}
-
 	st := State{
-		Token:             token,
-		Reason:            strings.TrimSpace(req.Reason),
-		ArmedAt:           nowUnix,
-		DeadlineUnix:      nowUnix + int64(ttl),
-		TTLSec:            ttl,
-		SingBoxWasRunning: req.SingBoxWasRunning,
-		FirewallWasActive: req.FirewallWasActive,
-		DNSEngine:         strings.TrimSpace(req.DNSEngine),
-		Snapshots:         snapshots,
+		Token: token, Reason: strings.TrimSpace(req.Reason), ArmedAt: nowUnix, DeadlineUnix: nowUnix + int64(ttl),
+		TTLSec: ttl, SingBoxWasRunning: req.SingBoxWasRunning, FirewallWasActive: req.FirewallWasActive,
+		DNSEngine: strings.TrimSpace(req.DNSEngine), Snapshots: snapshots,
 	}
-
-	// 先落盘 state.json 再拉起 watcher，彻底消除 watcher 先醒来读不到 token 的竞态。
-	if err := m.writeStateFile(st); err != nil {
+	if err := writeJSONAtomic0600(m.statePath(), st); err != nil {
 		_ = os.RemoveAll(snapDir)
 		return nil, fmt.Errorf("write state: %w", err)
 	}
-
 	watcherPID, err := m.spawnWatcher(token)
 	if err != nil {
-		// 若拉起看门狗失败，撤销本次半激活态以免遗留无看护保险丝。
-		if cur, rErr := m.readStateFile(); rErr == nil && cur.Token == token {
+		if m.stateTokenMatches(token) {
 			_ = os.Remove(m.statePath())
 		}
 		_ = os.RemoveAll(snapDir)
 		return nil, fmt.Errorf("spawn watcher: %w", err)
 	}
-
 	st.WatcherPID = watcherPID
-	if cur, rErr := m.readStateFile(); rErr == nil && cur.Token == token {
-		if err := m.writeStateFile(st); err != nil {
+	if m.stateTokenMatches(token) {
+		if err := writeJSONAtomic0600(m.statePath(), st); err != nil {
 			_ = m.killWatcher(watcherPID)
 			_ = os.Remove(m.statePath())
 			_ = os.RemoveAll(snapDir)
@@ -275,8 +185,6 @@ func (m *Manager) Arm(ctx context.Context, req ArmRequest) (*State, error) {
 	} else {
 		_ = m.killWatcher(watcherPID)
 	}
-
-	// 优雅回收上一轮未过期保险丝的旧 watcher 与快照目录。
 	if prevState != nil {
 		if prevState.WatcherPID > 0 && prevState.WatcherPID != watcherPID {
 			_ = m.killWatcher(prevState.WatcherPID)
@@ -285,29 +193,62 @@ func (m *Manager) Arm(ctx context.Context, req ArmRequest) (*State, error) {
 			_ = os.RemoveAll(filepath.Join(m.stateDir, snapshotsDirName, prevState.Token))
 		}
 	}
-
 	out := cloneState(st)
 	return &out, nil
 }
-
-// Confirm 确认变更有效并原子解除安全回滚保险丝。
+func (m *Manager) stateTokenMatches(token string) bool {
+	cur, err := readJSONFile[State](m.statePath())
+	return err == nil && cur.Token == token
+}
+func (m *Manager) stageSnapshots(names []string, files map[string]string, snapDir string, prev *State, inheritPrev bool) (map[string]string, error) {
+	snapshots := make(map[string]string, len(names))
+	for _, name := range names {
+		srcPath := filepath.Clean(strings.TrimSpace(files[name]))
+		var raw []byte
+		var inherited bool
+		if inheritPrev && prev.Snapshots[name] == srcPath {
+			if prevRaw, err := os.ReadFile(filepath.Join(m.stateDir, snapshotsDirName, prev.Token, name)); err == nil {
+				raw, inherited = prevRaw, true
+			}
+		}
+		if !inherited {
+			info, err := os.Stat(srcPath)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("stat snapshot source %s: %w", srcPath, err)
+			}
+			if info.IsDir() {
+				return nil, fmt.Errorf("snapshot source %s is a directory", srcPath)
+			}
+			if raw, err = os.ReadFile(srcPath); err != nil {
+				return nil, fmt.Errorf("read snapshot source %s: %w", srcPath, err)
+			}
+		}
+		if err := ensurePrivateDir(snapDir); err != nil {
+			return nil, fmt.Errorf("mkdir snapshot dir: %w", err)
+		}
+		if err := fsx.WriteAtomic0600(filepath.Join(snapDir, name), raw); err != nil {
+			return nil, fmt.Errorf("write snapshot %s: %w", name, err)
+		}
+		snapshots[name] = srcPath
+	}
+	return snapshots, nil
+}
 func (m *Manager) Confirm(token string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	st, err := m.readStateFile()
+	st, err := readJSONFile[State](m.statePath())
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
 		return false, err
 	}
-
-	want := strings.TrimSpace(token)
-	if want != "" && subtle.ConstantTimeCompare([]byte(want), []byte(st.Token)) != 1 {
+	if want := strings.TrimSpace(token); want != "" && subtle.ConstantTimeCompare([]byte(want), []byte(st.Token)) != 1 {
 		return false, ErrTokenMismatch
 	}
-
 	claimed, claimedPath, err := m.claimStateFile("confirm")
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -316,21 +257,15 @@ func (m *Manager) Confirm(token string) (bool, error) {
 		return false, err
 	}
 	_ = os.Remove(claimedPath)
-
 	m.cleanupSnapshots(claimed.Token)
-	if claimed.WatcherPID > 0 && claimed.WatcherPID != os.Getpid() {
-		_ = m.killWatcher(claimed.WatcherPID)
-	}
+	m.stopWatcherIfOther(claimed.WatcherPID)
 	return true, nil
 }
-
-// Rollback 幂等执行配置原子还原与服务恢复，落盘 last_rollback.json 并触发回调。
 func (m *Manager) Rollback(ctx context.Context, trigger string) (*RollbackRecord, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	trigger = cmp.Or(strings.TrimSpace(trigger), "manual")
-
 	m.mu.Lock()
 	st, claimedPath, claimErr := m.claimStateFile("rollback")
 	if claimErr != nil {
@@ -341,36 +276,30 @@ func (m *Manager) Rollback(ctx context.Context, trigger string) (*RollbackRecord
 		return nil, claimErr
 	}
 	_ = os.Remove(claimedPath)
-
 	var actions []string
 	var errs []error
-	allRestored := true
-	restoredNonWirelessUCI := false
-	restoredWirelessUCI := false
-
+	allRestored, restoredNonWirelessUCI, restoredWirelessUCI := true, false, false
 	for _, name := range slices.Sorted(maps.Keys(st.Snapshots)) {
 		origPath := st.Snapshots[name]
-		if vErr := validateSnapshotName(name); vErr != nil {
-			allRestored = false
-			errs = append(errs, vErr)
+		if err := validateSnapshotName(name); err != nil {
+			allRestored, errs = false, append(errs, err)
 			continue
 		}
-		if vErr := validateSnapshotPath(origPath); vErr != nil {
-			allRestored = false
-			errs = append(errs, fmt.Errorf("restore %q: %w", name, vErr))
+		if err := validateSnapshotPath(origPath); err != nil {
+			allRestored, errs = false, append(errs, fmt.Errorf("restore %q: %w", name, err))
 			continue
 		}
-
-		snapPath := m.resolveSnapshotFile(st.Token, name)
-		data, readErr := os.ReadFile(snapPath)
+		snapFile := filepath.Join(m.stateDir, snapshotsDirName, st.Token, name)
+		if _, err := os.Stat(snapFile); err != nil {
+			snapFile = filepath.Join(m.stateDir, snapshotsDirName, name)
+		}
+		data, readErr := os.ReadFile(snapFile)
 		if readErr != nil {
-			allRestored = false
-			errs = append(errs, fmt.Errorf("read snapshot %s: %w", name, readErr))
+			allRestored, errs = false, append(errs, fmt.Errorf("read snapshot %s: %w", name, readErr))
 			continue
 		}
 		if wErr := fsx.WriteAtomic0600(origPath, data); wErr != nil {
-			allRestored = false
-			errs = append(errs, fmt.Errorf("restore %s -> %s: %w", name, origPath, wErr))
+			allRestored, errs = false, append(errs, fmt.Errorf("restore %s -> %s: %w", name, origPath, wErr))
 			continue
 		}
 		if name == "uci_wireless" || origPath == "/etc/config/wireless" {
@@ -380,97 +309,59 @@ func (m *Manager) Rollback(ctx context.Context, trigger string) (*RollbackRecord
 		}
 		actions = append(actions, fmt.Sprintf("restore:%s->%s", name, origPath))
 	}
-
 	if allRestored {
 		m.cleanupSnapshots(st.Token)
 	}
-	if st.WatcherPID > 0 && st.WatcherPID != os.Getpid() {
-		_ = m.killWatcher(st.WatcherPID)
+	m.stopWatcherIfOther(st.WatcherPID)
+	runStep := func(action, errPrefix string, fn func(context.Context) error) {
+		if fn == nil {
+			return
+		}
+		if err := fn(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", errPrefix, err))
+		}
+		actions = append(actions, action)
 	}
-
-	if restoredNonWirelessUCI && m.ops.ReloadOpenWrtNetwork != nil {
-		if err := m.ops.ReloadOpenWrtNetwork(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("reload openwrt network: %w", err))
-		}
-		actions = append(actions, "openwrt_network:reload")
-	} else if restoredWirelessUCI && m.ops.ReloadOpenWrtWireless != nil {
-		if err := m.ops.ReloadOpenWrtWireless(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("reload openwrt wireless: %w", err))
-		}
-		actions = append(actions, "openwrt_wireless:reload")
-	} else if restoredWirelessUCI && m.ops.ReloadOpenWrtNetwork != nil {
-		if err := m.ops.ReloadOpenWrtNetwork(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("reload openwrt network: %w", err))
-		}
-		actions = append(actions, "openwrt_network:reload")
+	if restoredNonWirelessUCI || (restoredWirelessUCI && m.ops.ReloadOpenWrtWireless == nil) {
+		runStep("openwrt_network:reload", "reload openwrt network", m.ops.ReloadOpenWrtNetwork)
+	} else if restoredWirelessUCI {
+		runStep("openwrt_wireless:reload", "reload openwrt wireless", m.ops.ReloadOpenWrtWireless)
 	}
-
-	// 严格按回滚恢复序执行全部回调；单项出错绝不阻断其余关键服务恢复。
 	if st.SingBoxWasRunning {
-		if m.ops.StartOrReloadSingBox != nil {
-			if err := m.ops.StartOrReloadSingBox(ctx); err != nil {
-				errs = append(errs, fmt.Errorf("start/reload sing-box: %w", err))
-			}
-			actions = append(actions, "sing-box:start_or_reload")
-		}
+		runStep("sing-box:start_or_reload", "start/reload sing-box", m.ops.StartOrReloadSingBox)
 	} else {
-		if m.ops.StopSingBox != nil {
-			if err := m.ops.StopSingBox(ctx); err != nil {
-				errs = append(errs, fmt.Errorf("stop sing-box: %w", err))
-			}
-			actions = append(actions, "sing-box:stop")
-		}
+		runStep("sing-box:stop", "stop sing-box", m.ops.StopSingBox)
 	}
-
 	if st.FirewallWasActive {
-		if m.ops.ReloadFirewall != nil {
-			if err := m.ops.ReloadFirewall(ctx); err != nil {
-				errs = append(errs, fmt.Errorf("reload firewall: %w", err))
-			}
-			actions = append(actions, "firewall:reload")
-		}
+		runStep("firewall:reload", "reload firewall", m.ops.ReloadFirewall)
 	} else {
-		if m.ops.DisableFirewall != nil {
-			if err := m.ops.DisableFirewall(ctx); err != nil {
-				errs = append(errs, fmt.Errorf("disable firewall: %w", err))
-			}
-			actions = append(actions, "firewall:disable")
-		}
+		runStep("firewall:disable", "disable firewall", m.ops.DisableFirewall)
 	}
-
 	if engine := strings.TrimSpace(st.DNSEngine); engine != "" && m.ops.ReloadDNS != nil {
-		if err := m.ops.ReloadDNS(ctx, engine); err != nil {
-			errs = append(errs, fmt.Errorf("reload dns (%s): %w", engine, err))
-		}
-		actions = append(actions, "dns:reload:"+engine)
+		runStep("dns:reload:"+engine, fmt.Sprintf("reload dns (%s)", engine), func(c context.Context) error { return m.ops.ReloadDNS(c, engine) })
 	}
-
 	joinedErr := errors.Join(errs...)
-	rec := RollbackRecord{
-		Token:        st.Token,
-		Reason:       st.Reason,
-		RolledBackAt: m.now().Unix(),
-		Trigger:      trigger,
-		Success:      joinedErr == nil,
-		Actions:      actions,
-	}
+	rec := RollbackRecord{Token: st.Token, Reason: st.Reason, RolledBackAt: m.now().Unix(), Trigger: trigger, Success: joinedErr == nil, Actions: actions}
 	if joinedErr != nil {
 		rec.Error = joinedErr.Error()
 	}
-
-	if wErr := m.writeLastRollback(rec); wErr != nil {
+	if err := m.ensureStateDir(); err != nil {
+		joinedErr = errors.Join(joinedErr, fmt.Errorf("persist last_rollback: %w", err))
+	} else if wErr := writeJSONAtomic0600(m.lastRollbackPath(), rec); wErr != nil {
 		joinedErr = errors.Join(joinedErr, fmt.Errorf("persist last_rollback: %w", wErr))
 	}
 	onRolledBack := m.ops.OnRolledBack
 	m.mu.Unlock()
-
 	if onRolledBack != nil {
 		onRolledBack(rec)
 	}
 	return &rec, joinedErr
 }
-
-// Watch 持续轮询 state.json，在被解除或令牌变更时退出，超时即触发安全回滚。
+func (m *Manager) stopWatcherIfOther(pid int) {
+	if pid > 0 && pid != os.Getpid() {
+		_ = m.killWatcher(pid)
+	}
+}
 func (m *Manager) Watch(ctx context.Context, token string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -479,14 +370,13 @@ func (m *Manager) Watch(ctx context.Context, token string) error {
 	if trimmed == "" {
 		return errors.New("watch token must not be empty")
 	}
-
-	checkOnce := func() (done bool, err error) {
-		st, readErr := m.readStateFile()
-		if readErr != nil {
-			if errors.Is(readErr, os.ErrNotExist) {
+	checkOnce := func() (bool, error) {
+		st, err := readJSONFile[State](m.statePath())
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
 				return true, nil
 			}
-			return true, readErr
+			return true, err
 		}
 		if st.Token != trimmed {
 			return true, nil
@@ -497,14 +387,11 @@ func (m *Manager) Watch(ctx context.Context, token string) error {
 		}
 		return false, nil
 	}
-
 	if done, err := checkOnce(); done {
 		return err
 	}
-
 	ticker := time.NewTicker(m.watchInterval)
 	defer ticker.Stop()
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -516,60 +403,49 @@ func (m *Manager) Watch(ctx context.Context, token string) error {
 		}
 	}
 }
-
-// Status 毫秒级只读返回保险丝激活态、剩余秒数、最近回滚记录与 Tailscale OOM 免疫状态。
 func (m *Manager) Status() StatusReport {
-	rep := StatusReport{
-		TailscaleOOM: InspectTailscaledOOM(m.procRoot),
-	}
-	if st, err := m.readStateFile(); err == nil && st != nil {
+	rep := StatusReport{TailscaleOOM: InspectTailscaledOOM(m.procRoot)}
+	if st, err := readJSONFile[State](m.statePath()); err == nil && st != nil {
 		cp := cloneState(*st)
-		rep.Active = true
-		rep.State = &cp
-		rep.RemainingSec = max(0, st.DeadlineUnix-m.now().Unix())
+		rep.Active, rep.State, rep.RemainingSec = true, &cp, max(0, st.DeadlineUnix-m.now().Unix())
 	}
-	if rec, err := m.readLastRollback(); err == nil && rec != nil {
+	if rec, err := readJSONFile[RollbackRecord](m.lastRollbackPath()); err == nil && rec != nil {
 		rep.LastRollback = rec
 	}
 	return rep
 }
-
-func (m *Manager) statePath() string {
-	return filepath.Join(m.stateDir, stateFileName)
-}
-
-func (m *Manager) lastRollbackPath() string {
-	return filepath.Join(m.stateDir, lastRollbackFileName)
-}
-
+func (m *Manager) statePath() string        { return filepath.Join(m.stateDir, stateFileName) }
+func (m *Manager) lastRollbackPath() string { return filepath.Join(m.stateDir, lastRollbackFileName) }
 func (m *Manager) ensureStateDir() error {
-	if err := os.MkdirAll(m.stateDir, 0700); err != nil {
+	if err := ensurePrivateDir(m.stateDir); err != nil {
 		return fmt.Errorf("mkdir state dir %s: %w", m.stateDir, err)
 	}
-	return os.Chmod(m.stateDir, 0700)
+	return nil
 }
-
-func (m *Manager) readStateFile() (*State, error) {
-	raw, err := os.ReadFile(m.statePath())
+func ensurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	return os.Chmod(dir, 0700)
+}
+func readJSONFile[T any](path string) (*T, error) {
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	var st State
-	if err := json.Unmarshal(raw, &st); err != nil {
-		return nil, fmt.Errorf("parse state.json: %w", err)
+	var out T
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", filepath.Base(path), err)
 	}
-	return &st, nil
+	return &out, nil
 }
-
-func (m *Manager) writeStateFile(st State) error {
-	raw, err := json.MarshalIndent(st, "", "  ")
+func writeJSONAtomic0600(path string, v any) error {
+	raw, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	return fsx.WriteAtomic0600(m.statePath(), append(raw, '\n'))
+	return fsx.WriteAtomic0600(path, append(raw, '\n'))
 }
-
-// claimStateFile 通过同目录原子 rename 独占认领 state.json，彻底防止跨进程/跨协程 Confirm 与 Rollback 双重触发。
 func (m *Manager) claimStateFile(op string) (*State, string, error) {
 	suffix, err := generateRandomToken()
 	if err != nil {
@@ -579,50 +455,13 @@ func (m *Manager) claimStateFile(op string) (*State, string, error) {
 	if err := os.Rename(m.statePath(), claimPath); err != nil {
 		return nil, "", err
 	}
-	raw, err := os.ReadFile(claimPath)
+	st, err := readJSONFile[State](claimPath)
 	if err != nil {
 		_ = os.Remove(claimPath)
 		return nil, "", err
 	}
-	var st State
-	if err := json.Unmarshal(raw, &st); err != nil {
-		_ = os.Remove(claimPath)
-		return nil, "", fmt.Errorf("parse claimed state.json: %w", err)
-	}
-	return &st, claimPath, nil
+	return st, claimPath, nil
 }
-
-func (m *Manager) writeLastRollback(rec RollbackRecord) error {
-	if err := m.ensureStateDir(); err != nil {
-		return err
-	}
-	raw, err := json.MarshalIndent(rec, "", "  ")
-	if err != nil {
-		return err
-	}
-	return fsx.WriteAtomic0600(m.lastRollbackPath(), append(raw, '\n'))
-}
-
-func (m *Manager) readLastRollback() (*RollbackRecord, error) {
-	raw, err := os.ReadFile(m.lastRollbackPath())
-	if err != nil {
-		return nil, err
-	}
-	var rec RollbackRecord
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		return nil, err
-	}
-	return &rec, nil
-}
-
-func (m *Manager) resolveSnapshotFile(token, name string) string {
-	tokenScoped := filepath.Join(m.stateDir, snapshotsDirName, token, name)
-	if _, err := os.Stat(tokenScoped); err == nil {
-		return tokenScoped
-	}
-	return filepath.Join(m.stateDir, snapshotsDirName, name)
-}
-
 func (m *Manager) cleanupSnapshots(token string) {
 	if token != "" {
 		_ = os.RemoveAll(filepath.Join(m.stateDir, snapshotsDirName, token))
@@ -632,7 +471,6 @@ func (m *Manager) cleanupSnapshots(token string) {
 		_ = os.Remove(snapsRoot)
 	}
 }
-
 func generateRandomToken() (string, error) {
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {
@@ -640,23 +478,17 @@ func generateRandomToken() (string, error) {
 	}
 	return hex.EncodeToString(buf), nil
 }
-
 func validateSnapshotName(name string) error {
-	if name == "" || name == "." || name == ".." {
+	if name == "" || name == "." || name == ".." || strings.Contains(name, "..") || strings.ContainsAny(name, `/\`) {
 		return fmt.Errorf("invalid snapshot logical name %q", name)
 	}
-	if strings.Contains(name, "..") || strings.ContainsAny(name, `/\`) {
-		return fmt.Errorf("snapshot logical name %q contains illegal path separator", name)
-	}
 	for i := range len(name) {
-		c := name[i]
-		if c < 0x20 || c == 0x7f {
+		if name[i] < 0x20 || name[i] == 0x7f {
 			return fmt.Errorf("snapshot logical name %q contains control characters", name)
 		}
 	}
 	return nil
 }
-
 func validateSnapshotPath(p string) error {
 	trimmed := strings.TrimSpace(p)
 	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
@@ -667,10 +499,142 @@ func validateSnapshotPath(p string) error {
 	}
 	return nil
 }
-
 func cloneState(st State) State {
-	if st.Snapshots != nil {
-		st.Snapshots = maps.Clone(st.Snapshots)
-	}
+	st.Snapshots = maps.Clone(st.Snapshots)
 	return st
+}
+func (m *Manager) spawnDefaultWatcher(token string) (int, error) {
+	if err := validateTokenFormat(token); err != nil {
+		return 0, err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return 0, fmt.Errorf("resolve executable: %w", err)
+	}
+	if err := m.ensureStateDir(); err != nil {
+		return 0, err
+	}
+	logPath := filepath.Join(m.stateDir, watchLogFileName)
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return 0, fmt.Errorf("open watcher log: %w", err)
+	}
+	_ = os.Chmod(logPath, 0600)
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		_ = logFile.Close()
+		return 0, fmt.Errorf("open devnull: %w", err)
+	}
+	cmd := exec.Command(exe, "safe-commit", "_watch", "--token", token)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = devNull, logFile, logFile
+	setWatcherDetached(cmd)
+	startErr := cmd.Start()
+	_ = devNull.Close()
+	_ = logFile.Close()
+	if startErr != nil {
+		return 0, fmt.Errorf("start watcher process: %w", startErr)
+	}
+	pid := cmd.Process.Pid
+	go func() { _ = cmd.Wait() }()
+	return pid, nil
+}
+func defaultKillWatcher(pid int) error {
+	if pid <= 0 || pid == os.Getpid() || !proc.IsAlive(pid) {
+		return nil
+	}
+	cmdline := proc.ReadCmdline(pid)
+	if !slices.Contains(cmdline, "safe-commit") || !slices.Contains(cmdline, "_watch") {
+		return nil
+	}
+	return proc.TerminateGracefully(pid, 2*time.Second, time.Second)
+}
+func validateTokenFormat(token string) error {
+	if token == "" || len(token) > 128 {
+		return errors.New("invalid watcher token length")
+	}
+	for i := range len(token) {
+		if c := token[i]; !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_') {
+			return fmt.Errorf("invalid character in watcher token")
+		}
+	}
+	return nil
+}
+
+const (
+	tailscaledCommName = "tailscaled"
+	oomImmuneScoreAdj  = -1000
+)
+
+var ErrTailscaledNotFound = errors.New("tailscaled process not found")
+
+type OOMShieldStatus struct {
+	Found     bool   `json:"found"`
+	PID       int    `json:"pid,omitzero"`
+	ScoreAdj  int    `json:"scoreAdj"`
+	Protected bool   `json:"protected"`
+	Message   string `json:"message,omitzero"`
+}
+
+// InspectTailscaledOOM 扫描 procRoot（空值在 Linux 默认 /proc）检测 tailscaled 进程及其 oom_score_adj。
+func InspectTailscaledOOM(procRoot string) OOMShieldStatus {
+	trimmed := strings.TrimSpace(procRoot)
+	if trimmed == "" && runtime.GOOS != "linux" {
+		return OOMShieldStatus{Message: "当前系统平台不支持 OOM 免疫探测"}
+	}
+	root := cmp.Or(trimmed, "/proc")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return OOMShieldStatus{Message: "无法读取系统进程信息"}
+	}
+	pids := make([]int, 0, 32)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			if pid, convErr := strconv.Atoi(entry.Name()); convErr == nil && pid > 0 {
+				pids = append(pids, pid)
+			}
+		}
+	}
+	slices.Sort(pids)
+	for _, pid := range pids {
+		pidDir := filepath.Join(root, strconv.Itoa(pid))
+		rawComm, readErr := os.ReadFile(filepath.Join(pidDir, "comm"))
+		if readErr != nil || strings.TrimSpace(string(rawComm)) != tailscaledCommName {
+			continue
+		}
+		rawAdj, adjErr := os.ReadFile(filepath.Join(pidDir, "oom_score_adj"))
+		if adjErr != nil {
+			return OOMShieldStatus{Found: true, PID: pid, Message: "已检测到 tailscaled，暂无法读取其内存保护状态"}
+		}
+		score, parseErr := strconv.Atoi(strings.TrimSpace(string(rawAdj)))
+		if parseErr != nil {
+			return OOMShieldStatus{Found: true, PID: pid, Message: "已检测到 tailscaled，内存保护状态异常"}
+		}
+		protected := score <= oomImmuneScoreAdj
+		msg := "tailscaled 尚未开启内存防误杀保护"
+		if protected {
+			msg = "tailscaled 已开启内存防误杀保护"
+		}
+		return OOMShieldStatus{Found: true, PID: pid, ScoreAdj: score, Protected: protected, Message: msg}
+	}
+	return OOMShieldStatus{Message: "未检测到运行中的 tailscaled 进程"}
+}
+
+// ProtectTailscaledOOM 为运行中的 tailscaled 写入 oom_score_adj=-1000（已受保护时幂等返回）。
+func ProtectTailscaledOOM(procRoot string) (OOMShieldStatus, error) {
+	status := InspectTailscaledOOM(procRoot)
+	if !status.Found {
+		return status, ErrTailscaledNotFound
+	}
+	if status.Protected {
+		return status, nil
+	}
+	adjPath := filepath.Join(cmp.Or(strings.TrimSpace(procRoot), "/proc"), strconv.Itoa(status.PID), "oom_score_adj")
+	if err := os.WriteFile(adjPath, []byte(strconv.Itoa(oomImmuneScoreAdj)), 0644); err != nil {
+		return status, fmt.Errorf("write %s: %w", adjPath, err)
+	}
+	updated := InspectTailscaledOOM(procRoot)
+	if !updated.Found || !updated.Protected {
+		return updated, fmt.Errorf("oom_score_adj verification failed for tailscaled pid %d (got %d)", status.PID, updated.ScoreAdj)
+	}
+	return updated, nil
 }

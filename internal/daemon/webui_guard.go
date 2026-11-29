@@ -1,10 +1,11 @@
-// 文件职责：实现客户端 WebUI 保活自愈（单进程合体模式协程 panic 隔离与退避拉起 + 独立后台模式状态与回环 HTTP 探活自愈）。
+// 文件职责：实现守护进程主动告警分发、OOM 免疫、宿主机资源预警、审计高危观察及 WebUI 保活自愈（合体模式+独立模式）。
 package daemon
 
 import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -12,20 +13,29 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
-	"sync"
-	"time"
-
+	"singctl/internal/audit"
 	"singctl/internal/common/execx"
 	"singctl/internal/common/proc"
+	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/logger"
 	"singctl/internal/notify"
 	"singctl/internal/platform/servicemgr"
+	"singctl/internal/safecommit"
 	"singctl/internal/updater"
+	"slices"
+	"strings"
+	"sync"
+	"time"
 )
 
 const (
+	resourceDiskWarnUsedPct        = 88
+	resourceDiskCritUsedPct        = 92
+	resourceDiskCritAvailBytes     = 8 * 1024 * 1024
+	resourceMemCritAvailBytes      = 48 * 1024 * 1024
+	maxTrackedLANMACs              = 512
+	defaultAuditAlertScanInterval  = 60 * time.Second
 	standaloneWebStateName         = "singctl-web.pid"
 	standaloneWebServiceName       = "singctl-web"
 	defaultStandaloneWebConfirm    = 5 * time.Second
@@ -34,7 +44,213 @@ const (
 	defaultStandaloneRestartTimout = 20 * time.Second
 )
 
-// WebStateSnapshot 描述独立后台 WebUI 状态文件（/tmp/singctl-web.pid）的只读快照。
+type resourceGuardState struct {
+	mu                              sync.Mutex
+	diskAlertActive, memAlertActive bool
+	diskAlertKey                    string
+}
+type auditNotifyGuard struct {
+	mu            sync.Mutex
+	seeded        bool
+	knownMACs     map[string]struct{}
+	knownMACOrder []string
+	lastScanAt    time.Time
+}
+
+func (g *auditNotifyGuard) recordMACLocked(mac string) {
+	if _, exists := g.knownMACs[mac]; exists {
+		return
+	}
+	if len(g.knownMACOrder) >= maxTrackedLANMACs {
+		delete(g.knownMACs, g.knownMACOrder[0])
+		copy(g.knownMACOrder, g.knownMACOrder[1:])
+		g.knownMACOrder = g.knownMACOrder[:len(g.knownMACOrder)-1]
+	}
+	g.knownMACs[mac], g.knownMACOrder = struct{}{}, append(g.knownMACOrder, mac)
+}
+func (d *Daemon) Notifier() *notify.Dispatcher {
+	if d == nil {
+		return nil
+	}
+	return d.notifier
+}
+func (d *Daemon) emitNotify(ev notify.Event) {
+	if d != nil && d.notifier != nil {
+		d.notifier.Emit(ev)
+	}
+}
+func (d *Daemon) GuardTailscaleOOMOnce() bool {
+	if d == nil {
+		return false
+	}
+	cfg := d.currentConfig()
+	if cfg == nil || !cfg.SafeCommit.IsProtectTailscaleOOM() || (d.protectOOMFn == nil && strings.TrimSpace(d.oomProcRoot) == "" && runtime.GOOS != "linux") {
+		return false
+	}
+	protectFn := d.protectOOMFn
+	if protectFn == nil {
+		protectFn = safecommit.ProtectTailscaledOOM
+	}
+	st, err := protectFn(d.oomProcRoot)
+	if err != nil {
+		if !errors.Is(err, safecommit.ErrTailscaledNotFound) {
+			logger.Warn("[Watchdog] 维护 tailscaled OOM 免疫保护失败: %v", err)
+		}
+		return false
+	}
+	if !st.Protected {
+		return false
+	}
+	d.oomGuardMu.Lock()
+	changedPID := st.PID > 0 && st.PID != d.lastOOMProtectedPID
+	if changedPID {
+		d.lastOOMProtectedPID = st.PID
+	}
+	d.oomGuardMu.Unlock()
+	if changedPID {
+		logger.Info("[Watchdog] 已为 tailscaled (PID %d) 锁定 OOM 免疫保护 (oom_score_adj=%d)", st.PID, st.ScoreAdj)
+	}
+	return true
+}
+func (d *Daemon) CheckHostResourcesOnce() {
+	if d == nil || d.resourceGuard == nil {
+		return
+	}
+	if cfg := d.currentConfig(); cfg != nil && !cfg.Watchdog.Guards.IsResourceGuardEnabled() {
+		return
+	}
+	var tel sysinfo.HostTelemetry
+	if d.telemetryDeps != nil {
+		tel = sysinfo.CollectHostTelemetryWithDeps(d.cpuSampler, *d.telemetryDeps)
+	} else {
+		tel = sysinfo.CollectHostTelemetry(d.cpuSampler)
+	}
+	d.evaluateDiskResource(tel.Disk)
+	if tel.Mem.TotalBytes > 0 {
+		availMiB, totalMiB := float64(tel.Mem.AvailBytes)/(1024*1024), float64(tel.Mem.TotalBytes)/(1024*1024)
+		d.transitionAlert(&d.resourceGuard.memAlertActive, nil, tel.Mem.AvailBytes < resourceMemCritAvailBytes, "mem:avail", notify.SeverityCritical,
+			"宿主机可用内存告急", fmt.Sprintf("当前 MemAvailable 仅剩 %.1f MiB / %.1f MiB（阈值 48 MiB），存在 OOM 风险。", availMiB, totalMiB),
+			"宿主机可用内存已恢复", fmt.Sprintf("当前 MemAvailable 已恢复至 %.1f MiB / %.1f MiB。", availMiB, totalMiB))
+	}
+}
+func (d *Daemon) transitionAlert(active *bool, keyStore *string, breached bool, dedupKey string, sev notify.Severity, alertTitle, alertBody, recoverTitle, recoverBody string) {
+	d.resourceGuard.mu.Lock()
+	wasActive, prevKey := *active, dedupKey
+	if keyStore != nil {
+		prevKey = cmp.Or(*keyStore, dedupKey)
+	}
+	if breached {
+		*active = true
+		if keyStore != nil {
+			*keyStore = dedupKey
+		}
+	} else if wasActive {
+		*active = false
+	}
+	d.resourceGuard.mu.Unlock()
+	if breached {
+		d.emitNotify(notify.Event{Type: notify.EventResourceGuard, Severity: sev, DedupKey: dedupKey, Title: alertTitle, Body: alertBody})
+	} else if wasActive {
+		d.emitNotify(notify.Event{Type: notify.EventResourceGuard, Severity: notify.SeverityInfo, DedupKey: prevKey, Title: recoverTitle, Body: recoverBody, Resolved: true})
+	}
+}
+func (d *Daemon) evaluateDiskResource(disk sysinfo.DiskTelemetry) {
+	if disk.TotalBytes == 0 {
+		return
+	}
+	mount, breached, sev := cmp.Or(strings.TrimSpace(disk.MountPath), "/"), disk.UsedPercent >= resourceDiskWarnUsedPct || disk.AvailBytes < resourceDiskCritAvailBytes, notify.SeverityWarn
+	if disk.UsedPercent >= resourceDiskCritUsedPct || disk.AvailBytes < resourceDiskCritAvailBytes {
+		sev = notify.SeverityCritical
+	}
+	availMiB := float64(disk.AvailBytes) / (1024 * 1024)
+	d.transitionAlert(&d.resourceGuard.diskAlertActive, &d.resourceGuard.diskAlertKey, breached, "disk:"+mount, sev,
+		fmt.Sprintf("存储空间告急 (%s)", mount), fmt.Sprintf("%s 已用 %d%%，剩余 %.1f MiB，请及时清理日志或缓存防止升级/写入失败。", mount, disk.UsedPercent, availMiB),
+		fmt.Sprintf("存储空间已恢复 (%s)", mount), fmt.Sprintf("%s 当前已用 %d%%，剩余 %.1f MiB，已退出告急阈值。", mount, disk.UsedPercent, availMiB))
+}
+func (d *Daemon) RecordWatchdogHealEvent(recovered bool, reason, detail string) {
+	if d == nil {
+		return
+	}
+	body := cmp.Or(strings.TrimSpace(detail), strings.TrimSpace(reason), "sing-box 状态变化")
+	if recovered {
+		d.emitNotify(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityInfo, DedupKey: "singbox:health", Title: "sing-box 已自愈恢复健康", Body: body, Resolved: true})
+		return
+	}
+	title := "sing-box 异常触发看门狗自愈"
+	if r := strings.TrimSpace(reason); r != "" {
+		title = fmt.Sprintf("sing-box 异常自愈 (%s)", r)
+	}
+	d.emitNotify(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityCritical, DedupKey: "singbox:health", Title: title, Body: body})
+}
+func (d *Daemon) recordSubOrNodeFailEvent(dedupKey string, severity notify.Severity, resolved bool, title, body string) {
+	if d != nil {
+		d.emitNotify(notify.Event{Type: notify.EventSubOrNodeFail, Severity: severity, DedupKey: dedupKey, Title: title, Body: body, Resolved: resolved})
+	}
+}
+func (d *Daemon) ObserveAuditReport(report *audit.Report) {
+	if d == nil || d.auditGuard == nil || report == nil || !report.Reachable {
+		return
+	}
+	var newDevices []audit.DeviceSummary
+	if len(report.Devices) > 0 {
+		d.auditGuard.mu.Lock()
+		for _, dev := range report.Devices {
+			if mac := strings.ToLower(strings.TrimSpace(dev.DeviceMAC)); mac != "" {
+				_, seen := d.auditGuard.knownMACs[mac]
+				d.auditGuard.recordMACLocked(mac)
+				if d.auditGuard.seeded && !seen {
+					newDevices = append(newDevices, dev)
+				}
+			}
+		}
+		d.auditGuard.seeded = true
+		d.auditGuard.mu.Unlock()
+	}
+	for _, dev := range newDevices {
+		mac := strings.ToLower(strings.TrimSpace(dev.DeviceMAC))
+		d.emitNotify(notify.Event{
+			Type: notify.EventNewDevice, Severity: notify.SeverityInfo, DedupKey: "mac:" + mac,
+			Title: fmt.Sprintf("发现新局域网设备: %s", cmp.Or(strings.TrimSpace(dev.DeviceName), strings.TrimSpace(dev.DeviceIP), mac)),
+			Body:  fmt.Sprintf("IP: %s | MAC: %s", cmp.Or(strings.TrimSpace(dev.DeviceIP), "-"), mac),
+		})
+	}
+	for _, flow := range report.Flows {
+		target := strings.TrimSpace(flow.Target)
+		if flow.Threat != audit.ThreatHighRisk || flow.State != audit.EnforcementObserved || target == "" {
+			continue
+		}
+		devLabel := cmp.Or(strings.TrimSpace(flow.DeviceName), strings.TrimSpace(flow.DeviceIP), "未知设备")
+		body := fmt.Sprintf("设备 %s (%s) 访问 %s，风险评分 %d。", devLabel, flow.DeviceIP, target, flow.RiskScore)
+		if r := strings.Join(flow.Reasons, "；"); r != "" {
+			body += " 原因: " + r
+		}
+		d.emitNotify(notify.Event{
+			Type: notify.EventAuditHighRisk, Severity: notify.SeverityWarn,
+			DedupKey: fmt.Sprintf("risk:%s:%s", strings.TrimSpace(flow.DeviceIP), target),
+			Title:    fmt.Sprintf("审计高危告警: %s -> %s", devLabel, target), Body: body,
+		})
+	}
+}
+func (d *Daemon) maybeObserveAuditAlerts(ctx context.Context, cfg *config.Config, collector *audit.Collector) {
+	if d == nil || d.auditGuard == nil || cfg == nil || collector == nil || !cfg.Notify.Enabled {
+		return
+	}
+	evs := cfg.Notify.EffectiveEvents()
+	if !evs.AuditHighRisk && !evs.NewDevice {
+		return
+	}
+	now := time.Now()
+	d.auditGuard.mu.Lock()
+	due := d.auditGuard.lastScanAt.IsZero() || now.Sub(d.auditGuard.lastScanAt) >= defaultAuditAlertScanInterval
+	if due {
+		d.auditGuard.lastScanAt = now
+	}
+	d.auditGuard.mu.Unlock()
+	if due {
+		d.ObserveAuditReport(collector.CollectWithConfig(ctx, cfg, audit.CollectOptions{Limit: 50}))
+	}
+}
+
 type WebStateSnapshot struct {
 	Pid        int    `json:"pid"`
 	Listen     string `json:"listen"`
@@ -43,18 +259,14 @@ type WebStateSnapshot struct {
 	Embedded   bool   `json:"embedded,omitempty"`
 	ManagedBy  string `json:"managed_by,omitempty"`
 }
-
-// WebUIGuardDeps 显式注入 WebUI 保活与自愈巡检依赖（nil 字段自动回退生产实现）。
 type WebUIGuardDeps struct {
-	StateFilePath     string
-	ConfirmWait       time.Duration
-	EmbeddedRetryBase time.Duration
-	ProcessMatches    func(pid int) bool
-	ProbeHTTP         func(ctx context.Context, listen string) error
-	RestartStandalone func(ctx context.Context, st WebStateSnapshot) error
-	NowFunc           func() time.Time
+	StateFilePath                  string
+	ConfirmWait, EmbeddedRetryBase time.Duration
+	ProcessMatches                 func(pid int) bool
+	ProbeHTTP                      func(ctx context.Context, listen string) error
+	RestartStandalone              func(ctx context.Context, st WebStateSnapshot) error
+	NowFunc                        func() time.Time
 }
-
 type webuiHourlyLimiter struct {
 	mu          sync.Mutex
 	maxRestarts int
@@ -62,30 +274,19 @@ type webuiHourlyLimiter struct {
 }
 
 func newWebUIHourlyLimiter(maxRestarts int) *webuiHourlyLimiter {
-	if maxRestarts <= 0 {
-		maxRestarts = DefaultMaxRestarts
-	}
-	return &webuiHourlyLimiter{maxRestarts: maxRestarts}
+	return &webuiHourlyLimiter{maxRestarts: cmp.Or(max(maxRestarts, 0), DefaultMaxRestarts)}
 }
-
 func (l *webuiHourlyLimiter) setMax(maxRestarts int) {
-	if l == nil {
-		return
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if maxRestarts > 0 {
-		l.maxRestarts = maxRestarts
-	} else {
-		l.maxRestarts = DefaultMaxRestarts
+	if l != nil {
+		l.mu.Lock()
+		l.maxRestarts = cmp.Or(max(maxRestarts, 0), DefaultMaxRestarts)
+		l.mu.Unlock()
 	}
 }
-
-func (l *webuiHourlyLimiter) allowAndRecord(now time.Time) (allowed bool, count int, maxAllowed int) {
+func (l *webuiHourlyLimiter) allowAndRecord(now time.Time) (bool, int, int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	cutoff := now.Add(-time.Hour)
-	kept := l.times[:0]
+	cutoff, kept := now.Add(-time.Hour), l.times[:0]
 	for _, t := range l.times {
 		if t.After(cutoff) {
 			kept = append(kept, t)
@@ -98,29 +299,20 @@ func (l *webuiHourlyLimiter) allowAndRecord(now time.Time) (allowed bool, count 
 	l.times = append(l.times, now)
 	return true, len(l.times), l.maxRestarts
 }
-
 func defaultStandaloneWebStatePath() string {
-	if v := strings.TrimSpace(os.Getenv("SINGCTL_WEB_STATE_PATH")); v != "" {
-		return v
-	}
-	return filepath.Join(defaultTempDir(), standaloneWebStateName)
+	return cmp.Or(strings.TrimSpace(os.Getenv("SINGCTL_WEB_STATE_PATH")), filepath.Join(defaultTempDir(), standaloneWebStateName))
 }
-
 func readStandaloneWebState(path string) (WebStateSnapshot, bool) {
 	raw, err := os.ReadFile(strings.TrimSpace(path))
 	if err != nil || len(raw) == 0 {
 		return WebStateSnapshot{}, false
 	}
 	var st WebStateSnapshot
-	if err := json.Unmarshal(raw, &st); err != nil {
-		return WebStateSnapshot{}, false
-	}
-	if st.Pid <= 0 && strings.TrimSpace(st.ManagedBy) == "" {
+	if json.Unmarshal(raw, &st) != nil || (st.Pid <= 0 && strings.TrimSpace(st.ManagedBy) == "") {
 		return WebStateSnapshot{}, false
 	}
 	return st, true
 }
-
 func standaloneWebProcMatches(pid int) bool {
 	if !proc.IsAlive(pid) {
 		return false
@@ -128,28 +320,8 @@ func standaloneWebProcMatches(pid int) bool {
 	if runtime.GOOS == "windows" {
 		return true
 	}
-	for _, a := range proc.ReadCmdline(pid) {
-		if a == "web" || a == "w" {
-			return true
-		}
-	}
-	return false
-}
-
-func loopbackURLForListen(listen string) string {
-	clean := strings.TrimSpace(listen)
-	if clean == "" {
-		return "http://127.0.0.1:8090/"
-	}
-	host, port, err := net.SplitHostPort(clean)
-	if err != nil {
-		return "http://127.0.0.1:8090/"
-	}
-	switch host {
-	case "", "0.0.0.0", "::", "[::]":
-		host = "127.0.0.1"
-	}
-	return "http://" + net.JoinHostPort(host, port) + "/"
+	cmd := proc.ReadCmdline(pid)
+	return slices.Contains(cmd, "web") || slices.Contains(cmd, "w")
 }
 
 var standaloneHTTPClient = &http.Client{Timeout: defaultStandaloneHTTPTimeout}
@@ -157,7 +329,14 @@ var standaloneHTTPClient = &http.Client{Timeout: defaultStandaloneHTTPTimeout}
 func defaultProbeLoopbackHTTP(ctx context.Context, listen string) error {
 	probeCtx, cancel := context.WithTimeout(ctx, defaultStandaloneHTTPTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, loopbackURLForListen(listen), nil)
+	probeURL := "http://127.0.0.1:8090/"
+	if host, port, err := net.SplitHostPort(strings.TrimSpace(listen)); err == nil {
+		if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" {
+			host = "127.0.0.1"
+		}
+		probeURL = "http://" + net.JoinHostPort(host, port) + "/"
+	}
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
 	if err != nil {
 		return err
 	}
@@ -171,103 +350,77 @@ func defaultProbeLoopbackHTTP(ctx context.Context, listen string) error {
 	}
 	return fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 }
-
 func defaultRestartStandaloneWebUI(ctx context.Context, st WebStateSnapshot) error {
 	runCtx, cancel := context.WithTimeout(ctx, defaultStandaloneRestartTimout)
 	defer cancel()
-
 	switch strings.ToLower(strings.TrimSpace(st.ManagedBy)) {
 	case string(servicemgr.InitProcd):
 		return servicemgr.NewProcd(nil, "").Restart(runCtx, standaloneWebServiceName)
 	case string(servicemgr.InitSystemd):
 		return servicemgr.NewSystemd(nil).Restart(runCtx, standaloneWebServiceName)
 	}
-
 	if st.Pid > 0 && standaloneWebProcMatches(st.Pid) {
 		_ = proc.TerminateGracefully(st.Pid, 4*time.Second, 2*time.Second)
 	}
 	_ = os.Remove(defaultStandaloneWebStatePath())
-
 	exePath, err := updater.ResolveExecutablePath()
 	if err != nil || strings.TrimSpace(exePath) == "" {
 		exePath = os.Args[0]
 	}
-
 	listen := strings.TrimSpace(st.Listen)
 	if strings.HasPrefix(listen, "[::]:") {
 		listen = ":" + strings.TrimPrefix(listen, "[::]:")
 	}
-	listen = cmp.Or(listen, ":8090")
-
-	args := make([]string, 0, 6)
+	var args []string
 	if cfgPath := strings.TrimSpace(st.ConfigPath); cfgPath != "" {
 		args = append(args, "--config", cfgPath)
 	}
-	args = append(args, "web", "start", "-l", listen)
-
+	args = append(args, "web", "start", "-l", cmp.Or(listen, ":8090"))
 	cmd := exec.CommandContext(runCtx, exePath, args...)
-	extra := []string{"SINGCTL_WEB_PASSWORD="}
-	if st.Password != "" {
-		extra = []string{"SINGCTL_WEB_PASSWORD=" + st.Password}
-	}
-	cmd.Env = execx.CleanEnv([]string{
-		"SINGCTL_WEB_BACKGROUND",
-		"SINGCTL_WEB_READY_FD",
-		EnvDaemonized,
-		EnvFromWebUI,
-		EnvDeferWebHandoff,
-	}, extra...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
+	cmd.Env = execx.CleanEnv([]string{"SINGCTL_WEB_BACKGROUND", "SINGCTL_WEB_READY_FD", EnvDaemonized, EnvFromWebUI, EnvDeferWebHandoff}, "SINGCTL_WEB_PASSWORD="+st.Password)
+	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
-
-func (d *Daemon) effectiveWebUIGuardNow() time.Time {
-	if d != nil && d.webuiGuardDeps != nil && d.webuiGuardDeps.NowFunc != nil {
-		return d.webuiGuardDeps.NowFunc()
-	}
-	return time.Now()
-}
-
-func (d *Daemon) ensureWebUILimiter() *webuiHourlyLimiter {
-	if d.webuiLimiter != nil {
-		return d.webuiLimiter
-	}
-	maxR := DefaultMaxRestarts
-	if cfg := d.currentConfig(); cfg != nil && cfg.Watchdog.MaxRestarts > 0 {
-		maxR = cfg.Watchdog.MaxRestarts
-	}
-	d.webuiLimiter = newWebUIHourlyLimiter(maxR)
-	return d.webuiLimiter
-}
-
-func (d *Daemon) runEmbeddedWebAttempt(svcCtx context.Context, svcFn func(context.Context, *config.Store) error, store *config.Store) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("panic: %v", r)
+func (d *Daemon) tryAcquireWebUIRestart(cfg *config.Config) (bool, int, int) {
+	if d.webuiLimiter == nil {
+		maxR := DefaultMaxRestarts
+		if cfg != nil && cfg.Watchdog.MaxRestarts > 0 {
+			maxR = cfg.Watchdog.MaxRestarts
 		}
-	}()
-	return svcFn(svcCtx, store)
+		d.webuiLimiter = newWebUIHourlyLimiter(maxR)
+	} else if cfg != nil {
+		d.webuiLimiter.setMax(cfg.Watchdog.MaxRestarts)
+	}
+	now := time.Now()
+	if d != nil && d.webuiGuardDeps != nil && d.webuiGuardDeps.NowFunc != nil {
+		now = d.webuiGuardDeps.NowFunc()
+	}
+	return d.webuiLimiter.allowAndRecord(now)
 }
-
+func (d *Daemon) recordWebHealthEvent(action string, healthy bool, sev notify.Severity, title, msg string, resolved bool) {
+	d.effectiveStateStore().AppendEvent(WatchdogEventRecord{Action: action, Healthy: healthy, Summary: msg})
+	d.emitNotify(notify.Event{Type: notify.EventWatchdogHeal, Severity: sev, DedupKey: "webui:health", Title: title, Body: msg, Resolved: resolved})
+}
 func (d *Daemon) runEmbeddedWebSupervisor(svcCtx context.Context, svcFn func(context.Context, *config.Store) error, store *config.Store) {
 	retryBase := defaultEmbeddedWebRetryBase
 	if d.webuiGuardDeps != nil && d.webuiGuardDeps.EmbeddedRetryBase > 0 {
 		retryBase = d.webuiGuardDeps.EmbeddedRetryBase
 	}
-	consecutiveFailures := 0
-
-	for {
-		err := d.runEmbeddedWebAttempt(svcCtx, svcFn, store)
+	for failures := 0; ; {
+		err := func() (rErr error) {
+			defer func() {
+				if r := recover(); r != nil {
+					rErr = fmt.Errorf("panic: %v", r)
+				}
+			}()
+			return svcFn(svcCtx, store)
+		}()
 		if svcCtx.Err() != nil {
 			return
 		}
-
-		// 立即清空内嵌状态文件，避免前端/CLI 误判仍在监听
 		d.clearWebEmbeddedState()
-
 		cfg := d.currentConfig()
 		if cfg != nil && !cfg.Watchdog.Guards.IsWebUIGuardEnabled() {
 			if err != nil {
@@ -275,56 +428,23 @@ func (d *Daemon) runEmbeddedWebSupervisor(svcCtx context.Context, svcFn func(con
 			}
 			return
 		}
-
 		reason := "异常退出"
 		if err != nil {
 			reason = err.Error()
 		}
-
-		limiter := d.ensureWebUILimiter()
-		if cfg != nil {
-			limiter.setMax(cfg.Watchdog.MaxRestarts)
-		}
-		allowed, cnt, maxAllowed := limiter.allowAndRecord(d.effectiveWebUIGuardNow())
+		allowed, cnt, maxAllowed := d.tryAcquireWebUIRestart(cfg)
 		if !allowed {
 			msg := fmt.Sprintf("内嵌 WebUI 1 小时内重启已达上限 (%d/%d)，已熔断停止自动拉起（最近原因: %s）", cnt, maxAllowed, reason)
 			logger.Error("[WebUI-Guard] %s", msg)
-			d.effectiveStateStore().AppendEvent(WatchdogEventRecord{
-				Action:  "WEBUI_RESTART_BLOCKED",
-				Healthy: false,
-				Summary: msg,
-			})
-			d.emitNotify(notify.Event{
-				Type:     notify.EventWatchdogHeal,
-				Severity: notify.SeverityCritical,
-				DedupKey: "webui:health",
-				Title:    "内嵌 WebUI 自愈重启触发熔断",
-				Body:     msg,
-				Resolved: false,
-			})
+			d.recordWebHealthEvent("WEBUI_RESTART_BLOCKED", false, notify.SeverityCritical, "内嵌 WebUI 自愈重启触发熔断", msg, false)
 			return
 		}
-
-		consecutiveFailures++
+		failures++
 		d.webuiRecoveredPending.Store(true)
-		shift := min(consecutiveFailures-1, 3)
-		delay := retryBase << shift
+		delay := retryBase << min(failures-1, 3)
 		crashMsg := fmt.Sprintf("内嵌 WebUI 异常中断 (%s)，%s 后自动退避重启（第 %d/%d 次）", reason, delay, cnt, maxAllowed)
 		logger.Warn("[WebUI-Guard] %s", crashMsg)
-		d.effectiveStateStore().AppendEvent(WatchdogEventRecord{
-			Action:  "WEBUI_CRASH",
-			Healthy: false,
-			Summary: crashMsg,
-		})
-		d.emitNotify(notify.Event{
-			Type:     notify.EventWatchdogHeal,
-			Severity: notify.SeverityWarn,
-			DedupKey: "webui:health",
-			Title:    "内嵌 WebUI 异常中断正在自愈重启",
-			Body:     crashMsg,
-			Resolved: false,
-		})
-
+		d.recordWebHealthEvent("WEBUI_CRASH", false, notify.SeverityWarn, "内嵌 WebUI 异常中断正在自愈重启", crashMsg, false)
 		timer := time.NewTimer(delay)
 		select {
 		case <-svcCtx.Done():
@@ -332,15 +452,11 @@ func (d *Daemon) runEmbeddedWebSupervisor(svcCtx context.Context, svcFn func(con
 			return
 		case <-timer.C:
 		}
-
 		if latest := d.currentConfig(); latest != nil && !latest.Watchdog.Guards.IsWebUIGuardEnabled() {
 			return
 		}
 	}
 }
-
-// GuardStandaloneWebUIOnce 检查独立后台运行的客户端 WebUI（非单进程合体模式）；若意外退出或 HTTP 假死则二次确认后拉起。
-// 返回 true 表示本轮实际执行了一次拉起重启。
 func (d *Daemon) GuardStandaloneWebUIOnce(ctx context.Context) bool {
 	if d == nil || d.embeddedService != nil {
 		return false
@@ -349,43 +465,26 @@ func (d *Daemon) GuardStandaloneWebUIOnce(ctx context.Context) bool {
 	if cfg != nil && !cfg.Watchdog.Guards.IsWebUIGuardEnabled() {
 		return false
 	}
-	if ctx == nil {
-		ctx = d.ctx
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	statePath := defaultStandaloneWebStatePath()
-	confirmWait := defaultStandaloneWebConfirm
-	procMatchFn := standaloneWebProcMatches
-	probeHTTPFn := defaultProbeLoopbackHTTP
-	restartFn := defaultRestartStandaloneWebUI
-
-	if d.webuiGuardDeps != nil {
-		if strings.TrimSpace(d.webuiGuardDeps.StateFilePath) != "" {
-			statePath = strings.TrimSpace(d.webuiGuardDeps.StateFilePath)
+	ctx, statePath, confirmWait := cmp.Or(ctx, cmp.Or(d.ctx, context.Background())), defaultStandaloneWebStatePath(), defaultStandaloneWebConfirm
+	procMatchFn, probeHTTPFn, restartFn := standaloneWebProcMatches, defaultProbeLoopbackHTTP, defaultRestartStandaloneWebUI
+	if gd := d.webuiGuardDeps; gd != nil {
+		statePath = cmp.Or(strings.TrimSpace(gd.StateFilePath), statePath)
+		confirmWait = cmp.Or(gd.ConfirmWait, confirmWait)
+		if gd.ProcessMatches != nil {
+			procMatchFn = gd.ProcessMatches
 		}
-		if d.webuiGuardDeps.ConfirmWait > 0 {
-			confirmWait = d.webuiGuardDeps.ConfirmWait
+		if gd.ProbeHTTP != nil {
+			probeHTTPFn = gd.ProbeHTTP
 		}
-		if d.webuiGuardDeps.ProcessMatches != nil {
-			procMatchFn = d.webuiGuardDeps.ProcessMatches
-		}
-		if d.webuiGuardDeps.ProbeHTTP != nil {
-			probeHTTPFn = d.webuiGuardDeps.ProbeHTTP
-		}
-		if d.webuiGuardDeps.RestartStandalone != nil {
-			restartFn = d.webuiGuardDeps.RestartStandalone
+		if gd.RestartStandalone != nil {
+			restartFn = gd.RestartStandalone
 		}
 	}
-
 	st, ok := readStandaloneWebState(statePath)
 	if !ok {
 		return false
 	}
-
-	checkAliveAndHTTP := func(cur WebStateSnapshot) (bool, string) {
+	checkAlive := func(cur WebStateSnapshot) (bool, string) {
 		if cur.Pid > 0 && !procMatchFn(cur.Pid) {
 			return false, fmt.Sprintf("WebUI 进程 (PID %d) 已退出", cur.Pid)
 		}
@@ -394,29 +493,14 @@ func (d *Daemon) GuardStandaloneWebUIOnce(ctx context.Context) bool {
 		}
 		return true, ""
 	}
-
-	healthy1, reason1 := checkAliveAndHTTP(st)
-	if healthy1 {
+	if healthy1, reason1 := checkAlive(st); healthy1 {
 		if d.webuiUnhealthy.Swap(false) {
-			msg := fmt.Sprintf("独立 WebUI (%s) 已恢复正常响应", cmp.Or(st.Listen, ":8090"))
-			d.effectiveStateStore().AppendEvent(WatchdogEventRecord{
-				Action:  "WEBUI_RECOVERED",
-				Healthy: true,
-				Summary: msg,
-			})
-			d.emitNotify(notify.Event{
-				Type:     notify.EventWatchdogHeal,
-				Severity: notify.SeverityInfo,
-				DedupKey: "webui:health",
-				Title:    "WebUI 面板已恢复在线",
-				Body:     msg,
-				Resolved: true,
-			})
+			d.recordWebHealthEvent("WEBUI_RECOVERED", true, notify.SeverityInfo, "WebUI 面板已恢复在线", fmt.Sprintf("独立 WebUI (%s) 已恢复正常响应", cmp.Or(st.Listen, ":8090")), true)
 		}
 		return false
+	} else {
+		logger.Warn("[WebUI-Guard] 检测到独立 WebUI 异常: %s，等待 %s 二次确认...", reason1, confirmWait)
 	}
-
-	logger.Warn("[WebUI-Guard] 检测到独立 WebUI 异常: %s，等待 %s 二次确认...", reason1, confirmWait)
 	timer := time.NewTimer(confirmWait)
 	select {
 	case <-ctx.Done():
@@ -424,8 +508,6 @@ func (d *Daemon) GuardStandaloneWebUIOnce(ctx context.Context) bool {
 		return false
 	case <-timer.C:
 	}
-
-	// 二次确认：若状态文件被手动 `singctl web stop` 删除或开关被关闭，立即放弃拉起
 	if latest := d.currentConfig(); latest != nil && !latest.Watchdog.Guards.IsWebUIGuardEnabled() {
 		return false
 	}
@@ -434,54 +516,27 @@ func (d *Daemon) GuardStandaloneWebUIOnce(ctx context.Context) bool {
 		logger.Info("[WebUI-Guard] 状态文件已移除（用户主动停止或正在重启），取消自动拉起")
 		return false
 	}
-	healthy2, reason2 := checkAliveAndHTTP(st2)
+	healthy2, reason2 := checkAlive(st2)
 	if healthy2 {
 		return false
 	}
-
-	limiter := d.ensureWebUILimiter()
-	if cfg != nil {
-		limiter.setMax(cfg.Watchdog.MaxRestarts)
-	}
-	allowed, cnt, maxAllowed := limiter.allowAndRecord(d.effectiveWebUIGuardNow())
+	allowed, cnt, maxAllowed := d.tryAcquireWebUIRestart(cfg)
 	if !allowed {
 		msg := fmt.Sprintf("独立 WebUI 1 小时内重启已达上限 (%d/%d)，跳过自动拉起 (%s)", cnt, maxAllowed, reason2)
 		logger.Error("[WebUI-Guard] %s", msg)
-		d.effectiveStateStore().AppendEvent(WatchdogEventRecord{
-			Action:  "WEBUI_RESTART_BLOCKED",
-			Healthy: false,
-			Summary: msg,
-		})
+		d.effectiveStateStore().AppendEvent(WatchdogEventRecord{Action: "WEBUI_RESTART_BLOCKED", Healthy: false, Summary: msg})
 		return false
 	}
-
 	if err := restartFn(ctx, st2); err != nil {
 		msg := fmt.Sprintf("自动拉起独立 WebUI 失败 (%s): %v", reason2, err)
 		logger.Error("[WebUI-Guard] %s", msg)
 		d.webuiUnhealthy.Store(true)
-		d.effectiveStateStore().AppendEvent(WatchdogEventRecord{
-			Action:  "WEBUI_CRASH",
-			Healthy: false,
-			Summary: msg,
-		})
+		d.effectiveStateStore().AppendEvent(WatchdogEventRecord{Action: "WEBUI_CRASH", Healthy: false, Summary: msg})
 		return false
 	}
-
 	msg := fmt.Sprintf("独立 WebUI 已自动重启恢复（原因: %s，1h 内第 %d/%d 次）", reason2, cnt, maxAllowed)
 	logger.Success("[WebUI-Guard] %s", msg)
 	d.webuiUnhealthy.Store(false)
-	d.effectiveStateStore().AppendEvent(WatchdogEventRecord{
-		Action:  "WEBUI_RESTART",
-		Healthy: true,
-		Summary: msg,
-	})
-	d.emitNotify(notify.Event{
-		Type:     notify.EventWatchdogHeal,
-		Severity: notify.SeverityWarn,
-		DedupKey: "webui:health",
-		Title:    "WebUI 异常已自动拉起恢复",
-		Body:     msg,
-		Resolved: false,
-	})
+	d.recordWebHealthEvent("WEBUI_RESTART", true, notify.SeverityWarn, "WebUI 异常已自动拉起恢复", msg, false)
 	return true
 }

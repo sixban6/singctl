@@ -22,7 +22,6 @@ func shouldPrepareWirelessDMAHeadroom() bool {
 	}
 	return false
 }
-
 func prepareWirelessDMAHeadroomOS() {
 	if !shouldPrepareWirelessDMAHeadroom() {
 		return

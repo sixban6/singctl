@@ -1,0 +1,209 @@
+// 文件职责：测试 RFC 1035 本地域名 DNS 报文、Tailscale Split-DNS 应答器、设备发现/DHCP 跟随及 dnsmasq/重写同步。
+package homedomain_test
+
+import (
+	"context"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"singctl/internal/config"
+	"singctl/internal/homedomain"
+)
+
+func buildTestDNSQuery(t *testing.T, id uint16, name string, qtype uint16) []byte {
+	t.Helper()
+	pkt := make([]byte, 12)
+	binary.BigEndian.PutUint16(pkt[0:2], id)
+	binary.BigEndian.PutUint16(pkt[2:4], 0x0100)
+	binary.BigEndian.PutUint16(pkt[4:6], 1)
+	pkt = homedomain.AppendDNSNameForTest(pkt, name)
+	pkt = binary.BigEndian.AppendUint16(pkt, qtype)
+	return binary.BigEndian.AppendUint16(pkt, 1)
+}
+
+func TestDNSWire_LookupAndWireReply(t *testing.T) {
+	idx := homedomain.NewRecordIndex("home", []config.DNSRewriteRule{
+		{Domain: "nas.home", Answer: "192.0.2.10"},
+		{Domain: "*.nas.home", Answer: "192.0.2.10"},
+		{Domain: "ax3000t.home", Answer: "100.64.0.22"},
+		{Domain: "v6box.home", Answer: "2001:db8::10"},
+	})
+
+	for _, tc := range []struct {
+		name, qname string
+		qtype       uint16
+		wantRcode   byte
+		wantAn      uint16
+		wantIP      string
+	}{
+		{"exact_a_ci", "AX3000T.HOME", homedomain.TypeA, homedomain.RcodeNoError, 1, "100.64.0.22"},
+		{"wildcard_a", "jellyfin.nas.home", homedomain.TypeA, homedomain.RcodeNoError, 1, "192.0.2.10"},
+		{"nodata_aaaa", "nas.home", homedomain.TypeAAAA, homedomain.RcodeNoError, 0, ""},
+		{"exact_aaaa", "v6box.home", homedomain.TypeAAAA, homedomain.RcodeNoError, 1, "2001:db8::10"},
+		{"nxdomain", "unknown.home", homedomain.TypeA, homedomain.RcodeNXDomain, 0, ""},
+		{"refused_ext", "example.com", homedomain.TypeA, homedomain.RcodeRefused, 0, ""},
+	} {
+		resp, ok := idx.AnswerPacket(buildTestDNSQuery(t, 0x1234, tc.qname, tc.qtype))
+		if !ok || (resp[3]&0x0f) != tc.wantRcode || binary.BigEndian.Uint16(resp[6:8]) != tc.wantAn {
+			t.Fatalf("%s: ok=%v rcode=%d an=%d", tc.name, ok, resp[3]&0x0f, binary.BigEndian.Uint16(resp[6:8]))
+		}
+		if tc.wantIP != "" {
+			sz := 4
+			if tc.qtype == homedomain.TypeAAAA {
+				sz = 16
+			}
+			if ip, _ := netip.AddrFromSlice(resp[len(resp)-sz:]); ip.String() != tc.wantIP {
+				t.Fatalf("%s: got ip=%s want %s", tc.name, ip, tc.wantIP)
+			}
+		}
+	}
+
+	for i, bp := range [][]byte{nil, {}, {1, 2, 3}, {0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x0c, 0, 1, 0, 1}, {0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 63, 'a', 'b'}} {
+		if _, ok := idx.AnswerPacket(bp); ok {
+			t.Fatalf("malformed #%d answered", i)
+		}
+	}
+}
+
+func TestTailscaleDNSResponder_UDPAndTCPAndHotReload(t *testing.T) {
+	srv := homedomain.NewResponder(homedomain.ResponderDeps{
+		AllowSource: func(ip netip.Addr) bool { return ip.IsLoopback() || homedomain.IsTailscaleSourceIP(ip) },
+	})
+	srv.UpdateRecords("home", []config.DNSRewriteRule{{Domain: "nas.home", Answer: "192.0.2.10"}})
+	if err := srv.Start(t.Context(), "127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	addr := srv.ListenAddr()
+
+	if ips, _, err := homedomain.ProbeDNSRecord(t.Context(), addr, "nas.home", 2*time.Second); err != nil || !slices.Equal(ips, []string{"192.0.2.10"}) {
+		t.Fatalf("UDP probe: %v err=%v", ips, err)
+	}
+
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	q := buildTestDNSQuery(t, 0xabcd, "nas.home", homedomain.TypeA)
+	lb := binary.BigEndian.AppendUint16(nil, uint16(len(q)))
+	_, _ = c.Write(append(lb, q...))
+	rl := make([]byte, 2)
+	if _, err := io.ReadFull(c, rl); err != nil {
+		t.Fatal(err)
+	}
+	rb := make([]byte, binary.BigEndian.Uint16(rl))
+	_, _ = io.ReadFull(c, rb)
+	_ = c.Close()
+	if ip, _ := netip.AddrFromSlice(rb[len(rb)-4:]); ip.String() != "192.0.2.10" {
+		t.Fatalf("TCP answer=%s", ip)
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 10 {
+			srv.UpdateRecords("home", []config.DNSRewriteRule{{Domain: "nas.home", Answer: "192.0.2.20"}})
+		}
+	})
+	wg.Go(func() {
+		for range 10 {
+			_, _, _ = homedomain.ProbeDNSRecord(t.Context(), addr, "nas.home", time.Second)
+		}
+	})
+	wg.Wait()
+
+	if ips, _, err := homedomain.ProbeDNSRecord(t.Context(), addr, "nas.home", 2*time.Second); err != nil || !slices.Equal(ips, []string{"192.0.2.20"}) {
+		t.Fatalf("hot-reload: %v err=%v", ips, err)
+	}
+	if st := srv.Status(); !st.Running || st.Suffix != "home" || st.RecordCount != 1 || st.QueryCount < 2 {
+		t.Fatalf("status: %+v", st)
+	}
+	if homedomain.IsTailscaleSourceIP(netip.MustParseAddr("203.0.113.5")) || !homedomain.IsTailscaleSourceIP(netip.MustParseAddr("100.64.1.2")) {
+		t.Fatal("Tailscale source IP allowlist mismatch")
+	}
+}
+
+func TestDiscovery_DnsmasqAndRewriteSync(t *testing.T) {
+	dir := t.TempDir()
+	leases, arp := filepath.Join(dir, "dhcp.leases"), filepath.Join(dir, "arp")
+	_ = os.WriteFile(leases, []byte("1799999999 aa:bb:cc:dd:ee:01 192.0.2.10 My_NAS 01:aa\n1799999999 aa:bb:cc:dd:ee:02 192.0.2.25 MacBook-Pro 01:bb\n"), 0644)
+	_ = os.WriteFile(arp, []byte("IP address HW type Flags HW address Mask Device\n192.0.2.10 0x1 0x2 aa:bb:cc:dd:ee:01 * br-lan\n192.0.2.30 0x1 0x2 aa:bb:cc:dd:ee:03 * br-lan\n"), 0644)
+	tsJSON := `{"BackendState":"Running","Self":{"HostName":"n4120","TailscaleIPs":["100.64.0.1"],"AdvertisedRoutes":["192.0.2.0/24"],"Online":true},"Peer":{"k1":{"HostName":"ax3000t","DNSName":"ax3000t.tailnet.ts.net.","TailscaleIPs":["100.64.0.22"],"Online":true,"OS":"linux"}}}`
+
+	disc := homedomain.DiscoverDevices(t.Context(), homedomain.DiscoveryDeps{
+		LeaseFiles: []string{leases}, ARPFile: arp,
+		HostnameFunc: func() (string, error) { return "n4120", nil }, PrimaryLANIP: func() string { return "192.0.2.1" },
+		TailscaleStatus: func(context.Context) ([]byte, error) { return []byte(tsJSON), nil },
+	})
+	if disc.Self.Hostname != "n4120" || disc.Self.LANIP != "192.0.2.1" || disc.Self.TailscaleIP != "100.64.0.1" || len(disc.LANDevices) < 3 || len(disc.TailscalePeers) != 1 || disc.TailscalePeers[0].SuggestedAlias != "ax3000t" {
+		t.Fatalf("DiscoverDevices mismatch: %+v", disc)
+	}
+
+	adv := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+	if homedomain.EvaluateReachability(config.HomeDomainDevice{Alias: "n60pro", IP: "100.64.0.20"}, adv, disc.TailscalePeers).Status != "tailscale" ||
+		homedomain.EvaluateReachability(config.HomeDomainDevice{Alias: "nas", IP: "192.0.2.10"}, adv, disc.TailscalePeers).Status != "subnet" {
+		t.Fatal("reachability tailscale/subnet mismatch")
+	}
+	if r := homedomain.EvaluateReachability(config.HomeDomainDevice{Alias: "ax3000t", IP: "198.51.100.1"}, adv, disc.TailscalePeers); r.Status != "lan_only" || r.SuggestedTailscaleIP != "100.64.0.22" {
+		t.Fatalf("lan_only reachability: %+v", r)
+	}
+
+	cfg := &config.Config{HomeDomain: config.HomeDomainConfig{Suffix: "home", Devices: []config.HomeDomainDevice{{Alias: "nas", IP: "192.0.2.99", MAC: "aa:bb:cc:dd:ee:01", Source: "lan"}}}}
+	if changed, updates := homedomain.ReconcileDHCPAddresses(cfg, disc.LANDevices); !changed || len(updates) != 1 || cfg.HomeDomain.Devices[0].IP != "192.0.2.10" {
+		t.Fatalf("ReconcileDHCPAddresses: %v %v %s", changed, updates, cfg.HomeDomain.Devices[0].IP)
+	}
+
+	lists, reloads, cmds := map[string][]string{}, 0, []string{}
+	deps := homedomain.DnsmasqDeps{
+		IsOpenWrt: func() bool { return true },
+		RunUCI: func(_ context.Context, args ...string) (string, error) {
+			cmds = append(cmds, strings.Join(args, " "))
+			if len(args) >= 2 && args[0] == "-q" && args[1] == "get" {
+				return strings.Join(lists[args[2]], " "), nil
+			}
+			if len(args) >= 2 && (args[0] == "add_list" || args[0] == "del_list") {
+				k, v, _ := strings.Cut(args[1], "=")
+				if args[0] == "add_list" {
+					lists[k] = append(lists[k], v)
+				} else {
+					lists[k] = slices.DeleteFunc(lists[k], func(x string) bool { return x == v })
+				}
+			}
+			return "", nil
+		},
+		ReloadDnsmasq: func(context.Context) error { reloads++; return nil },
+	}
+	desired := homedomain.DnsmasqDesired{Enabled: true, Suffix: "home", LocalDNSPort: 5353, ExcludeTailscale: true}
+	if ch, err := homedomain.ReconcileOpenWrtDnsmasq(t.Context(), desired, deps); err != nil || !ch || reloads != 1 ||
+		!slices.Contains(lists["dhcp.@dnsmasq[0].rebind_domain"], "home") ||
+		!slices.Contains(lists["dhcp.@dnsmasq[0].server"], "/home/127.0.0.1#5353") ||
+		!slices.Contains(lists["dhcp.@dnsmasq[0].notinterface"], "tailscale0") {
+		t.Fatalf("ReconcileOpenWrtDnsmasq #1: ch=%v err=%v rel=%d lists=%v", ch, err, reloads, lists)
+	}
+	for _, c := range cmds {
+		if strings.Contains(c, "localservice") || strings.Contains(c, "rebind_protection") {
+			t.Fatalf("forbidden global dnsmasq edit: %s", c)
+		}
+	}
+	if ch2, err := homedomain.ReconcileOpenWrtDnsmasq(t.Context(), desired, deps); err != nil || ch2 || reloads != 1 {
+		t.Fatalf("idempotency failed: ch2=%v rel=%d err=%v", ch2, reloads, err)
+	}
+
+	merged, add, del := homedomain.ComputeRewriteDiff(
+		[]config.DNSRewriteRule{{Domain: "custom.example.com", Answer: "198.51.100.5"}, {Domain: "old.home", Answer: "192.0.2.88"}, {Domain: "*.old.home", Answer: "192.0.2.88"}},
+		[]config.DNSRewriteRule{{Domain: "old.home", Answer: "192.0.2.88"}, {Domain: "*.old.home", Answer: "192.0.2.88"}},
+		[]config.DNSRewriteRule{{Domain: "nas.home", Answer: "192.0.2.10"}, {Domain: "*.nas.home", Answer: "192.0.2.10"}},
+	)
+	if len(del) != 2 || len(add) != 2 || len(merged) != 3 || merged[0].Domain != "custom.example.com" {
+		t.Fatalf("ComputeRewriteDiff: merged=%+v add=%v del=%v", merged, add, del)
+	}
+}

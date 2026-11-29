@@ -3,7 +3,6 @@ package clashapi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -12,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	json "github.com/goccy/go-json"
 )
 
 // ValidateProbeURL 校验延迟测速目标 URL，拦截内网/回环/链路本地/认证凭据等 SSRF 风险地址。

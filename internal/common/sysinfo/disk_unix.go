@@ -10,7 +10,6 @@ import (
 	"syscall"
 )
 
-// Statfs 查询 targetPath 所在挂载点的磁盘空间（若目标目录尚未创建则自动向上回退至最近已存在父目录）。
 func Statfs(targetPath string) (DiskSpace, error) {
 	checkPath := targetPath
 	for checkPath != "/" && checkPath != "." && checkPath != "" {
@@ -22,7 +21,6 @@ func Statfs(targetPath string) (DiskSpace, error) {
 	if checkPath == "" {
 		checkPath = "/"
 	}
-
 	var stat syscall.Statfs_t
 	if err := syscall.Statfs(checkPath, &stat); err != nil {
 		return DiskSpace{}, fmt.Errorf("statfs %s: %w", checkPath, err)
@@ -31,23 +29,14 @@ func Statfs(targetPath string) (DiskSpace, error) {
 		return DiskSpace{}, nil
 	}
 	bsize := uint64(stat.Bsize)
-	total := uint64(stat.Blocks) * bsize
-	free := uint64(stat.Bfree) * bsize
-	avail := uint64(stat.Bavail) * bsize
+	total, free, avail := uint64(stat.Blocks)*bsize, uint64(stat.Bfree)*bsize, uint64(stat.Bavail)*bsize
 	if total == 0 || total < free {
 		return DiskSpace{TotalBytes: total, FreeBytes: free, AvailBytes: avail}, nil
 	}
 	used := total - free
-	denom := used + avail
 	pct := 0
-	if denom > 0 {
+	if denom := used + avail; denom > 0 {
 		pct = int(float64(used)*100.0/float64(denom) + 0.5)
 	}
-	return DiskSpace{
-		TotalBytes:  total,
-		FreeBytes:   free,
-		AvailBytes:  avail,
-		UsedBytes:   used,
-		UsedPercent: pct,
-	}, nil
+	return DiskSpace{TotalBytes: total, FreeBytes: free, AvailBytes: avail, UsedBytes: used, UsedPercent: pct}, nil
 }

@@ -1,4 +1,4 @@
-// 文件职责：负责旁路由模式（Side Router）内核转发、默认路由自愈、DNS 上游防环收敛与防火墙规则的原子挂载和可逆卸载。
+// 文件职责：负责旁路由模式（Side Router）内核转发、默认路由自愈、跨子网回程路由/dnsmasq、DNS 上游防环收敛与 fw4/fw3/firewalld 防火墙规则编排。
 package gateway
 
 import (
@@ -21,68 +21,40 @@ import (
 )
 
 const (
-	defaultStateDir       = "/tmp/singctl-side-state"
-	defaultFW4IncludeRoot = "/usr/share/nftables.d"
-	FW4IncludeFileName    = "singctl-side.nft"
-	ruleCommentTag        = "singctl-side"
-	legacySideChainFwd    = "SINGCTL_SIDE_FWD"
-	legacySideChainNat    = "SINGCTL_SIDE_NAT"
-	proxyRouteTable       = "100"
-	proxyLocalRouteTable  = "101"
+	defaultStateDir, defaultFW4IncludeRoot, DefaultFW3IncludePath = "/tmp/singctl-side-state", "/usr/share/nftables.d", "/etc/singctl/singctl-side.fw3.sh"
+	fw3SideUCISection, FW4IncludeFileName, ruleCommentTag         = "singctl_side", "singctl-side.nft", "singctl-side"
+	legacySideChainFwd, legacySideChainNat                        = "SINGCTL_SIDE_FWD", "SINGCTL_SIDE_NAT"
+	proxyRouteTable, proxyLocalRouteTable, sideReturnRouteMetric  = "100", "101", "200"
+	sideReturnRoutePriority                                       = uint32(200)
 )
 
-var defaultThrowCIDRs = []string{
-	"0.0.0.0/8",
-	"10.0.0.0/8",
-	"100.64.0.0/10",
-	"127.0.0.0/8",
-	"169.254.0.0/16",
-	"172.16.0.0/12",
-	"192.168.0.0/16",
-}
+var (
+	defaultThrowCIDRs       = []string{"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"}
+	defaultReturnRouteCIDRs = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
+)
 
-// Controller 负责旁路由模式（Side Router）内核转发、默认路由自愈与防火墙规则的原子挂载与可逆卸载。
 type Controller struct {
-	StateDir        string
-	FW4IncludeRoot  string
-	FW3IncludePath  string
-	ResolvGuardPath string
-	IPv6BackupPath  string
-	Prober          func() TopologyInfo
-	IsOpenWrt       func() bool
-	HasCommand      func(string) bool
-	Exec            func(name string, args ...string) ([]byte, error)
-	RTNL            rtnl.Client
-	ServiceMgr      servicemgr.Manager
-	IPv6IfaceProbe        func(lanIface string) (wanHasGUA bool, lanGUA string, lanPrefixes []string)
-	IPv6KernelProbe       func() (enabled bool, forwarding bool)
-	HasProprietaryMTKWifi func() bool
+	StateDir, FW4IncludeRoot, FW3IncludePath, ResolvGuardPath, IPv6BackupPath string
+	Prober                                                                    func() TopologyInfo
+	IsOpenWrt, HasProprietaryMTKWifi                                          func() bool
+	HasCommand                                                                func(string) bool
+	Exec                                                                      func(name string, args ...string) ([]byte, error)
+	RTNL                                                                      rtnl.Client
+	ServiceMgr                                                                servicemgr.Manager
+	IPv6IfaceProbe                                                            func(lanIface string) (wanHasGUA bool, lanGUA string, lanPrefixes []string)
+	IPv6KernelProbe                                                           func() (enabled bool, forwarding bool)
 }
 
-// NewController 创建默认旁路由控制器。
 func NewController() *Controller {
-	return &Controller{
-		StateDir:       defaultStateDir,
-		FW4IncludeRoot: defaultFW4IncludeRoot,
-		Prober:         ProbeTopology,
-	}
+	return &Controller{StateDir: defaultStateDir, FW4IncludeRoot: defaultFW4IncludeRoot, Prober: ProbeTopology}
 }
-
-func (c *Controller) stateDir() string {
-	return cmp.Or(strings.TrimSpace(c.StateDir), defaultStateDir)
-}
-
-func (c *Controller) fw4IncludeRoot() string {
-	return cmp.Or(strings.TrimSpace(c.FW4IncludeRoot), defaultFW4IncludeRoot)
-}
-
-func (c *Controller) probe() TopologyInfo {
+func (c *Controller) stateDir() string { return cmp.Or(strings.TrimSpace(c.StateDir), defaultStateDir) }
+func (c *Controller) probeTopology() TopologyInfo {
 	if c.Prober != nil {
 		return c.Prober()
 	}
 	return ProbeTopology()
 }
-
 func (c *Controller) runCmd(ctx context.Context, name string, args ...string) ([]byte, error) {
 	if c.Exec != nil {
 		return c.Exec(name, args...)
@@ -93,7 +65,6 @@ func (c *Controller) runCmd(ctx context.Context, name string, args ...string) ([
 	}
 	return exec.CommandContext(ctx, name, args...).CombinedOutput()
 }
-
 func (c *Controller) rtnlClient() rtnl.Client {
 	if c.RTNL != nil {
 		return c.RTNL
@@ -103,7 +74,6 @@ func (c *Controller) rtnlClient() rtnl.Client {
 	}
 	return nil
 }
-
 func (c *Controller) hasCommand(name string) bool {
 	if c.HasCommand != nil {
 		return c.HasCommand(name)
@@ -114,10 +84,27 @@ func (c *Controller) hasCommand(name string) bool {
 	_, err := exec.LookPath(name)
 	return err == nil
 }
-
-// Apply 根据客户端 gateway 配置执行模式对齐：
-//   - 当 mode == "main"（默认）时：绝不注入任何旁路由规则，仅清理可能残留的历史旁路由表与快照；若显式配置了 IPv6 模式则同步宿主 IPv6；
-//   - 当 mode == "side" 时：校验主路由 IP、自愈旁路由默认路由、快照并设置 sysctl、原子挂载 singctl-side 规则与跨表放行规则。
+func (c *Controller) serviceMgr() servicemgr.Manager {
+	if c.ServiceMgr != nil {
+		return c.ServiceMgr
+	}
+	if c.Exec == nil && runtime.GOOS == "linux" {
+		return servicemgr.Detect(nil)
+	}
+	return servicemgr.NewNoop()
+}
+func readJSONFile[T any](path string) (T, bool) {
+	var zero T
+	raw, err := os.ReadFile(path)
+	return zero, err == nil && len(raw) > 0 && json.Unmarshal(raw, &zero) == nil
+}
+func saveSnapIfMissing(path string, v any) {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		if b, mErr := json.Marshal(v); mErr == nil {
+			_ = os.WriteFile(path, b, 0600)
+		}
+	}
+}
 func (c *Controller) Apply(ctx context.Context, cfg config.GatewayConfig) error {
 	if !cfg.IsSideRouter() {
 		if err := c.Teardown(ctx); err != nil {
@@ -132,221 +119,166 @@ func (c *Controller) Apply(ctx context.Context, cfg config.GatewayConfig) error 
 	if runtime.GOOS != "linux" && c.Exec == nil {
 		return nil
 	}
-
-	topo := c.probe()
-	plan, err := ResolveAndValidate(cfg, topo)
+	plan, err := ResolveAndValidate(cfg, c.probeTopology())
 	if err != nil {
 		return err
 	}
 	if plan.LANIface == "" {
 		return fmt.Errorf("未能识别旁路由局域网网卡，请在 singctl.yaml 的 gateway.lan_iface 中显式指定")
 	}
-
 	if err := os.MkdirAll(c.stateDir(), 0700); err != nil {
 		return fmt.Errorf("创建旁路由状态目录失败: %w", err)
 	}
-
-	// 1. 默认路由对齐与防 DHCP 网关污染自愈（优先纯 Go AF_NETLINK，异常时降级 ip 命令）
-	if plan.LANIface != "" {
-		gwReplaced := false
-		if rc := c.rtnlClient(); rc != nil {
-			if gwAddr, pErr := netip.ParseAddr(plan.MainRouterIP); pErr == nil {
-				if rc.ReplaceDefaultRoute(4, gwAddr, plan.LANIface) == nil || rc.ReplaceDefaultRoute(4, gwAddr, "") == nil {
-					gwReplaced = true
-				}
-			}
+	gwReplaced := false
+	if rc := c.rtnlClient(); rc != nil {
+		if gwAddr, pErr := netip.ParseAddr(plan.MainRouterIP); pErr == nil {
+			gwReplaced = rc.ReplaceDefaultRoute(4, gwAddr, plan.LANIface) == nil || rc.ReplaceDefaultRoute(4, gwAddr, "") == nil
 		}
-		if !gwReplaced {
-			if _, rErr := c.runCmd(ctx, "ip", "-4", "route", "replace", "default", "via", plan.MainRouterIP, "dev", plan.LANIface); rErr != nil {
-				if out, fbErr := c.runCmd(ctx, "ip", "-4", "route", "replace", "default", "via", plan.MainRouterIP); fbErr != nil {
-					return fmt.Errorf("设置旁路由上级默认网关 %s 失败: %w (%s)", plan.MainRouterIP, fbErr, strings.TrimSpace(string(out)))
-				}
+	}
+	if !gwReplaced {
+		if _, rErr := c.runCmd(ctx, "ip", "-4", "route", "replace", "default", "via", plan.MainRouterIP, "dev", plan.LANIface); rErr != nil {
+			if out, fbErr := c.runCmd(ctx, "ip", "-4", "route", "replace", "default", "via", plan.MainRouterIP); fbErr != nil {
+				return fmt.Errorf("设置旁路由上级默认网关 %s 失败: %w (%s)", plan.MainRouterIP, fbErr, strings.TrimSpace(string(out)))
 			}
 		}
 	}
-
-	// 2. 快照并应用可逆 sysctl 内核转发参数，对齐跨子网 RFC1918 回程路由与 dnsmasq 跨网段响应，同时确保旁路由本机 DNS 上游文件非空且无自环污染
 	if err := c.applySysctls(ctx, plan.LANIface); err != nil {
 		logger.Warn("旁路由部分 sysctl 参数设置受限(容器只读项已跳过): %v", err)
 	}
 	c.ensureSideRouterResolvUpstream(ctx, plan.LANIP)
-	c.applySideRouterCrossSubnet(ctx, plan)
-
-	// 3. 清理残留 fw4/legacy 挂载后通过单事务原子替换独立隔离表 singctl-side（0ms 空窗），再挂载宿主跨表放行项
+	c.applySideRouterReturnRoutes(ctx, plan)
+	c.applySideRouterDnsmasqCrossSubnet(ctx)
 	hasNFT := c.hasCommand("nft")
 	c.cleanupFirewallOnly(ctx, !hasNFT)
 	if hasNFT {
 		nftPath := filepath.Join(c.stateDir(), "singctl-side.nft")
-		nftContent := BuildSideRouterNFT(plan)
-		if err := os.WriteFile(nftPath, []byte(nftContent), 0600); err != nil {
+		if err := writeTextFile0600(nftPath, BuildSideRouterNFT(plan)); err != nil {
 			return fmt.Errorf("写入旁路由 nft 规则文件失败: %w", err)
 		}
-		if out, err := c.runCmd(ctx, "nft", "-c", "-f", nftPath); err != nil {
-			return fmt.Errorf("旁路由 nftables 语法预检失败: %w (%s)", err, strings.TrimSpace(string(out)))
-		}
-		if out, err := c.runCmd(ctx, "nft", "-f", nftPath); err != nil {
-			return fmt.Errorf("加载旁路由 nftables 规则失败: %w (%s)", err, strings.TrimSpace(string(out)))
+		for _, step := range []struct {
+			label string
+			args  []string
+		}{{"旁路由 nftables 语法预检", []string{"-c", "-f", nftPath}}, {"加载旁路由 nftables 规则", []string{"-f", nftPath}}} {
+			if err := cmdErr(step.label, func() ([]byte, error) { return c.runCmd(ctx, "nft", step.args...) }); err != nil {
+				return err
+			}
 		}
 		c.applyFW4PassThrough(ctx, plan.LANIface)
-		c.applyFirewalldPassThrough(ctx, plan.LANIface)
-	} else if c.hasCommand("iptables") {
-		if err := c.applyLegacyIptablesSideRules(ctx, plan); err != nil {
-			return err
+		if out, err := c.runCmd(ctx, "nft", "list", "table", "inet", "firewalld"); err == nil {
+			text := string(out)
+			if hasIn, hasFwd := strings.Contains(text, "chain filter_INPUT"), strings.Contains(text, "chain filter_FORWARD") && strings.TrimSpace(plan.LANIface) != ""; hasIn || hasFwd {
+				c.insertNFTPassThroughRules(ctx, "firewalld", "filter_INPUT", "filter_FORWARD", plan.LANIface, hasIn, hasFwd)
+			}
 		}
+	} else if c.hasCommand("iptables") {
+		_ = c.applyLegacyIptablesSideRules(ctx, plan)
 	}
-
-	// 4. 若宿主存在 iptables filter 表（如 OpenWrt 21 fw3 或安装了 Docker 的 Debian 将 FORWARD/INPUT 默认设为 DROP/REJECT），
-	// 在链首插入带注释的高优放行；OpenWrt 21 fw3 模式下同步写入 0600 firewall include 脚本防重启丢失。
 	if c.hasCommand("iptables") {
 		c.applyIptablesFilterPassThrough(ctx, plan.LANIface)
-		if !hasNFT {
-			c.applyFW3Include(ctx, plan)
+		if !hasNFT && (c.isOpenWrt() || strings.TrimSpace(c.FW3IncludePath) != "") {
+			target := cmp.Or(strings.TrimSpace(c.FW3IncludePath), DefaultFW3IncludePath)
+			if err := writeTextFile0600(target, BuildSideRouterFW3Script(plan)); err != nil {
+				logger.Warn("写入 fw3 持久化脚本 %s 失败: %v", target, err)
+			} else if c.hasCommand("uci") {
+				sec := "firewall." + fw3SideUCISection
+				_ = runUCISetAndCommit(ctx, c.runCmd, "firewall", sec+"=include", sec+".type=script", sec+".path="+target, sec+".reload=1")
+			}
 		}
 	}
-
-	// 5. 若 TProxy 策略路由表 100 已在运行（如 WebUI 热切旁路由模式），确保其包含私网/CGNAT throw 逃生路由，
-	// 避免宿主启用 net.ipv4.conf.all.src_valid_mark=1 时被内核 martian source 静默丢包。
-	c.ensureProxyTableThrowRoutes(ctx, plan.LANCIDR)
-
+	c.ensureFamilyProxyTableThrowRoutes(ctx, 4, defaultThrowCIDRs, []string{plan.LANCIDR})
 	logger.Success("已启用旁路由模式 (本机单臂口: %s %s -> 上级主路由: %s)", plan.LANIface, plan.LANIP, plan.MainRouterIP)
 	return nil
 }
-
-// Teardown 卸载旁路由专属防火墙表、撤回跨表放行规则并按快照还原 sysctl 参数、回程路由、dnsmasq 选项与上游 DNS 文件。
 func (c *Controller) Teardown(ctx context.Context) error {
 	if runtime.GOOS != "linux" && c.Exec == nil {
 		return nil
 	}
 	c.cleanupFirewallOnly(ctx, true)
-	c.restoreSideRouterCrossSubnet(ctx)
+	if snap, ok := readJSONFile[returnRouteSnapshot](filepath.Join(c.stateDir(), "return_routes.json")); ok && snap.GatewayIP != "" && snap.LANIface != "" {
+		for _, cidr := range snap.CIDRs {
+			c.deleteUnicastReturnRoute(ctx, cidr, snap.GatewayIP, snap.LANIface, snap.Metric)
+		}
+	}
+	if snap, ok := readJSONFile[dnsmasqOrigSnapshot](filepath.Join(c.stateDir(), "dnsmasq.orig.json")); ok {
+		if snap.HadOption && snap.OrigValue != "" {
+			_, _ = c.runCmd(ctx, "uci", "set", "dhcp.@dnsmasq[0].localservice="+snap.OrigValue)
+		} else {
+			_, _ = c.runCmd(ctx, "uci", "delete", "dhcp.@dnsmasq[0].localservice")
+		}
+		_, _ = c.runCmd(ctx, "uci", "commit", "dhcp")
+		c.restartDnsmasqIfManaged(ctx)
+	}
 	c.restoreSideRouterResolvUpstream(ctx)
-	c.restoreSysctls(ctx)
+	if origMap, ok := readJSONFile[map[string]string](filepath.Join(c.stateDir(), "sysctl.orig.json")); ok {
+		for k, v := range origMap {
+			_, _ = c.runCmd(ctx, "sysctl", "-w", k+"="+v)
+		}
+	}
 	_ = os.RemoveAll(c.stateDir())
 	return nil
 }
 
 type resolvOrigSnapshot struct {
-	Path    string `json:"path"`
-	Existed bool   `json:"existed"`
-	Content string `json:"content"`
+	Path, Content string
+	Existed       bool
+}
+type returnRouteSnapshot struct {
+	GatewayIP, LANIface, Metric string
+	CIDRs                       []string
+}
+type dnsmasqOrigSnapshot struct {
+	HadOption bool   `json:"hadOption"`
+	OrigValue string `json:"origValue"`
 }
 
 func isOpenWrtSystem() bool {
-	for _, p := range []string{"/etc/openwrt_release", "/etc/openwrt_version"} {
-		if _, err := os.Stat(p); err == nil {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc([]string{"/etc/openwrt_release", "/etc/openwrt_version"}, func(p string) bool { _, err := os.Stat(p); return err == nil })
 }
-
-// isRFC1918Private 判断地址是否属于 RFC1918 私网段（10/8、172.16/12、192.168/16）。
 func isRFC1918Private(addr netip.Addr) bool {
-	if !addr.Is4() {
-		return false
-	}
 	b := addr.As4()
-	return b[0] == 10 ||
-		(b[0] == 172 && b[1]&0xF0 == 16) ||
-		(b[0] == 192 && b[1] == 168)
+	return addr.Is4() && (b[0] == 10 || (b[0] == 172 && b[1]&0xF0 == 16) || (b[0] == 192 && b[1] == 168))
 }
-
-// ensureSideRouterResolvUpstream 确保旁路由本机上游 resolv 文件可用，且不会绕过 sing-box 把 DNS 明文外发：
-//   - OpenWrt 单臂旁路由删除 WAN 口后 /tmp/resolv.conf.d/resolv.conf.auto 常为空，或被主路由 DHCP 静态租约写成本机 IP，
-//     会导致 dnsmasq 因无可用上游直接向局域网回 REFUSED（无法触发 output 链进入 sing-box -> AdGuard Home 闭环）；
-//   - 更关键的是：TProxy 策略路由表 100 为通过 Tailscale/WireGuard 的 src_valid_mark=1 反向源校验，必须携带 RFC1918
-//     throw 逃生路由。若 dnsmasq 上游是私网网关（如 192.168.1.1），其发往 :53 的报文会命中 throw 直接跳出表 100 明文外发，
-//     既绕过 sing-box/AdGuard Home 造成 DNS 泄漏，若主路由 DNS 又指回旁路由还会形成双向死循环；
-//   - 因此旁路由模式下把私网/回环/自身上游收敛为公网引导 DNS（223.5.5.5），让 output 链标记后的 :53 报文命中
-//     local default dev lo 回环进 sing-box。保留 CGNAT（100.64/10，如 Tailscale MagicDNS）等非 RFC1918 上游。
 func (c *Controller) ensureSideRouterResolvUpstream(ctx context.Context, lanIP string) {
 	targetPath := strings.TrimSpace(c.ResolvGuardPath)
-	isDnsmasqResolvFile := false
-
-	if targetPath != "" {
-		isDnsmasqResolvFile = strings.HasSuffix(targetPath, "resolv.conf.auto")
-	} else {
+	isDnsmasq := strings.HasSuffix(targetPath, "resolv.conf.auto")
+	if targetPath == "" {
 		if c.Exec != nil {
 			return
 		}
 		if isOpenWrtSystem() {
-			isDnsmasqResolvFile = true
-			if out, err := c.runCmd(ctx, "uci", "-q", "get", "dhcp.@dnsmasq[0].resolvfile"); err == nil {
-				targetPath = strings.TrimSpace(string(out))
-			}
-			targetPath = cmp.Or(targetPath, "/tmp/resolv.conf.d/resolv.conf.auto")
+			isDnsmasq, targetPath = true, cmp.Or(c.readUCIKey(ctx, "dhcp.@dnsmasq[0].resolvfile"), "/tmp/resolv.conf.d/resolv.conf.auto")
 		} else {
 			targetPath = "/etc/resolv.conf"
 		}
 	}
-
 	raw, readErr := os.ReadFile(targetPath)
-	existed := readErr == nil
-	content := string(raw)
-
-	hasUsableUpstream := false
+	existed, content := readErr == nil, string(raw)
 	for line := range strings.SplitSeq(content, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
+		if trimmed := strings.TrimSpace(line); trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			if fields := strings.Fields(trimmed); len(fields) >= 2 && fields[0] == "nameserver" {
+				if addr, err := netip.ParseAddr(fields[1]); err == nil && !addr.IsUnspecified() && (lanIP == "" || addr.String() != lanIP) &&
+					!isRFC1918Private(addr) && !addr.IsLinkLocalUnicast() && (!isDnsmasq || !addr.IsLoopback()) {
+					return
+				}
+			}
 		}
-		fields := strings.Fields(trimmed)
-		if len(fields) < 2 || fields[0] != "nameserver" {
-			continue
-		}
-		addr, err := netip.ParseAddr(fields[1])
-		if err != nil || addr.IsUnspecified() {
-			continue
-		}
-		if lanIP != "" && addr.String() == lanIP {
-			continue
-		}
-		if isRFC1918Private(addr) || addr.IsLinkLocalUnicast() {
-			continue
-		}
-		if isDnsmasqResolvFile && addr.IsLoopback() {
-			continue
-		}
-		hasUsableUpstream = true
-		break
 	}
-	if hasUsableUpstream {
+	saveSnapIfMissing(filepath.Join(c.stateDir(), "resolv.orig.json"), resolvOrigSnapshot{Path: targetPath, Existed: existed, Content: content})
+	if os.MkdirAll(filepath.Dir(targetPath), 0755) != nil {
 		return
 	}
-
-	snapPath := filepath.Join(c.stateDir(), "resolv.orig.json")
-	if _, err := os.Stat(snapPath); os.IsNotExist(err) {
-		snap := resolvOrigSnapshot{
-			Path:    targetPath,
-			Existed: existed,
-			Content: content,
-		}
-		if b, mErr := json.Marshal(snap); mErr == nil {
-			_ = os.WriteFile(snapPath, b, 0600)
-		}
-	}
-
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
-		return
-	}
-	guardContent := "# Managed by singctl side-router guard\nnameserver 223.5.5.5\nnameserver 119.29.29.29\n"
-	if err := os.WriteFile(targetPath, []byte(guardContent), 0644); err != nil {
+	if err := os.WriteFile(targetPath, []byte("# Managed by singctl side-router guard\nnameserver 223.5.5.5\nnameserver 119.29.29.29\n"), 0644); err != nil {
 		logger.Warn("写入旁路由上游 DNS 引导文件 %s 失败: %v", targetPath, err)
 		return
 	}
-	if isDnsmasqResolvFile {
+	if isDnsmasq {
 		_, _ = c.runCmd(ctx, "killall", "-HUP", "dnsmasq")
 	}
 }
-
 func (c *Controller) restoreSideRouterResolvUpstream(ctx context.Context) {
 	snapPath := filepath.Join(c.stateDir(), "resolv.orig.json")
-	raw, err := os.ReadFile(snapPath)
-	if err != nil {
-		return
-	}
-	var snap resolvOrigSnapshot
-	if err := json.Unmarshal(raw, &snap); err != nil || snap.Path == "" {
+	snap, ok := readJSONFile[resolvOrigSnapshot](snapPath)
+	if !ok || snap.Path == "" {
 		return
 	}
 	if snap.Existed {
@@ -359,28 +291,21 @@ func (c *Controller) restoreSideRouterResolvUpstream(ctx context.Context) {
 		_, _ = c.runCmd(ctx, "killall", "-HUP", "dnsmasq")
 	}
 }
-
 func (c *Controller) applySysctls(ctx context.Context, lanIface string) error {
 	origPath := filepath.Join(c.stateDir(), "sysctl.orig.json")
 	_, hasBridge := os.Stat("/proc/sys/net/bridge/bridge-nf-call-iptables")
 	desired := BuildSideRouterSysctls(lanIface, hasBridge == nil)
-
-	// 仅在首次挂载且快照不存在时保存初始值，避免多次 restart 把已改过的值覆盖成原值
 	if _, err := os.Stat(origPath); os.IsNotExist(err) {
 		origMap := make(map[string]string, len(desired))
 		for _, kv := range desired {
 			if out, rErr := c.runCmd(ctx, "sysctl", "-n", kv.Key); rErr == nil {
-				val := strings.TrimSpace(string(out))
-				if val != "" {
+				if val := strings.TrimSpace(string(out)); val != "" {
 					origMap[kv.Key] = val
 				}
 			}
 		}
-		if b, mErr := json.Marshal(origMap); mErr == nil {
-			_ = os.WriteFile(origPath, b, 0600)
-		}
+		saveSnapIfMissing(origPath, origMap)
 	}
-
 	var firstErr error
 	for _, kv := range desired {
 		if _, err := c.runCmd(ctx, "sysctl", "-w", kv.Key+"="+kv.Value); err != nil && firstErr == nil {
@@ -389,161 +314,185 @@ func (c *Controller) applySysctls(ctx context.Context, lanIface string) error {
 	}
 	return firstErr
 }
-
-func (c *Controller) restoreSysctls(ctx context.Context) {
-	origPath := filepath.Join(c.stateDir(), "sysctl.orig.json")
-	raw, err := os.ReadFile(origPath)
-	if err != nil {
-		return
+func (c *Controller) replaceUnicastReturnRoute(ctx context.Context, cidr, gwIP, lanIface string) bool {
+	if rc := c.rtnlClient(); rc != nil {
+		if dstPfx, dErr := netip.ParsePrefix(cidr); dErr == nil {
+			if gwAddr, gErr := netip.ParseAddr(gwIP); gErr == nil {
+				spec := rtnl.UnicastRouteSpec{Dst: dstPfx.Masked(), Gateway: gwAddr.Unmap(), IfName: lanIface, Priority: sideReturnRoutePriority}
+				if rc.ReplaceUnicastRoute(spec) == nil || rc.ReplaceUnicastRoute(rtnl.UnicastRouteSpec{Dst: spec.Dst, Gateway: spec.Gateway, Priority: spec.Priority}) == nil {
+					return true
+				}
+			}
+		}
 	}
-	var origMap map[string]string
-	if err := json.Unmarshal(raw, &origMap); err != nil {
-		return
+	if out, err := c.runCmd(ctx, "ip", "-4", "route", "replace", cidr, "via", gwIP, "dev", lanIface, "metric", sideReturnRouteMetric); err != nil {
+		logger.Warn("添加旁路由跨子网回程路由 %s via %s dev %s 失败: %v (%s)", cidr, gwIP, lanIface, err, strings.TrimSpace(string(out)))
+		return false
 	}
-	for k, v := range origMap {
-		_, _ = c.runCmd(ctx, "sysctl", "-w", k+"="+v)
-	}
-	_ = os.Remove(origPath)
+	return true
 }
-
+func (c *Controller) deleteUnicastReturnRoute(ctx context.Context, cidr, gwIP, lanIface, metric string) {
+	if rc := c.rtnlClient(); rc != nil {
+		if dstPfx, dErr := netip.ParsePrefix(cidr); dErr == nil {
+			if gwAddr, gErr := netip.ParseAddr(gwIP); gErr == nil {
+				if rc.DeleteUnicastRoute(rtnl.UnicastRouteSpec{Dst: dstPfx.Masked(), Gateway: gwAddr.Unmap(), IfName: lanIface, Priority: sideReturnRoutePriority}) == nil {
+					return
+				}
+			}
+		}
+	}
+	_, _ = c.runCmd(ctx, "ip", "-4", "route", "del", cidr, "via", gwIP, "dev", lanIface, "metric", cmp.Or(metric, sideReturnRouteMetric))
+}
+func (c *Controller) applySideRouterReturnRoutes(ctx context.Context, plan ResolvedPlan) {
+	if plan.MainRouterIP == "" || plan.LANIface == "" {
+		return
+	}
+	snapPath := filepath.Join(c.stateDir(), "return_routes.json")
+	if prev, ok := readJSONFile[returnRouteSnapshot](snapPath); ok && prev.GatewayIP != "" && prev.LANIface != "" &&
+		(prev.GatewayIP != plan.MainRouterIP || prev.LANIface != plan.LANIface) {
+		for _, cidr := range prev.CIDRs {
+			c.deleteUnicastReturnRoute(ctx, cidr, prev.GatewayIP, prev.LANIface, prev.Metric)
+		}
+	}
+	installed := make([]string, 0, len(defaultReturnRouteCIDRs))
+	for _, cidr := range defaultReturnRouteCIDRs {
+		if c.replaceUnicastReturnRoute(ctx, cidr, plan.MainRouterIP, plan.LANIface) {
+			installed = append(installed, cidr)
+		}
+	}
+	if len(installed) > 0 {
+		_ = writeJSON0600(snapPath, returnRouteSnapshot{GatewayIP: plan.MainRouterIP, LANIface: plan.LANIface, Metric: sideReturnRouteMetric, CIDRs: installed})
+	}
+}
+func (c *Controller) restartDnsmasqIfManaged(ctx context.Context) {
+	if mgr := c.serviceMgr(); mgr != nil && mgr.Kind() != servicemgr.InitUnknown {
+		if relErr := mgr.Restart(ctx, "dnsmasq"); relErr != nil {
+			logger.Warn("重启 dnsmasq 服务失败: %v", relErr)
+		}
+	}
+}
+func (c *Controller) applySideRouterDnsmasqCrossSubnet(ctx context.Context) {
+	if !c.isOpenWrt() {
+		return
+	}
+	cur, hasOpt := uciGetTrimmed(ctx, c.runCmd, "dhcp.@dnsmasq[0].localservice")
+	if cur == "0" {
+		return
+	}
+	if !hasOpt && cur == "" {
+		if _, secErr := c.runCmd(ctx, "uci", "-q", "get", "dhcp.@dnsmasq[0]"); secErr != nil {
+			return
+		}
+	}
+	saveSnapIfMissing(filepath.Join(c.stateDir(), "dnsmasq.orig.json"), dnsmasqOrigSnapshot{HadOption: hasOpt && cur != "", OrigValue: cur})
+	if err := runUCISetAndCommit(ctx, c.runCmd, "dhcp", "dhcp.@dnsmasq[0].localservice=0"); err != nil {
+		logger.Warn("配置 dnsmasq 跨子网响应 localservice=0 失败: %v", err)
+		return
+	}
+	c.restartDnsmasqIfManaged(ctx)
+}
 func (c *Controller) applyIptablesFilterPassThrough(ctx context.Context, lanIface string) {
 	rules := [][]string{
 		{"-I", "INPUT", "1", "-m", "mark", "--mark", "0x1", "-m", "comment", "--comment", ruleCommentTag, "-j", "ACCEPT"},
 		{"-I", "INPUT", "1", "-m", "mark", "--mark", "0x2", "-m", "comment", "--comment", ruleCommentTag, "-j", "ACCEPT"},
 	}
 	if strings.TrimSpace(lanIface) != "" {
-		rules = append(rules,
-			[]string{"-I", "INPUT", "1", "-i", lanIface, "-m", "comment", "--comment", ruleCommentTag, "-j", "ACCEPT"},
-			[]string{"-I", "FORWARD", "1", "-i", lanIface, "-m", "comment", "--comment", ruleCommentTag, "-j", "ACCEPT"},
-			[]string{"-I", "FORWARD", "1", "-o", lanIface, "-m", "comment", "--comment", ruleCommentTag, "-j", "ACCEPT"},
-		)
+		for _, spec := range [][2]string{{"INPUT", "-i"}, {"FORWARD", "-i"}, {"FORWARD", "-o"}} {
+			rules = append(rules, []string{"-I", spec[0], "1", spec[1], lanIface, "-m", "comment", "--comment", ruleCommentTag, "-j", "ACCEPT"})
+		}
 	}
 	for _, r := range rules {
-		checkArgs := make([]string, 0, len(r))
-		checkArgs = append(checkArgs, "-C", r[1])
-		checkArgs = append(checkArgs, r[3:]...)
-		if _, err := c.runCmd(ctx, "iptables", checkArgs...); err != nil {
+		if _, err := c.runCmd(ctx, "iptables", append([]string{"-C", r[1]}, r[3:]...)...); err != nil {
 			_, _ = c.runCmd(ctx, "iptables", r...)
 		}
 	}
 }
-
-func (c *Controller) applyFW4PassThrough(ctx context.Context, lanIface string) {
-	if st, err := os.Stat(c.fw4IncludeRoot()); err == nil && st.IsDir() {
-		includes := []struct {
-			chain   string
-			content string
-		}{
-			{
-				chain: "input",
-				content: fmt.Sprintf(
-					"meta mark 0x1 accept comment %q\nmeta mark 0x2 accept comment %q\niifname %q accept comment %q\n",
-					ruleCommentTag, ruleCommentTag, lanIface, ruleCommentTag,
-				),
-			},
-			{
-				chain:   "forward",
-				content: fmt.Sprintf("iifname %q accept comment %q\noifname %q accept comment %q\n", lanIface, ruleCommentTag, lanIface, ruleCommentTag),
-			},
+func (c *Controller) insertNFTPassThroughRules(ctx context.Context, table, inChain, fwdChain, lanIface string, allowIn, allowFwd bool) {
+	if allowIn {
+		for _, mark := range []string{"0x1", "0x2"} {
+			_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", table, inChain, "meta", "mark", mark, "accept", "comment", ruleCommentTag)
 		}
-		for _, inc := range includes {
-			dir := filepath.Join(c.fw4IncludeRoot(), "chain-pre", inc.chain)
+		if strings.TrimSpace(lanIface) != "" || table == "fw4" {
+			_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", table, inChain, "iifname", lanIface, "accept", "comment", ruleCommentTag)
+		}
+	}
+	if allowFwd && (strings.TrimSpace(lanIface) != "" || table == "fw4") {
+		for _, dir := range []string{"iifname", "oifname"} {
+			_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", table, fwdChain, dir, lanIface, "accept", "comment", ruleCommentTag)
+		}
+	}
+}
+func (c *Controller) applyFW4PassThrough(ctx context.Context, lanIface string) {
+	fw4Root := cmp.Or(strings.TrimSpace(c.FW4IncludeRoot), defaultFW4IncludeRoot)
+	if st, err := os.Stat(fw4Root); err == nil && st.IsDir() {
+		for _, inc := range []struct{ chain, content string }{
+			{"input", fmt.Sprintf("meta mark 0x1 accept comment %q\nmeta mark 0x2 accept comment %q\niifname %q accept comment %q\n", ruleCommentTag, ruleCommentTag, lanIface, ruleCommentTag)},
+			{"forward", fmt.Sprintf("iifname %q accept comment %q\noifname %q accept comment %q\n", lanIface, ruleCommentTag, lanIface, ruleCommentTag)},
+		} {
+			dir := filepath.Join(fw4Root, "chain-pre", inc.chain)
 			if mkErr := os.MkdirAll(dir, 0755); mkErr != nil {
 				logger.Warn("创建 fw4 include 目录 %s 失败: %v", dir, mkErr)
-				continue
-			}
-			path := filepath.Join(dir, FW4IncludeFileName)
-			if wErr := os.WriteFile(path, []byte(inc.content), 0600); wErr != nil {
-				logger.Warn("写入 fw4 持久化规则 %s 失败: %v", path, wErr)
+			} else if wErr := os.WriteFile(filepath.Join(dir, FW4IncludeFileName), []byte(inc.content), 0600); wErr != nil {
+				logger.Warn("写入 fw4 持久化规则 %s 失败: %v", filepath.Join(dir, FW4IncludeFileName), wErr)
 			}
 		}
 	}
-
-	if _, err := c.runCmd(ctx, "nft", "list", "table", "inet", "fw4"); err != nil {
-		return
-	}
-	_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "fw4", "input", "meta", "mark", "0x1", "accept", "comment", ruleCommentTag)
-	_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "fw4", "input", "meta", "mark", "0x2", "accept", "comment", ruleCommentTag)
-	_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "fw4", "input", "iifname", lanIface, "accept", "comment", ruleCommentTag)
-	_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "fw4", "forward", "iifname", lanIface, "accept", "comment", ruleCommentTag)
-	_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "fw4", "forward", "oifname", lanIface, "accept", "comment", ruleCommentTag)
-}
-
-func (c *Controller) applyFirewalldPassThrough(ctx context.Context, lanIface string) {
-	out, err := c.runCmd(ctx, "nft", "list", "table", "inet", "firewalld")
-	if err != nil {
-		return
-	}
-	text := string(out)
-	hasInput := strings.Contains(text, "chain filter_INPUT")
-	hasForward := strings.Contains(text, "chain filter_FORWARD")
-	if !hasInput && !hasForward {
-		return
-	}
-	if hasInput {
-		_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "firewalld", "filter_INPUT", "meta", "mark", "0x1", "accept", "comment", ruleCommentTag)
-		_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "firewalld", "filter_INPUT", "meta", "mark", "0x2", "accept", "comment", ruleCommentTag)
-		if strings.TrimSpace(lanIface) != "" {
-			_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "firewalld", "filter_INPUT", "iifname", lanIface, "accept", "comment", ruleCommentTag)
-		}
-	}
-	if hasForward && strings.TrimSpace(lanIface) != "" {
-		_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "firewalld", "filter_FORWARD", "iifname", lanIface, "accept", "comment", ruleCommentTag)
-		_, _ = c.runCmd(ctx, "nft", "insert", "rule", "inet", "firewalld", "filter_FORWARD", "oifname", lanIface, "accept", "comment", ruleCommentTag)
+	if _, err := c.runCmd(ctx, "nft", "list", "table", "inet", "fw4"); err == nil {
+		c.insertNFTPassThroughRules(ctx, "fw4", "input", "forward", lanIface, true, true)
 	}
 }
-
-func (c *Controller) ensureProxyTableThrowRoutes(ctx context.Context, lanCIDR string) {
+func (c *Controller) ensureFamilyProxyTableThrowRoutes(ctx context.Context, family int, defaultCIDRs, extraCIDRs []string) {
 	if rc := c.rtnlClient(); rc != nil {
-		has100, err := rc.HasRouteTableLocal(4, 100)
-		if err == nil {
+		if has100, err := rc.HasRouteTableLocal(family, 100); err == nil {
 			if !has100 {
 				return
 			}
 			prefixes := rtnl.DefaultThrowV4Prefixes()
-			if trimmed := strings.TrimSpace(lanCIDR); trimmed != "" {
-				if pfx, pErr := netip.ParsePrefix(trimmed); pErr == nil {
+			if family == 6 {
+				prefixes = rtnl.DefaultThrowV6Prefixes()
+			}
+			for _, raw := range extraCIDRs {
+				if pfx, pErr := netip.ParsePrefix(strings.TrimSpace(raw)); pErr == nil {
 					prefixes = append(prefixes, pfx.Masked())
 				}
 			}
-			_ = rc.EnsureThrowRoutes(4, 100, prefixes)
-			if has101, err101 := rc.HasRouteTableLocal(4, 101); err101 == nil && !has101 {
-				_ = rc.ReconcileTProxyRoutes(rtnl.TProxyRouteSpec{
-					ForwardFwMark:   0x1,
-					ForwardTable:    100,
-					LocalFwMark:     0x2,
-					LocalTable:      101,
-					ThrowV4Prefixes: prefixes,
-				})
+			_ = rc.EnsureThrowRoutes(family, 100, prefixes)
+			if has101, err101 := rc.HasRouteTableLocal(4, 101); family == 4 && err101 == nil && !has101 {
+				_ = rc.ReconcileTProxyRoutes(rtnl.TProxyRouteSpec{ForwardFwMark: 0x1, ForwardTable: 100, LocalFwMark: 0x2, LocalTable: 101, ThrowV4Prefixes: prefixes})
 			}
 			return
 		}
 	}
-	out, err := c.runCmd(ctx, "ip", "-4", "route", "show", "table", proxyRouteTable)
+	if family == 6 && !c.hasCommand("ip") {
+		return
+	}
+	famFlag := fmt.Sprintf("-%d", family)
+	out, err := c.runCmd(ctx, "ip", famFlag, "route", "show", "table", proxyRouteTable)
 	if err != nil || !strings.Contains(string(out), "local ") {
 		return
 	}
-	for _, cidr := range defaultThrowCIDRs {
-		_, _ = c.runCmd(ctx, "ip", "-4", "route", "replace", "throw", cidr, "table", proxyRouteTable)
+	for _, raw := range append(slices.Clone(defaultCIDRs), extraCIDRs...) {
+		if cidr := strings.TrimSpace(raw); cidr != "" {
+			_, _ = c.runCmd(ctx, "ip", famFlag, "route", "replace", "throw", cidr, "table", proxyRouteTable)
+		}
 	}
-	if trimmed := strings.TrimSpace(lanCIDR); trimmed != "" {
-		_, _ = c.runCmd(ctx, "ip", "-4", "route", "replace", "throw", trimmed, "table", proxyRouteTable)
+	if family == 4 {
+		_, _ = c.runCmd(ctx, "ip", "-4", "route", "replace", "local", "default", "dev", "lo", "table", proxyLocalRouteTable)
 	}
-	_, _ = c.runCmd(ctx, "ip", "-4", "route", "replace", "local", "default", "dev", "lo", "table", proxyLocalRouteTable)
 }
-
 func (c *Controller) applyLegacyIptablesSideRules(ctx context.Context, plan ResolvedPlan) error {
 	if plan.InterceptLocalDNS && plan.LANIP != "" {
-		_, _ = c.runCmd(ctx, "iptables", "-t", "mangle", "-I", "PREROUTING", "1", "!", "-i", "lo", "-d", plan.LANIP, "-p", "udp", "--dport", "53", "-m", "comment", "--comment", ruleCommentTag, "-j", "TPROXY", "--on-port", "7895", "--tproxy-mark", "0x1")
-		_, _ = c.runCmd(ctx, "iptables", "-t", "mangle", "-I", "PREROUTING", "1", "!", "-i", "lo", "-d", plan.LANIP, "-p", "tcp", "--dport", "53", "-m", "comment", "--comment", ruleCommentTag, "-j", "TPROXY", "--on-port", "7895", "--tproxy-mark", "0x1")
+		for _, proto := range []string{"udp", "tcp"} {
+			_, _ = c.runCmd(ctx, "iptables", "-t", "mangle", "-I", "PREROUTING", "1", "!", "-i", "lo", "-d", plan.LANIP, "-p", proto, "--dport", "53", "-m", "comment", "--comment", ruleCommentTag, "-j", "TPROXY", "--on-port", "7895", "--tproxy-mark", "0x1")
+		}
 	}
-	_, _ = c.runCmd(ctx, "iptables", "-t", "mangle", "-N", legacySideChainFwd)
-	_, _ = c.runCmd(ctx, "iptables", "-t", "mangle", "-F", legacySideChainFwd)
-	_, _ = c.runCmd(ctx, "iptables", "-t", "mangle", "-A", legacySideChainFwd, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu")
-	_, _ = c.runCmd(ctx, "iptables", "-t", "mangle", "-I", "FORWARD", "1", "-j", legacySideChainFwd)
-
-	_, _ = c.runCmd(ctx, "iptables", "-t", "nat", "-N", legacySideChainNat)
-	_, _ = c.runCmd(ctx, "iptables", "-t", "nat", "-F", legacySideChainNat)
+	for _, args := range [][]string{
+		{"-t", "mangle", "-N", legacySideChainFwd}, {"-t", "mangle", "-F", legacySideChainFwd},
+		{"-t", "mangle", "-A", legacySideChainFwd, "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--clamp-mss-to-pmtu"},
+		{"-t", "mangle", "-I", "FORWARD", "1", "-j", legacySideChainFwd}, {"-t", "nat", "-N", legacySideChainNat}, {"-t", "nat", "-F", legacySideChainNat},
+	} {
+		_, _ = c.runCmd(ctx, "iptables", args...)
+	}
 	cidrs := sidePrivateCIDRs(plan.LANCIDR)
 	for _, cidr := range cidrs {
 		_, _ = c.runCmd(ctx, "iptables", "-t", "nat", "-A", legacySideChainNat, "-d", cidr, "-j", "RETURN")
@@ -554,74 +503,97 @@ func (c *Controller) applyLegacyIptablesSideRules(ctx context.Context, plan Reso
 	_, _ = c.runCmd(ctx, "iptables", "-t", "nat", "-I", "POSTROUTING", "1", "-j", legacySideChainNat)
 	return nil
 }
-
 func (c *Controller) cleanupFirewallOnly(ctx context.Context, deleteSideNFT bool) {
-	root := c.fw4IncludeRoot()
+	root := cmp.Or(strings.TrimSpace(c.FW4IncludeRoot), defaultFW4IncludeRoot)
 	for _, chain := range []string{"input", "forward"} {
 		_ = os.Remove(filepath.Join(root, "chain-pre", chain, FW4IncludeFileName))
 	}
-	c.cleanupFW3Include(ctx)
-
+	if c.isOpenWrt() || strings.TrimSpace(c.FW3IncludePath) != "" {
+		_ = os.Remove(cmp.Or(strings.TrimSpace(c.FW3IncludePath), DefaultFW3IncludePath))
+		if sec := "firewall." + fw3SideUCISection; c.hasCommand("uci") {
+			if _, err := c.runCmd(ctx, "uci", "-q", "get", sec); err == nil {
+				_, _ = c.runCmd(ctx, "uci", "delete", sec)
+				_, _ = c.runCmd(ctx, "uci", "commit", "firewall")
+			}
+		}
+	}
 	if c.hasCommand("nft") {
 		if deleteSideNFT {
 			_, _ = c.runCmd(ctx, "nft", "delete", "table", "inet", "singctl-side")
 		}
-		deleteNFTCommentRules := func(table string, chains ...string) {
-			for _, chain := range chains {
-				out, err := c.runCmd(ctx, "nft", "-a", "list", "chain", "inet", table, chain)
-				if err != nil {
-					continue
-				}
-				for line := range strings.SplitSeq(string(out), "\n") {
-					if !strings.Contains(line, ruleCommentTag) {
-						continue
-					}
-					if _, after, ok := strings.Cut(line, "# handle "); ok {
-						handle := strings.Fields(after)
-						if len(handle) > 0 {
-							_, _ = c.runCmd(ctx, "nft", "delete", "rule", "inet", table, chain, "handle", handle[0])
-						}
+		for _, tc := range []struct {
+			table  string
+			chains []string
+		}{{"fw4", []string{"input", "forward"}}, {"firewalld", []string{"filter_INPUT", "filter_FORWARD"}}} {
+			for _, chain := range tc.chains {
+				if out, err := c.runCmd(ctx, "nft", "-a", "list", "chain", "inet", tc.table, chain); err == nil {
+					for _, h := range parseCommentedNFTHandles(string(out), ruleCommentTag) {
+						_, _ = c.runCmd(ctx, "nft", "delete", "rule", "inet", tc.table, chain, "handle", h)
 					}
 				}
 			}
 		}
-		// 清理 OpenWrt fw4 与 Rocky/RHEL firewalld 中带 singctl-side 注释的规则句柄
-		deleteNFTCommentRules("fw4", "input", "forward")
-		deleteNFTCommentRules("firewalld", "filter_INPUT", "filter_FORWARD")
 	}
-
 	if c.hasCommand("iptables") {
-		// 按规则规格循环移除带 singctl-side 注释的 INPUT/FORWARD 项
-		if out, err := c.runCmd(ctx, "iptables", "-S", "INPUT"); err == nil {
-			c.deleteCommentedIptablesRules(ctx, "filter", out)
+		for _, target := range []struct{ tbl, ch string }{{"", "INPUT"}, {"", "FORWARD"}, {"mangle", "PREROUTING"}} {
+			args := []string{"-S", target.ch}
+			if target.tbl != "" {
+				args = append([]string{"-t", target.tbl}, args...)
+			}
+			if out, err := c.runCmd(ctx, "iptables", args...); err == nil {
+				for line := range strings.SplitSeq(string(out), "\n") {
+					if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "-A ") && strings.Contains(trimmed, ruleCommentTag) {
+						fields := strings.Fields("-D " + strings.TrimPrefix(trimmed, "-A "))
+						for i := range fields {
+							fields[i] = strings.Trim(fields[i], `"`)
+						}
+						_, _ = c.runCmd(ctx, "iptables", append([]string{"-t", cmp.Or(target.tbl, "filter")}, fields...)...)
+					}
+				}
+			}
 		}
-		if out, err := c.runCmd(ctx, "iptables", "-S", "FORWARD"); err == nil {
-			c.deleteCommentedIptablesRules(ctx, "filter", out)
+		for _, ch := range []struct{ tbl, parent, name string }{{"mangle", "FORWARD", legacySideChainFwd}, {"nat", "POSTROUTING", legacySideChainNat}} {
+			for _, op := range [][]string{{"-D", ch.parent, "-j", ch.name}, {"-F", ch.name}, {"-X", ch.name}} {
+				_, _ = c.runCmd(ctx, "iptables", append([]string{"-t", ch.tbl}, op...)...)
+			}
 		}
-		if out, err := c.runCmd(ctx, "iptables", "-t", "mangle", "-S", "PREROUTING"); err == nil {
-			c.deleteCommentedIptablesRules(ctx, "mangle", out)
-		}
-		_, _ = c.runCmd(ctx, "iptables", "-t", "mangle", "-D", "FORWARD", "-j", legacySideChainFwd)
-		_, _ = c.runCmd(ctx, "iptables", "-t", "mangle", "-F", legacySideChainFwd)
-		_, _ = c.runCmd(ctx, "iptables", "-t", "mangle", "-X", legacySideChainFwd)
-		_, _ = c.runCmd(ctx, "iptables", "-t", "nat", "-D", "POSTROUTING", "-j", legacySideChainNat)
-		_, _ = c.runCmd(ctx, "iptables", "-t", "nat", "-F", legacySideChainNat)
-		_, _ = c.runCmd(ctx, "iptables", "-t", "nat", "-X", legacySideChainNat)
 	}
 }
-
-func (c *Controller) deleteCommentedIptablesRules(ctx context.Context, table string, rawSpecs []byte) {
-	for line := range strings.SplitSeq(string(rawSpecs), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if !strings.HasPrefix(trimmed, "-A ") || !strings.Contains(trimmed, ruleCommentTag) {
-			continue
+func parseCommentedNFTHandles(dump, comment string) []string {
+	var out []string
+	for line := range strings.SplitSeq(dump, "\n") {
+		if strings.Contains(line, comment) {
+			if _, after, ok := strings.Cut(line, "# handle "); ok {
+				if h := strings.Fields(after); len(h) > 0 {
+					out = append(out, h[0])
+				}
+			}
 		}
-		delSpec := "-D " + strings.TrimPrefix(trimmed, "-A ")
-		fields := strings.Fields(delSpec)
-		for i := range fields {
-			fields[i] = strings.Trim(fields[i], `"`)
-		}
-		args := append([]string{"-t", table}, fields...)
-		_, _ = c.runCmd(ctx, "iptables", args...)
 	}
+	return out
+}
+func BuildSideRouterFW3Script(plan ResolvedPlan) string {
+	var b strings.Builder
+	b.WriteString("# Managed by singctl side-router guard (OpenWrt fw3 include)\nsingctl_side_clean() {\n  tbl=\"$1\"; ch=\"$2\"\n")
+	b.WriteString("  iptables -w 2 -t \"$tbl\" -S \"$ch\" 2>/dev/null | while IFS= read -r line; do\n    case \"$line\" in\n      \"-A $ch \"*" + ruleCommentTag + "*)\n        spec=\"${line#-A $ch }\"\n        eval \"set -- $spec\"\n        iptables -w 2 -t \"$tbl\" -D \"$ch\" \"$@\" 2>/dev/null || true\n        ;;\n    esac\n  done\n}\n\nsingctl_side_clean filter INPUT\nsingctl_side_clean filter FORWARD\nsingctl_side_clean mangle PREROUTING\n\n")
+	if plan.InterceptLocalDNS && plan.LANIP != "" {
+		for _, proto := range []string{"udp", "tcp"} {
+			fmt.Fprintf(&b, "iptables -w 2 -t mangle -I PREROUTING 1 ! -i lo -d %s -p %s --dport 53 -m comment --comment %s -j TPROXY --on-port 7895 --tproxy-mark 0x1 2>/dev/null || true\n", plan.LANIP, proto, ruleCommentTag)
+		}
+	}
+	fmt.Fprintf(&b, "iptables -w 2 -t mangle -D FORWARD -j %s 2>/dev/null || true\niptables -w 2 -t mangle -N %s 2>/dev/null || true\niptables -w 2 -t mangle -F %s\niptables -w 2 -t mangle -A %s -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu\niptables -w 2 -t mangle -I FORWARD 1 -j %s\n\n", legacySideChainFwd, legacySideChainFwd, legacySideChainFwd, legacySideChainFwd, legacySideChainFwd)
+	fmt.Fprintf(&b, "iptables -w 2 -t nat -D POSTROUTING -j %s 2>/dev/null || true\niptables -w 2 -t nat -N %s 2>/dev/null || true\niptables -w 2 -t nat -F %s\n", legacySideChainNat, legacySideChainNat, legacySideChainNat)
+	cidrs := sidePrivateCIDRs(plan.LANCIDR)
+	for _, cidr := range cidrs {
+		fmt.Fprintf(&b, "iptables -w 2 -t nat -A %s -d %s -j RETURN\n", legacySideChainNat, cidr)
+	}
+	for _, cidr := range cidrs {
+		fmt.Fprintf(&b, "iptables -w 2 -t nat -A %s -o %s -s %s -j MASQUERADE\n", legacySideChainNat, plan.LANIface, cidr)
+	}
+	fmt.Fprintf(&b, "iptables -w 2 -t nat -I POSTROUTING 1 -j %s\n\niptables -w 2 -I INPUT 1 -m mark --mark 0x1 -m comment --comment %s -j ACCEPT\niptables -w 2 -I INPUT 1 -m mark --mark 0x2 -m comment --comment %s -j ACCEPT\n", legacySideChainNat, ruleCommentTag, ruleCommentTag)
+	if plan.LANIface != "" {
+		fmt.Fprintf(&b, "iptables -w 2 -I INPUT 1 -i %s -m comment --comment %s -j ACCEPT\niptables -w 2 -I FORWARD 1 -i %s -m comment --comment %s -j ACCEPT\niptables -w 2 -I FORWARD 1 -o %s -m comment --comment %s -j ACCEPT\n",
+			plan.LANIface, ruleCommentTag, plan.LANIface, ruleCommentTag, plan.LANIface, ruleCommentTag)
+	}
+	return b.String()
 }

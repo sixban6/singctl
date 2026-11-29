@@ -10,7 +10,47 @@ import (
 	"strings"
 )
 
-// WriteAtomic 在目标同目录下创建随机唯一临时文件、显式锁定权限并原子替换目标路径。
+func ensureParentDir(cleanPath string, perm os.FileMode) error {
+	dir := filepath.Dir(cleanPath)
+	if dir == "" || dir == "." {
+		return nil
+	}
+	dirPerm := os.FileMode(0755)
+	if perm&0077 == 0 {
+		dirPerm = 0700
+	}
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
+		return fmt.Errorf("mkdir %s: %w", dir, err)
+	}
+	return nil
+}
+
+func stageTempFile(cleanPath, tag string, data []byte, perm os.FileMode) (string, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(cleanPath), "."+filepath.Base(cleanPath)+tag)
+	if err != nil {
+		return "", err
+	}
+	tmpName, ok := tmp.Name(), false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	ok = true
+	return tmpName, nil
+}
+
 func WriteAtomic(targetPath string, data []byte, perm os.FileMode) error {
 	cleanPath := strings.TrimSpace(targetPath)
 	if cleanPath == "" {
@@ -19,53 +59,24 @@ func WriteAtomic(targetPath string, data []byte, perm os.FileMode) error {
 	if perm == 0 {
 		perm = 0600
 	}
-	dir := filepath.Dir(cleanPath)
-	if dir != "" && dir != "." {
-		dirPerm := os.FileMode(0755)
-		if perm&0077 == 0 {
-			dirPerm = 0700
-		}
-		if err := os.MkdirAll(dir, dirPerm); err != nil {
-			return fmt.Errorf("mkdir %s: %w", dir, err)
-		}
+	if err := ensureParentDir(cleanPath, perm); err != nil {
+		return err
 	}
-
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(cleanPath)+".tmp-*")
+	tmpName, err := stageTempFile(cleanPath, ".tmp-*", data, perm)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
 	if err := os.Rename(tmpName, cleanPath); err != nil {
+		_ = os.Remove(tmpName)
 		return err
 	}
-	cleanup = false
 	return os.Chmod(cleanPath, perm)
 }
 
-// WriteAtomic0600 以强制 0600 敏感凭据权限原子写入目标文件。
 func WriteAtomic0600(targetPath string, data []byte) error {
 	return WriteAtomic(targetPath, data, 0600)
 }
 
-// CopyFile 复制文件并确保目标父目录已创建。
 func CopyFile(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 		return fmt.Errorf("create target directory: %w", err)
@@ -75,18 +86,15 @@ func CopyFile(src, dst string) error {
 		return err
 	}
 	defer srcFile.Close()
-
 	dstFile, err := os.Create(dst)
 	if err != nil {
 		return err
 	}
 	defer dstFile.Close()
-
 	_, err = io.Copy(dstFile, srcFile)
 	return err
 }
 
-// CopyDir 递归复制目录树（跳过 .go 嵌入源码且不覆盖已存在的用户配置文件）。
 func CopyDir(src, dst string) error {
 	srcInfo, err := os.Stat(src)
 	if err != nil {
@@ -103,8 +111,7 @@ func CopyDir(src, dst string) error {
 		return err
 	}
 	for _, entry := range entries {
-		srcPath := filepath.Join(src, entry.Name())
-		dstPath := filepath.Join(dst, entry.Name())
+		srcPath, dstPath := filepath.Join(src, entry.Name()), filepath.Join(dst, entry.Name())
 		if entry.IsDir() {
 			if err := CopyDir(srcPath, dstPath); err != nil {
 				return err
@@ -123,7 +130,6 @@ func CopyDir(src, dst string) error {
 	return nil
 }
 
-// SafeReplace 安全原子替换磁盘上可能正在运行的可执行二进制（防止 ETXTBSY 与断电半截损坏）。
 func SafeReplace(currentFile, newFile string) error {
 	if runtime.GOOS == "windows" {
 		oldPath := currentFile + ".old"
@@ -141,13 +147,11 @@ func SafeReplace(currentFile, newFile string) error {
 		return nil
 	}
 
-	dir := filepath.Dir(currentFile)
-	stagedTmp, err := os.CreateTemp(dir, "."+filepath.Base(currentFile)+".stage-*")
+	stagedTmp, err := os.CreateTemp(filepath.Dir(currentFile), "."+filepath.Base(currentFile)+".stage-*")
 	if err != nil {
 		return fmt.Errorf("create staged executable: %w", err)
 	}
-	stagedPath := stagedTmp.Name()
-	cleanupStage := true
+	stagedPath, cleanupStage := stagedTmp.Name(), true
 	defer func() {
 		if cleanupStage {
 			_ = os.Remove(stagedPath)
@@ -186,7 +190,6 @@ func SafeReplace(currentFile, newFile string) error {
 	return nil
 }
 
-// InstallOrReplace 安装新可执行文件或安全替换现有目标文件。
 func InstallOrReplace(newFile, targetFile string) error {
 	if err := os.MkdirAll(filepath.Dir(targetFile), 0755); err != nil {
 		return fmt.Errorf("create target directory: %w", err)
@@ -203,7 +206,6 @@ func InstallOrReplace(newFile, targetFile string) error {
 	return nil
 }
 
-// FindExecutable 在解压目录中递归（深度 <= 3）定位匹配的可执行文件并赋予 0755 权限。
 func FindExecutable(dir, namePattern string) (string, error) {
 	return findExecutableRecursive(dir, namePattern, 0)
 }
@@ -216,31 +218,20 @@ func findExecutableRecursive(dir, namePattern string, depth int) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("read directory: %w", err)
 	}
-
-	for _, candidate := range []string{
-		filepath.Join(dir, namePattern),
-		filepath.Join(dir, namePattern+".exe"),
-	} {
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			if err := os.Chmod(candidate, 0755); err == nil {
-				return candidate, nil
-			}
+	for _, cand := range []string{filepath.Join(dir, namePattern), filepath.Join(dir, namePattern+".exe")} {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && os.Chmod(cand, 0755) == nil {
+			return cand, nil
 		}
 	}
-
 	lowerPattern := strings.ToLower(namePattern)
 	for _, f := range files {
-		if f.IsDir() {
-			continue
-		}
-		if strings.Contains(strings.ToLower(f.Name()), lowerPattern) {
+		if !f.IsDir() && strings.Contains(strings.ToLower(f.Name()), lowerPattern) {
 			p := filepath.Join(dir, f.Name())
-			if err := os.Chmod(p, 0755); err == nil {
+			if os.Chmod(p, 0755) == nil {
 				return p, nil
 			}
 		}
 	}
-
 	for _, f := range files {
 		if f.IsDir() {
 			if res, err := findExecutableRecursive(filepath.Join(dir, f.Name()), namePattern, depth+1); err == nil {

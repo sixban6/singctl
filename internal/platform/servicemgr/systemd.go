@@ -7,37 +7,31 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"singctl/internal/common/execx"
 )
 
 const defaultSystemdDir = "/etc/systemd/system"
 
-// SystemdManager 封装标准 Linux systemd 服务管理操作。
 type SystemdManager struct {
 	runner  CmdRunner
 	unitDir string
 }
 
-// NewSystemd 创建指向默认 `/etc/systemd/system` 的 systemd 管理器。
 func NewSystemd(runner CmdRunner) *SystemdManager {
 	return NewSystemdWithDir(runner, defaultSystemdDir)
 }
-
-// NewSystemdWithDir 创建指定 Unit 目录的 systemd 管理器（便于单元测试隔离宿主机路径）。
 func NewSystemdWithDir(runner CmdRunner, unitDir string) *SystemdManager {
-	return &SystemdManager{
-		runner:  activeRunner(runner),
-		unitDir: cmp.Or(strings.TrimSpace(unitDir), defaultSystemdDir),
-	}
+	return &SystemdManager{runner: execx.Active(runner), unitDir: cmp.Or(strings.TrimSpace(unitDir), defaultSystemdDir)}
 }
 
 func (m *SystemdManager) Kind() InitKind { return InitSystemd }
 
 func (m *SystemdManager) unitFilePath(name string) string {
-	unitName := name
-	if !strings.HasSuffix(unitName, ".service") {
-		unitName += ".service"
+	if !strings.HasSuffix(name, ".service") {
+		name += ".service"
 	}
-	return filepath.Join(m.unitDir, unitName)
+	return filepath.Join(m.unitDir, name)
 }
 
 func (m *SystemdManager) hasLocalUnitOverride(name string) bool {
@@ -64,48 +58,34 @@ func (m *SystemdManager) runAction(ctx context.Context, verb, name string) error
 func (m *SystemdManager) Start(ctx context.Context, name string) error {
 	return m.runAction(ctx, "start", name)
 }
-
 func (m *SystemdManager) Stop(ctx context.Context, name string) error {
 	return m.runAction(ctx, "stop", name)
 }
-
 func (m *SystemdManager) Restart(ctx context.Context, name string) error {
 	return m.runAction(ctx, "restart", name)
 }
-
 func (m *SystemdManager) Reload(ctx context.Context, name string) error {
 	return m.runAction(ctx, "reload", name)
 }
-
 func (m *SystemdManager) ReloadOrRestart(ctx context.Context, name string) error {
 	return m.runAction(ctx, "reload-or-restart", name)
 }
-
 func (m *SystemdManager) Enable(ctx context.Context, name string) error {
 	return m.runAction(ctx, "enable", name)
 }
-
 func (m *SystemdManager) Disable(ctx context.Context, name string) error {
 	return m.runAction(ctx, "disable", name)
 }
 
 func (m *SystemdManager) DaemonReload(ctx context.Context) error {
-	out, err := m.runner.CombinedOutput(ctx, defaultActionTimeout, "systemctl", "daemon-reload")
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if msg != "" {
-			return fmt.Errorf("systemctl daemon-reload: %w (%s)", err, msg)
-		}
-		return fmt.Errorf("systemctl daemon-reload: %w", err)
+	if out, err := m.runner.CombinedOutput(ctx, defaultActionTimeout, "systemctl", "daemon-reload"); err != nil {
+		return wrapCmdErr("systemctl daemon-reload", out, err)
 	}
 	return nil
 }
 
 func (m *SystemdManager) IsActive(ctx context.Context, name string) bool {
-	if ValidateUnitName(name) != nil {
-		return false
-	}
-	return m.runner.Run(ctx, defaultProbeTimeout, "systemctl", "is-active", "--quiet", name) == nil
+	return ValidateUnitName(name) == nil && m.runner.Run(ctx, defaultProbeTimeout, "systemctl", "is-active", "--quiet", name) == nil
 }
 
 func (m *SystemdManager) InstallUnit(ctx context.Context, spec UnitSpec) error {
@@ -117,13 +97,8 @@ func (m *SystemdManager) InstallUnit(ctx context.Context, spec UnitSpec) error {
 		return err
 	}
 	unitPath := cmp.Or(strings.TrimSpace(spec.SystemdPath), m.unitFilePath(spec.Name))
-	if dir := filepath.Dir(unitPath); dir != "" {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return fmt.Errorf("create unit dir %s: %w", dir, err)
-		}
-	}
-	if err := os.WriteFile(unitPath, []byte(renderedBody), 0644); err != nil {
-		return fmt.Errorf("write %s: %w", unitPath, err)
+	if err := writeUnitFile(unitPath, renderedBody, "create unit dir", 0644); err != nil {
+		return err
 	}
 	if err := m.DaemonReload(ctx); err != nil {
 		return err

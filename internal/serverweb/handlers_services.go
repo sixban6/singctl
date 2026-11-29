@@ -22,25 +22,14 @@ import (
 	"singctl/internal/updater"
 )
 
-func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
-	type reqBody struct {
-		Service string `json:"service"`
-		Action  string `json:"action"`
-	}
-	body, ok := decodeBodyJSON[reqBody](w, r, httpx.DefaultMaxBodyBytes, false, "无效的 JSON 请求")
-	if !ok {
-		return
-	}
-
-	action := strings.ToLower(strings.TrimSpace(body.Action))
-	service := strings.ToLower(strings.TrimSpace(body.Service))
-
+func (s *Server) handleServiceAction(r *http.Request, body struct {
+	Service string `json:"service"`
+	Action  string `json:"action"`
+}) (any, error) {
+	action, service := strings.ToLower(strings.TrimSpace(body.Action)), strings.ToLower(strings.TrimSpace(body.Service))
 	if action != "start" && action != "stop" && action != "restart" && action != "reload" {
-		writeJSONError(w, http.StatusBadRequest, "不支持的动作: "+action)
-		return
+		return nil, httpx.BadRequest("不支持的动作: " + action)
 	}
-
-	var cmdErr error
 	mgr := s.serviceMgr()
 	if service == "all" {
 		for _, comp := range deploy.ServerRegistry().All() {
@@ -49,41 +38,25 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 	} else {
 		comp, err := deploy.ServerRegistry().Resolve(service)
 		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, "未知服务: "+service)
-			return
+			return nil, httpx.BadRequest("未知服务: " + service)
 		}
-		cmdErr = comp.ExecuteServiceAction(
-			context.Background(),
-			action,
-			mgr,
-			s.activeCmdRunner(),
-			s.resolveServiceConfigPath(comp.ID(), ""),
-		)
-	}
-
-	if cmdErr != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("执行 %s %s 失败: %v", service, action, cmdErr))
-		return
+		if cmdErr := comp.ExecuteServiceAction(context.Background(), action, mgr, s.activeCmdRunner(), s.resolveServiceConfigPath(comp.ID(), "")); cmdErr != nil {
+			return nil, httpx.Internal(fmt.Sprintf("执行 %s %s 失败: %v", service, action, cmdErr))
+		}
 	}
 	s.invalidateStatusCaches()
 	s.recordAudit(r, fmt.Sprintf("执行服务操作 [%s -> %s]", service, action))
-	writeJSON(w, http.StatusOK, map[string]string{
-		"message": fmt.Sprintf("服务 %s 动作 %s 执行成功", service, action),
-	})
+	return map[string]string{"message": fmt.Sprintf("服务 %s 动作 %s 执行成功", service, action)}, nil
 }
 
-func (s *Server) handleCheckServiceUpdate(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleCheckServiceUpdate(r *http.Request) (any, error) {
 	service := strings.TrimSpace(r.URL.Query().Get("service"))
 	if service == "" {
-		writeJSONError(w, http.StatusBadRequest, "缺少检查目标服务名称 (service)")
-		return
+		return nil, httpx.BadRequest("缺少检查目标服务名称 (service)")
 	}
-
-	cfg := s.readConfigOrNil()
-	res, err := deploy.CheckComponentUpdate(service, cfg)
+	res, err := deploy.CheckComponentUpdate(service, s.readConfigOrNil())
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
+		return nil, httpx.BadRequest(err.Error())
 	}
 	if res.Component == "singctl" && (res.CurrentVersion == "" || res.CurrentVersion == "unknown") && s.opts.Version != "" {
 		curr := strings.TrimPrefix(strings.TrimSpace(s.opts.Version), "v")
@@ -95,53 +68,32 @@ func (s *Server) handleCheckServiceUpdate(w http.ResponseWriter, r *http.Request
 			res.Message = fmt.Sprintf("SingCtl 主程序与 SubHub 已是最新版本 (v%s)", curr)
 		}
 	}
-
-	writeJSON(w, http.StatusOK, res)
+	return res, nil
 }
 
-func (s *Server) handleUpgradeService(w http.ResponseWriter, r *http.Request) {
-	type reqBody struct {
-		Service string `json:"service"`
-	}
-	body, ok := decodeBodyJSON[reqBody](w, r, httpx.DefaultMaxBodyBytes, false, "缺少升级目标服务名称")
-	if !ok {
-		return
-	}
-	if strings.TrimSpace(body.Service) == "" {
-		writeJSONError(w, http.StatusBadRequest, "缺少升级目标服务名称")
-		return
-	}
-
+func (s *Server) handleUpgradeService(r *http.Request, body struct {
+	Service string `json:"service"`
+}) (any, error) {
 	target := strings.ToLower(strings.TrimSpace(body.Service))
+	if target == "" {
+		return nil, httpx.BadRequest("缺少升级目标服务名称")
+	}
 	cfg := s.readConfigOrNil()
-
 	if target == "singctl" || target == "subhub" || target == "substore" {
 		mirror := ""
 		if cfg != nil {
 			mirror = cfg.GitHub.MirrorURL
 		}
 		oldVer := cmp.Or(strings.TrimPrefix(strings.TrimSpace(s.opts.Version), "v"), deploy.GetInstalledSubhubVersion())
-		checkRes, _ := deploy.CheckComponentUpdate("singctl", cfg)
-		if checkRes != nil && checkRes.LatestVersion != "" && !deploy.IsNewerVersion(oldVer, checkRes.LatestVersion) {
+		if checkRes, _ := deploy.CheckComponentUpdate("singctl", cfg); checkRes != nil && checkRes.LatestVersion != "" && !deploy.IsNewerVersion(oldVer, checkRes.LatestVersion) {
 			msg := fmt.Sprintf("SingCtl 当前已是最新版本 (v%s)，无需重复更新", oldVer)
-			writeJSON(w, http.StatusOK, map[string]any{
-				"message": msg,
-				"results": []*deploy.UpgradeResult{{
-					Component:   "singctl",
-					DisplayName: "SingCtl 主程序 (WebUI + SubHub)",
-					OldVersion:  oldVer,
-					NewVersion:  oldVer,
-					Message:     msg,
-					Updated:     false,
-				}},
-			})
-			return
+			return map[string]any{"message": msg, "results": []*deploy.UpgradeResult{{
+				Component: "singctl", DisplayName: "SingCtl 主程序 (WebUI + SubHub)",
+				OldVersion: oldVer, NewVersion: oldVer, Message: msg, Updated: false,
+			}}}, nil
 		}
-
-		up := updater.New(mirror, "")
-		if err := up.UpdateSelf(s.opts.ConfigPath, oldVer); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "SingCtl 自更新失败: "+err.Error())
-			return
+		if err := updater.New(mirror, "").UpdateSelf(s.opts.ConfigPath, oldVer); err != nil {
+			return nil, httpx.Internal("SingCtl 自更新失败: " + err.Error())
 		}
 		newVer := deploy.GetInstalledSubhubVersion()
 		if checkServiceRunning("singctl-sub") {
@@ -150,121 +102,72 @@ func (s *Server) handleUpgradeService(w http.ResponseWriter, r *http.Request) {
 		msg := fmt.Sprintf("SingCtl 已平滑升级至 %s，后台面板将在 1 秒后自动热重启", cmp.Or(newVer, "最新版"))
 		s.invalidateStatusCaches()
 		s.recordAudit(r, fmt.Sprintf("平滑自升级 SingCtl 主程序 [%s -> %s]", oldVer, cmp.Or(newVer, "latest")))
-		writeJSON(w, http.StatusOK, map[string]any{
-			"message":       msg,
-			"willRestartUI": true,
-			"results": []*deploy.UpgradeResult{{
-				Component:   "singctl",
-				DisplayName: "SingCtl 主程序 (WebUI + SubHub)",
-				OldVersion:  oldVer,
-				NewVersion:  cmp.Or(newVer, oldVer),
-				Message:     msg,
-				Updated:     true,
-			}},
-		})
-		time.AfterFunc(1200*time.Millisecond, func() {
-			_ = RestartService()
-		})
-		return
+		time.AfterFunc(1200*time.Millisecond, func() { _ = RestartService() })
+		return map[string]any{"message": msg, "willRestartUI": true, "results": []*deploy.UpgradeResult{{
+			Component: "singctl", DisplayName: "SingCtl 主程序 (WebUI + SubHub)",
+			OldVersion: oldVer, NewVersion: cmp.Or(newVer, oldVer), Message: msg, Updated: true,
+		}}}, nil
 	}
-
 	results, err := deploy.UpgradeComponent(target, cfg)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "组件升级失败: "+err.Error())
-		return
+		return nil, httpx.Internal("组件升级失败: " + err.Error())
 	}
-
 	msg := "组件已成功平滑更新"
 	if len(results) == 1 {
 		msg = results[0].Message
 	} else if len(results) > 1 {
 		msg = fmt.Sprintf("已成功平滑更新 %d 个核心服务组件", len(results))
 	}
-
 	s.invalidateStatusCaches()
 	s.recordAudit(r, fmt.Sprintf("平滑升级组件 [%s]", target))
-	writeJSON(w, http.StatusOK, map[string]any{
-		"message": msg,
-		"results": results,
-	})
+	return map[string]any{"message": msg, "results": results}, nil
 }
 
-func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
-	type reqBody struct {
-		Action string `json:"action"`
-	}
-	body, ok := decodeBodyJSON[reqBody](w, r, httpx.DefaultMaxBodyBytes, false, "无效的 JSON 请求")
+func (s *Server) handleAction(_ *http.Request, body struct {
+	Action string `json:"action"`
+}) (any, error) {
+	targetName, ok := strings.CutPrefix(strings.TrimSpace(body.Action), "restart-")
 	if !ok {
-		return
-	}
-
-	targetName, hasPrefix := strings.CutPrefix(strings.TrimSpace(body.Action), "restart-")
-	if !hasPrefix {
-		writeJSONError(w, http.StatusBadRequest, "未知操作: "+body.Action)
-		return
+		return nil, httpx.BadRequest("未知操作: " + body.Action)
 	}
 	comp, err := deploy.ServerRegistry().Resolve(targetName)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "未知操作: "+body.Action)
-		return
+		return nil, httpx.BadRequest("未知操作: " + body.Action)
 	}
 	_ = comp.ExecuteServiceAction(context.Background(), "restart", s.serviceMgr(), s.activeCmdRunner(), "")
 	s.invalidateStatusCaches()
-	writeJSON(w, http.StatusOK, map[string]string{"message": "操作执行成功"})
+	return map[string]string{"message": "操作执行成功"}, nil
 }
 
-func (s *Server) handleServiceLogs(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleServiceLogs(r *http.Request) (any, error) {
 	service := strings.TrimSpace(r.URL.Query().Get("service"))
 	lines := 100
 	if n, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("lines"))); err == nil && n > 0 && n <= 500 {
 		lines = n
 	}
-
 	logCtx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 	defer cancel()
-
-	var (
-		output []byte
-		err    error
-	)
-	if comp, resErr := deploy.ServerRegistry().Resolve(service); resErr == nil {
-		output, err = exec.CommandContext(logCtx, "journalctl", "-u", comp.UnitName(), "--since", "-24h", "-n", strconv.Itoa(lines), "--no-pager").CombinedOutput()
-	} else {
-		output, err = exec.CommandContext(logCtx, "journalctl", "--since", "-24h", "-n", strconv.Itoa(lines), "--no-pager").CombinedOutput()
+	args := []string{"--since", "-24h", "-n", strconv.Itoa(lines), "--no-pager"}
+	if comp, err := deploy.ServerRegistry().Resolve(service); err == nil {
+		args = append([]string{"-u", comp.UnitName()}, args...)
 	}
-
+	output, err := exec.CommandContext(logCtx, "journalctl", args...).CombinedOutput()
 	if err != nil && len(output) == 0 {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"service": service,
-			"logs":    fmt.Sprintf("读取日志失败或无日志: %v", err),
-		})
-		return
+		return map[string]any{"service": service, "logs": fmt.Sprintf("读取日志失败或无日志: %v", err)}, nil
 	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"service": service,
-		"logs":    string(output),
-	})
+	return map[string]any{"service": service, "logs": string(output)}, nil
 }
 
 func (s *Server) handleLogsSSE(w http.ResponseWriter, r *http.Request) {
-	rawService := cmp.Or(strings.TrimSpace(r.URL.Query().Get("service")), "singbox")
-	comp, resErr := deploy.ServerRegistry().Resolve(rawService)
-	if resErr != nil {
+	comp, err := deploy.ServerRegistry().Resolve(cmp.Or(strings.TrimSpace(r.URL.Query().Get("service")), "singbox"))
+	if err != nil {
 		http.Error(w, "invalid service", http.StatusBadRequest)
 		return
 	}
-
-	flusher, ok := w.(http.Flusher)
+	flusher, ok := startServerSSE(w, false)
 	if !ok {
-		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
 	cmd := exec.CommandContext(r.Context(), "journalctl", "-u", comp.UnitName(), "-n", "80", "-f", "--no-pager")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -277,44 +180,40 @@ func (s *Server) handleLogsSSE(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		return
 	}
-
-	scanner := bufio.NewScanner(stdout)
-	for scanner.Scan() {
-		fmt.Fprintf(w, "data: %s\n\n", scanner.Text())
+	for sc := bufio.NewScanner(stdout); sc.Scan(); {
+		fmt.Fprintf(w, "data: %s\n\n", sc.Text())
 		flusher.Flush()
 	}
 	_ = cmd.Wait()
 }
 
-func (s *Server) handleServiceConfig(w http.ResponseWriter, r *http.Request) {
-	service := strings.TrimSpace(r.URL.Query().Get("service"))
+func (s *Server) resolveConfigurableTarget(service, badMsg string) (component.Configurable, component.ConfigTarget, error) {
 	comp, err := deploy.ServerRegistry().Resolve(service)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "未知服务配置")
-		return
+		return nil, component.ConfigTarget{}, httpx.BadRequest(badMsg)
 	}
 	cfgComp, ok := comp.(component.Configurable)
 	if !ok {
-		writeJSONError(w, http.StatusBadRequest, "未知服务配置")
-		return
+		return nil, component.ConfigTarget{}, httpx.BadRequest(badMsg)
 	}
 	target, err := cfgComp.ResolveConfigTarget(s.resolveServiceConfigPath(comp.ID(), ""))
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, component.ConfigTarget{}, httpx.Internal(err.Error())
 	}
+	return cfgComp, target, nil
+}
 
-	content, err := os.ReadFile(target.PrimaryPath)
+func (s *Server) handleServiceConfig(r *http.Request) (any, error) {
+	service := strings.TrimSpace(r.URL.Query().Get("service"))
+	_, target, err := s.resolveConfigurableTarget(service, "未知服务配置")
 	if err != nil {
-		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("无法读取配置文件 %s: %v", target.PrimaryPath, err))
-		return
+		return nil, err
 	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"service": service,
-		"path":    target.PrimaryPath,
-		"content": string(content),
-	})
+	content, rErr := os.ReadFile(target.PrimaryPath)
+	if rErr != nil {
+		return nil, httpx.NotFound(fmt.Sprintf("无法读取配置文件 %s: %v", target.PrimaryPath, rErr))
+	}
+	return map[string]any{"service": service, "path": target.PrimaryPath, "content": string(content)}, nil
 }
 
 // WriteConfigBackup 以 0600 权限备份历史配置文件并仅保留最近 3 份快照。
@@ -326,74 +225,39 @@ func WriteConfigBackup(path string, content []byte) error {
 	if err := os.Chmod(bak, 0600); err != nil {
 		return err
 	}
-	pruneConfigBackups(path, 3)
-	return nil
-}
-
-func pruneConfigBackups(path string, keep int) {
-	if keep < 1 {
-		keep = 1
-	}
 	matches, _ := filepath.Glob(path + ".*.bak")
-	legacy := path + ".bak"
-	if st, err := os.Stat(legacy); err == nil && !st.IsDir() {
-		matches = append(matches, legacy)
+	if st, err := os.Stat(path + ".bak"); err == nil && !st.IsDir() {
+		matches = append(matches, path+".bak")
 	}
 	sort.Slice(matches, func(i, j int) bool {
-		si, errI := os.Stat(matches[i])
-		sj, errJ := os.Stat(matches[j])
-		if errI != nil || errJ != nil {
-			return matches[i] > matches[j]
-		}
-		if !si.ModTime().Equal(sj.ModTime()) {
+		si, ei := os.Stat(matches[i])
+		sj, ej := os.Stat(matches[j])
+		if ei == nil && ej == nil && !si.ModTime().Equal(sj.ModTime()) {
 			return si.ModTime().After(sj.ModTime())
 		}
 		return matches[i] > matches[j]
 	})
-	for i := keep; i < len(matches); i++ {
+	for i := 3; i < len(matches); i++ {
 		_ = os.Remove(matches[i])
 	}
+	return nil
 }
 
-func (s *Server) handleUpdateServiceConfig(w http.ResponseWriter, r *http.Request) {
-	type reqBody struct {
-		Service string `json:"service"`
-		Content string `json:"content"`
-	}
-	body, ok := decodeBodyJSON[reqBody](w, r, httpx.DefaultMaxBodyBytes, false, "无效的请求格式")
-	if !ok {
-		return
-	}
-
-	service := strings.TrimSpace(body.Service)
-	content := strings.TrimSpace(body.Content)
+func (s *Server) handleUpdateServiceConfig(r *http.Request, body struct {
+	Service string `json:"service"`
+	Content string `json:"content"`
+}) (any, error) {
+	service, content := strings.TrimSpace(body.Service), strings.TrimSpace(body.Content)
 	if content == "" {
-		writeJSONError(w, http.StatusBadRequest, "配置内容不能为空")
-		return
+		return nil, httpx.BadRequest("配置内容不能为空")
 	}
-
-	comp, resErr := deploy.ServerRegistry().Resolve(service)
-	if resErr != nil {
-		writeJSONError(w, http.StatusBadRequest, "不支持编辑此服务配置: "+service)
-		return
+	cfgComp, target, err := s.resolveConfigurableTarget(service, "不支持编辑此服务配置: "+service)
+	if err != nil {
+		return nil, err
 	}
-	cfgComp, ok := comp.(component.Configurable)
-	if !ok {
-		writeJSONError(w, http.StatusBadRequest, "不支持编辑此服务配置: "+service)
-		return
+	if valErr := cfgComp.ValidateConfig(r.Context(), content, s.activeCmdRunner(), s.snapshotDeps().SingBoxBin); valErr != nil {
+		return nil, httpx.BadRequest(valErr.Error())
 	}
-	target, targetErr := cfgComp.ResolveConfigTarget(s.resolveServiceConfigPath(comp.ID(), ""))
-	if targetErr != nil {
-		writeJSONError(w, http.StatusInternalServerError, targetErr.Error())
-		return
-	}
-
-	sbOverride := s.snapshotDeps().SingBoxBin
-	if valErr := cfgComp.ValidateConfig(r.Context(), content, s.activeCmdRunner(), sbOverride); valErr != nil {
-		writeJSONError(w, http.StatusBadRequest, valErr.Error())
-		return
-	}
-
 	oldBytes, hadOld := os.ReadFile(target.PrimaryPath)
 	if hadOld == nil {
 		_ = WriteConfigBackup(target.PrimaryPath, oldBytes)
@@ -404,10 +268,8 @@ func (s *Server) handleUpdateServiceConfig(w http.ResponseWriter, r *http.Reques
 			oldMirrors[mp] = b
 		}
 	}
-
 	if err := fsx.WriteAtomic(target.PrimaryPath, []byte(content), target.FileMode); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "保存配置文件失败: "+err.Error())
-		return
+		return nil, httpx.Internal("保存配置文件失败: " + err.Error())
 	}
 	for _, mp := range target.MirrorPaths {
 		if _, exists := oldMirrors[mp]; exists {
@@ -415,20 +277,14 @@ func (s *Server) handleUpdateServiceConfig(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	cfgComp.ApplyOwnership(target.PrimaryPath)
-
-	reloadErr := cfgComp.ReloadAfterSave(context.Background(), target.PrimaryPath, s.serviceMgr(), s.activeCmdRunner(), s.canRunSystemctl())
-	if reloadErr != nil && hadOld == nil {
+	if reloadErr := cfgComp.ReloadAfterSave(context.Background(), target.PrimaryPath, s.serviceMgr(), s.activeCmdRunner(), s.canRunSystemctl()); reloadErr != nil && hadOld == nil {
 		_ = fsx.WriteAtomic(target.PrimaryPath, oldBytes, target.FileMode)
 		for mp, prev := range oldMirrors {
 			_ = fsx.WriteAtomic(mp, prev, target.FileMode)
 		}
 		_ = cfgComp.ReloadAfterSave(context.Background(), target.PrimaryPath, s.serviceMgr(), s.activeCmdRunner(), s.canRunSystemctl())
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("服务 %s 重载失败 (%v)，已自动回滚至原配置确保不断连", service, reloadErr))
-		return
+		return nil, httpx.Internal(fmt.Sprintf("服务 %s 重载失败 (%v)，已自动回滚至原配置确保不断连", service, reloadErr))
 	}
-
 	s.recordAudit(r, fmt.Sprintf("修改并保存 %s 服务配置", service))
-	writeJSON(w, http.StatusOK, map[string]string{
-		"message": fmt.Sprintf("服务 %s 配置文件已通过预检、安全保存并重新加载", service),
-	})
+	return map[string]string{"message": fmt.Sprintf("服务 %s 配置文件已通过预检、安全保存并重新加载", service)}, nil
 }

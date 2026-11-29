@@ -8,8 +8,6 @@ import (
 )
 
 func controlSocketWithBypassMark(_, _ string, c syscall.RawConn) error {
-	_ = c.Control(func(fd uintptr) {
-		_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, 0x80000)
-	})
+	_ = c.Control(func(fd uintptr) { _ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, 0x80000) })
 	return nil
 }

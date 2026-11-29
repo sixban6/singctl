@@ -77,10 +77,7 @@ function precompressClientStaticPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins:
-    target === 'client'
-      ? [react(), renameEntryHtmlPlugin(), precompressClientStaticPlugin()]
-      : [react(), renameEntryHtmlPlugin()],
+  plugins: [react(), renameEntryHtmlPlugin(), precompressClientStaticPlugin()],
   base: './', // CRITICAL: 全部静态资源使用相对路径，适配服务端 Caddy 随机前缀与客户端反代
   build: {
     outDir,

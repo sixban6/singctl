@@ -9,10 +9,8 @@ import (
 	"net/http"
 )
 
-// DefaultMaxBodyBytes 为写接口 JSON 请求体的默认最大字节数（4 MiB），防止恶意超大载荷触发 OOM。
 const DefaultMaxBodyBytes int64 = 4 << 20
 
-// StatusError 携带显式 HTTP 状态码、对外安全提示文案与可选底层错误链。
 type StatusError struct {
 	Code    int
 	Message string
@@ -39,11 +37,9 @@ func (e *StatusError) Unwrap() error {
 	return e.Err
 }
 
-// NewStatusError 创建带底层错误链的状态码错误。
 func NewStatusError(code int, msg string, err error) *StatusError {
 	return &StatusError{Code: code, Message: msg, Err: err}
 }
-
 func BadRequest(msg string) error   { return &StatusError{Code: http.StatusBadRequest, Message: msg} }
 func Unauthorized(msg string) error { return &StatusError{Code: http.StatusUnauthorized, Message: msg} }
 func Forbidden(msg string) error    { return &StatusError{Code: http.StatusForbidden, Message: msg} }
@@ -57,14 +53,12 @@ func Internal(msg string) error {
 	return &StatusError{Code: http.StatusInternalServerError, Message: msg}
 }
 
-// WriteJSON 以标准 application/json 头部输出状态码与序列化 JSON 响应体。
 func WriteJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// WriteError 将 error 统一序列化为兼容前端契约的 `{"error": "..."}` JSON 响应。
 func WriteError(w http.ResponseWriter, err error) {
 	if err == nil {
 		WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "unknown error"})
@@ -85,22 +79,16 @@ func WriteError(w http.ResponseWriter, err error) {
 	WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 }
 
-// DecodeJSON 使用 http.MaxBytesReader 限制请求体尺寸并严格解码单个 JSON 对象（拒绝尾部多余垃圾数据）。
-// 当 allowEmpty 为 true 时优雅容忍空请求体（返回 T 零值），但仍严格拒绝畸形 JSON。
 func DecodeJSON[T any](w http.ResponseWriter, r *http.Request, maxBytes int64, allowEmpty bool) (T, error) {
-	var zero T
+	var zero, out T
 	if r == nil || r.Body == nil {
 		if allowEmpty {
 			return zero, nil
 		}
 		return zero, BadRequest("empty request body")
 	}
-
-	limit := cmp.Or(maxBytes, DefaultMaxBodyBytes)
-	r.Body = http.MaxBytesReader(w, r.Body, limit)
-
+	r.Body = http.MaxBytesReader(w, r.Body, cmp.Or(maxBytes, DefaultMaxBodyBytes))
 	dec := json.NewDecoder(r.Body)
-	var out T
 	if err := dec.Decode(&out); err != nil {
 		if errors.Is(err, io.EOF) && allowEmpty {
 			return zero, nil
@@ -110,8 +98,6 @@ func DecodeJSON[T any](w http.ResponseWriter, r *http.Request, maxBytes int64, a
 		}
 		return zero, NewStatusError(http.StatusBadRequest, "invalid JSON request body", err)
 	}
-
-	// 确保首个 JSON 值后不存在拼接的第 2 段恶意 JSON 载荷
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
@@ -122,7 +108,6 @@ func DecodeJSON[T any](w http.ResponseWriter, r *http.Request, maxBytes int64, a
 	return out, nil
 }
 
-// Handle 将纯业务函数 `func(*http.Request) (Resp, error)` 包装为标准 http.HandlerFunc（零反射）。
 func Handle[Resp any](fn func(r *http.Request) (Resp, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		resp, err := fn(r)
@@ -134,12 +119,10 @@ func Handle[Resp any](fn func(r *http.Request) (Resp, error)) http.HandlerFunc {
 	}
 }
 
-// HandleBody 自动完成有界 JSON 解码后调用强类型业务函数，并统一输出 JSON 或错误响应。
 func HandleBody[Req, Resp any](fn func(r *http.Request, req Req) (Resp, error)) http.HandlerFunc {
 	return handleBodyWithMode(false, fn)
 }
 
-// HandleBodyAllowEmpty 允许空 Body 回退为零值 Req，同时拦截超限或畸形 JSON。
 func HandleBodyAllowEmpty[Req, Resp any](fn func(r *http.Request, req Req) (Resp, error)) http.HandlerFunc {
 	return handleBodyWithMode(true, fn)
 }

@@ -3,6 +3,7 @@ module singctl
 go 1.27.4
 
 require (
+	github.com/goccy/go-json v0.12.0
 	github.com/mattn/go-runewidth v0.0.31
 	github.com/showwin/speedtest-go v1.8.3
 	github.com/sixban6/singgen v1.18.4
@@ -14,7 +15,6 @@ require (
 
 require (
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
-	github.com/goccy/go-json v0.12.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/spf13/pflag v1.1.0 // indirect
 )

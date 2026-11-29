@@ -11,19 +11,22 @@ import (
 	"singctl/internal/singbox/ruleset_snapshot"
 )
 
+func chk(t testing.TB, cond bool, msg string, args ...any) {
+	t.Helper()
+	if !cond {
+		t.Fatalf(msg, args...)
+	}
+}
 func pickLargestSnapshotTag(t testing.TB, snap *ruleset_snapshot.Snapshot) string {
 	t.Helper()
 	var bestTag string
 	var bestSize int64
 	for _, tag := range snap.Tags() {
 		if sz, ok := snap.EntrySize(tag); ok && sz > bestSize {
-			bestSize = sz
-			bestTag = tag
+			bestSize, bestTag = sz, tag
 		}
 	}
-	if bestTag == "" {
-		t.Fatal("expected non-empty embedded snapshot manifest")
-	}
+	chk(t, bestTag != "", "expected non-empty embedded snapshot manifest")
 	return bestTag
 }
 
@@ -31,86 +34,35 @@ func TestSnapshot_LoadConcurrencyAndBuildVariantContract(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			snap := ruleset_snapshot.Load()
-			if snap == nil {
+			if ruleset_snapshot.Load() == nil {
 				t.Errorf("Load() returned nil")
 			}
 		})
 	}
 	wg.Wait()
-
 	snap := ruleset_snapshot.Load()
 	if ruleset_snapshot.IsLite {
-		if snap.Count() != 0 {
-			t.Fatalf("expected 0 embedded rulesets in lite build, got %d", snap.Count())
-		}
-		if snap.GeneratedAt() != "" {
-			t.Fatalf("expected empty GeneratedAt in lite build, got %q", snap.GeneratedAt())
-		}
-		if len(snap.Tags()) != 0 {
-			t.Fatalf("expected empty Tags() in lite build, got %v", snap.Tags())
-		}
-		if _, _, _, ok := snap.Lookup("geoip-cn", "https://example.com/geoip-cn.srs"); ok {
-			t.Fatal("expected Lookup=false in lite build")
-		}
-		if sz, ok := snap.EntrySize("geoip-cn"); ok || sz != 0 {
-			t.Fatalf("expected EntrySize=(0,false) in lite build, got (%d,%v)", sz, ok)
-		}
-		if _, err := snap.Extract("geoip-cn"); err == nil {
-			t.Fatal("expected Extract to return error in lite build")
-		}
 		missingDest := filepath.Join(t.TempDir(), "lite-missing.srs")
-		if err := snap.ExtractToFile("geoip-cn", missingDest, 0644); err == nil {
-			t.Fatal("expected ExtractToFile to return error in lite build")
-		}
-		if _, err := os.Stat(missingDest); !os.IsNotExist(err) {
-			t.Fatalf("expected no file created on lite ExtractToFile failure, got %v", err)
-		}
+		_, _, _, lookupOK := snap.Lookup("geoip-cn", "https://example.com/geoip-cn.srs")
+		sz, sizeOK := snap.EntrySize("geoip-cn")
+		_, eExt := snap.Extract("geoip-cn")
+		eFile := snap.ExtractToFile("geoip-cn", missingDest, 0644)
+		_, sErr := os.Stat(missingDest)
+		chk(t, snap.Count() == 0 && snap.GeneratedAt() == "" && len(snap.Tags()) == 0 && !lookupOK && !sizeOK && sz == 0 && eExt != nil && eFile != nil && os.IsNotExist(sErr), "lite contract")
 		return
 	}
-
-	if snap.Count() == 0 {
-		t.Fatal("expected non-zero snapshot entries in full (!lite) build")
-	}
+	chk(t, snap.Count() > 0, "expected non-zero snapshot entries")
 	tag := pickLargestSnapshotTag(t, snap)
-	if matched, url, format, ok := snap.Lookup(tag, ""); !ok || matched != tag || url == "" || format == "" {
-		t.Fatalf("Lookup(%q) = (%q, %q, %q, %v)", tag, matched, url, format, ok)
-	}
-
+	matched, url, format, okLU := snap.Lookup(tag, "")
 	wantBytes, err := snap.Extract(tag)
-	if err != nil {
-		t.Fatalf("Extract(%q) failed: %v", tag, err)
-	}
-	if len(wantBytes) == 0 {
-		t.Fatalf("Extract(%q) returned empty payload", tag)
-	}
-
-	destPath := filepath.Join(t.TempDir(), "nested", "rule.srs")
-	if err := snap.ExtractToFile(tag, destPath, 0640); err != nil {
-		t.Fatalf("ExtractToFile(%q) failed: %v", tag, err)
-	}
-	gotBytes, err := os.ReadFile(destPath)
-	if err != nil {
-		t.Fatalf("ReadFile(%s) failed: %v", destPath, err)
-	}
-	if !bytes.Equal(gotBytes, wantBytes) {
-		t.Fatalf("ExtractToFile byte mismatch: got len=%d want len=%d", len(gotBytes), len(wantBytes))
-	}
-	info, err := os.Stat(destPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0640 {
-		t.Fatalf("expected file mode 0640, got %#o", info.Mode().Perm())
-	}
-
-	missingPath := filepath.Join(t.TempDir(), "should-not-exist.srs")
-	if err := snap.ExtractToFile("nonexistent-ruleset-tag-xyz", missingPath, 0644); err == nil {
-		t.Fatal("expected error for unknown ruleset tag")
-	}
-	if _, err := os.Stat(missingPath); !os.IsNotExist(err) {
-		t.Fatalf("expected missing destPath on error, got stat err=%v", err)
-	}
+	destPath, missingPath := filepath.Join(t.TempDir(), "nested", "rule.srs"), filepath.Join(t.TempDir(), "should-not-exist.srs")
+	eWrite := snap.ExtractToFile(tag, destPath, 0640)
+	gotBytes, eRead := os.ReadFile(destPath)
+	info, eStat := os.Stat(destPath)
+	eMiss := snap.ExtractToFile("nonexistent-ruleset-tag-xyz", missingPath, 0644)
+	_, mStat := os.Stat(missingPath)
+	chk(t, okLU && matched == tag && url != "" && format != "" && err == nil && len(wantBytes) > 0 && eWrite == nil &&
+		eRead == nil && bytes.Equal(gotBytes, wantBytes) && eStat == nil && info.Mode().Perm() == 0640 && eMiss != nil && os.IsNotExist(mStat), "snapshot contract")
 }
 
 func BenchmarkSnapshot_Extract(b *testing.B) {
@@ -121,8 +73,7 @@ func BenchmarkSnapshot_Extract(b *testing.B) {
 	tag := pickLargestSnapshotTag(b, snap)
 	b.ReportAllocs()
 	for b.Loop() {
-		raw, err := snap.Extract(tag)
-		if err != nil || len(raw) == 0 {
+		if raw, err := snap.Extract(tag); err != nil || len(raw) == 0 {
 			b.Fatalf("Extract failed: err=%v len=%d", err, len(raw))
 		}
 	}

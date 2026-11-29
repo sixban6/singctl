@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 )
 
 var (
@@ -14,90 +15,41 @@ var (
 	tsULA6Prefix  = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 )
 
-var publicDoHHostProviders = map[string]string{
-	"cloudflare-dns.com":          "Cloudflare DoH",
-	"mozilla.cloudflare-dns.com":  "Cloudflare DoH (Firefox)",
-	"one.one.one.one":             "Cloudflare DoH",
-	"chrome.cloudflare-dns.com":   "Cloudflare DoH",
-	"security.cloudflare-dns.com": "Cloudflare DoH (Security)",
-	"family.cloudflare-dns.com":   "Cloudflare DoH (Family)",
-	"odoh.cloudflare-dns.com":     "Cloudflare ODoH",
-	"dns.google":                  "Google Public DoH",
-	"dns.google.com":              "Google Public DoH",
-	"dns64.dns.google":            "Google Public DoH64",
-	"dns.quad9.net":               "Quad9 DoH",
-	"dns9.quad9.net":              "Quad9 DoH",
-	"dns10.quad9.net":             "Quad9 DoH",
-	"dns11.quad9.net":             "Quad9 DoH",
-	"dns.alidns.com":              "阿里公共 DNS (AliDNS DoH)",
-	"doh.pub":                     "腾讯 DNSPod DoH",
-	"sm2.doh.pub":                 "腾讯 DNSPod DoH",
-	"dns.pub":                     "腾讯 DNSPod DoH",
-	"dot.pub":                     "腾讯 DNSPod DoT",
-	"doh.360.cn":                  "360 安全 DNS (DoH)",
-	"dot.360.cn":                  "360 安全 DNS (DoT)",
-	"dns.360.cn":                  "360 安全 DNS",
-	"dns.nextdns.io":              "NextDNS DoH",
-	"doh.dns.nextdns.io":          "NextDNS DoH",
-	"dns.adguard-dns.com":         "AdGuard Public DoH",
-	"dns.adguard.com":             "AdGuard Public DoH",
-	"unfiltered.adguard-dns.com":  "AdGuard Public DoH",
-	"family.adguard-dns.com":      "AdGuard Public DoH",
-	"doh.opendns.com":             "OpenDNS DoH",
-	"doh.umbrella.com":            "Cisco Umbrella / OpenDNS DoH",
-	"dns.opendns.com":             "OpenDNS DoH",
-	"doh.dns.sb":                  "DNS.SB DoH",
-	"dns.sb":                      "DNS.SB DoH",
-	"doh.cleanbrowsing.org":       "CleanBrowsing DoH",
-	"dns.mullvad.net":             "Mullvad DoH",
-	"doh.mullvad.net":             "Mullvad DoH",
-	"doh.dns.apple.com":           "Apple Encrypted DNS",
-	"mask.icloud.com":             "Apple iCloud Private Relay",
-	"mask-h2.icloud.com":          "Apple iCloud Private Relay",
-	"dns.controld.com":            "Control D DoH",
-	"freedns.controld.com":        "Control D DoH",
+const packedDoHHosts = "Cloudflare DoH=cloudflare-dns.com,one.one.one.one,chrome.cloudflare-dns.com|Cloudflare DoH (Firefox)=mozilla.cloudflare-dns.com|" +
+	"Cloudflare DoH (Security)=security.cloudflare-dns.com|Cloudflare DoH (Family)=family.cloudflare-dns.com|Cloudflare ODoH=odoh.cloudflare-dns.com|" +
+	"Google Public DoH=dns.google,dns.google.com|Google Public DoH64=dns64.dns.google|Quad9 DoH=dns.quad9.net,dns9.quad9.net,dns10.quad9.net,dns11.quad9.net|" +
+	"阿里公共 DNS (AliDNS DoH)=dns.alidns.com|腾讯 DNSPod DoH=doh.pub,sm2.doh.pub,dns.pub|腾讯 DNSPod DoT=dot.pub|" +
+	"360 安全 DNS (DoH)=doh.360.cn|360 安全 DNS (DoT)=dot.360.cn|360 安全 DNS=dns.360.cn|NextDNS DoH=dns.nextdns.io,doh.dns.nextdns.io|" +
+	"AdGuard Public DoH=dns.adguard-dns.com,dns.adguard.com,unfiltered.adguard-dns.com,family.adguard-dns.com|" +
+	"OpenDNS DoH=doh.opendns.com,dns.opendns.com|Cisco Umbrella / OpenDNS DoH=doh.umbrella.com|DNS.SB DoH=doh.dns.sb,dns.sb|" +
+	"CleanBrowsing DoH=doh.cleanbrowsing.org|Mullvad DoH=dns.mullvad.net,doh.mullvad.net|Apple Encrypted DNS=doh.dns.apple.com|" +
+	"Apple iCloud Private Relay=mask.icloud.com,mask-h2.icloud.com|Control D DoH=dns.controld.com,freedns.controld.com"
+
+const packedDoHIPs = "Cloudflare DoH=1.1.1.1,1.0.0.1,1.1.1.2,1.0.0.2,1.1.1.3,1.0.0.3,2606:4700:4700::1111,2606:4700:4700::1001|" +
+	"Google Public DoH=8.8.8.8,8.8.4.4,2001:4860:4860::8888,2001:4860:4860::8844|Quad9 DoH=9.9.9.9,149.112.112.112,2620:fe::fe,2620:fe::9|" +
+	"阿里公共 DNS (AliDNS DoH)=223.5.5.5,223.6.6.6,2400:3200::1,2400:3200:baba::1|腾讯 DNSPod DoH=119.29.29.29,1.12.12.12,120.53.53.53,2402:4e00::|" +
+	"AdGuard Public DoH=94.140.14.14,94.140.15.15,2a10:50c0::ad1:ff,2a10:50c0::ad2:ff|OpenDNS DoH=208.67.222.222,208.67.220.220"
+
+func unpackProviderMap(packed string) map[string]string {
+	m := make(map[string]string, 40)
+	for rec := range strings.SplitSeq(packed, "|") {
+		if prov, keys, ok := strings.Cut(rec, "="); ok {
+			for k := range strings.SplitSeq(keys, ",") {
+				m[k] = prov
+			}
+		}
+	}
+	return m
 }
 
-var publicDoHIPProviders = map[string]string{
-	"1.1.1.1":              "Cloudflare DoH",
-	"1.0.0.1":              "Cloudflare DoH",
-	"1.1.1.2":              "Cloudflare DoH",
-	"1.0.0.2":              "Cloudflare DoH",
-	"1.1.1.3":              "Cloudflare DoH",
-	"1.0.0.3":              "Cloudflare DoH",
-	"2606:4700:4700::1111": "Cloudflare DoH",
-	"2606:4700:4700::1001": "Cloudflare DoH",
-	"8.8.8.8":              "Google Public DoH",
-	"8.8.4.4":              "Google Public DoH",
-	"2001:4860:4860::8888": "Google Public DoH",
-	"2001:4860:4860::8844": "Google Public DoH",
-	"9.9.9.9":              "Quad9 DoH",
-	"149.112.112.112":      "Quad9 DoH",
-	"2620:fe::fe":          "Quad9 DoH",
-	"2620:fe::9":           "Quad9 DoH",
-	"223.5.5.5":            "阿里公共 DNS (AliDNS DoH)",
-	"223.6.6.6":            "阿里公共 DNS (AliDNS DoH)",
-	"2400:3200::1":         "阿里公共 DNS (AliDNS DoH)",
-	"2400:3200:baba::1":    "阿里公共 DNS (AliDNS DoH)",
-	"119.29.29.29":         "腾讯 DNSPod DoH",
-	"1.12.12.12":           "腾讯 DNSPod DoH",
-	"120.53.53.53":         "腾讯 DNSPod DoH",
-	"2402:4e00::":          "腾讯 DNSPod DoH",
-	"94.140.14.14":         "AdGuard Public DoH",
-	"94.140.15.15":         "AdGuard Public DoH",
-	"2a10:50c0::ad1:ff":    "AdGuard Public DoH",
-	"2a10:50c0::ad2:ff":    "AdGuard Public DoH",
-	"208.67.222.222":       "OpenDNS DoH",
-	"208.67.220.220":       "OpenDNS DoH",
-}
+var getDoHMaps = sync.OnceValues(func() (map[string]string, map[string]string) {
+	return unpackProviderMap(packedDoHHosts), unpackProviderMap(packedDoHIPs)
+})
 
-// NormalizeIPString 提取无括号、无 IPv6 Zone 的标准 IP 字符串。
 func NormalizeIPString(raw string) string {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(s, "[")
-	s = strings.TrimSuffix(s, "]")
-	if zoneIdx := strings.LastIndexByte(s, '%'); zoneIdx > 0 {
-		s = s[:zoneIdx]
+	s := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(raw), "["), "]")
+	if z := strings.LastIndexByte(s, '%'); z > 0 {
+		s = s[:z]
 	}
 	addr, err := netip.ParseAddr(s)
 	if err != nil {
@@ -106,17 +58,10 @@ func NormalizeIPString(raw string) string {
 	return addr.Unmap().String()
 }
 
-// IsPrivateLANAddr 判断客户端 IP 是否属于非回环、非 Tailscale 虚拟网段的局域网终端地址。
 func IsPrivateLANAddr(rawIP string) bool {
 	addr, err := netip.ParseAddr(NormalizeIPString(rawIP))
-	if err != nil {
-		return false
-	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() || tsCGNATPrefix.Contains(addr) || tsULA6Prefix.Contains(addr) {
-		return false
-	}
-	return addr.IsPrivate() || addr.IsLinkLocalUnicast()
+	return err == nil && !addr.Unmap().IsLoopback() && !tsCGNATPrefix.Contains(addr.Unmap()) &&
+		!tsULA6Prefix.Contains(addr.Unmap()) && (addr.Unmap().IsPrivate() || addr.Unmap().IsLinkLocalUnicast())
 }
 
 func matchDoHHost(host string) string {
@@ -124,10 +69,11 @@ func matchDoHHost(host string) string {
 	if h == "" {
 		return ""
 	}
-	if p, ok := publicDoHHostProviders[h]; ok {
+	hostMap, _ := getDoHMaps()
+	if p, ok := hostMap[h]; ok {
 		return p
 	}
-	for dom, p := range publicDoHHostProviders {
+	for dom, p := range hostMap {
 		if strings.HasSuffix(h, "."+dom) {
 			return p
 		}
@@ -135,60 +81,45 @@ func matchDoHHost(host string) string {
 	return ""
 }
 
-// NormalizeDNSOrgFamily 将 DNS 服务商名称与出口 IP 归一化为统一的归属族系标识。
+const packedDNSFamilies = "google:google|8.8.,2001:4860:|;cloudflare:cloudflare|1.1.1.,1.0.0.,172.68.,172.69.,172.70.,172.71.,2400:cb00:,2606:4700:|;" +
+	"quad9:quad9,woodynet||9.9.9.9,149.112.112.112;alibaba:alibaba,alicloud,alidns,aliyun,阿里|223.5.,223.6.|;" +
+	"tencent:tencent,dnspod,腾讯||119.29.29.29,1.12.12.12,120.53.53.53;adguard:adguard||94.140.14.14,94.140.15.15;" +
+	"nextdns:nextdns||;opendns:opendns,cisco||208.67.222.222,208.67.220.220;baidu:baidu,百度||180.76.76.76;" +
+	"360:360||;114dns:114,nanjing xinfeng||;chinanet:chinanet,chinatelecom,电信||;unicom:unicom,联通||;cmcc:cmcc,china mobile,移动||"
+
 func NormalizeDNSOrgFamily(isp, rawIP string) string {
-	lower := strings.ToLower(strings.TrimSpace(isp))
-	normIP := NormalizeIPString(rawIP)
-	switch {
-	case strings.Contains(lower, "google") || strings.HasPrefix(normIP, "8.8.") || strings.HasPrefix(normIP, "2001:4860:"):
-		return "google"
-	case strings.Contains(lower, "cloudflare") || strings.HasPrefix(normIP, "1.1.1.") || strings.HasPrefix(normIP, "1.0.0.") || strings.HasPrefix(normIP, "172.68.") || strings.HasPrefix(normIP, "172.69.") || strings.HasPrefix(normIP, "172.70.") || strings.HasPrefix(normIP, "172.71.") || strings.HasPrefix(normIP, "2400:cb00:") || strings.HasPrefix(normIP, "2606:4700:"):
-		return "cloudflare"
-	case strings.Contains(lower, "quad9") || strings.Contains(lower, "woodynet") || normIP == "9.9.9.9" || normIP == "149.112.112.112":
-		return "quad9"
-	case strings.Contains(lower, "alibaba") || strings.Contains(lower, "alicloud") || strings.Contains(lower, "alidns") || strings.Contains(lower, "aliyun") || strings.Contains(lower, "阿里") || strings.HasPrefix(normIP, "223.5.") || strings.HasPrefix(normIP, "223.6."):
-		return "alibaba"
-	case strings.Contains(lower, "tencent") || strings.Contains(lower, "dnspod") || strings.Contains(lower, "腾讯") || normIP == "119.29.29.29" || normIP == "1.12.12.12" || normIP == "120.53.53.53":
-		return "tencent"
-	case strings.Contains(lower, "adguard") || normIP == "94.140.14.14" || normIP == "94.140.15.15":
-		return "adguard"
-	case strings.Contains(lower, "nextdns"):
-		return "nextdns"
-	case strings.Contains(lower, "opendns") || strings.Contains(lower, "cisco") || normIP == "208.67.222.222" || normIP == "208.67.220.220":
-		return "opendns"
-	case strings.Contains(lower, "baidu") || strings.Contains(lower, "百度") || normIP == "180.76.76.76":
-		return "baidu"
-	case strings.Contains(lower, "360"):
-		return "360"
-	case strings.Contains(lower, "114") || strings.Contains(lower, "nanjing xinfeng"):
-		return "114dns"
-	case strings.Contains(lower, "chinanet") || strings.Contains(lower, "chinatelecom") || strings.Contains(lower, "电信"):
-		return "chinanet"
-	case strings.Contains(lower, "unicom") || strings.Contains(lower, "联通"):
-		return "unicom"
-	case strings.Contains(lower, "cmcc") || strings.Contains(lower, "china mobile") || strings.Contains(lower, "移动"):
-		return "cmcc"
-	default:
-		return lower
+	lower, normIP := strings.ToLower(strings.TrimSpace(isp)), NormalizeIPString(rawIP)
+	for rec := range strings.SplitSeq(packedDNSFamilies, ";") {
+		fam, spec, _ := strings.Cut(rec, ":")
+		parts := strings.Split(spec, "|")
+		for _, k := range strings.Split(parts[0], ",") {
+			if k != "" && strings.Contains(lower, k) {
+				return fam
+			}
+		}
+		for _, p := range strings.Split(parts[1], ",") {
+			if p != "" && strings.HasPrefix(normIP, p) {
+				return fam
+			}
+		}
+		for _, ip := range strings.Split(parts[2], ",") {
+			if ip != "" && normIP == ip {
+				return fam
+			}
+		}
 	}
+	return lower
 }
 
 func dedupBrowserSamples(samples []EDNSSample) []EDNSSample {
-	seen := make(map[string]struct{}, len(samples))
-	out := make([]EDNSSample, 0, len(samples))
+	seen, out := make(map[string]struct{}, len(samples)), make([]EDNSSample, 0, len(samples))
 	for _, item := range samples {
 		ip := NormalizeIPString(item.DNSIP)
-		if ip == "" {
-			continue
-		}
-		if _, exists := seen[ip]; exists {
+		if _, dup := seen[ip]; ip == "" || dup {
 			continue
 		}
 		seen[ip] = struct{}{}
-		item.DNSIP = ip
-		item.CountryCode = strings.ToUpper(strings.TrimSpace(item.CountryCode))
-		item.Country = strings.TrimSpace(item.Country)
-		item.ISP = strings.TrimSpace(item.ISP)
+		item.DNSIP, item.CountryCode, item.Country, item.ISP = ip, strings.ToUpper(strings.TrimSpace(item.CountryCode)), strings.TrimSpace(item.Country), strings.TrimSpace(item.ISP)
 		out = append(out, item)
 	}
 	return out
@@ -202,10 +133,7 @@ type matchedPublicDoHConn struct {
 
 func matchPublicDoHConn(c ClashConn, clientIPSet map[string]struct{}) (matchedPublicDoHConn, bool) {
 	src := NormalizeIPString(c.SourceIP)
-	if src == "" {
-		return matchedPublicDoHConn{}, false
-	}
-	if _, mine := clientIPSet[src]; !mine {
+	if _, mine := clientIPSet[src]; src == "" || !mine {
 		return matchedPublicDoHConn{}, false
 	}
 	port := strings.TrimSpace(c.DestPort)
@@ -214,36 +142,22 @@ func matchPublicDoHConn(c ClashConn, clientIPSet map[string]struct{}) (matchedPu
 	}
 	destIP := NormalizeIPString(c.DestIP)
 	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cmp.Or(c.Host, c.SniffHost)), "."))
-
 	provider := cmp.Or(matchDoHHost(c.Host), matchDoHHost(c.SniffHost))
 	if provider == "" && (host == "" || host == destIP) {
-		provider = publicDoHIPProviders[destIP]
+		_, ipMap := getDoHMaps()
+		provider = ipMap[destIP]
 	}
 	if provider == "" {
 		return matchedPublicDoHConn{}, false
-	}
-
-	key := strings.TrimSpace(c.ID)
-	if key == "" {
-		key = fmt.Sprintf("%s|%s|%s|%s", src, destIP, port, host)
 	}
 	isRejected := strings.EqualFold(strings.TrimSpace(c.Rule), "REJECT") ||
 		slices.ContainsFunc(c.Chains, func(ch string) bool {
 			l := strings.ToLower(strings.TrimSpace(ch))
 			return l == "reject" || l == "block"
 		})
-
 	return matchedPublicDoHConn{
-		Endpoint: EndpointMatch{
-			Provider: provider,
-			Host:     host,
-			DestIP:   destIP,
-			DestPort: port,
-			SourceIP: src,
-			Network:  c.Network,
-			Rule:     c.Rule,
-		},
-		Key:        key,
+		Endpoint:   EndpointMatch{Provider: provider, Host: host, DestIP: destIP, DestPort: port, SourceIP: src, Network: c.Network, Rule: c.Rule},
+		Key:        cmp.Or(strings.TrimSpace(c.ID), fmt.Sprintf("%s|%s|%s|%s", src, destIP, port, host)),
 		IsRejected: isRejected,
 	}, true
 }

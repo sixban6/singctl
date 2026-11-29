@@ -11,8 +11,7 @@ import (
 )
 
 func defaultSpeedTest() (upMbps, downMbps float64, latency time.Duration, serverDesc string, err error) {
-	client := speedtest.New()
-	serverList, err := client.FetchServers()
+	serverList, err := speedtest.New().FetchServers()
 	if err != nil {
 		return 0, 0, 0, "", fmt.Errorf("获取服务器列表失败: %w", err)
 	}
@@ -20,28 +19,18 @@ func defaultSpeedTest() (upMbps, downMbps float64, latency time.Duration, server
 	if err != nil || len(targets) == 0 {
 		return 0, 0, 0, "", fmt.Errorf("无法找到合适的测速服务器: %v", err)
 	}
-
-	server := targets[0]
-	serverDesc = fmt.Sprintf("%s (%s, %s) [%s, %.2f km]", server.Name, server.Country, server.Sponsor, server.Host, server.Distance)
-	fmt.Printf("\n\033[1;36m🎯 已选择测速服务器:\n")
-	fmt.Printf("   ├─ 名称: %s (%s, %s)\n", server.Name, server.Country, server.Sponsor)
-	fmt.Printf("   ├─ 主机: %s\n", server.Host)
-	fmt.Printf("   └─ 距离: %.2f km\033[0m\n\n", server.Distance)
-
-	if err := server.PingTest(nil); err != nil {
+	s := targets[0]
+	serverDesc = fmt.Sprintf("%s (%s, %s) [%s, %.2f km]", s.Name, s.Country, s.Sponsor, s.Host, s.Distance)
+	fmt.Printf("\n\033[1;36m🎯 已选择测速服务器:\n   ├─ 名称: %s (%s, %s)\n   ├─ 主机: %s\n   └─ 距离: %.2f km\033[0m\n\n", s.Name, s.Country, s.Sponsor, s.Host, s.Distance)
+	if err := s.PingTest(nil); err != nil {
 		return 0, 0, 0, serverDesc, fmt.Errorf("延迟测试失败: %w", err)
 	}
-	fmt.Printf("   \033[1;33m⏳ 延迟: %v\033[0m\n", server.Latency)
-
-	if err := server.DownloadTest(); err != nil {
+	fmt.Printf("   \033[1;33m⏳ 延迟: %v\033[0m\n", s.Latency)
+	if err := s.DownloadTest(); err != nil {
 		return 0, 0, 0, serverDesc, fmt.Errorf("下行测速失败: %w", err)
 	}
-	downMbps = float64(server.DLSpeed) * 8 / 1024 / 1024
-
-	if err := server.UploadTest(); err != nil {
+	if err := s.UploadTest(); err != nil {
 		return 0, 0, 0, serverDesc, fmt.Errorf("上行测速失败: %w", err)
 	}
-	upMbps = float64(server.ULSpeed) * 8 / 1024 / 1024
-
-	return upMbps, downMbps, server.Latency, serverDesc, nil
+	return float64(s.ULSpeed) * 8 / 1024 / 1024, float64(s.DLSpeed) * 8 / 1024 / 1024, s.Latency, serverDesc, nil
 }

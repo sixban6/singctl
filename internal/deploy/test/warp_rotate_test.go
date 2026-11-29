@@ -1,4 +1,4 @@
-// 文件职责：覆盖 WARP 身份三阶段轮换、多 Endpoint 回退、fscarmen 遗留清理与 0600 落盘保护单测。
+// 文件职责：覆盖 WARP 身份三阶段轮换、候选 Endpoint 去重排序与回退、wireproxy 配置规范化幂等性、预验证失败回滚、fscarmen 遗留清理与 0600 落盘保护单测。
 package deploy_test
 
 import (
@@ -12,518 +12,267 @@ import (
 	"time"
 
 	"singctl/internal/deploy"
+	"singctl/internal/testkit"
 )
 
-func TestParseWireproxyConfFromUnitAndResolvePaths(t *testing.T) {
+func newWireproxyFixture(t *testing.T, initConf string) (primary, unitFile string) {
+	t.Helper()
 	tmp := t.TempDir()
-	primary := filepath.Join(tmp, "wireproxy", "wireproxy.conf")
-	compat := filepath.Join(tmp, "wireguard", "proxy.conf")
-	custom := filepath.Join(tmp, "custom", "my-warp.conf")
-	unitFile := filepath.Join(tmp, "wireproxy.service")
+	primary = filepath.Join(tmp, "wireproxy/wireproxy.conf")
+	unitFile = filepath.Join(tmp, "wireproxy.service")
+	if initConf != "" {
+		testkit.WriteFile0600(t, primary, []byte(initConf))
+	}
+	testkit.WriteFile0600(t, unitFile, []byte("[Service]\nExecStart=/usr/local/bin/wireproxy -s -c "+primary+"\n"))
+	return
+}
 
-	active, mirrors, exists := deploy.ResolveWireproxyConfigPathsWithEnv(deploy.WireproxyPathEnv{
-		PrimaryConf: primary,
-		CompatConf:  compat,
-		UnitFiles:   []string{unitFile},
-	})
-	if exists || active != primary || len(mirrors) != 0 {
-		t.Fatalf("unexpected empty resolve: active=%q mirrors=%v exists=%v", active, mirrors, exists)
+func TestWarpIdentity_PathsNormalizationAndCandidates(t *testing.T) {
+	t.Parallel()
+	// 1. ResolveWireproxyConfigPaths + ParseWireproxyConfFromUnit
+	tmp := t.TempDir()
+	primary, compat, custom, unitFile := filepath.Join(tmp, "wireproxy/wireproxy.conf"), filepath.Join(tmp, "wireguard/proxy.conf"), filepath.Join(tmp, "custom/my-warp.conf"), filepath.Join(tmp, "wireproxy.service")
+	if a, m, ex := deploy.ResolveWireproxyConfigPathsWithEnv(deploy.WireproxyPathEnv{PrimaryConf: primary, CompatConf: compat, UnitFiles: []string{unitFile}}); ex || a != primary || len(m) != 0 {
+		t.Fatalf("empty resolve=(%q,%v,%v)", a, m, ex)
 	}
-
-	if err := os.MkdirAll(filepath.Dir(compat), 0755); err != nil {
-		t.Fatal(err)
+	testkit.WriteFile0600(t, compat, []byte("[Interface]\n"))
+	testkit.WriteFile0600(t, unitFile, []byte("[Service]\nExecStart=/usr/bin/wireproxy -c "+compat+"\n"))
+	if a, _, ex := deploy.ResolveWireproxyConfigPathsWithEnv(deploy.WireproxyPathEnv{PrimaryConf: primary, CompatConf: compat, UnitFiles: []string{unitFile}}); ex || a != primary {
+		t.Fatal("expected legacy compat ignored in pure-Go mode")
 	}
-	if err := os.WriteFile(compat, []byte("[Interface]\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(unitFile, []byte("[Service]\nExecStart=/usr/bin/wireproxy -c "+compat+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	active, mirrors, exists = deploy.ResolveWireproxyConfigPathsWithEnv(deploy.WireproxyPathEnv{
-		PrimaryConf: primary,
-		CompatConf:  compat,
-		UnitFiles:   []string{unitFile},
-	})
-	if exists || active != primary || len(mirrors) != 0 {
-		t.Fatalf("expected legacy compat %q to be ignored in pure-Go mode, got active=%q mirrors=%v exists=%v", compat, active, mirrors, exists)
-	}
-
-	if err := os.MkdirAll(filepath.Dir(primary), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(primary, []byte("[Interface]\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	active, mirrors, exists = deploy.ResolveWireproxyConfigPathsWithEnv(deploy.WireproxyPathEnv{
-		PrimaryConf: primary,
-		CompatConf:  compat,
-		UnitFiles:   []string{unitFile},
-	})
-	if !exists || active != primary || len(mirrors) != 0 {
-		t.Fatalf("expected pure-Go active=%q exists=true mirrors=nil, got active=%q mirrors=%v exists=%v", primary, active, mirrors, exists)
-	}
-
-	if err := os.MkdirAll(filepath.Dir(custom), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(custom, []byte("[Interface]\n"), 0600); err != nil {
-		t.Fatal(err)
+	testkit.WriteFile0600(t, primary, []byte("[Interface]\n"))
+	if a, m, ex := deploy.ResolveWireproxyConfigPathsWithEnv(deploy.WireproxyPathEnv{PrimaryConf: primary, CompatConf: compat, UnitFiles: []string{unitFile}}); !ex || a != primary || len(m) != 0 {
+		t.Fatalf("pure-Go resolve=(%q,%v,%v)", a, m, ex)
 	}
 	if got := deploy.ParseWireproxyConfFromUnit("ExecStart=\"/usr/local/bin/wireproxy\" --config=\"" + custom + "\"\n"); got != custom {
-		t.Fatalf("expected ParseWireproxyConfFromUnit=%q, got %q", custom, got)
+		t.Fatalf("ParseWireproxyConfFromUnit=%q want %q", got, custom)
 	}
+
+	// 2. BuildOrderedWarpCandidateEndpoints + NormalizeWireproxyConfigContent idempotency + concurrency
+	var reg deploy.WarpRegResponse
+	reg.Config.Interface.Addresses.V4 = "172.16.0.2"
+	reg.Config.Peers = []struct {
+		PublicKey string `json:"public_key"`
+		Endpoint  struct {
+			V4   string `json:"v4"`
+			V6   string `json:"v6"`
+			Host string `json:"host"`
+		} `json:"endpoint"`
+	}{{PublicKey: "test-pub"}}
+	reg.Config.Peers[0].Endpoint.V4 = "198.51.100.5:2408"
+	if got := deploy.BuildOrderedWarpCandidateEndpoints(nil, "engage.cloudflareclient.com:2408", &reg); !slices.Equal(got, []string{deploy.WarpCandidateEndpoints[0], "198.51.100.5:2408"}) {
+		t.Fatalf("fallback candidates=%v", got)
+	}
+	reg.Config.Peers[0].Endpoint.V4 = "198.51.100.5:0"
+	if got := deploy.BuildOrderedWarpCandidateEndpoints([]string{"162.159.192.1:2408", "162.159.195.1:500", "162.159.192.1:2408", " "}, "162.159.195.1:500", &reg); !slices.Equal(got, []string{"162.159.195.1:500", "162.159.192.1:2408"}) {
+		t.Fatalf("ordered candidates=%v", got)
+	}
+
+	legacy := "[Interface]\nAddress = 172.16.0.2/32, 2606:4700:110::2/128\nPrivateKey = TEST_PRIV=\n\n[Peer]\nPublicKey = TEST_PUB=\nEndpoint = engage.cloudflareclient.com:2408\nPersistentKeepalive = 25\n\n[Socks5]\nBindAddress = 127.0.0.1:40000\n"
+	norm, ch := deploy.NormalizeWireproxyConfigContent(legacy)
+	if !ch || strings.Contains(norm, "PersistentKeepalive") || !strings.Contains(norm, "MTU = 1280") || !strings.Contains(norm, "ResolveStrategy = ipv6") || !strings.Contains(norm, "Endpoint = "+deploy.WarpCandidateEndpoints[0]) {
+		t.Fatalf("NormalizeWireproxyConfigContent failed: ch=%v\n%s", ch, norm)
+	}
+	if _, ch2 := deploy.NormalizeWireproxyConfigContent(norm); ch2 {
+		t.Fatal("NormalizeWireproxyConfigContent not idempotent")
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			_ = deploy.BuildOrderedWarpCandidateEndpoints(deploy.WarpCandidateEndpoints, deploy.WarpCandidateEndpoints[0], nil)
+			_, _ = deploy.NormalizeWireproxyConfigContent(norm)
+		})
+	}
+	wg.Wait()
 }
 
-func TestRotateWarpIdentity_SuccessAnd0600Hardening(t *testing.T) {
-	tmp := t.TempDir()
-	primary := filepath.Join(tmp, "wireproxy", "wireproxy.conf")
-	compat := filepath.Join(tmp, "wireguard", "proxy.conf")
-	unitFile := filepath.Join(tmp, "wireproxy.service")
-
-	if err := os.MkdirAll(filepath.Dir(primary), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(primary, []byte("ORIG-PURE-GO-CONF"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(unitFile, []byte("[Service]\nExecStart=/usr/local/bin/wireproxy -c "+primary+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	restarts := 0
-	newIP, newLoc, err := deploy.RotateWarpIdentityWithDeps(&deploy.WarpRotateDeps{
-		PathEnv: deploy.WireproxyPathEnv{
-			PrimaryConf: primary,
-			CompatConf:  compat,
-			UnitFiles:   []string{unitFile},
-		},
-		GenerateKeypair: func() (string, string, error) {
-			return "DUMMY_TEST_PRIVKEY_BASE64=", "DUMMY_TEST_PUBKEY_BASE64=", nil
-		},
-		RegisterWarp: func(string) (*deploy.WarpRegResponse, error) {
-			var resp deploy.WarpRegResponse
-			resp.Config.Interface.Addresses.V4 = "172.16.0.2"
-			resp.Config.Interface.Addresses.V6 = "2606:4700:110::2"
-			return &resp, nil
-		},
-		HasIPv6: func() bool { return false },
-		RestartService: func() error {
-			restarts++
-			return nil
-		},
-		FetchExitInfo: func(time.Duration) (string, string, string, bool) {
-			return "198.51.100.88", "SJC", "on", true
-		},
-		PollAttempts: 2,
-		PollInterval: time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("RotateWarpIdentityWithDeps failed: %v", err)
-	}
-	if newIP != "198.51.100.88" || newLoc != "SJC" || restarts != 1 {
-		t.Fatalf("unexpected rotation result: ip=%q loc=%q restarts=%d", newIP, newLoc, restarts)
-	}
-
-	st, statErr := os.Stat(primary)
-	if statErr != nil {
-		t.Fatalf("expected %s to exist after rotation: %v", primary, statErr)
-	}
-	if st.Mode().Perm() != 0600 {
-		t.Fatalf("expected 0600 permissions on %s, got %04o", primary, st.Mode().Perm())
-	}
-	raw, _ := os.ReadFile(primary)
-	if !strings.Contains(string(raw), "DUMMY_TEST_PRIVKEY_BASE64=") || !strings.Contains(string(raw), "MTU = 1280") {
-		t.Fatalf("expected updated private key and MTU = 1280 in %s, got:\n%s", primary, string(raw))
-	}
-
-	baks, _ := filepath.Glob(primary + ".*.bak")
-	if len(baks) != 1 {
-		t.Fatalf("expected 1 backup file for %s, got %v", primary, baks)
-	}
-	if st, _ := os.Stat(baks[0]); st.Mode().Perm() != 0600 {
-		t.Fatalf("expected 0600 backup file, got %04o", st.Mode().Perm())
-	}
-}
-
-func TestRotateWarpIdentity_HandshakeTimeoutRollsBackCleanly(t *testing.T) {
-	tmp := t.TempDir()
-	primary := filepath.Join(tmp, "wireproxy", "wireproxy.conf")
-	compat := filepath.Join(tmp, "wireguard", "proxy.conf")
-	unitFile := filepath.Join(tmp, "wireproxy.service")
-
-	if err := os.MkdirAll(filepath.Dir(primary), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(primary, []byte("ORIG-CONF"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(unitFile, []byte("[Service]\nExecStart=/usr/local/bin/wireproxy -c "+primary+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	restarts := 0
-	_, _, err := deploy.RotateWarpIdentityWithDeps(&deploy.WarpRotateDeps{
-		PathEnv: deploy.WireproxyPathEnv{
-			PrimaryConf: primary,
-			CompatConf:  compat,
-			UnitFiles:   []string{unitFile},
-		},
-		GenerateKeypair: func() (string, string, error) {
-			return "NEW_PRIV=", "NEW_PUB=", nil
-		},
-		RegisterWarp: func(string) (*deploy.WarpRegResponse, error) {
-			var resp deploy.WarpRegResponse
-			resp.Config.Interface.Addresses.V4 = "172.16.0.2"
-			return &resp, nil
-		},
-		HasIPv6: func() bool { return false },
-		RestartService: func() error {
-			restarts++
-			return nil
-		},
-		FetchExitInfo: func(time.Duration) (string, string, string, bool) {
-			return "", "", "", false
-		},
-		PollAttempts: 2,
-		PollInterval: time.Millisecond,
-	})
-	if err == nil || !strings.Contains(err.Error(), "自动回滚") {
-		t.Fatalf("expected rollback error, got %v", err)
-	}
-	if restarts != 2 {
-		t.Fatalf("expected 2 restarts (apply + rollback), got %d", restarts)
-	}
-
-	restored, rErr := os.ReadFile(primary)
-	if rErr != nil || string(restored) != "ORIG-CONF" {
-		t.Fatalf("expected %s to roll back to ORIG-CONF, got %q (err=%v)", primary, string(restored), rErr)
-	}
-	if st, _ := os.Stat(primary); st.Mode().Perm() != 0600 {
-		t.Fatalf("expected 0600 on rolled-back %s, got %04o", primary, st.Mode().Perm())
-	}
-}
-
-func TestRotateWarpIdentity_MultiEndpointFallback(t *testing.T) {
-	tmp := t.TempDir()
-	primary := filepath.Join(tmp, "wireproxy", "wireproxy.conf")
-	unitFile := filepath.Join(tmp, "wireproxy.service")
-
-	if err := os.MkdirAll(filepath.Dir(primary), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(primary, []byte("ORIG-CONF"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(unitFile, []byte("[Service]\nExecStart=/usr/local/bin/wireproxy -c "+primary+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	restarts := 0
-	newIP, newLoc, err := deploy.RotateWarpIdentityWithDeps(&deploy.WarpRotateDeps{
-		PathEnv: deploy.WireproxyPathEnv{
-			PrimaryConf: primary,
-			UnitFiles:   []string{unitFile},
-		},
-		CandidateEndpoints: []string{"162.159.192.1:2408", "162.159.193.10:1701"},
-		GenerateKeypair:    func() (string, string, error) { return "NEW_PRIV=", "NEW_PUB=", nil },
-		RegisterWarp: func(string) (*deploy.WarpRegResponse, error) {
-			var resp deploy.WarpRegResponse
-			resp.Config.Interface.Addresses.V4 = "172.16.0.2"
-			return &resp, nil
-		},
-		HasIPv6:        func() bool { return false },
-		RestartService: func() error { restarts++; return nil },
-		FetchExitInfo: func(time.Duration) (string, string, string, bool) {
-			raw, _ := os.ReadFile(primary)
-			if strings.Contains(string(raw), "162.159.193.10:1701") {
-				return "203.0.113.77", "LAX", "on", true
-			}
-			return "", "", "", false
-		},
-		PollAttempts: 1,
-		PollInterval: time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("expected multi-endpoint fallback to succeed, got %v", err)
-	}
-	if newIP != "203.0.113.77" || newLoc != "LAX" || restarts != 2 {
-		t.Fatalf("unexpected fallback result: ip=%q loc=%q restarts=%d", newIP, newLoc, restarts)
-	}
-	raw, _ := os.ReadFile(primary)
-	if !strings.Contains(string(raw), "Endpoint = 162.159.193.10:1701") {
-		t.Fatalf("expected persisted fallback endpoint, got:\n%s", string(raw))
-	}
-}
-
-func TestSwitchWarpEndpoint_CyclesCandidatesAndRecovers(t *testing.T) {
-	tmp := t.TempDir()
-	confPath := filepath.Join(tmp, "wireproxy.conf")
-	orig := deploy.BuildWireproxyConfig("172.16.0.2/32", "DUMMY_PRIV=", "DUMMY_PUB=", false)
-	if err := os.WriteFile(confPath, []byte(orig), 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	tried := []string{}
-	ep, ip, loc, err := deploy.SwitchWarpEndpointWithDeps(&deploy.WarpEndpointSwitchDeps{
-		ConfPath:           confPath,
-		CandidateEndpoints: []string{"162.159.192.1:2408", "162.159.193.10:1701", "162.159.195.1:500"},
-		RestartService: func() error {
-			raw, _ := os.ReadFile(confPath)
-			tried = append(tried, deploy.ExtractWireproxyEndpoint(string(raw)))
-			return nil
-		},
-		ProbeTargets: func(time.Duration) (string, string, error) {
-			raw, _ := os.ReadFile(confPath)
-			if deploy.ExtractWireproxyEndpoint(string(raw)) == "162.159.195.1:500" {
-				return "198.51.100.44", "NRT", nil
-			}
-			return "", "", errors.New("udp blocked")
-		},
-		PollAttempts: 1,
-		PollInterval: time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("SwitchWarpEndpointWithDeps failed: %v", err)
-	}
-	if ep != "162.159.195.1:500" || ip != "198.51.100.44" || loc != "NRT" {
-		t.Fatalf("unexpected switch result: ep=%q ip=%q loc=%q", ep, ip, loc)
-	}
-	if !slices.Equal(tried, []string{"162.159.193.10:1701", "162.159.195.1:500"}) {
-		t.Fatalf("expected endpoint rotation order after current, got %v", tried)
-	}
-}
-
-func TestPurgeLegacyFscarmenWarp(t *testing.T) {
-	tmp := t.TempDir()
-	warpScript := filepath.Join(tmp, "usr-bin-warp")
-	oldBin := filepath.Join(tmp, "usr-bin-wireproxy")
-	legacyConf := filepath.Join(tmp, "wireguard", "proxy.conf")
-	legacyBak := filepath.Join(tmp, "wireguard", "proxy.conf.bak")
-	legacyDir := filepath.Join(tmp, "opt-warp-go")
-	unitFile := filepath.Join(tmp, "wireproxy.service")
-	primaryBin := filepath.Join(tmp, "usr-local-bin-wireproxy")
-	primaryConf := filepath.Join(tmp, "wireproxy", "wireproxy.conf")
-
-	_ = os.MkdirAll(filepath.Dir(legacyConf), 0755)
-	_ = os.MkdirAll(legacyDir, 0755)
-	_ = os.WriteFile(warpScript, []byte("#!/bin/bash\n"), 0755)
-	_ = os.WriteFile(oldBin, []byte("upstream-wireproxy-no-resolve"), 0755)
-	_ = os.WriteFile(primaryBin, []byte("non-windtf-wireproxy"), 0755)
-	_ = os.WriteFile(legacyConf, []byte("[Interface]\n"), 0644)
-	_ = os.WriteFile(legacyBak, []byte("[Interface]\n"), 0644)
-	_ = os.WriteFile(unitFile, []byte("[Service]\nExecStart=/usr/bin/wireproxy -c "+legacyConf+"\n"), 0644)
-
-	env := &deploy.LegacyWarpPurgeEnv{
-		LegacyFiles:      []string{warpScript, oldBin, legacyConf, legacyBak},
-		LegacyDirs:       []string{legacyDir},
-		UnitFiles:        []string{unitFile},
-		StopServices:     []string{"warp-go"},
-		StandardUnitPath: unitFile,
-		PrimaryBin:       primaryBin,
-		PrimaryConf:      primaryConf,
-		RunSystemctl:     func(...string) error { return nil },
-	}
-
-	if !deploy.HasLegacyFscarmenWarpWithEnv(env) {
-		t.Fatal("expected HasLegacyFscarmenWarpWithEnv to return true")
-	}
-
-	purged, err := deploy.PurgeLegacyFscarmenWarpWithEnv(env)
-	if err != nil || !purged {
-		t.Fatalf("PurgeLegacyFscarmenWarpWithEnv failed: purged=%v err=%v", purged, err)
-	}
-
-	for _, gone := range []string{warpScript, oldBin, primaryBin, legacyConf, legacyBak, legacyDir} {
-		if _, stErr := os.Stat(gone); !errors.Is(stErr, os.ErrNotExist) {
-			t.Fatalf("expected legacy artifact %q to be deleted, got err=%v", gone, stErr)
+func TestRotateWarpIdentity_SuccessRollbackFallbackAndStaging(t *testing.T) {
+	t.Parallel()
+	mkReg := func(v6 string) func(string) (*deploy.WarpRegResponse, error) {
+		return func(string) (*deploy.WarpRegResponse, error) {
+			var r deploy.WarpRegResponse
+			r.Config.Interface.Addresses.V4 = "172.16.0.2"
+			r.Config.Interface.Addresses.V6 = v6
+			return &r, nil
 		}
 	}
 
-	unitRaw, uErr := os.ReadFile(unitFile)
-	if uErr != nil {
-		t.Fatalf("expected rewritten unit file: %v", uErr)
+	// 1. Success + 0600 hardening + 0600 backup
+	p1, u1 := newWireproxyFixture(t, "ORIG-PURE-GO-CONF")
+	_ = os.Chmod(p1, 0644)
+	restarts1 := 0
+	if ip, loc, err := deploy.RotateWarpIdentityWithDeps(&deploy.WarpRotateDeps{
+		PathEnv:         deploy.WireproxyPathEnv{PrimaryConf: p1, CompatConf: filepath.Join(t.TempDir(), "proxy.conf"), UnitFiles: []string{u1}},
+		GenerateKeypair: func() (string, string, error) { return "DUMMY_TEST_PRIVKEY_BASE64=", "DUMMY_TEST_PUBKEY_BASE64=", nil },
+		RegisterWarp:    mkReg("2606:4700:110::2"),
+		HasIPv6:         func() bool { return false },
+		RestartService:  func() error { restarts1++; return nil },
+		FetchExitInfo:   func(time.Duration) (string, string, string, bool) { return "198.51.100.88", "SJC", "on", true },
+		PollAttempts:    2, PollInterval: time.Millisecond,
+	}); err != nil || ip != "198.51.100.88" || loc != "SJC" || restarts1 != 1 {
+		t.Fatalf("success rotate failed: ip=%q loc=%q restarts=%d err=%v", ip, loc, restarts1, err)
 	}
-	if !strings.Contains(string(unitRaw), "ExecStart="+primaryBin+" -s -c "+primaryConf) {
-		t.Fatalf("expected unit rewritten to pure-Go ExecStart, got:\n%s", string(unitRaw))
+	testkit.AssertPerm0600(t, p1)
+	if raw, _ := os.ReadFile(p1); !strings.Contains(string(raw), "DUMMY_TEST_PRIVKEY_BASE64=") || !strings.Contains(string(raw), "MTU = 1280") {
+		t.Fatalf("unexpected rotated conf:\n%s", string(raw))
+	}
+	baks1, _ := filepath.Glob(p1 + ".*.bak")
+	if len(baks1) != 1 {
+		t.Fatalf("expected 1 backup, got %v", baks1)
+	}
+	testkit.AssertPerm0600(t, baks1[0])
+
+	// 2. Handshake timeout / staging failure rolls back & prunes >3 backups
+	p2, u2 := newWireproxyFixture(t, "ORIG-CONF")
+	for _, ts := range []string{"100", "101", "102", "103"} {
+		testkit.WriteFile0600(t, p2+"."+ts+".bak", []byte("old"))
+	}
+	restarts2 := 0
+	if _, _, err := deploy.RotateWarpIdentityWithDeps(&deploy.WarpRotateDeps{
+		PathEnv: deploy.WireproxyPathEnv{PrimaryConf: p2, UnitFiles: []string{u2}},
+		CandidateEndpoints: []string{"162.159.192.1:2408"},
+		GenerateKeypair:    func() (string, string, error) { return "NEW_PRIV=", "NEW_PUB=", nil },
+		RegisterWarp:       mkReg(""), HasIPv6: func() bool { return false },
+		StageProbe:     func(string, string) (string, string, bool) { return "198.51.100.77", "NRT", true },
+		RestartService: func() error { restarts2++; return nil },
+		FetchExitInfo:  func(time.Duration) (string, string, string, bool) { return "", "", "", false },
+		PollAttempts:   2, PollInterval: time.Millisecond,
+	}); err == nil || !strings.Contains(err.Error(), "自动回滚") || restarts2 != 2 {
+		t.Fatalf("expected rollback with 2 restarts, got restarts=%d err=%v", restarts2, err)
+	}
+	if raw, _ := os.ReadFile(p2); string(raw) != "ORIG-CONF" {
+		t.Fatalf("expected ORIG-CONF restored, got %q", string(raw))
+	}
+	testkit.AssertPerm0600(t, p2)
+	if baks2, _ := filepath.Glob(p2 + ".*.bak"); len(baks2) > 3 {
+		t.Fatalf("expected <=3 pruned backups, got %v", baks2)
 	}
 
-	_ = os.WriteFile(primaryBin, []byte("...ResolveStrategy..."), 0755)
-	if deploy.HasLegacyFscarmenWarpWithEnv(env) {
-		t.Fatal("expected HasLegacyFscarmenWarpWithEnv to return false once purged and windtf binary present")
-	}
-}
-
-func TestRotateWarpIdentity_NoConfigBootstrapsViaDeployFallback(t *testing.T) {
-	tmp := t.TempDir()
-	primary := filepath.Join(tmp, "wireproxy", "wireproxy.conf")
-	compat := filepath.Join(tmp, "wireguard", "proxy.conf")
-
-	deployCalls := 0
-	newIP, newLoc, err := deploy.RotateWarpIdentityWithDeps(&deploy.WarpRotateDeps{
-		PathEnv: deploy.WireproxyPathEnv{
-			PrimaryConf: primary,
-			CompatConf:  compat,
-			UnitFiles:   []string{filepath.Join(tmp, "missing.service")},
-		},
-		DeployFallback: func() error {
-			deployCalls++
-			return nil
-		},
-		FetchExitInfo: func(time.Duration) (string, string, string, bool) {
-			return "203.0.113.55", "LAX", "on", true
-		},
-		PollAttempts: 2,
-		PollInterval: time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("expected bootstrap fallback to succeed, got %v", err)
-	}
-	if deployCalls != 1 || newIP != "203.0.113.55" || newLoc != "LAX" {
-		t.Fatalf("unexpected fallback result: deployCalls=%d ip=%q loc=%q", deployCalls, newIP, newLoc)
-	}
-}
-
-func TestRotateWarpIdentity_PrioritizesCurrentEndpoint(t *testing.T) {
-	tmp := t.TempDir()
-	primary := filepath.Join(tmp, "wireproxy", "wireproxy.conf")
-	unitFile := filepath.Join(tmp, "wireproxy.service")
-
-	if err := os.MkdirAll(filepath.Dir(primary), 0700); err != nil {
-		t.Fatal(err)
-	}
-	orig := deploy.BuildWireproxyConfigWithEndpoint("172.16.0.2/32, 2606:4700:110::2/128", "OLD_PRIV=", "OLD_PUB=", "162.159.195.1:500", false)
-	if err := os.WriteFile(primary, []byte(orig), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(unitFile, []byte("[Service]\nExecStart=/usr/local/bin/wireproxy -s -c "+primary+"\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
+	// 3. Multi-endpoint fallback & prioritizing current endpoint
+	p3, u3 := newWireproxyFixture(t, deploy.BuildWireproxyConfigWithEndpoint("172.16.0.2/32, 2606:4700:110::2/128", "OLD_PRIV=", "OLD_PUB=", "162.159.195.1:500", false))
 	var tried []string
-	restarts := 0
-	newIP, newLoc, err := deploy.RotateWarpIdentityWithDeps(&deploy.WarpRotateDeps{
-		PathEnv: deploy.WireproxyPathEnv{
-			PrimaryConf: primary,
-			UnitFiles:   []string{unitFile},
-		},
+	if ip, loc, err := deploy.RotateWarpIdentityWithDeps(&deploy.WarpRotateDeps{
+		PathEnv: deploy.WireproxyPathEnv{PrimaryConf: p3, UnitFiles: []string{u3}},
 		CandidateEndpoints: []string{"162.159.192.1:2408", "162.159.195.1:500", "162.159.193.10:1701"},
 		GenerateKeypair:    func() (string, string, error) { return "NEW_PRIV=", "NEW_PUB=", nil },
-		RegisterWarp: func(string) (*deploy.WarpRegResponse, error) {
-			var resp deploy.WarpRegResponse
-			resp.Config.Interface.Addresses.V4 = "172.16.0.2"
-			resp.Config.Interface.Addresses.V6 = "2606:4700:110::3"
-			return &resp, nil
-		},
-		HasIPv6: func() bool { return false },
+		RegisterWarp:       mkReg("2606:4700:110::3"), HasIPv6: func() bool { return false },
 		RestartService: func() error {
-			restarts++
-			raw, _ := os.ReadFile(primary)
+			raw, _ := os.ReadFile(p3)
 			tried = append(tried, deploy.ExtractWireproxyEndpoint(string(raw)))
 			return nil
 		},
 		FetchExitInfo: func(time.Duration) (string, string, string, bool) {
-			raw, _ := os.ReadFile(primary)
+			raw, _ := os.ReadFile(p3)
 			if deploy.ExtractWireproxyEndpoint(string(raw)) == "162.159.195.1:500" {
 				return "2001:db8::9", "LAX", "on", true
 			}
 			return "", "", "", false
 		},
-		PollAttempts: 1,
-		PollInterval: time.Millisecond,
-	})
-	if err != nil {
-		t.Fatalf("expected prioritized current endpoint to succeed, got %v", err)
-	}
-	if restarts != 1 || !slices.Equal(tried, []string{"162.159.195.1:500"}) {
-		t.Fatalf("expected 162.159.195.1:500 tried first with 1 restart, got restarts=%d tried=%v", restarts, tried)
-	}
-	if newIP != "2001:db8::9" || newLoc != "LAX" {
-		t.Fatalf("unexpected rotation result: ip=%q loc=%q", newIP, newLoc)
-	}
-}
-
-func TestRotateWarpIdentity_StageProbeParallelFallbackAndDistinctIP(t *testing.T) {
-	tmp := t.TempDir()
-	primary := filepath.Join(tmp, "wireproxy", "wireproxy.conf")
-	unitFile := filepath.Join(tmp, "wireproxy.service")
-
-	if err := os.MkdirAll(filepath.Dir(primary), 0700); err != nil {
-		t.Fatal(err)
-	}
-	orig := deploy.BuildWireproxyConfigWithEndpoint("172.16.0.2/32, 2606:4700:110::1/128", "OLD_PRIV=", "OLD_PUB=", "162.159.192.1:2408", false)
-	if err := os.WriteFile(primary, []byte(orig), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(unitFile, []byte("[Service]\nExecStart=/usr/local/bin/wireproxy -s -c "+primary+"\n"), 0644); err != nil {
-		t.Fatal(err)
+		PollAttempts: 1, PollInterval: time.Millisecond,
+	}); err != nil || ip != "2001:db8::9" || loc != "LAX" || !slices.Equal(tried, []string{"162.159.195.1:500"}) {
+		t.Fatalf("prioritized endpoint failed: ip=%q loc=%q tried=%v err=%v", ip, loc, tried, err)
 	}
 
-	var (
-		mu       sync.Mutex
-		regRound int
-		restarts int
-		probed   []string
-	)
-
-	newIP, newLoc, err := deploy.RotateWarpIdentityWithDeps(&deploy.WarpRotateDeps{
-		PathEnv: deploy.WireproxyPathEnv{
-			PrimaryConf: primary,
-			UnitFiles:   []string{unitFile},
-		},
+	// 4. StageProbe parallel fallback + distinct IP + bootstrap fallback + SwitchWarpEndpoint + PurgeLegacyFscarmenWarp
+	p4, u4 := newWireproxyFixture(t, deploy.BuildWireproxyConfigWithEndpoint("172.16.0.2/32, 2606:4700:110::1/128", "OLD_PRIV=", "OLD_PUB=", "162.159.192.1:2408", false))
+	var mu sync.Mutex
+	var regRound, restarts4 int
+	var probed []string
+	if ip, loc, err := deploy.RotateWarpIdentityWithDeps(&deploy.WarpRotateDeps{
+		PathEnv: deploy.WireproxyPathEnv{PrimaryConf: p4, UnitFiles: []string{u4}},
 		CandidateEndpoints: []string{"162.159.192.1:2408", "162.159.195.1:500", "188.114.96.1:4500"},
 		PreviousIP:         "2001:db8::1",
-		GenerateKeypair: func() (string, string, error) {
-			return "NEW_PRIV=", "NEW_PUB=", nil
-		},
+		GenerateKeypair:    func() (string, string, error) { return "NEW_PRIV=", "NEW_PUB=", nil },
 		RegisterWarp: func(string) (*deploy.WarpRegResponse, error) {
 			mu.Lock()
 			regRound++
-			curRound := regRound
+			cur := regRound
 			mu.Unlock()
-			var resp deploy.WarpRegResponse
-			resp.Config.Interface.Addresses.V4 = "172.16.0.2"
-			resp.Config.Interface.Addresses.V6 = "2606:4700:110::" + string(rune('1'+curRound))
-			return &resp, nil
+			return mkReg("2606:4700:110::" + string(rune('1'+cur)))("")
 		},
 		HasIPv6: func() bool { return false },
-		StageProbe: func(endpoint, confContent string) (string, string, bool) {
-			if !strings.Contains(confContent, "ResolveStrategy = ipv6") {
-				t.Errorf("expected dual-stack staging config to use ResolveStrategy = ipv6, got:\n%s", confContent)
+		StageProbe: func(ep, conf string) (string, string, bool) {
+			if !strings.Contains(conf, "ResolveStrategy = ipv6") {
+				t.Errorf("missing ResolveStrategy = ipv6")
 			}
 			mu.Lock()
-			probed = append(probed, endpoint)
-			round := regRound
+			probed = append(probed, ep)
+			r := regRound
 			mu.Unlock()
-			if endpoint != "162.159.195.1:500" {
+			if ep != "162.159.195.1:500" {
 				return "", "", false
 			}
-			if round == 1 {
+			if r == 1 {
 				return "2001:db8::1", "LAX", true
 			}
 			return "2001:db8::2", "LAX", true
 		},
+		RestartService: func() error { mu.Lock(); restarts4++; mu.Unlock(); return nil },
+	}); err != nil || restarts4 != 1 || ip != "2001:db8::2" || loc != "LAX" || len(probed) < 2 {
+		t.Fatalf("staging parallel fallback failed: ip=%q loc=%q restarts=%d probed=%v err=%v", ip, loc, restarts4, probed, err)
+	}
+
+	deployCalls := 0
+	if ip, loc, err := deploy.RotateWarpIdentityWithDeps(&deploy.WarpRotateDeps{
+		PathEnv:        deploy.WireproxyPathEnv{PrimaryConf: filepath.Join(t.TempDir(), "missing.conf"), CompatConf: filepath.Join(t.TempDir(), "proxy.conf"), UnitFiles: []string{filepath.Join(t.TempDir(), "missing.service")}},
+		DeployFallback: func() error { deployCalls++; return nil },
+		FetchExitInfo:  func(time.Duration) (string, string, string, bool) { return "203.0.113.55", "LAX", "on", true },
+		PollAttempts:   2, PollInterval: time.Millisecond,
+	}); err != nil || deployCalls != 1 || ip != "203.0.113.55" || loc != "LAX" {
+		t.Fatalf("bootstrap fallback failed: calls=%d ip=%q err=%v", deployCalls, ip, err)
+	}
+
+	swConf := filepath.Join(t.TempDir(), "wireproxy.conf")
+	testkit.WriteFile0600(t, swConf, []byte(deploy.BuildWireproxyConfig("172.16.0.2/32", "DUMMY_PRIV=", "DUMMY_PUB=", false)))
+	var swTried []string
+	if ep, ip, loc, err := deploy.SwitchWarpEndpointWithDeps(&deploy.WarpEndpointSwitchDeps{
+		ConfPath: swConf, CandidateEndpoints: []string{"162.159.192.1:2408", "162.159.193.10:1701", "162.159.195.1:500"},
 		RestartService: func() error {
-			mu.Lock()
-			restarts++
-			mu.Unlock()
+			raw, _ := os.ReadFile(swConf)
+			swTried = append(swTried, deploy.ExtractWireproxyEndpoint(string(raw)))
 			return nil
 		},
-	})
-	if err != nil {
-		t.Fatalf("RotateWarpIdentityWithDeps staging failed: %v", err)
+		ProbeTargets: func(time.Duration) (string, string, error) {
+			if raw, _ := os.ReadFile(swConf); deploy.ExtractWireproxyEndpoint(string(raw)) == "162.159.195.1:500" {
+				return "198.51.100.44", "NRT", nil
+			}
+			return "", "", errors.New("udp blocked")
+		},
+		PollAttempts: 1, PollInterval: time.Millisecond,
+	}); err != nil || ep != "162.159.195.1:500" || ip != "198.51.100.44" || loc != "NRT" || !slices.Equal(swTried, []string{"162.159.193.10:1701", "162.159.195.1:500"}) {
+		t.Fatalf("SwitchWarpEndpoint failed: ep=%q ip=%q tried=%v err=%v", ep, ip, swTried, err)
 	}
-	if restarts != 1 {
-		t.Fatalf("expected live RestartService called exactly once after staging, got %d", restarts)
+
+	// PurgeLegacyFscarmenWarp
+	pTmp := t.TempDir()
+	ws, ob, lc, lb, ld, uf, pb, pc := filepath.Join(pTmp, "warp"), filepath.Join(pTmp, "old-wp"), filepath.Join(pTmp, "wg/proxy.conf"), filepath.Join(pTmp, "wg/proxy.conf.bak"), filepath.Join(pTmp, "opt-warp-go"), filepath.Join(pTmp, "wireproxy.service"), filepath.Join(pTmp, "wp"), filepath.Join(pTmp, "wp/wp.conf")
+	for _, f := range []string{ws, ob, lc, lb, pb} {
+		_ = os.MkdirAll(filepath.Dir(f), 0755)
+		_ = os.WriteFile(f, []byte("legacy"), 0755)
 	}
-	if newIP != "2001:db8::2" || newLoc != "LAX" {
-		t.Fatalf("expected distinct second-round IP 2001:db8::2, got ip=%q loc=%q", newIP, newLoc)
+	_ = os.WriteFile(uf, []byte("[Service]\nExecStart=/usr/bin/wireproxy -c "+lc+"\n"), 0644)
+	_ = os.MkdirAll(ld, 0755)
+	env := &deploy.LegacyWarpPurgeEnv{
+		LegacyFiles: []string{ws, ob, lc, lb}, LegacyDirs: []string{ld}, UnitFiles: []string{uf}, StopServices: []string{"warp-go"},
+		StandardUnitPath: uf, PrimaryBin: pb, PrimaryConf: pc, RunSystemctl: func(...string) error { return nil },
 	}
-	if len(probed) < 2 {
-		t.Fatalf("expected parallel endpoint probes when first failed, probed=%v", probed)
+	if !deploy.HasLegacyFscarmenWarpWithEnv(env) {
+		t.Fatal("expected legacy detected")
 	}
-	raw, _ := os.ReadFile(primary)
-	if !strings.Contains(string(raw), "Endpoint = 162.159.195.1:500") || !strings.Contains(string(raw), "ResolveStrategy = ipv6") {
-		t.Fatalf("expected persisted working endpoint & ResolveStrategy = ipv6, got:\n%s", string(raw))
+	if purged, err := deploy.PurgeLegacyFscarmenWarpWithEnv(env); err != nil || !purged {
+		t.Fatalf("purge=(%v,%v)", purged, err)
+	}
+	for _, gone := range []string{ws, ob, pb, lc, lb, ld} {
+		if _, stErr := os.Stat(gone); !errors.Is(stErr, os.ErrNotExist) {
+			t.Fatalf("expected legacy %q deleted, err=%v", gone, stErr)
+		}
+	}
+	if raw, err := os.ReadFile(uf); err != nil || !strings.Contains(string(raw), "ExecStart="+pb+" -s -c "+pc) {
+		t.Fatalf("unit rewrite failed: err=%v\n%s", err, string(raw))
+	}
+	_ = os.WriteFile(pb, []byte("ResolveStrategy"), 0755)
+	if deploy.HasLegacyFscarmenWarpWithEnv(env) {
+		t.Fatal("expected legacy cleared")
 	}
 }

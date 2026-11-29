@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 )
 
-// DNSOptions 描述 sing-box dns 配置段。
 type DNSOptions struct {
 	Servers          []DNSServer                `json:"servers,omitzero"`
 	Rules            []DNSRule                  `json:"rules,omitzero"`
@@ -20,23 +19,18 @@ type DNSOptions struct {
 	Extra            map[string]json.RawMessage `json:"-"`
 }
 
-var knownDNSKeys = map[string]bool{
-	"servers": true, "rules": true, "final": true, "strategy": true, "client_subnet": true,
-	"disable_cache": true, "disable_expire": true, "independent_cache": true, "optimistic": true,
-}
+var knownDNSKeys = keySet("servers", "rules", "final", "strategy", "client_subnet", "disable_cache", "disable_expire", "independent_cache", "optimistic")
 
 func (o *DNSOptions) UnmarshalJSON(data []byte) error {
-	type plain DNSOptions
+	type p DNSOptions
 	*o = DNSOptions{}
-	return unmarshalEnvelope(data, (*plain)(o), knownDNSKeys, &o.Extra)
+	return unmarshalEnvelope(data, (*p)(o), knownDNSKeys, &o.Extra)
 }
-
 func (o DNSOptions) MarshalJSON() ([]byte, error) {
-	type plain DNSOptions
-	return marshalEnvelope(plain(o), knownDNSKeys, o.Extra)
+	type p DNSOptions
+	return marshalEnvelope(p(o), knownDNSKeys, o.Extra)
 }
 
-// DNSServer 描述单个 DNS 上游解析服务器。
 type DNSServer struct {
 	Tag        string                     `json:"tag,omitempty"`
 	Type       string                     `json:"type,omitempty"`
@@ -48,22 +42,18 @@ type DNSServer struct {
 	Extra      map[string]json.RawMessage `json:"-"`
 }
 
-var knownDNSServerKeys = map[string]bool{
-	"tag": true, "type": true, "server": true, "server_port": true, "path": true, "address": true, "detour": true,
-}
+var knownDNSServerKeys = keySet("tag", "type", "server", "server_port", "path", "address", "detour")
 
 func (s *DNSServer) UnmarshalJSON(data []byte) error {
-	type plain DNSServer
+	type p DNSServer
 	*s = DNSServer{}
-	return unmarshalEnvelope(data, (*plain)(s), knownDNSServerKeys, &s.Extra)
+	return unmarshalEnvelope(data, (*p)(s), knownDNSServerKeys, &s.Extra)
 }
-
 func (s DNSServer) MarshalJSON() ([]byte, error) {
-	type plain DNSServer
-	return marshalEnvelope(plain(s), knownDNSServerKeys, s.Extra)
+	type p DNSServer
+	return marshalEnvelope(p(s), knownDNSServerKeys, s.Extra)
 }
 
-// DNSRule 描述单条 sing-box DNS 路由/拦截/预定义响应规则。
 type DNSRule struct {
 	Type          string                     `json:"type,omitempty"`
 	Mode          string                     `json:"mode,omitempty"`
@@ -88,26 +78,18 @@ type DNSRule struct {
 	Extra         map[string]json.RawMessage `json:"-"`
 }
 
-var knownDNSRuleKeys = map[string]bool{
-	"type": true, "mode": true, "rules": true, "action": true, "server": true,
-	"clash_mode": true, "client_subnet": true, "rcode": true, "answer": true, "strategy": true,
-	"invert": true, "disable_cache": true, "rewrite_ttl": true, "rule_set": true, "domain": true,
-	"domain_suffix": true, "domain_keyword": true, "domain_regex": true,
-	"source_ip_cidr": true, "query_type": true,
-}
+var knownDNSRuleKeys = keySet("type", "mode", "rules", "action", "server", "clash_mode", "client_subnet", "rcode", "answer", "strategy", "invert", "disable_cache", "rewrite_ttl", "rule_set", "domain", "domain_suffix", "domain_keyword", "domain_regex", "source_ip_cidr", "query_type")
 
 func (r *DNSRule) UnmarshalJSON(data []byte) error {
-	type plain DNSRule
+	type p DNSRule
 	*r = DNSRule{}
-	return unmarshalEnvelope(data, (*plain)(r), knownDNSRuleKeys, &r.Extra)
+	return unmarshalEnvelope(data, (*p)(r), knownDNSRuleKeys, &r.Extra)
 }
-
 func (r DNSRule) MarshalJSON() ([]byte, error) {
-	type plain DNSRule
-	return marshalEnvelope(plain(r), knownDNSRuleKeys, r.Extra)
+	type p DNSRule
+	return marshalEnvelope(p(r), knownDNSRuleKeys, r.Extra)
 }
 
-// Clone 深拷贝 DNSRule（零 JSON 往返）。
 func (r DNSRule) Clone() DNSRule {
 	cp := r
 	if len(r.Rules) > 0 {
@@ -116,41 +98,15 @@ func (r DNSRule) Clone() DNSRule {
 			cp.Rules[i] = r.Rules[i].Clone()
 		}
 	}
-	if r.Invert != nil {
-		cp.Invert = new(*r.Invert)
-	}
-	if r.DisableCache != nil {
-		cp.DisableCache = new(*r.DisableCache)
-	}
-	if r.RewriteTTL != nil {
-		cp.RewriteTTL = new(*r.RewriteTTL)
-	}
-	cp.Answer = r.Answer.Clone()
-	cp.RuleSet = r.RuleSet.Clone()
-	cp.Domain = r.Domain.Clone()
-	cp.DomainSuffix = r.DomainSuffix.Clone()
-	cp.DomainKeyword = r.DomainKeyword.Clone()
-	cp.DomainRegex = r.DomainRegex.Clone()
-	cp.SourceIPCIDR = r.SourceIPCIDR.Clone()
-	cp.QueryType = r.QueryType.Clone()
-	cp.Extra = CloneRawMap(r.Extra)
+	cp.Invert, cp.DisableCache, cp.RewriteTTL = clonePtr(r.Invert), clonePtr(r.DisableCache), clonePtr(r.RewriteTTL)
+	cp.Answer, cp.RuleSet, cp.Domain = r.Answer.Clone(), r.RuleSet.Clone(), r.Domain.Clone()
+	cp.DomainSuffix, cp.DomainKeyword, cp.DomainRegex = r.DomainSuffix.Clone(), r.DomainKeyword.Clone(), r.DomainRegex.Clone()
+	cp.SourceIPCIDR, cp.QueryType, cp.Extra = r.SourceIPCIDR.Clone(), r.QueryType.Clone(), CloneRawMap(r.Extra)
 	return cp
 }
 
-// ParseDNSRuleMap 将任意规则字典转换为强类型 DNSRule。
-func ParseDNSRuleMap(m map[string]any) (DNSRule, error) {
-	b, err := json.Marshal(m)
-	if err != nil {
-		return DNSRule{}, err
-	}
-	var r DNSRule
-	if err := json.Unmarshal(b, &r); err != nil {
-		return DNSRule{}, err
-	}
-	return r, nil
-}
+func ParseDNSRuleMap(m map[string]any) (DNSRule, error) { return parseMap[DNSRule](m) }
 
-// RouteOptions 描述 sing-box route 配置段。
 type RouteOptions struct {
 	Rules                 []RouteRule                `json:"rules,omitzero"`
 	RuleSet               []RuleSet                  `json:"rule_set,omitzero"`
@@ -162,23 +118,18 @@ type RouteOptions struct {
 	Extra                 map[string]json.RawMessage `json:"-"`
 }
 
-var knownRouteKeys = map[string]bool{
-	"rules": true, "rule_set": true, "final": true, "auto_detect_interface": true,
-	"default_mark": true, "default_http_client": true, "default_domain_resolver": true,
-}
+var knownRouteKeys = keySet("rules", "rule_set", "final", "auto_detect_interface", "default_mark", "default_http_client", "default_domain_resolver")
 
 func (r *RouteOptions) UnmarshalJSON(data []byte) error {
-	type plain RouteOptions
+	type p RouteOptions
 	*r = RouteOptions{}
-	return unmarshalEnvelope(data, (*plain)(r), knownRouteKeys, &r.Extra)
+	return unmarshalEnvelope(data, (*p)(r), knownRouteKeys, &r.Extra)
 }
-
 func (r RouteOptions) MarshalJSON() ([]byte, error) {
-	type plain RouteOptions
-	return marshalEnvelope(plain(r), knownRouteKeys, r.Extra)
+	type p RouteOptions
+	return marshalEnvelope(p(r), knownRouteKeys, r.Extra)
 }
 
-// RuleSet 描述 remote / local / inline 规则集声明。
 type RuleSet struct {
 	Tag            string                     `json:"tag,omitempty"`
 	Type           string                     `json:"type,omitempty"`
@@ -192,31 +143,24 @@ type RuleSet struct {
 	Extra          map[string]json.RawMessage `json:"-"`
 }
 
-var knownRuleSetKeys = map[string]bool{
-	"tag": true, "type": true, "format": true, "url": true, "path": true,
-	"download_detour": true, "http_client": true, "update_interval": true, "rules": true,
-}
+var knownRuleSetKeys = keySet("tag", "type", "format", "url", "path", "download_detour", "http_client", "update_interval", "rules")
 
 func (rs *RuleSet) UnmarshalJSON(data []byte) error {
-	type plain RuleSet
+	type p RuleSet
 	*rs = RuleSet{}
-	return unmarshalEnvelope(data, (*plain)(rs), knownRuleSetKeys, &rs.Extra)
+	return unmarshalEnvelope(data, (*p)(rs), knownRuleSetKeys, &rs.Extra)
 }
-
 func (rs RuleSet) MarshalJSON() ([]byte, error) {
-	type plain RuleSet
-	return marshalEnvelope(plain(rs), knownRuleSetKeys, rs.Extra)
+	type p RuleSet
+	return marshalEnvelope(p(rs), knownRuleSetKeys, rs.Extra)
 }
 
-// Clone 深拷贝 RuleSet。
 func (rs RuleSet) Clone() RuleSet {
 	cp := rs
-	cp.Rules = bytes.Clone(rs.Rules)
-	cp.Extra = CloneRawMap(rs.Extra)
+	cp.Rules, cp.Extra = bytes.Clone(rs.Rules), CloneRawMap(rs.Extra)
 	return cp
 }
 
-// RouteRule 描述单条或逻辑嵌套的 sing-box 路由规则。
 type RouteRule struct {
 	Type          string                     `json:"type,omitempty"`
 	Mode          string                     `json:"mode,omitempty"`
@@ -240,26 +184,18 @@ type RouteRule struct {
 	Extra         map[string]json.RawMessage `json:"-"`
 }
 
-var knownRouteRuleKeys = map[string]bool{
-	"type": true, "mode": true, "rules": true, "action": true, "outbound": true,
-	"clash_mode": true, "invert": true, "ip_is_private": true, "network": true, "protocol": true,
-	"port": true, "port_range": true, "rule_set": true, "domain": true,
-	"domain_suffix": true, "domain_keyword": true, "domain_regex": true,
-	"ip_cidr": true, "source_ip_cidr": true,
-}
+var knownRouteRuleKeys = keySet("type", "mode", "rules", "action", "outbound", "clash_mode", "invert", "ip_is_private", "network", "protocol", "port", "port_range", "rule_set", "domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr", "source_ip_cidr")
 
 func (r *RouteRule) UnmarshalJSON(data []byte) error {
-	type plain RouteRule
+	type p RouteRule
 	*r = RouteRule{}
-	return unmarshalEnvelope(data, (*plain)(r), knownRouteRuleKeys, &r.Extra)
+	return unmarshalEnvelope(data, (*p)(r), knownRouteRuleKeys, &r.Extra)
 }
-
 func (r RouteRule) MarshalJSON() ([]byte, error) {
-	type plain RouteRule
-	return marshalEnvelope(plain(r), knownRouteRuleKeys, r.Extra)
+	type p RouteRule
+	return marshalEnvelope(p(r), knownRouteRuleKeys, r.Extra)
 }
 
-// Clone 深拷贝 RouteRule（零 JSON 往返）。
 func (r RouteRule) Clone() RouteRule {
 	cp := r
 	if len(r.Rules) > 0 {
@@ -268,36 +204,12 @@ func (r RouteRule) Clone() RouteRule {
 			cp.Rules[i] = r.Rules[i].Clone()
 		}
 	}
-	if r.Invert != nil {
-		cp.Invert = new(*r.Invert)
-	}
-	if r.IPIsPrivate != nil {
-		cp.IPIsPrivate = new(*r.IPIsPrivate)
-	}
-	cp.Network = r.Network.Clone()
-	cp.Protocol = r.Protocol.Clone()
-	cp.Port = r.Port.Clone()
-	cp.PortRange = r.PortRange.Clone()
-	cp.RuleSet = r.RuleSet.Clone()
-	cp.Domain = r.Domain.Clone()
-	cp.DomainSuffix = r.DomainSuffix.Clone()
-	cp.DomainKeyword = r.DomainKeyword.Clone()
-	cp.DomainRegex = r.DomainRegex.Clone()
-	cp.IPCIDR = r.IPCIDR.Clone()
-	cp.SourceIPCIDR = r.SourceIPCIDR.Clone()
-	cp.Extra = CloneRawMap(r.Extra)
+	cp.Invert, cp.IPIsPrivate = clonePtr(r.Invert), clonePtr(r.IPIsPrivate)
+	cp.Network, cp.Protocol, cp.Port, cp.PortRange = r.Network.Clone(), r.Protocol.Clone(), r.Port.Clone(), r.PortRange.Clone()
+	cp.RuleSet, cp.Domain, cp.DomainSuffix = r.RuleSet.Clone(), r.Domain.Clone(), r.DomainSuffix.Clone()
+	cp.DomainKeyword, cp.DomainRegex = r.DomainKeyword.Clone(), r.DomainRegex.Clone()
+	cp.IPCIDR, cp.SourceIPCIDR, cp.Extra = r.IPCIDR.Clone(), r.SourceIPCIDR.Clone(), CloneRawMap(r.Extra)
 	return cp
 }
 
-// ParseRouteRuleMap 将任意规则字典转换为强类型 RouteRule。
-func ParseRouteRuleMap(m map[string]any) (RouteRule, error) {
-	b, err := json.Marshal(m)
-	if err != nil {
-		return RouteRule{}, err
-	}
-	var r RouteRule
-	if err := json.Unmarshal(b, &r); err != nil {
-		return RouteRule{}, err
-	}
-	return r, nil
-}
+func ParseRouteRuleMap(m map[string]any) (RouteRule, error) { return parseMap[RouteRule](m) }

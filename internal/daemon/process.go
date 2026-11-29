@@ -1,169 +1,154 @@
-// 文件职责：管理守护进程文件路径配置、PID 原子文件锁、进程身份校验与跨平台启停控制。
+// 文件职责：管理守护进程路径、PID 原子锁、进程校验、后台派生、日志轮转、运行态快照（StateStore）与重启限流器（RestartLimiter）。
 package daemon
 
 import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
-	"strconv"
-	"strings"
-	"time"
-
 	"singctl/internal/common/execx"
 	"singctl/internal/common/fsx"
 	"singctl/internal/common/proc"
+	"singctl/internal/common/sysinfo"
+	"singctl/internal/constant"
+	"singctl/internal/homedomain"
+	"singctl/internal/logger"
+	"singctl/internal/tailscale"
 	"singctl/internal/updater"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
 )
 
 const (
-	PidFileName   = "singctl-daemon.pid"
-	logFileName   = "singctl-daemon.log"
-	StateFileName = "singctl-daemon.state"
+	PidFileName                       = "singctl-daemon.pid"
+	logFileName                       = "singctl-daemon.log"
+	StateFileName                     = "singctl-daemon.state"
+	WebEmbeddedFileName               = "singctl-web.embedded"
+	maxRecentWatchdogEvents           = 25
+	DefaultMaxRestarts                = 3
+	defaultTimeWindow                 = time.Hour
+	defaultDaemonCmdTimeout           = execx.DefaultProbeTimeout
+	defaultDaemonRunTimeout           = 30 * time.Second
+	defaultSubSyncCheckLimit          = 15 * time.Second
+	UnifiedDaemonMaxMemBytes   uint64 = sysinfo.LowMemoryThresholdBytes
+	UnifiedDaemonMaxAvailBytes uint64 = sysinfo.LowMemoryAvailableThresholdBytes
+	EnvUnifiedDaemon                  = "SINGCTL_UNIFIED_DAEMON"
+	EnvFromWebUI                      = "SINGCTL_FROM_WEBUI"
+	EnvDeferWebHandoff                = "SINGCTL_DEFER_WEB_HANDOFF"
 )
 
-// ErrDaemonAlreadyRunning 表示已有守护进程实例在运行。
-var ErrDaemonAlreadyRunning = errors.New("daemon already running")
-
-// Paths 显式注入守护进程的 PID、状态、日志与内嵌 WebUI 标记文件路径。
-type Paths struct {
-	PidFile         string
-	StateFile       string
-	LogFile         string
-	WebEmbeddedFile string
-	WebLogFile      string
-}
-
-// 兼容顶层集成测试 test/daemon_test.go 的回退钩子；包内生产与测试优先通过 Paths 显式注入。
 var (
+	ErrDaemonAlreadyRunning = errors.New("daemon already running")
 	PidFilePathOverride     string
 	StateFilePathOverride   string
 	DaemonLogPathOverride   string
 	WebEmbeddedPathOverride string
 	ExpectedProcNameFn      = defaultProcName
+	defaultStateStore       = &StateStore{}
+	watchdogLogLineRe       = regexp.MustCompile(`^\[([0-9-]+ [0-9:]+)\] \[WATCHDOG\] action=([^\s]+) healthy=(true|false) reason=(.*?) detail=(.*?) restart_result=(.*)$`)
+	ruleSetLogLineRe        = regexp.MustCompile(`^([0-9/]+ [0-9:]+) \[INFO\] \[RuleSet\] Background silent refresh completed: (.*)$`)
 )
 
-// DefaultPaths 返回当前平台默认的守护进程运行路径配置。
+type Paths struct{ PidFile, StateFile, LogFile, WebEmbeddedFile, WebLogFile string }
+
 func DefaultPaths() Paths {
 	return Paths{
-		PidFile:         GetPidFilePath(),
-		StateFile:       GetStateFilePath(),
-		LogFile:         GetDaemonLogPath(),
-		WebEmbeddedFile: GetWebEmbeddedPath(),
-		WebLogFile:      filepath.Join(defaultTempDir(), "singctl-web.log"),
+		PidFile: GetPidFilePath(), StateFile: GetStateFilePath(), LogFile: GetDaemonLogPath(),
+		WebEmbeddedFile: GetWebEmbeddedPath(), WebLogFile: filepath.Join(defaultTempDir(), "singctl-web.log"),
 	}
 }
-
 func defaultProcName() string {
 	if p, err := os.Executable(); err == nil {
 		return SanitizeProcName(p)
 	}
 	return "singctl"
 }
-
-// SanitizeProcName 剥离自更新残留后缀（如 " (deleted)" / ".backup" / ".exe"）提取纯净进程名。
-func SanitizeProcName(exePath string) string {
-	p := strings.TrimSpace(exePath)
+func stripProcSuffixes(s string) string {
 	for {
-		trimmed := strings.TrimSuffix(p, " (deleted)")
-		trimmed = strings.TrimSuffix(trimmed, ".backup")
-		trimmed = strings.TrimSuffix(trimmed, ".exe")
-		if trimmed == p {
-			break
+		if t := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(s, " (deleted)"), ".backup"), ".exe"); t != s {
+			s = t
+		} else {
+			return t
 		}
-		p = trimmed
 	}
-	if p == "" {
-		return "singctl"
-	}
-	name := filepath.Base(p)
-	for {
-		trimmed := strings.TrimSuffix(name, " (deleted)")
-		trimmed = strings.TrimSuffix(trimmed, ".backup")
-		trimmed = strings.TrimSuffix(trimmed, ".exe")
-		if trimmed == name {
-			break
-		}
-		name = trimmed
-	}
-	if name == "" || name == "." || name == "/" {
-		return "singctl"
-	}
-	return name
 }
 
-func extractPositionalSubcommands(args []string) []string {
-	if len(args) <= 1 {
-		return nil
+// SanitizeProcName 剥离自更新残留后缀提取纯净进程名。
+func SanitizeProcName(exePath string) string {
+	if p := stripProcSuffixes(strings.TrimSpace(exePath)); p != "" {
+		if name := stripProcSuffixes(filepath.Base(p)); name != "" && name != "." && name != "/" {
+			return name
+		}
 	}
+	return "singctl"
+}
+func extractPositionalSubcommands(args []string) []string {
 	var out []string
 	for i := 1; i < len(args); i++ {
 		a := strings.TrimSpace(args[i])
-		if a == "" {
-			continue
-		}
-		if a == "-c" || a == "--config" || a == "-l" || a == "--listen" {
-			i++
-			continue
-		}
-		if strings.HasPrefix(a, "-") {
+		if a == "" || strings.HasPrefix(a, "-") {
+			if a == "-c" || a == "--config" || a == "-l" || a == "--listen" {
+				i++
+			}
 			continue
 		}
 		out = append(out, a)
 	}
 	return out
 }
-
-// IsDaemonStartCmdline 判断命令行参数是否为 `singctl dm/daemon start`。
 func IsDaemonStartCmdline(args []string) bool {
 	subs := extractPositionalSubcommands(args)
 	return len(subs) >= 2 && (subs[0] == "dm" || subs[0] == "daemon") && subs[1] == "start"
 }
-
-// IsConflictingSingctlSubcommand 判断命令行是否为同二进制的非守护子命令（如 web / sr / fleet）。
 func IsConflictingSingctlSubcommand(args []string) bool {
 	subs := extractPositionalSubcommands(args)
-	if len(subs) == 0 {
-		return false
-	}
-	switch subs[0] {
-	case "web", "w", "sr", "server", "sub", "subhub", "update", "u", "fleet", "fl":
-		return true
-	default:
-		return false
-	}
+	return len(subs) > 0 && slices.Contains([]string{"web", "w", "sr", "server", "sub", "subhub", "update", "u", "fleet", "fl"}, subs[0])
 }
-
 func defaultTempDir() string {
 	if runtime.GOOS == "windows" {
 		return os.Getenv("TEMP")
 	}
 	return "/tmp"
 }
-
-// GetPidFilePath 获取 PID 文件路径。
 func GetPidFilePath() string {
 	return cmp.Or(PidFilePathOverride, filepath.Join(defaultTempDir(), PidFileName))
 }
-
-// GetStateFilePath 获取重启与运行态快照文件路径。
 func GetStateFilePath() string {
 	return cmp.Or(StateFilePathOverride, filepath.Join(defaultTempDir(), StateFileName))
 }
-
-// GetDaemonLogPath 获取守护进程日志文件路径。
 func GetDaemonLogPath() string {
 	return cmp.Or(DaemonLogPathOverride, filepath.Join(defaultTempDir(), logFileName))
 }
-
-// AcquirePidLock 以硬链接原子创建 PID 文件作为互斥锁，写入当前进程 PID。
+func GetWebEmbeddedPath() string {
+	return cmp.Or(WebEmbeddedPathOverride, filepath.Join(defaultTempDir(), WebEmbeddedFileName))
+}
+func ProcessExists(pid int) bool                { return proc.IsAlive(pid) }
+func WritePidFile() error                       { return WritePidFileAt(GetPidFilePath()) }
+func WritePidFileAt(p string) error             { return fsx.WriteAtomic0600(p, []byte(strconv.Itoa(os.Getpid()))) }
+func RemovePidFile() error                      { return RemovePidFileAt(GetPidFilePath()) }
+func RemovePidFileAt(p string) error            { return removeFileIfExists(p) }
+func RemoveWebEmbeddedFileAt(path string) error { return removeFileIfExists(path) }
+func removeFileIfExists(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return nil
+	}
+	return os.Remove(path)
+}
 func AcquirePidLock() error {
-	pid := strconv.Itoa(os.Getpid())
-	err := proc.AcquireLinkLock(GetPidFilePath(), []byte(pid), func() bool {
+	err := proc.AcquireLinkLock(GetPidFilePath(), []byte(strconv.Itoa(os.Getpid())), func() bool {
 		oldPid, rerr := ReadDaemonPid()
 		return rerr == nil && DaemonProcessMatches(oldPid)
 	})
@@ -172,41 +157,10 @@ func AcquirePidLock() error {
 	}
 	return err
 }
-
-// WritePidFile 以原子方式写入默认 PID 文件（强制 0600 权限）。
-func WritePidFile() error {
-	return WritePidFileAt(GetPidFilePath())
-}
-
-// WritePidFileAt 以原子方式将当前进程 PID 写入指定路径（强制 0600 权限）。
-func WritePidFileAt(pidFile string) error {
-	pid := strconv.Itoa(os.Getpid())
-	return fsx.WriteAtomic0600(pidFile, []byte(pid))
-}
-
-// RemovePidFile 删除默认 PID 文件。
-func RemovePidFile() error {
-	return RemovePidFileAt(GetPidFilePath())
-}
-
-// RemovePidFileAt 删除指定路径的 PID 文件。
-func RemovePidFileAt(pidFile string) error {
-	if _, err := os.Stat(pidFile); os.IsNotExist(err) {
-		return nil
-	}
-	return os.Remove(pidFile)
-}
-
-// ReadDaemonPid 读取默认守护进程 PID；Linux 生产环境下缺失时兜底扫描 /proc。
 func ReadDaemonPid() (int, error) {
 	return readDaemonPidInternal(GetPidFilePath(), PidFilePathOverride == "")
 }
-
-// ReadDaemonPidAt 从指定 PID 文件路径读取进程号（不触发宿主 /proc 扫描）。
-func ReadDaemonPidAt(pidFile string) (int, error) {
-	return readDaemonPidInternal(pidFile, false)
-}
-
+func ReadDaemonPidAt(pidFile string) (int, error) { return readDaemonPidInternal(pidFile, false) }
 func readDaemonPidInternal(pidFile string, allowProcFallback bool) (int, error) {
 	data, err := os.ReadFile(pidFile)
 	if err != nil {
@@ -217,14 +171,12 @@ func readDaemonPidInternal(pidFile string, allowProcFallback bool) (int, error) 
 		}
 		return 0, fmt.Errorf("failed to read pid file: %w", err)
 	}
-
 	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
 	if err != nil {
 		return 0, fmt.Errorf("invalid pid in file: %w", err)
 	}
 	return pid, nil
 }
-
 func findOrphanDaemonPid() int {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
@@ -235,99 +187,62 @@ func findOrphanDaemonPid() int {
 		if !entry.IsDir() {
 			continue
 		}
-		pid, err := strconv.Atoi(entry.Name())
-		if err != nil || pid <= 0 || pid == selfPid {
-			continue
-		}
-		rawCmd, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-		if err != nil || len(rawCmd) == 0 {
-			continue
-		}
-		args := strings.Split(strings.TrimRight(string(rawCmd), "\x00"), "\x00")
-		if IsDaemonStartCmdline(args) && DaemonProcessMatches(pid) {
-			return pid
+		if pid, err := strconv.Atoi(entry.Name()); err == nil && pid > 0 && pid != selfPid {
+			if rawCmd, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil && len(rawCmd) > 0 &&
+				IsDaemonStartCmdline(strings.Split(strings.TrimRight(string(rawCmd), "\x00"), "\x00")) && DaemonProcessMatches(pid) {
+				return pid
+			}
 		}
 	}
 	return 0
 }
-
-// IsDaemonRunning 检查守护进程是否运行（PID 存活 + 进程名匹配）。
 func IsDaemonRunning() bool {
 	pid, err := ReadDaemonPid()
-	if err != nil {
-		return false
-	}
-	return DaemonProcessMatches(pid)
+	return err == nil && DaemonProcessMatches(pid)
 }
-
-// DaemonProcessMatches 判断 PID 对应的进程是否为存活的 singctl 守护进程。
 func DaemonProcessMatches(pid int) bool {
 	if !ProcessExists(pid) {
 		return false
 	}
-	expected := ExpectedProcNameFn()
-
-	if runtime.GOOS != "windows" {
-		if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil {
-			comm := strings.TrimSpace(string(b))
-			matched := comm == expected || (len(expected) > 15 && comm == expected[:15])
-			if !matched {
-				return false
-			}
-			if rawCmd, cErr := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); cErr == nil && len(rawCmd) > 0 {
-				args := strings.Split(strings.TrimRight(string(rawCmd), "\x00"), "\x00")
-				if IsConflictingSingctlSubcommand(args) {
-					return false
-				}
-			}
-			return true
-		}
+	if runtime.GOOS == "windows" {
+		return true
 	}
-
-	if runtime.GOOS != "windows" {
-		out, err := OutputCmdTimeout(context.Background(), defaultDaemonCmdTimeout, "ps", "-p", strconv.Itoa(pid), "-o", "comm=")
-		if err != nil {
-			return true
-		}
-		name := filepath.Base(strings.TrimSpace(string(out)))
-		if !(name == expected || strings.HasPrefix(name, expected)) {
+	expected := ExpectedProcNameFn()
+	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil {
+		comm := strings.TrimSpace(string(b))
+		if comm != expected && !(len(expected) > 15 && comm == expected[:15]) {
 			return false
 		}
-		if cmdOut, cErr := OutputCmdTimeout(context.Background(), defaultDaemonCmdTimeout, "ps", "-p", strconv.Itoa(pid), "-o", "command="); cErr == nil {
-			if IsConflictingSingctlSubcommand(strings.Fields(string(cmdOut))) {
-				return false
-			}
+		if rawCmd, cErr := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); cErr == nil && len(rawCmd) > 0 {
+			return !IsConflictingSingctlSubcommand(strings.Split(strings.TrimRight(string(rawCmd), "\x00"), "\x00"))
 		}
 		return true
 	}
-
+	out, err := OutputCmdTimeout(context.Background(), defaultDaemonCmdTimeout, "ps", "-p", strconv.Itoa(pid), "-o", "comm=")
+	if err != nil {
+		return true
+	}
+	if name := filepath.Base(strings.TrimSpace(string(out))); name != expected && !strings.HasPrefix(name, expected) {
+		return false
+	}
+	if cmdOut, cErr := OutputCmdTimeout(context.Background(), defaultDaemonCmdTimeout, "ps", "-p", strconv.Itoa(pid), "-o", "command="); cErr == nil {
+		return !IsConflictingSingctlSubcommand(strings.Fields(string(cmdOut)))
+	}
 	return true
 }
-
-// ProcessExists 检查进程是否存在（跨平台，自动过滤僵尸态进程）。
-func ProcessExists(pid int) bool {
-	return proc.IsAlive(pid)
-}
-
-// StopDaemon 优雅停止守护进程并清理 PID 与内嵌状态文件。
 func StopDaemon() error {
 	pid, err := ReadDaemonPid()
 	if err != nil {
 		_ = RemoveWebEmbeddedFileAt(GetWebEmbeddedPath())
 		return nil
 	}
-	if !DaemonProcessMatches(pid) {
-		_ = RemovePidFile()
-		_ = RemoveWebEmbeddedFileAt(GetWebEmbeddedPath())
-		return nil
+	if DaemonProcessMatches(pid) {
+		_ = proc.TerminateGracefully(pid, 5*time.Second, 3*time.Second)
 	}
-	_ = proc.TerminateGracefully(pid, 5*time.Second, 3*time.Second)
 	_ = RemovePidFile()
 	_ = RemoveWebEmbeddedFileAt(GetWebEmbeddedPath())
 	return nil
 }
-
-// IsDaemonBinaryStale 检测运行中的看门狗进程是否指向已被覆盖删除的旧版二进制。
 func IsDaemonBinaryStale() bool {
 	if runtime.GOOS != "linux" {
 		return false
@@ -337,22 +252,12 @@ func IsDaemonBinaryStale() bool {
 		return false
 	}
 	link, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-	if err != nil {
-		return false
-	}
-	return strings.HasSuffix(link, " (deleted)") || strings.HasSuffix(link, ".backup")
+	return err == nil && (strings.HasSuffix(link, " (deleted)") || strings.HasSuffix(link, ".backup"))
 }
-
-// NotifyReload 向运行中的看门狗进程发送 SIGHUP，通知其立即热重载磁盘最新配置。
 func NotifyReload() bool {
 	pid, err := ReadDaemonPid()
-	if err != nil || !DaemonProcessMatches(pid) {
-		return false
-	}
-	return notifyPidReload(pid)
+	return err == nil && DaemonProcessMatches(pid) && notifyPidReload(pid)
 }
-
-// RestartDaemon 平滑重启看门狗守护进程（不影响运行中的 sing-box 透明代理）。
 func RestartDaemon(configPath string) error {
 	if IsDaemonRunning() {
 		if err := StopDaemon(); err != nil {
@@ -368,23 +273,518 @@ func RestartDaemon(configPath string) error {
 		args = append(args, "--config", configPath)
 	}
 	args = append(args, "dm", "start")
-	var devNull *os.File
+	env := BuildCleanSubprocessEnv(os.Environ(), "LC_ALL=C")
 	if nFile, nErr := os.OpenFile(os.DevNull, os.O_RDWR, 0); nErr == nil {
-		devNull = nFile
 		defer nFile.Close()
+		return execx.RunIO(context.Background(), defaultDaemonRunTimeout, env, nFile, os.Stdout, os.Stderr, exe, args...)
 	}
-	cleanEnv := BuildCleanSubprocessEnv(os.Environ(), "LC_ALL=C")
-	return execx.RunIO(context.Background(), defaultDaemonRunTimeout, cleanEnv, devNull, os.Stdout, os.Stderr, exe, args...)
+	return execx.RunIO(context.Background(), defaultDaemonRunTimeout, env, nil, os.Stdout, os.Stderr, exe, args...)
 }
-
-// IsSingBoxRunning 检查 sing-box 进程是否运行。
 func IsSingBoxRunning() bool {
 	if runtime.GOOS == "windows" {
-		output, err := OutputCmdTimeout(context.Background(), defaultDaemonCmdTimeout, "tasklist", "/FI", "IMAGENAME eq sing-box.exe", "/NH")
-		if err != nil {
-			return false
-		}
-		return bytes.Contains(output, []byte("sing-box.exe"))
+		out, err := OutputCmdTimeout(context.Background(), defaultDaemonCmdTimeout, "tasklist", "/FI", "IMAGENAME eq sing-box.exe", "/NH")
+		return err == nil && bytes.Contains(out, []byte("sing-box.exe"))
 	}
 	return proc.PgrepMatch("sing-box")
+}
+
+// WebEmbeddedState 持久化在 /tmp/singctl-web.embedded 中的内嵌 WebUI 运行状态（0600 权限）。
+type WebEmbeddedState struct {
+	Pid        int    `json:"pid"`
+	Listen     string `json:"listen"`
+	ConfigPath string `json:"config_path,omitempty"`
+	StartedAt  string `json:"started_at,omitempty"`
+}
+
+func IsLowMemoryMemInfo(mi sysinfo.MemInfo) bool { return sysinfo.IsLowMemoryMemInfo(mi) }
+func ShouldEnableUnifiedDaemon(mi sysinfo.MemInfo, envVal string) bool {
+	switch strings.ToLower(strings.TrimSpace(envVal)) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return IsLowMemoryMemInfo(mi)
+	}
+}
+func IsLowMemoryDevice() bool {
+	mi, _ := sysinfo.ReadMemInfo()
+	return ShouldEnableUnifiedDaemon(mi, os.Getenv(EnvUnifiedDaemon))
+}
+func WriteWebEmbeddedStateAt(path string, st WebEmbeddedState) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	b, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	return fsx.WriteAtomic0600(path, b)
+}
+func ReadWebEmbeddedStateAt(embeddedPath, statePath, pidPath string, pidAlive func(int) bool) (WebEmbeddedState, bool) {
+	if pidAlive == nil {
+		pidAlive = DaemonProcessMatches
+	}
+	if strings.TrimSpace(embeddedPath) != "" {
+		if raw, err := os.ReadFile(embeddedPath); err == nil && len(raw) > 0 {
+			var st WebEmbeddedState
+			if json.Unmarshal(raw, &st) == nil && st.Pid > 0 && strings.TrimSpace(st.Listen) != "" {
+				if pidAlive(st.Pid) {
+					return st, true
+				}
+				return WebEmbeddedState{}, false
+			}
+		}
+	}
+	if strings.TrimSpace(statePath) == "" || strings.TrimSpace(pidPath) == "" {
+		return WebEmbeddedState{}, false
+	}
+	pid, err := ReadDaemonPidAt(pidPath)
+	if err != nil && pidPath == GetPidFilePath() {
+		pid, err = ReadDaemonPid()
+	}
+	if err != nil || pid <= 0 || !pidAlive(pid) {
+		return WebEmbeddedState{}, false
+	}
+	snap := NewStateStore(Paths{PidFile: pidPath, StateFile: statePath}).Load()
+	if !snap.WebEmbedded || strings.TrimSpace(snap.WebEmbeddedListen) == "" {
+		return WebEmbeddedState{}, false
+	}
+	return WebEmbeddedState{Pid: pid, Listen: snap.WebEmbeddedListen, StartedAt: snap.StartedAt}, true
+}
+func ReadWebEmbeddedState() (WebEmbeddedState, bool) {
+	return ReadWebEmbeddedStateAt(GetWebEmbeddedPath(), GetStateFilePath(), GetPidFilePath(), DaemonProcessMatches)
+}
+func BuildDaemonSpawnEnv(parentEnv []string) []string {
+	var extra []string
+	for _, kv := range parentEnv {
+		if (kv == EnvFromWebUI+"=1" || kv == EnvDeferWebHandoff+"=1") && len(extra) == 0 {
+			extra = append(extra, EnvDeferWebHandoff+"=1")
+		}
+	}
+	out := BuildCleanSubprocessEnv(parentEnv, extra...)
+	return append(out, EnvDaemonized+"=1")
+}
+func BuildCleanSubprocessEnv(parentEnv []string, extra ...string) []string {
+	if parentEnv == nil {
+		parentEnv = os.Environ()
+	}
+	drop := map[string]struct{}{EnvDaemonized: {}}
+	for _, kv := range extra {
+		if k, _, ok := strings.Cut(kv, "="); ok && k != "" {
+			drop[k] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(parentEnv)+len(extra))
+	for _, kv := range parentEnv {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			if _, shouldDrop := drop[k]; !shouldDrop {
+				out = append(out, kv)
+			}
+		}
+	}
+	for _, kv := range extra {
+		if k, v, ok := strings.Cut(kv, "="); ok && k != "" && k != EnvDaemonized && v != "" {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+func (d *Daemon) spawn() error {
+	cmd := exec.Command(os.Args[0], os.Args[1:]...)
+	cmd.Env = BuildDaemonSpawnEnv(os.Environ())
+	proc.SetDetachedAttr(cmd)
+	devNull := "/dev/null"
+	if runtime.GOOS == "windows" {
+		devNull = "NUL"
+	}
+	nullFile, err := os.OpenFile(devNull, os.O_RDWR, 0)
+	if err != nil {
+		_ = RemovePidFile()
+		return err
+	}
+	defer nullFile.Close()
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = nullFile, nullFile, nullFile
+	var readyR *os.File
+	if runtime.GOOS != "windows" {
+		if r, w, pErr := os.Pipe(); pErr == nil {
+			readyR, cmd.ExtraFiles = r, []*os.File{w}
+		}
+	}
+	if err := cmd.Start(); err != nil {
+		logger.Error("failed to daemonize: %v", err)
+		_ = RemovePidFile()
+		return fmt.Errorf("failed to daemonize: %w", err)
+	}
+	if readyR == nil {
+		logger.Success("Daemon started in background (pid=%d)", cmd.Process.Pid)
+		return nil
+	}
+	if len(cmd.ExtraFiles) > 0 {
+		_ = cmd.ExtraFiles[0].Close()
+	}
+	err = proc.WaitReadyPipe(readyR, 10*time.Second)
+	_ = readyR.Close()
+	switch {
+	case err == nil:
+		logger.Success("Daemon started in background (pid=%d)", cmd.Process.Pid)
+		return nil
+	case errors.Is(err, proc.ErrChildExited):
+		_ = RemovePidFile()
+		logger.Error("daemon child exited during startup")
+		return err
+	default:
+		logger.Warn("daemon startup not confirmed within timeout; check %s", GetDaemonLogPath())
+		return nil
+	}
+}
+func notifyParentReady(ok bool) { proc.NotifyReadyPipeResult(readyFd, ok) }
+func (d *Daemon) effectiveMaxDaemonLogBytes() int64 {
+	if d != nil && d.lowMemory {
+		return MaxLowMemDaemonLogBytes
+	}
+	return MaxDaemonLogBytes
+}
+func (d *Daemon) effectiveWebLogPath() string {
+	if d != nil && d.webLogOverride != "" {
+		return d.webLogOverride
+	}
+	if d != nil && d.logPathOverride != "" {
+		return ""
+	}
+	return filepath.Join(defaultTempDir(), "singctl-web.log")
+}
+func openAppendLog0600(logPath string) (*os.File, error) {
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return nil, err
+	}
+	_ = f.Chmod(0600)
+	return f, nil
+}
+func (d *Daemon) setupLogFile() error {
+	logPath := cmp.Or(d.logPathOverride, GetDaemonLogPath())
+	if err := os.MkdirAll(filepath.Dir(logPath), 0755); err != nil {
+		return fmt.Errorf("failed to create log directory: %w", err)
+	}
+	_, _ = CleanAndTrimDaemonLog(logPath, d.effectiveMaxDaemonLogBytes())
+	if d.lowMemory {
+		if webLog := d.effectiveWebLogPath(); webLog != "" {
+			_, _ = TrimLogInPlace(webLog, MaxLowMemDaemonLogBytes)
+		}
+	}
+	logFile, err := openAppendLog0600(logPath)
+	if err != nil {
+		return fmt.Errorf("failed to open log file: %w", err)
+	}
+	d.logMu.Lock()
+	d.logFile = logFile
+	if d.logPathOverride == "" {
+		logger.SetOutput(logFile)
+		logger.SetColor(false)
+	}
+	d.logMu.Unlock()
+	return nil
+}
+func (d *Daemon) maybeRotateLogFile() {
+	for _, sbLog := range []string{constant.SingBoxBasicLogFile, constant.SingBoxSimpleLogFile} {
+		if sbLog != "" {
+			_, _ = TrimLogInPlace(sbLog, MaxSingBoxLogBytes)
+		}
+	}
+	if d.lowMemory {
+		if webLog := d.effectiveWebLogPath(); webLog != "" {
+			_, _ = TrimLogInPlace(webLog, MaxLowMemDaemonLogBytes)
+		}
+	}
+	logPath := cmp.Or(d.logPathOverride, GetDaemonLogPath())
+	if trimmed, err := CleanAndTrimDaemonLog(logPath, d.effectiveMaxDaemonLogBytes()); err != nil || !trimmed {
+		return
+	}
+	d.logMu.Lock()
+	defer d.logMu.Unlock()
+	newFile, err := openAppendLog0600(logPath)
+	if err != nil {
+		return
+	}
+	if d.logPathOverride == "" {
+		logger.SetOutput(newFile)
+	}
+	if d.logFile != nil {
+		_ = d.logFile.Close()
+	}
+	d.logFile = newFile
+}
+func OutputCmdTimeout(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error) {
+	return execx.Output(ctx, timeout, name, args...)
+}
+func CombinedOutputCmdTimeout(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error) {
+	return execx.CombinedOutput(ctx, timeout, name, args...)
+}
+func RunCmdTimeoutIO(ctx context.Context, timeout time.Duration, stdin, stdout, stderr *os.File, name string, args ...string) error {
+	return execx.RunIO(ctx, timeout, nil, stdin, stdout, stderr, name, args...)
+}
+func (d *Daemon) PreValidateSubSyncConfig(cfgPath, candidateJSON string) (string, []byte, error) {
+	tmpFile, err := os.CreateTemp(filepath.Dir(cfgPath), "."+filepath.Base(cfgPath)+".subsync-*")
+	if err != nil {
+		return "", nil, err
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Chmod(0600)
+	if _, err := tmpFile.WriteString(candidateJSON); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return "", nil, err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", nil, err
+	}
+	sbBin, checkTimeout := constant.SingBoxInstallDir, defaultSubSyncCheckLimit
+	var baseCtx context.Context
+	if d != nil {
+		sbBin, baseCtx = cmp.Or(strings.TrimSpace(d.subSyncBinOverride), constant.SingBoxInstallDir), d.ctx
+		if d.subSyncCheckTimeout > 0 {
+			checkTimeout = d.subSyncCheckTimeout
+		}
+	}
+	out, err := CombinedOutputCmdTimeout(baseCtx, checkTimeout, sbBin, "check", "-c", tmpPath)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return "", out, err
+	}
+	return tmpPath, out, nil
+}
+
+type FailoverActiveItem struct {
+	Group     string `json:"group"`
+	Origin    string `json:"origin"`
+	Current   string `json:"current"`
+	Since     string `json:"since"`
+	LastDelay int    `json:"lastDelayMs,omitempty"`
+}
+type WatchdogEventRecord struct {
+	Time    string `json:"time"`
+	Action  string `json:"action"`
+	Healthy bool   `json:"healthy"`
+	Summary string `json:"summary"`
+}
+type DaemonRuntimeSnapshot struct {
+	Total             int64                               `json:"total"`
+	Times             []int64                             `json:"times"`
+	DaemonVersion     string                              `json:"daemonVersion,omitempty"`
+	StartedAt         string                              `json:"startedAt,omitempty"`
+	LastHealthAt      string                              `json:"lastHealthAt,omitempty"`
+	LastHealthOK      bool                                `json:"lastHealthOK"`
+	LastHealthDetail  string                              `json:"lastHealthDetail,omitempty"`
+	LastHealthDelayMs int                                 `json:"lastHealthDelayMs,omitempty"`
+	LastSubSyncAt     string                              `json:"lastSubSyncAt,omitempty"`
+	LastSubSyncNodeCt int                                 `json:"lastSubSyncNodeCount,omitempty"`
+	LastSubSyncResult string                              `json:"lastSubSyncResult,omitempty"`
+	LastRuleSetAt     string                              `json:"lastRuleSetAt,omitempty"`
+	LastRuleSetResult string                              `json:"lastRuleSetResult,omitempty"`
+	LastFailoverAt    string                              `json:"lastFailoverAt,omitempty"`
+	ActiveFailovers   []FailoverActiveItem                `json:"activeFailovers,omitempty"`
+	TailscaleP2P      *tailscale.P2PRuntimeSnapshot       `json:"tailscaleP2P,omitempty"`
+	HomeDomainDNS     *homedomain.ResponderStatus         `json:"homeDomainDns,omitempty"`
+	WebEmbedded       bool                                `json:"webEmbedded,omitempty"`
+	WebEmbeddedListen string                              `json:"webEmbeddedListen,omitempty"`
+	AutoUpdate        map[string]AutoUpdateComponentState `json:"autoUpdate,omitempty"`
+	RecentEvents      []WatchdogEventRecord               `json:"recentEvents,omitempty"`
+}
+type StateStore struct {
+	paths Paths
+	mu    sync.Mutex
+}
+
+func NewStateStore(paths Paths) *StateStore { return &StateStore{paths: paths} }
+func (s *StateStore) effectivePaths() Paths {
+	def := DefaultPaths()
+	if s == nil {
+		return def
+	}
+	return Paths{PidFile: cmp.Or(strings.TrimSpace(s.paths.PidFile), def.PidFile), StateFile: cmp.Or(strings.TrimSpace(s.paths.StateFile), def.StateFile), LogFile: cmp.Or(strings.TrimSpace(s.paths.LogFile), def.LogFile)}
+}
+func (s *StateStore) Load() DaemonRuntimeSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadUnlocked()
+}
+func (s *StateStore) loadUnlocked() DaemonRuntimeSnapshot {
+	p := s.effectivePaths()
+	var snap DaemonRuntimeSnapshot
+	if data, err := os.ReadFile(p.StateFile); err == nil && len(data) > 0 {
+		var legacy []int64
+		if json.Unmarshal(data, &legacy) == nil {
+			snap.Times = legacy
+		} else {
+			_ = json.Unmarshal(data, &snap)
+		}
+	}
+	if len(snap.RecentEvents) == 0 {
+		snap.RecentEvents = backfillRecentEventsFromDaemonLog(p.LogFile, maxRecentWatchdogEvents)
+	}
+	return snap
+}
+func (s *StateStore) Update(mutator func(*DaemonRuntimeSnapshot)) {
+	if mutator == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.effectivePaths()
+	snap := s.loadUnlocked()
+	mutator(&snap)
+	if len(snap.RecentEvents) > maxRecentWatchdogEvents {
+		snap.RecentEvents = snap.RecentEvents[len(snap.RecentEvents)-maxRecentWatchdogEvents:]
+	}
+	if b, err := json.Marshal(snap); err == nil {
+		_ = fsx.WriteAtomic0600(p.StateFile, b)
+	}
+}
+func (s *StateStore) AppendEvent(ev WatchdogEventRecord) {
+	ev.Time = cmp.Or(ev.Time, time.Now().Format(time.DateTime))
+	s.Update(func(snap *DaemonRuntimeSnapshot) { snap.RecentEvents = append(snap.RecentEvents, ev) })
+}
+func LoadRuntimeSnapshot() DaemonRuntimeSnapshot              { return defaultStateStore.Load() }
+func UpdateRuntimeState(mutator func(*DaemonRuntimeSnapshot)) { defaultStateStore.Update(mutator) }
+func AppendRuntimeEvent(ev WatchdogEventRecord)               { defaultStateStore.AppendEvent(ev) }
+func backfillRecentEventsFromDaemonLog(logPath string, limit int) []WatchdogEventRecord {
+	data, err := os.ReadFile(logPath)
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	if len(data) > 128*1024 {
+		data = data[len(data)-128*1024:]
+	}
+	var out []WatchdogEventRecord
+	for raw := range strings.SplitSeq(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if m := watchdogLogLineRe.FindStringSubmatch(line); len(m) == 7 {
+			ts, action, healthyStr, reason, detail, res := m[1], m[2], m[3], strings.TrimSpace(m[4]), strings.TrimSpace(m[5]), strings.TrimSpace(m[6])
+			healthy := healthyStr == "true" || action == "GROUP_FAILBACK" || (action == "SUB_SYNC" && !strings.Contains(res, "rolled back"))
+			if res == "" || res == "-" {
+				res = cmp.Or(detail, reason)
+			}
+			out = append(out, WatchdogEventRecord{Time: ts, Action: action, Healthy: healthy, Summary: res})
+		} else if m := ruleSetLogLineRe.FindStringSubmatch(line); len(m) == 3 {
+			out = append(out, WatchdogEventRecord{Time: strings.ReplaceAll(m[1], "/", "-"), Action: "RULESET_REFRESH", Healthy: true, Summary: strings.TrimSpace(m[2])})
+		}
+	}
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out
+}
+
+type RestartLimiter struct {
+	maxRestarts   int
+	timeWindow    time.Duration
+	restartTimes  []time.Time
+	totalRestarts int64
+	store         *StateStore
+	mu            sync.Mutex
+}
+
+func NewRestartLimiter() *RestartLimiter {
+	return &RestartLimiter{maxRestarts: DefaultMaxRestarts, timeWindow: defaultTimeWindow, store: defaultStateStore}
+}
+func NewRestartLimiterWithMax(maxR int) *RestartLimiter {
+	rl := NewRestartLimiter()
+	if maxR > 0 {
+		rl.maxRestarts = maxR
+	}
+	return rl
+}
+func NewRestartLimiterFromState(maxR int) *RestartLimiter {
+	return NewRestartLimiterFromStore(maxR, defaultStateStore)
+}
+func NewRestartLimiterFromStore(maxR int, store *StateStore) *RestartLimiter {
+	if store == nil {
+		store = defaultStateStore
+	}
+	rl := NewRestartLimiterWithMax(maxR)
+	rl.store = store
+	if data, err := os.ReadFile(store.effectivePaths().StateFile); err == nil {
+		var legacy []int64
+		if json.Unmarshal(data, &legacy) == nil {
+			rl.loadTimes(legacy)
+			return rl
+		}
+		var st struct {
+			Total int64   `json:"total"`
+			Times []int64 `json:"times"`
+		}
+		if json.Unmarshal(data, &st) == nil {
+			rl.totalRestarts = st.Total
+			rl.loadTimes(st.Times)
+		}
+	}
+	return rl
+}
+func (rl *RestartLimiter) loadTimes(ts []int64) {
+	cutoff := time.Now().Add(-rl.timeWindow)
+	for _, v := range ts {
+		if t := time.Unix(v, 0); t.After(cutoff) {
+			rl.restartTimes = append(rl.restartTimes, t)
+		}
+	}
+}
+func (rl *RestartLimiter) SetMaxRestarts(maxR int) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	rl.maxRestarts = cmp.Or(max(maxR, 0), DefaultMaxRestarts)
+}
+func (rl *RestartLimiter) pruneLocked() {
+	cutoff, valid := time.Now().Add(-rl.timeWindow), rl.restartTimes[:0]
+	for _, t := range rl.restartTimes {
+		if t.After(cutoff) {
+			valid = append(valid, t)
+		}
+	}
+	rl.restartTimes = valid
+}
+func (rl *RestartLimiter) CanRestart() bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	rl.pruneLocked()
+	return len(rl.restartTimes) < rl.maxRestarts
+}
+func (rl *RestartLimiter) RecordRestart() {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	rl.restartTimes = append(rl.restartTimes, time.Now())
+	rl.totalRestarts++
+	ts := make([]int64, len(rl.restartTimes))
+	for i, t := range rl.restartTimes {
+		ts[i] = t.Unix()
+	}
+	total, store := rl.totalRestarts, cmp.Or(rl.store, defaultStateStore)
+	store.Update(func(snap *DaemonRuntimeSnapshot) { snap.Total, snap.Times = total, ts })
+}
+func (rl *RestartLimiter) GetTotalRestarts() int64 {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	return rl.totalRestarts
+}
+func (rl *RestartLimiter) GetMaxRestarts() int {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	return rl.maxRestarts
+}
+func (rl *RestartLimiter) GetRestartCount() int {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	rl.pruneLocked()
+	return len(rl.restartTimes)
+}
+func (rl *RestartLimiter) GetRestartDelay() time.Duration {
+	delays := []time.Duration{0, 30 * time.Second, 2 * time.Minute}
+	if n := rl.GetRestartCount(); n < len(delays) {
+		return delays[n]
+	}
+	return 5 * time.Minute
 }

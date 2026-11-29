@@ -7,98 +7,42 @@ export const CLIENT_AUTH_EVENT = 'singctl:unauthorized';
   if (typeof window === 'undefined') return;
   try {
     const params = new URLSearchParams(window.location.search);
-    const token = params.get('token');
-    const pwd = params.get('password');
-    const bust = params.get('_t');
+    const token = params.get('token'), pwd = params.get('password'), bust = params.get('_t');
     if (token) {
       localStorage.setItem(CLIENT_TOKEN_KEY, token);
       document.cookie = `singctl_session=${token}; path=/; max-age=2592000; SameSite=Lax`;
     }
-    // 静默清除地址栏敏感参数与刷新时间戳，防止复制或截图泄漏凭据
     if (token || pwd || bust) {
-      params.delete('token');
-      params.delete('password');
-      params.delete('_t');
-      const cleanSearch = params.toString() ? `?${params.toString()}` : '';
-      window.history.replaceState(
-        {},
-        document.title,
-        window.location.pathname + cleanSearch + window.location.hash,
-      );
+      params.delete('token'); params.delete('password'); params.delete('_t');
+      const qs = params.toString();
+      window.history.replaceState({}, document.title, window.location.pathname + (qs ? `?${qs}` : '') + window.location.hash);
     }
-  } catch {
-    // ignore storage / history errors in restricted contexts
-  }
+  } catch { /* ignore */ }
 })();
 
-export function getSavedClientToken(): string {
-  try {
-    return localStorage.getItem(CLIENT_TOKEN_KEY) || '';
-  } catch {
-    return '';
-  }
-}
+export function getSavedClientToken(): string { try { return localStorage.getItem(CLIENT_TOKEN_KEY) || ''; } catch { return ''; } }
+export function saveClientToken(token: string) { if (token) try { localStorage.setItem(CLIENT_TOKEN_KEY, token); } catch { /* ignore */ } }
+export function clearSavedClientToken() { try { localStorage.removeItem(CLIENT_TOKEN_KEY); sessionStorage.removeItem('sc_client_status_snap_v1'); } catch { /* ignore */ } }
+export function notifyUnauthorized() { clearSavedClientToken(); if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(CLIENT_AUTH_EVENT)); }
 
-export function saveClientToken(token: string) {
-  if (!token) return;
-  try {
-    localStorage.setItem(CLIENT_TOKEN_KEY, token);
-  } catch {
-    // ignore
-  }
-}
-
-export function clearSavedClientToken() {
-  try {
-    localStorage.removeItem(CLIENT_TOKEN_KEY);
-    sessionStorage.removeItem('sc_client_status_snap_v1');
-  } catch {
-    // ignore
-  }
-}
-
-export function notifyUnauthorized() {
-  clearSavedClientToken();
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent(CLIENT_AUTH_EVENT));
-  }
-}
+const SLOW_PREFIXES = [
+  '/api/health', '/api/sb/proxies/delay', '/api/dns/probe', '/api/dns/filters', '/api/dns/upstreams',
+  '/api/adguard/probe', '/api/adguard/filters', '/api/audit/ai-', '/api/watchdog/patrol',
+  '/api/dns/leak-test', '/api/tailscale/p2p/poke', '/api/tailscale/upgrade/preflight',
+];
 
 function defaultTimeoutForPath(path: string): number {
-  if (path.startsWith('/api/dns/engine')) {
-    return 45000;
-  }
-  if (
-    path.startsWith('/api/health') ||
-    path.startsWith('/api/sb/proxies/delay') ||
-    path.startsWith('/api/dns/probe') ||
-    path.startsWith('/api/dns/filters') ||
-    path.startsWith('/api/dns/upstreams') ||
-    path.startsWith('/api/adguard/probe') ||
-    path.startsWith('/api/adguard/filters') ||
-    path.startsWith('/api/audit/ai-') ||
-    path.startsWith('/api/watchdog/patrol') ||
-    path.startsWith('/api/dns/leak-test') ||
-    path.startsWith('/api/tailscale/p2p/poke') ||
-    path.startsWith('/api/tailscale/upgrade/preflight')
-  ) {
-    return 25000;
-  }
-  return 15000;
+  if (path.startsWith('/api/dns/engine')) return 45000;
+  return SLOW_PREFIXES.some((p) => path.startsWith(p)) ? 25000 : 15000;
 }
 
 export const clientHttp = createHttpClient({
-  getDefaultTimeoutMs: (path) => defaultTimeoutForPath(path),
+  getDefaultTimeoutMs: defaultTimeoutForPath,
   prepareHeaders: (headers, method) => {
     headers.set('X-Requested-With', 'SingCtlWebUI');
-    const savedToken = getSavedClientToken();
-    if (savedToken && !headers.has('Authorization')) {
-      headers.set('Authorization', `Bearer ${savedToken}`);
-    }
-    if (method !== 'GET' && method !== 'HEAD' && !headers.has('Content-Type')) {
-      // internal/webui guard 强制校验写请求必须为 application/json
-      headers.set('Content-Type', 'application/json');
-    }
+    const saved = getSavedClientToken();
+    if (saved && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${saved}`);
+    if (method !== 'GET' && method !== 'HEAD' && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
   },
   ensureDefaultWriteBody: true,
   onUnauthorized: notifyUnauthorized,
@@ -108,6 +52,6 @@ export const clientHttp = createHttpClient({
   formatHttpError: (status, jsonError, rawText) => jsonError || rawText || `HTTP ${status}`,
 });
 
-export function request<T>(path: string, init: HttpRequestOptions = {}): Promise<T> {
-  return clientHttp.requestJSON<T>(path, init);
-}
+export const request = <T,>(path: string, init: HttpRequestOptions = {}): Promise<T> => clientHttp.requestJSON<T>(path, init);
+export const sendJson = <T,>(method: 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown, timeoutMs?: number) =>
+  request<T>(path, { method, ...(body !== undefined ? { body: JSON.stringify(body) } : {}), ...(timeoutMs ? { timeoutMs } : {}) });

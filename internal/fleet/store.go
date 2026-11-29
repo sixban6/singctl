@@ -1,8 +1,4 @@
-// 文件职责：负责舰队（Fleet）节点清单（fleet.yaml / 历史 fleet.json 自动迁移）的持久化、主机防注入校验、脱敏视图及探测内存合并覆盖。
-//
-// 架构设计原则：
-//   - 策略解耦：认证凭据落盘策略下沉至 store_auth.go（applyAuthCredentialWithRegistry），保持 Upsert 主流程精简清晰。
-//   - 敏感落盘强制 0600：fleet.yaml 与私钥目录均使用原子写入并锁定权限。
+// 文件职责：负责 Fleet 节点清单（fleet.yaml / 历史 fleet.json 自动迁移）持久化、多认证凭据策略、灾备密钥净化与探测内存覆盖。
 package fleet
 
 import (
@@ -11,34 +7,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"gopkg.in/yaml.v3"
 	"os"
 	"path/filepath"
 	"regexp"
+	"singctl/internal/common/fsx"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"gopkg.in/yaml.v3"
 )
 
-var (
-	validNodeIDRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$`)
-	unsafeHostChars = regexp.MustCompile(`[\s;|&$` + "`" + `\\'"]`)
-)
+var validNodeIDRe, unsafeHostChars = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$`), regexp.MustCompile(`[\s;|&$` + "`" + `\\'"]`)
 
-// AuthType constants supported for connecting to worker nodes.
-const (
-	AuthKeyFile   = "key_file"
-	AuthInlineKey = "inline_key"
-	AuthSSHAlias  = "ssh_alias"
-	AuthPassword  = "password"
-)
+const AuthKeyFile, AuthInlineKey, AuthSSHAlias, AuthPassword, fleetYAMLHeader = "key_file", "inline_key", "ssh_alias", "password", "# SingCtl 全球节点舰队清单 (由 singctl fleet 自动维护，支持人工查阅编辑，请保持 0600 权限)\n"
 
-const fleetYAMLHeader = "# SingCtl 全球节点舰队清单 (由 singctl fleet 自动维护，支持人工查阅编辑，请保持 0600 权限)\n"
-
-// Node represents a managed remote SingCtl server in the fleet.
 type Node struct {
 	ID             string   `json:"id" yaml:"id"`
 	Name           string   `json:"name" yaml:"name"`
@@ -73,7 +57,6 @@ type Node struct {
 	Protocols      []string `json:"protocols,omitempty" yaml:"protocols,omitempty"`
 }
 
-// PublicView returns a sanitized copy safe for API responses (stripping secrets).
 func (n Node) PublicView() Node {
 	cp := n
 	cp.HasCredential = cp.Password != "" || cp.KeyPath != "" || cp.SSHAlias != ""
@@ -87,7 +70,6 @@ func (n Node) PublicView() Node {
 	return cp
 }
 
-// UpsertInput defines parameters to create or update a fleet node.
 type UpsertInput struct {
 	ID             string `json:"id"`
 	Name           string `json:"name"`
@@ -101,12 +83,10 @@ type UpsertInput struct {
 	AuthType       string `json:"authType"`
 	SSHAlias       string `json:"sshAlias"`
 	KeyPath        string `json:"keyPath"`
-	PrivateKey     string `json:"privateKey"` // inline PEM key content
+	PrivateKey     string `json:"privateKey"`
 	Password       string `json:"password"`
 	Enabled        *bool  `json:"enabled,omitzero"`
 }
-
-// BootstrapInput extends UpsertInput with initial SingCtl server deployment & SSH hardening parameters.
 type BootstrapInput struct {
 	UpsertInput
 	NodeDomain          string `json:"nodeDomain"`
@@ -120,8 +100,6 @@ type BootstrapInput struct {
 	ExtraAuthorizedKeys string `json:"extraAuthorizedKeys,omitzero"`
 	Reprovision         bool   `json:"reprovision,omitzero"`
 }
-
-// BootstrapDefaults exposes sanitized Master configuration defaults so CLI and WebUI can guide zero-config bootstrap.
 type BootstrapDefaults struct {
 	HasMasterCFToken     bool   `json:"hasMasterCfToken"`
 	MasterNodeDomain     string `json:"masterNodeDomain,omitempty"`
@@ -131,65 +109,48 @@ type BootstrapDefaults struct {
 	Hy2Up                int    `json:"hy2Up"`
 	Hy2Down              int    `json:"hy2Down"`
 }
-
 type fleetFileDoc struct {
 	Version string `json:"version" yaml:"version"`
 	Nodes   []Node `json:"nodes" yaml:"nodes"`
 }
-
 type probeMemOverlay struct {
 	LastProbeAt   string
 	LatencyMs     int
 	LastPersisted time.Time
 }
-
 type fleetFileStatKey struct {
-	path    string
-	exists  bool
-	size    int64
-	modNano int64
+	path          string
+	exists        bool
+	size, modNano int64
 }
-
-// Store persists fleet node metadata (fleet.yaml) and SSH key files with 0600 permissions.
 type Store struct {
-	FilePath       string
-	KeysDir        string
-	mu             sync.RWMutex
-	probeMem       map[string]probeMemOverlay
-	rev            atomic.Uint64
-	diskParseCount atomic.Int64
-
-	// 文件 stat 指纹缓存：SSE 遥测/UI 高频调用 List() 时，若 fleet.yaml 未改动则跳过磁盘读取与 YAML 反序列化，
-	// 仅在内存中按需克隆并叠加最新的 probeMem 延迟状态。
-	cachedKey      fleetFileStatKey
-	cachedRawNodes []Node
-	cachedRawValid bool
+	FilePath, KeysDir string
+	mu                sync.RWMutex
+	probeMem          map[string]probeMemOverlay
+	rev               atomic.Uint64
+	diskParseCount    atomic.Int64
+	cachedKey         fleetFileStatKey
+	cachedRawNodes    []Node
+	cachedRawValid    bool
 }
 
-// Revision 返回舰队配置或在线状态变化单调递增版本号（供上游快照缓存 O(1) 判定是否失效）。
 func (s *Store) Revision() uint64 {
 	if s == nil {
 		return 0
 	}
 	return s.rev.Load()
 }
-
-// DiskParseCount 返回 Store 实际从磁盘读取并反序列化清单文件的累计次数（供缓存单测校验）。
 func (s *Store) DiskParseCount() int64 {
 	if s == nil {
 		return 0
 	}
 	return s.diskParseCount.Load()
 }
-
-// ResetDiskParseCount 重置磁盘解析计数器。
 func (s *Store) ResetDiskParseCount() {
 	if s != nil {
 		s.diskParseCount.Store(0)
 	}
 }
-
-// ResolveFleetFilePath resolves fleet.yaml alongside singctl.yaml.
 func ResolveFleetFilePath(configPath string) string {
 	if strings.TrimSpace(configPath) != "" {
 		return filepath.Join(filepath.Dir(configPath), "fleet.yaml")
@@ -199,33 +160,21 @@ func ResolveFleetFilePath(configPath string) string {
 	}
 	return filepath.Join(os.TempDir(), "singctl-fleet", "fleet.yaml")
 }
-
-// NewStore creates a Fleet Store rooted at filePath and automatically migrates legacy fleet.json if present.
 func NewStore(filePath string) *Store {
-	if strings.TrimSpace(filePath) == "" {
-		filePath = ResolveFleetFilePath("")
-	}
-	s := &Store{
-		FilePath: filePath,
-		KeysDir:  filepath.Join(filepath.Dir(filePath), "fleet_keys"),
-		probeMem: make(map[string]probeMemOverlay),
-	}
+	filePath = cmp.Or(strings.TrimSpace(filePath), ResolveFleetFilePath(""))
+	s := &Store{FilePath: filePath, KeysDir: filepath.Join(filepath.Dir(filePath), "fleet_keys"), probeMem: make(map[string]probeMemOverlay)}
 	s.migrateLegacyJSONIfNeeded()
 	return s
 }
-
 func (s *Store) legacyJSONPath() string {
-	ext := strings.ToLower(filepath.Ext(s.FilePath))
-	if ext != ".yaml" && ext != ".yml" {
-		return ""
+	if ext := strings.ToLower(filepath.Ext(s.FilePath)); ext == ".yaml" || ext == ".yml" {
+		return filepath.Join(filepath.Dir(s.FilePath), "fleet.json")
 	}
-	return filepath.Join(filepath.Dir(s.FilePath), "fleet.json")
+	return ""
 }
-
 func (s *Store) migrateLegacyJSONIfNeeded() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	legacyPath := s.legacyJSONPath()
 	if legacyPath == "" {
 		return
@@ -233,39 +182,22 @@ func (s *Store) migrateLegacyJSONIfNeeded() {
 	if _, err := os.Stat(s.FilePath); err == nil {
 		return
 	}
-	raw, err := os.ReadFile(legacyPath)
-	if err != nil {
-		return
-	}
-	nodes, err := parseFleetBytes(raw, legacyPath)
-	if err != nil {
-		return
-	}
-	if err := s.writeLocked(nodes); err == nil {
-		_ = os.Remove(legacyPath)
+	if raw, err := os.ReadFile(legacyPath); err == nil {
+		if nodes, err := parseFleetBytes(raw, legacyPath); err == nil && s.writeLocked(nodes) == nil {
+			_ = os.Remove(legacyPath)
+		}
 	}
 }
-
-// ParseFleetBytes 解析 YAML 或旧版 JSON 格式的舰队节点清单原始字节。
 func ParseFleetBytes(raw []byte, sourcePath string) ([]Node, error) {
 	return parseFleetBytes(raw, sourcePath)
 }
-
 func parseFleetBytes(raw []byte, sourcePath string) ([]Node, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return []Node{}, nil
 	}
-
 	var doc fleetFileDoc
-	// 兼容旧版 JSON 清单中的 camelCase 字段（authType、keyPath、syncedNodes），优先按 JSON 解析
-	decoded := false
-	if trimmed[0] == '{' || strings.EqualFold(filepath.Ext(sourcePath), ".json") {
-		if err := json.Unmarshal(trimmed, &doc); err == nil {
-			decoded = true
-		}
-	}
-	if !decoded {
+	if !((trimmed[0] == '{' || strings.EqualFold(filepath.Ext(sourcePath), ".json")) && json.Unmarshal(trimmed, &doc) == nil) {
 		if err := yaml.Unmarshal(trimmed, &doc); err != nil {
 			return nil, fmt.Errorf("解析舰队配置 %s 失败: %w", filepath.Base(sourcePath), err)
 		}
@@ -278,57 +210,39 @@ func parseFleetBytes(raw []byte, sourcePath string) ([]Node, error) {
 	}
 	return doc.Nodes, nil
 }
-
-// ValidateHostTarget guards against leading '-' or shell metacharacters in host/alias.
 func ValidateHostTarget(val string) error {
 	val = strings.TrimSpace(val)
-	if val == "" {
+	switch {
+	case val == "":
 		return errors.New("主机地址或别名不能为空")
-	}
-	if strings.HasPrefix(val, "-") {
+	case strings.HasPrefix(val, "-"):
 		return errors.New("主机地址或别名不能以 '-' 开头")
-	}
-	if unsafeHostChars.MatchString(val) {
+	case unsafeHostChars.MatchString(val):
 		return errors.New("主机地址或别名包含非法字符")
 	}
 	return nil
 }
-
-// SubHubSourceName returns the deterministic SubHub source name for a fleet worker node.
-func SubHubSourceName(nodeID string) string {
-	return "fleet_" + strings.TrimSpace(nodeID)
-}
-
+func SubHubSourceName(nodeID string) string { return "fleet_" + strings.TrimSpace(nodeID) }
 func (s *Store) applyProbeMemOverlayLocked(nodes []Node) []Node {
 	if len(s.probeMem) == 0 || len(nodes) == 0 {
 		return nodes
 	}
 	for i := range nodes {
-		if ov, ok := s.probeMem[nodes[i].ID]; ok {
-			if ov.LastProbeAt != "" && ov.LastProbeAt >= nodes[i].LastProbeAt {
-				nodes[i].LastProbeAt = ov.LastProbeAt
-				if ov.LatencyMs > 0 {
-					nodes[i].LatencyMs = ov.LatencyMs
-				}
+		if ov, ok := s.probeMem[nodes[i].ID]; ok && ov.LastProbeAt != "" && ov.LastProbeAt >= nodes[i].LastProbeAt {
+			nodes[i].LastProbeAt = ov.LastProbeAt
+			if ov.LatencyMs > 0 {
+				nodes[i].LatencyMs = ov.LatencyMs
 			}
 		}
 	}
 	return nodes
 }
-
 func statFleetFileKey(path string) fleetFileStatKey {
-	info, err := os.Stat(path)
-	if err != nil {
-		return fleetFileStatKey{path: path, exists: false}
+	if info, err := os.Stat(path); err == nil {
+		return fleetFileStatKey{path: path, exists: true, size: info.Size(), modNano: info.ModTime().UnixNano()}
 	}
-	return fleetFileStatKey{
-		path:    path,
-		exists:  true,
-		size:    info.Size(),
-		modNano: info.ModTime().UnixNano(),
-	}
+	return fleetFileStatKey{path: path}
 }
-
 func cloneNodesDeep(nodes []Node) []Node {
 	out := slices.Clone(nodes)
 	for i := range out {
@@ -338,10 +252,8 @@ func cloneNodesDeep(nodes []Node) []Node {
 	}
 	return out
 }
-
 func (s *Store) activeStatKey() fleetFileStatKey {
-	key := statFleetFileKey(s.FilePath)
-	if key.exists {
+	if key := statFleetFileKey(s.FilePath); key.exists {
 		return key
 	}
 	if legacy := s.legacyJSONPath(); legacy != "" {
@@ -349,9 +261,8 @@ func (s *Store) activeStatKey() fleetFileStatKey {
 			return lKey
 		}
 	}
-	return key
+	return fleetFileStatKey{path: s.FilePath}
 }
-
 func (s *Store) parseRawFromDiskLocked() ([]Node, error) {
 	raw, err := os.ReadFile(s.FilePath)
 	if err != nil {
@@ -369,7 +280,6 @@ func (s *Store) parseRawFromDiskLocked() ([]Node, error) {
 	s.diskParseCount.Add(1)
 	return parseFleetBytes(raw, s.FilePath)
 }
-
 func (s *Store) readLocked() ([]Node, error) {
 	activeKey := s.activeStatKey()
 	if s.cachedRawValid && s.cachedKey == activeKey {
@@ -379,28 +289,19 @@ func (s *Store) readLocked() ([]Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.cachedKey = activeKey
-	s.cachedRawNodes = cloneNodesDeep(rawNodes)
-	s.cachedRawValid = true
+	s.cachedKey, s.cachedRawNodes, s.cachedRawValid = activeKey, cloneNodesDeep(rawNodes), true
 	s.rev.Add(1)
 	return s.applyProbeMemOverlayLocked(cloneNodesDeep(rawNodes)), nil
 }
-
 func (s *Store) writeLocked(nodes []Node) error {
-	dir := filepath.Dir(s.FilePath)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(s.FilePath), 0700); err != nil {
 		return err
 	}
-	doc := fleetFileDoc{
-		Version: "1",
-		Nodes:   nodes,
-	}
-
+	doc := fleetFileDoc{Version: "1", Nodes: nodes}
 	var out []byte
 	if strings.EqualFold(filepath.Ext(s.FilePath), ".json") {
 		var err error
-		out, err = json.MarshalIndent(doc, "", "  ")
-		if err != nil {
+		if out, err = json.MarshalIndent(doc, "", "  "); err != nil {
 			return err
 		}
 	} else {
@@ -415,29 +316,15 @@ func (s *Store) writeLocked(nodes []Node) error {
 		_ = enc.Close()
 		out = buf.Bytes()
 	}
-
-	tmp := s.FilePath + ".tmp"
-	if err := os.WriteFile(tmp, out, 0600); err != nil {
+	if err := fsx.WriteAtomic0600(s.FilePath, out); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, s.FilePath); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Chmod(s.FilePath, 0600); err != nil {
-		return err
-	}
-	s.cachedKey = statFleetFileKey(s.FilePath)
-	s.cachedRawNodes = cloneNodesDeep(nodes)
-	s.cachedRawValid = true
+	s.cachedKey, s.cachedRawNodes, s.cachedRawValid = statFleetFileKey(s.FilePath), cloneNodesDeep(nodes), true
 	s.rev.Add(1)
 	return nil
 }
-
-// List returns all fleet nodes (raw internal representation; call PublicView for HTTP responses).
 func (s *Store) List() ([]Node, error) {
 	activeKey := s.activeStatKey()
-
 	s.mu.RLock()
 	if s.cachedRawValid && s.cachedKey == activeKey {
 		nodes := s.applyProbeMemOverlayLocked(cloneNodesDeep(s.cachedRawNodes))
@@ -445,13 +332,10 @@ func (s *Store) List() ([]Node, error) {
 		return nodes, nil
 	}
 	s.mu.RUnlock()
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.readLocked()
 }
-
-// ListPublic returns sanitized fleet nodes safe for UI/API serialization.
 func (s *Store) ListPublic() ([]Node, error) {
 	nodes, err := s.List()
 	if err != nil {
@@ -463,32 +347,30 @@ func (s *Store) ListPublic() ([]Node, error) {
 	}
 	return pub, nil
 }
-
-// Get returns a single fleet node by ID.
 func (s *Store) Get(id string) (Node, bool, error) {
 	nodes, err := s.List()
 	if err != nil {
 		return Node{}, false, err
 	}
-	for _, n := range nodes {
-		if n.ID == id {
-			return n, true, nil
-		}
+	if idx := slices.IndexFunc(nodes, func(n Node) bool { return n.ID == id }); idx >= 0 {
+		return nodes[idx], true, nil
 	}
 	return Node{}, false, nil
 }
-
-// NormalizeUpsertInput validates and resolves an UpsertInput into a clean Node without writing to disk.
+func normalizeOptionalServicePort(p int) int {
+	if p < 0 || p > 65535 || p == 443 {
+		return 0
+	}
+	return p
+}
 func NormalizeUpsertInput(in UpsertInput) (Node, error) {
 	id := strings.ToLower(strings.TrimSpace(in.ID))
 	if id == "" && strings.TrimSpace(in.Name) != "" {
-		slug := cleanIDCharsRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(in.Name)), "-")
-		id = strings.Trim(slug, "-")
+		id = strings.Trim(cleanIDCharsRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(in.Name)), "-"), "-")
 	}
 	if !validNodeIDRe.MatchString(id) {
 		return Node{}, errors.New("节点代号格式不合法（仅允许字母、数字、下划线或连字符，1-32 位）")
 	}
-
 	authType := strings.ToLower(strings.TrimSpace(in.AuthType))
 	if authType == "" {
 		switch {
@@ -496,133 +378,72 @@ func NormalizeUpsertInput(in UpsertInput) (Node, error) {
 			authType = AuthSSHAlias
 		case strings.TrimSpace(in.PrivateKey) != "":
 			authType = AuthInlineKey
-		case strings.TrimSpace(in.KeyPath) != "":
-			authType = AuthKeyFile
-		case strings.TrimSpace(in.Password) != "":
+		case strings.TrimSpace(in.Password) != "" && strings.TrimSpace(in.KeyPath) == "":
 			authType = AuthPassword
 		default:
 			authType = AuthKeyFile
 		}
 	}
-
+	hostCheck := in.Host
 	if authType == AuthSSHAlias {
-		if err := ValidateHostTarget(cmp.Or(in.SSHAlias, in.Host)); err != nil {
-			return Node{}, err
-		}
-	} else {
-		if err := ValidateHostTarget(in.Host); err != nil {
-			return Node{}, err
-		}
+		hostCheck = cmp.Or(in.SSHAlias, in.Host)
 	}
-
-	port := in.Port
-	if port <= 0 || port > 65535 {
-		port = 22
+	if err := ValidateHostTarget(hostCheck); err != nil {
+		return Node{}, err
 	}
-	user := cmp.Or(strings.TrimSpace(in.User), "root")
-	if err := ValidateHostTarget(user); err != nil {
+	if ValidateHostTarget(cmp.Or(strings.TrimSpace(in.User), "root")) != nil {
 		return Node{}, errors.New("SSH 用户名包含非法字符")
 	}
-
-	enabled := true
-	if in.Enabled != nil {
-		enabled = *in.Enabled
-	}
-
-	hy2Port := in.Hy2Port
-	if hy2Port < 0 || hy2Port > 65535 || hy2Port == 443 {
-		hy2Port = 0
-	}
-	vlessPort := in.VlessPort
-	if vlessPort < 0 || vlessPort > 65535 || vlessPort == 443 {
-		vlessPort = 0
-	}
-
 	return Node{
-		ID:        id,
-		Name:      cmp.Or(strings.TrimSpace(in.Name), id),
-		Host:      strings.TrimSpace(in.Host),
-		Hy2Port:   hy2Port,
-		VlessPort: vlessPort,
-		Port:      port,
-		User:      user,
-		AuthType:  authType,
-		SSHAlias:  strings.TrimSpace(in.SSHAlias),
-		KeyPath:   expandHomePath(strings.TrimSpace(in.KeyPath)),
-		Password:  in.Password,
-		Enabled:   enabled,
+		ID: id, Name: cmp.Or(strings.TrimSpace(in.Name), id), Host: strings.TrimSpace(in.Host),
+		Hy2Port: normalizeOptionalServicePort(in.Hy2Port), VlessPort: normalizeOptionalServicePort(in.VlessPort),
+		Port: validPortOr(in.Port, 22), User: cmp.Or(strings.TrimSpace(in.User), "root"),
+		AuthType: authType, SSHAlias: strings.TrimSpace(in.SSHAlias),
+		KeyPath: expandHomePath(strings.TrimSpace(in.KeyPath)), Password: in.Password, Enabled: in.Enabled == nil || *in.Enabled,
 	}, nil
 }
-
-// Upsert creates or updates a fleet node and securely persists any inline SSH key.
 func (s *Store) Upsert(in UpsertInput) (Node, error) {
 	parsed, err := NormalizeUpsertInput(in)
 	if err != nil {
 		return Node{}, err
 	}
-	id := parsed.ID
-	authType := parsed.AuthType
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	nodes, err := s.readLocked()
 	if err != nil {
 		return Node{}, err
 	}
-
-	idx := slices.IndexFunc(nodes, func(n Node) bool { return n.ID == id })
-	var target Node
+	idx := slices.IndexFunc(nodes, func(n Node) bool { return n.ID == parsed.ID })
+	target := Node{ID: parsed.ID, AddedAt: time.Now().Format(time.RFC3339), Enabled: true}
 	if idx >= 0 {
 		target = nodes[idx]
-	} else {
-		target = Node{
-			ID:      id,
-			AddedAt: time.Now().Format(time.RFC3339),
-			Enabled: true,
-		}
 	}
-
-	target.Name = cmp.Or(strings.TrimSpace(in.Name), target.Name, id)
+	target.Name = cmp.Or(strings.TrimSpace(in.Name), target.Name, parsed.ID)
 	if strings.TrimSpace(in.Domain) != "" {
 		target.Domain = strings.ToLower(strings.TrimSpace(in.Domain))
 	}
 	if in.Hy2Port > 0 && in.Hy2Port <= 65535 {
-		if in.Hy2Port == 443 {
-			target.Hy2Port = 0
-		} else {
-			target.Hy2Port = in.Hy2Port
-		}
+		target.Hy2Port = normalizeOptionalServicePort(in.Hy2Port)
 	}
 	if in.VlessPort > 0 && in.VlessPort <= 65535 {
-		if in.VlessPort == 443 {
-			target.VlessPort = 0
-		} else {
-			target.VlessPort = in.VlessPort
-		}
+		target.VlessPort = normalizeOptionalServicePort(in.VlessPort)
 	}
 	if in.DNSAutoManaged != nil {
 		target.DNSAutoManaged = *in.DNSAutoManaged
 	}
-	target.AuthType = authType
-	target.Port = parsed.Port
-	target.User = parsed.User
+	target.AuthType, target.Port, target.User = parsed.AuthType, parsed.Port, parsed.User
 	if in.Enabled != nil {
 		target.Enabled = *in.Enabled
 	}
-
-	if err := applyAuthCredentialWithRegistry(s, id, in, parsed, &target, nil); err != nil {
+	if err := applyAuthCredentialWithRegistry(s, parsed.ID, in, parsed, &target, nil); err != nil {
 		return Node{}, err
 	}
-
 	target.HasCredential = target.Password != "" || target.KeyPath != "" || target.SSHAlias != ""
-
 	if idx >= 0 {
 		nodes[idx] = target
 	} else {
 		nodes = append(nodes, target)
 	}
-
 	if err := s.writeLocked(nodes); err != nil {
 		return Node{}, err
 	}
@@ -632,17 +453,12 @@ func (s *Store) Upsert(in UpsertInput) (Node, error) {
 	}
 	return target, nil
 }
-
-// UpdateRuntimeState updates telemetry/health fields on an existing node without touching credentials.
 func (s *Store) UpdateRuntimeState(id string, mutator func(*Node)) (Node, error) {
 	return s.UpdateProbeRuntimeState(id, mutator, 0)
 }
-
-// UpdateProbeRuntimeState updates node health fields and coalesces disk writes when state has not transitioned.
 func (s *Store) UpdateProbeRuntimeState(id string, mutator func(*Node), minPersistInterval time.Duration) (Node, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	nodes, err := s.readLocked()
 	if err != nil {
 		return Node{}, err
@@ -654,44 +470,29 @@ func (s *Store) UpdateProbeRuntimeState(id string, mutator func(*Node), minPersi
 	before := nodes[idx]
 	mutator(&nodes[idx])
 	after := nodes[idx]
-
 	if s.probeMem == nil {
 		s.probeMem = make(map[string]probeMemOverlay)
 	}
 	ov := s.probeMem[id]
-	stateChanged := before.Online != after.Online ||
-		before.ProbeStatus != after.ProbeStatus ||
-		before.CertDaysLeft != after.CertDaysLeft ||
-		before.LastError != after.LastError ||
-		before.SingctlVersion != after.SingctlVersion ||
-		before.LastSyncAt != after.LastSyncAt ||
-		before.LastProbeAt == ""
-
+	stateChanged := before.Online != after.Online || before.ProbeStatus != after.ProbeStatus ||
+		before.CertDaysLeft != after.CertDaysLeft || before.LastError != after.LastError ||
+		before.SingctlVersion != after.SingctlVersion || before.LastSyncAt != after.LastSyncAt || before.LastProbeAt == ""
 	now := time.Now()
-	needPersist := minPersistInterval <= 0 ||
-		stateChanged ||
-		ov.LastPersisted.IsZero() ||
-		now.Sub(ov.LastPersisted) >= minPersistInterval
-
-	if needPersist {
+	if minPersistInterval <= 0 || stateChanged || ov.LastPersisted.IsZero() || now.Sub(ov.LastPersisted) >= minPersistInterval {
 		if err := s.writeLocked(nodes); err != nil {
 			return Node{}, err
 		}
 		ov.LastPersisted = now
 	}
-	ov.LastProbeAt = after.LastProbeAt
-	ov.LatencyMs = after.LatencyMs
+	ov.LastProbeAt, ov.LatencyMs = after.LastProbeAt, after.LatencyMs
 	s.probeMem[id] = ov
 	s.rev.Add(1)
 	return after, nil
 }
-
-// Delete removes a fleet node and shreds any managed inline SSH key file.
 func (s *Store) Delete(id string) error {
 	id = strings.TrimSpace(id)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	nodes, err := s.readLocked()
 	if err != nil {
 		return err
@@ -711,7 +512,6 @@ func (s *Store) Delete(id string) error {
 	}
 	return nil
 }
-
 func expandHomePath(p string) string {
 	if strings.HasPrefix(p, "~/") {
 		if home, err := os.UserHomeDir(); err == nil {
@@ -720,7 +520,6 @@ func expandHomePath(p string) string {
 	}
 	return p
 }
-
 func defaultLocalSSHKeyPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -728,9 +527,118 @@ func defaultLocalSSHKeyPath() string {
 	}
 	for _, name := range []string{"id_ed25519", "id_rsa"} {
 		candidate := filepath.Join(home, ".ssh", name)
-		if _, statErr := os.Stat(candidate); statErr == nil {
+		if _, err := os.Stat(candidate); err == nil {
 			return candidate
 		}
 	}
 	return filepath.Join(home, ".ssh", "id_ed25519")
+}
+
+// --- Auth credential strategy registry & backup key sanitization ---
+type AuthCredentialApplier func(s *Store, id string, in UpsertInput, parsed Node, target *Node) error
+type authCredentialApplier = AuthCredentialApplier
+
+var defaultAuthAppliers = map[string]authCredentialApplier{
+	AuthSSHAlias: func(_ *Store, _ string, _ UpsertInput, parsed Node, target *Node) error {
+		alias := cmp.Or(parsed.SSHAlias, parsed.Host)
+		target.SSHAlias, target.Host, target.Password = alias, cmp.Or(parsed.Host, alias), ""
+		return nil
+	},
+	AuthInlineKey: func(s *Store, id string, in UpsertInput, parsed Node, target *Node) error {
+		target.Host, target.SSHAlias = parsed.Host, ""
+		if strings.TrimSpace(in.PrivateKey) != "" {
+			if err := os.MkdirAll(s.KeysDir, 0700); err != nil {
+				return fmt.Errorf("创建密钥目录失败: %w", err)
+			}
+			_ = os.Chmod(s.KeysDir, 0700)
+			keyFile := filepath.Join(s.KeysDir, id+".pem")
+			if err := os.WriteFile(keyFile, []byte(strings.TrimSpace(in.PrivateKey)+"\n"), 0600); err != nil {
+				return fmt.Errorf("保存 SSH 私钥失败: %w", err)
+			}
+			_ = os.Chmod(keyFile, 0600)
+			target.KeyPath, target.Password = keyFile, ""
+			return nil
+		}
+		if target.KeyPath == "" {
+			return errors.New("请提供 SSH 私钥内容")
+		}
+		return nil
+	},
+	AuthKeyFile: func(_ *Store, _ string, _ UpsertInput, parsed Node, target *Node) error {
+		target.Host, target.SSHAlias, target.Password = parsed.Host, "", ""
+		target.KeyPath = cmp.Or(parsed.KeyPath, target.KeyPath, defaultLocalSSHKeyPath())
+		return nil
+	},
+	AuthPassword: func(_ *Store, _ string, in UpsertInput, parsed Node, target *Node) error {
+		target.Host, target.SSHAlias = parsed.Host, ""
+		if in.Password != "" {
+			target.Password = in.Password
+			return nil
+		}
+		if target.Password == "" {
+			return errors.New("请提供 SSH 登录密码")
+		}
+		return nil
+	},
+}
+
+func ApplyAuthCredentialWithRegistry(s *Store, id string, in UpsertInput, parsed Node, target *Node, overrides map[string]AuthCredentialApplier) error {
+	return applyAuthCredentialWithRegistry(s, id, in, parsed, target, overrides)
+}
+func applyAuthCredentialWithRegistry(s *Store, id string, in UpsertInput, parsed Node, target *Node, overrides map[string]authCredentialApplier) error {
+	applier := overrides[parsed.AuthType]
+	if applier == nil {
+		applier = defaultAuthAppliers[parsed.AuthType]
+	}
+	if applier != nil {
+		return applier(s, id, in, parsed, target)
+	}
+	return fmt.Errorf("不支持的认证方式: %s", parsed.AuthType)
+}
+
+// SanitizeKeyFilename 校验并净化备份包中的舰队密钥文件名，严禁路径分隔符与目录穿越。
+func SanitizeKeyFilename(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "." || trimmed == ".." || strings.Contains(trimmed, "..") || strings.ContainsAny(trimmed, `/\`) {
+		return "", errors.New("invalid fleet key filename")
+	}
+	base := filepath.Base(trimmed)
+	if base != trimmed || base == "" || base == "." || base == ".." {
+		return "", errors.New("invalid fleet key filename")
+	}
+	return base, nil
+}
+
+// RewriteRestoredKeyPaths 若灾备恢复目标主机的 KeysDir 变更，将受管 fleet_keys 路径自动对齐至当前 KeysDir。
+func RewriteRestoredKeyPaths(rawFleetYAML, targetKeysDir string, bundledKeys map[string][]byte) string {
+	if targetKeysDir == "" || len(bundledKeys) == 0 {
+		return rawFleetYAML
+	}
+	var doc map[string]any
+	if yaml.Unmarshal([]byte(rawFleetYAML), &doc) != nil {
+		return rawFleetYAML
+	}
+	nodesRaw, ok := doc["nodes"].([]any)
+	if !ok {
+		return rawFleetYAML
+	}
+	changed := false
+	for _, item := range nodesRaw {
+		if nodeMap, ok := item.(map[string]any); ok {
+			if kp, _ := nodeMap["key_path"].(string); kp != "" {
+				if base := filepath.Base(kp); bundledKeys[base] != nil {
+					if newPath := filepath.Join(targetKeysDir, base); newPath != kp {
+						nodeMap["key_path"], changed = newPath, true
+					}
+				}
+			}
+		}
+	}
+	if !changed {
+		return rawFleetYAML
+	}
+	if out, err := yaml.Marshal(doc); err == nil {
+		return string(out)
+	}
+	return rawFleetYAML
 }

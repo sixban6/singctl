@@ -4,7 +4,6 @@ package singbox
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -13,6 +12,8 @@ import (
 	"singctl/internal/logger"
 	"slices"
 	"strings"
+
+	json "github.com/goccy/go-json"
 )
 
 // BaseSnapshotPath 返回与 config.json 同目录的受管基线快照路径（例如 /etc/sing-box/.config.json.singctl-base）。
@@ -120,15 +121,11 @@ func MergeManualConfig(baseJSON, currentJSON, freshJSON string) (string, int, er
 	// 若升级后首次运行尚无历史 Base 快照，仅安全保留确定性的用户增量（如自定义新增 tag 的 inbound / ntp / endpoints）
 	if strings.TrimSpace(baseJSON) == "" {
 		changes := mergeWithoutBase(curRoot, freshRoot)
-		if changes == 0 {
-			out, err := PrettyJSON(mustMarshalJSON(freshRoot))
-			if err != nil {
+		out, err := marshalPrettyJSON(freshRoot)
+		if err != nil {
+			if changes == 0 {
 				return freshJSON, 0, nil
 			}
-			return out, 0, nil
-		}
-		out, err := PrettyJSON(mustMarshalJSON(freshRoot))
-		if err != nil {
 			return "", 0, err
 		}
 		return out, changes, nil
@@ -251,7 +248,7 @@ func MergeManualConfig(baseJSON, currentJSON, freshJSON string) (string, int, er
 		changes += mergeDNS3Way(bDNS, cDNS, fDNS, validOutbounds, validRuleSets)
 	}
 
-	out, err := PrettyJSON(mustMarshalJSON(freshRoot))
+	out, err := marshalPrettyJSON(freshRoot)
 	if err != nil {
 		return "", 0, err
 	}

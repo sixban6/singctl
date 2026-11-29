@@ -8,58 +8,32 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"singctl/internal/gateway"
+	"singctl/internal/platform/servicemgr"
+	"singctl/internal/safecommit"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-
-	"singctl/internal/gateway"
-	"singctl/internal/platform/servicemgr"
-	"singctl/internal/safecommit"
 )
 
-const (
-	// DefaultCheckTimeout 为单个体检算子的默认执行超时上限。
-	DefaultCheckTimeout = 5 * time.Second
+const DefaultCheckTimeout, failPenalty, warnPenalty = 5 * time.Second, 20, 8
 
-	failPenalty = 20
-	warnPenalty = 8
-)
-
-// Runner 维护有序、并发安全的 Checker 注册表并并发调度全链路体检。
 type Runner struct {
 	mu           sync.RWMutex
 	checkers     []Checker
 	checkTimeout time.Duration
 }
 
-// NewRunner 创建包含指定体检算子的 Runner（不传参时创建空注册表供按需 Register）。
 func NewRunner(checkers ...Checker) *Runner {
 	r := &Runner{checkTimeout: DefaultCheckTimeout}
 	r.Register(checkers...)
 	return r
 }
-
-// DefaultCheckers 返回全部 8 个内置全链路深度体检算子（按固定展示顺序排列）。
 func DefaultCheckers() []Checker {
-	return []Checker{
-		hardwareResourcesChecker{},
-		remoteLifelineChecker{},
-		firewallBackendChecker{},
-		policyRoutingChecker{},
-		hwOffloadConflictChecker{},
-		sandboxAndConfigChecker{},
-		dnsAntiHijackChecker{},
-		dualStackConnectivityChecker{},
-	}
+	return []Checker{hardwareResourcesChecker{}, remoteLifelineChecker{}, firewallBackendChecker{}, policyRoutingChecker{}, hwOffloadConflictChecker{}, sandboxAndConfigChecker{}, dnsAntiHijackChecker{}, dualStackConnectivityChecker{}}
 }
-
-// NewDefaultRunner 创建已注册全部 8 个内置深度体检算子的默认 Runner。
-func NewDefaultRunner() *Runner {
-	return NewRunner(DefaultCheckers()...)
-}
-
-// Register 按顺序追加一个或多个自定义 Checker。
+func NewDefaultRunner() *Runner { return NewRunner(DefaultCheckers()...) }
 func (r *Runner) Register(checkers ...Checker) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -69,15 +43,11 @@ func (r *Runner) Register(checkers ...Checker) {
 		}
 	}
 }
-
-// Checkers 返回已注册 Checker 的只读副本。
 func (r *Runner) Checkers() []Checker {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return slices.Clone(r.checkers)
 }
-
-// SetCheckTimeout 调整单项体检超时时间（供测试注入短超时）。
 func (r *Runner) SetCheckTimeout(d time.Duration) {
 	if d <= 0 {
 		return
@@ -86,38 +56,22 @@ func (r *Runner) SetCheckTimeout(d time.Duration) {
 	defer r.mu.Unlock()
 	r.checkTimeout = d
 }
-
-// Run 并发执行全部已注册 Checker，按注册顺序汇总评分与总体状态。
 func (r *Runner) Run(ctx context.Context, env *Env) Report {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-
 	r.mu.RLock()
-	snapshot := slices.Clone(r.checkers)
-	timeout := cmp.Or(r.checkTimeout, DefaultCheckTimeout)
+	snapshot, timeout := slices.Clone(r.checkers), cmp.Or(r.checkTimeout, DefaultCheckTimeout)
 	r.mu.RUnlock()
-
 	resolved := env.withDefaults()
 	wallStart := time.Now()
-	checkedAt := resolved.NowFunc().Format("2006-01-02 15:04:05")
-
 	results := make([]CheckResult, len(snapshot))
 	var wg sync.WaitGroup
 	for i, chk := range snapshot {
-		wg.Go(func() {
-			results[i] = runSingleChecker(ctx, chk, resolved, timeout)
-		})
+		wg.Go(func() { results[i] = runSingleChecker(ctx, chk, resolved, timeout) })
 	}
 	wg.Wait()
-
-	rep := Report{
-		Score:      100,
-		Overall:    StatusPass,
-		DurationMs: time.Since(wallStart).Milliseconds(),
-		CheckedAt:  checkedAt,
-		Checks:     results,
-	}
+	rep := Report{Score: 100, Overall: StatusPass, DurationMs: time.Since(wallStart).Milliseconds(), CheckedAt: resolved.NowFunc().Format("2006-01-02 15:04:05"), Checks: results}
 	for _, res := range results {
 		switch res.Status {
 		case StatusPass:
@@ -130,7 +84,6 @@ func (r *Runner) Run(ctx context.Context, env *Env) Report {
 			rep.Skipped++
 		}
 	}
-
 	rep.Score = max(0, min(100, 100-(rep.Failed*failPenalty)-(rep.Warnings*warnPenalty)))
 	switch {
 	case rep.Failed > 0:
@@ -144,8 +97,6 @@ func (r *Runner) Run(ctx context.Context, env *Env) Report {
 	}
 	return rep
 }
-
-// Fix 根据体检报告中的 FixAction 派发快捷修复动作。
 func (r *Runner) Fix(ctx context.Context, env *Env, action string) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -154,12 +105,10 @@ func (r *Runner) Fix(ctx context.Context, env *Env, action string) (string, erro
 	if act == "" {
 		return "", errors.New("quick-fix action must not be empty")
 	}
-
 	resolved := env.withDefaults()
 	if fn, ok := resolved.QuickFixHandlers[act]; ok && fn != nil {
 		return fn(ctx)
 	}
-
 	switch act {
 	case "protect-tailscale-oom":
 		st, err := safecommit.ProtectTailscaledOOM(resolved.ProcRoot)
@@ -173,49 +122,40 @@ func (r *Runner) Fix(ctx context.Context, env *Env, action string) (string, erro
 		return "", fmt.Errorf("unsupported quick-fix action: %q", act)
 	}
 }
-
+func runCmdFail(ctx context.Context, env *Env, name string, args ...string) error {
+	if out, err := env.RunCmd(ctx, name, args...); err != nil {
+		if detail := strings.TrimSpace(string(out)); detail != "" {
+			return fmt.Errorf("%s %s 失败: %w (%s)", name, strings.Join(args, " "), err, detail)
+		}
+		return fmt.Errorf("%s %s 失败: %w", name, strings.Join(args, " "), err)
+	}
+	return nil
+}
 func disableFlowOffloadFix(ctx context.Context, env *Env) (string, error) {
 	if !env.lookPathOK("uci") {
 		return "", errors.New("未找到 uci 命令，仅支持 OpenWrt / ImmortalWrt 宿主机关闭 UCI 流量卸载")
 	}
-	uciSteps := [][]string{
-		{"set", "firewall.@defaults[0].flow_offloading=0"},
-		{"set", "firewall.@defaults[0].flow_offloading_hw=0"},
-		{"commit", "firewall"},
-	}
-	for _, args := range uciSteps {
-		if out, err := env.RunCmd(ctx, "uci", args...); err != nil {
-			detail := strings.TrimSpace(string(out))
-			if detail != "" {
-				return "", fmt.Errorf("uci %s 失败: %w (%s)", strings.Join(args, " "), err, detail)
+	commitUCI := func(pkg string, sets ...string) error {
+		for _, kv := range sets {
+			if err := runCmdFail(ctx, env, "uci", "set", kv); err != nil {
+				return err
 			}
-			return "", fmt.Errorf("uci %s 失败: %w", strings.Join(args, " "), err)
 		}
+		return runCmdFail(ctx, env, "uci", "commit", pkg)
 	}
-
-	turboPath := "/etc/config/turboacc"
-	hookPath := "/sys/kernel/debug/hnat/hook_toggle"
-	modulesPath := "/proc/modules"
-	sfeTogglePath := "/sys/fast_classifier/skip_to_bridge_ingress"
-	if env.ProcRoot != "" {
-		turboPath = filepath.Join(env.ProcRoot, "etc/config/turboacc")
-		hookPath = filepath.Join(env.ProcRoot, "sys/kernel/debug/hnat/hook_toggle")
-		modulesPath = filepath.Join(env.ProcRoot, "modules")
-		sfeTogglePath = filepath.Join(env.ProcRoot, "sys/fast_classifier/skip_to_bridge_ingress")
+	if err := commitUCI("firewall", "firewall.@defaults[0].flow_offloading=0", "firewall.@defaults[0].flow_offloading_hw=0"); err != nil {
+		return "", err
 	}
+	pPath := func(rel, def string) string {
+		if env.ProcRoot != "" {
+			return filepath.Join(env.ProcRoot, rel)
+		}
+		return def
+	}
+	turboPath, hookPath, modulesPath, sfeTogglePath := pPath("etc/config/turboacc", "/etc/config/turboacc"), pPath("sys/kernel/debug/hnat/hook_toggle", "/sys/kernel/debug/hnat/hook_toggle"), pPath("modules", "/proc/modules"), pPath("sys/fast_classifier/skip_to_bridge_ingress", "/sys/fast_classifier/skip_to_bridge_ingress")
 	if _, err := env.ReadFile(turboPath); err == nil {
-		for _, args := range [][]string{
-			{"set", "turboacc.config.fastpath=none"},
-			{"set", "turboacc.config.fastpath_mh_eth_hnat=0"},
-			{"commit", "turboacc"},
-		} {
-			if out, uErr := env.RunCmd(ctx, "uci", args...); uErr != nil {
-				detail := strings.TrimSpace(string(out))
-				if detail != "" {
-					return "", fmt.Errorf("uci %s 失败: %w (%s)", strings.Join(args, " "), uErr, detail)
-				}
-				return "", fmt.Errorf("uci %s 失败: %w", strings.Join(args, " "), uErr)
-			}
+		if err := commitUCI("turboacc", "turboacc.config.fastpath=none", "turboacc.config.fastpath_mh_eth_hnat=0"); err != nil {
+			return "", err
 		}
 	}
 	writeFn := env.WriteFile
@@ -237,19 +177,12 @@ func disableFlowOffloadFix(ctx context.Context, env *Env) (string, error) {
 			}
 		}
 	}
-
-	// 优先使用 fw4 reload 温和重载 inet fw4 表，绝不触碰 inet sing-box 透明代理表以保障零断网。
 	if env.lookPathOK("fw4") {
-		if out, err := env.RunCmd(ctx, "fw4", "reload"); err != nil {
-			detail := strings.TrimSpace(string(out))
-			if detail != "" {
-				return "", fmt.Errorf("fw4 reload 失败: %w (%s)", err, detail)
-			}
-			return "", fmt.Errorf("fw4 reload 失败: %w", err)
+		if err := runCmdFail(ctx, env, "fw4", "reload"); err != nil {
+			return "", err
 		}
 		return "已关闭 OpenWrt UCI 软/硬件流量卸载并通过 fw4 reload 平滑生效（sing-box 透明代理表零中断）", nil
 	}
-
 	mgr := env.ServiceManager
 	if mgr == nil {
 		mgr = servicemgr.Detect(nil)
@@ -259,54 +192,33 @@ func disableFlowOffloadFix(ctx context.Context, env *Env) (string, error) {
 	}
 	return "已关闭 OpenWrt UCI 软/硬件流量卸载并重载 firewall 服务生效", nil
 }
-
 func runSingleChecker(parentCtx context.Context, chk Checker, env *Env, timeout time.Duration) CheckResult {
 	cCtx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
-
 	start := time.Now()
 	resCh := make(chan CheckResult, 1)
 	go func() {
 		defer func() {
 			if rec := recover(); rec != nil {
-				resCh <- CheckResult{
-					ID:      chk.ID(),
-					Title:   chk.ID(),
-					Status:  StatusFail,
-					Summary: "体检算子发生内部异常",
-					Detail:  fmt.Sprintf("panic: %v", rec),
-				}
+				resCh <- CheckResult{ID: chk.ID(), Title: chk.ID(), Status: StatusFail, Summary: "体检算子发生内部异常", Detail: fmt.Sprintf("panic: %v", rec)}
 			}
 		}()
 		resCh <- chk.Run(cCtx, env)
 	}()
-
 	var res CheckResult
 	select {
 	case res = <-resCh:
 	case <-cCtx.Done():
-		status := StatusWarn
-		summary := fmt.Sprintf("检查超时（超过 %s）", timeout)
+		status, summary := StatusWarn, fmt.Sprintf("检查超时（超过 %s）", timeout)
 		if errors.Is(parentCtx.Err(), context.Canceled) {
-			status = StatusSkip
-			summary = "检查已取消"
+			status, summary = StatusSkip, "检查已取消"
 		}
-		res = CheckResult{
-			ID:      chk.ID(),
-			Title:   chk.ID(),
-			Status:  status,
-			Summary: summary,
-			Detail:  cCtx.Err().Error(),
-		}
+		res = CheckResult{ID: chk.ID(), Title: chk.ID(), Status: status, Summary: summary, Detail: cCtx.Err().Error()}
 	}
-
 	res.ID = cmp.Or(res.ID, chk.ID())
-	if res.Status == "" {
-		res.Status = StatusSkip
-	}
-	elapsed := time.Since(start).Milliseconds()
+	res.Status = cmp.Or(res.Status, StatusSkip)
 	if res.DurationMs <= 0 {
-		res.DurationMs = elapsed
+		res.DurationMs = time.Since(start).Milliseconds()
 	}
 	return res
 }

@@ -47,15 +47,28 @@ func fetchEndpointConnections(ctx context.Context, client *clashapi.Client, endp
 	return &snap, nil
 }
 
-func computeConnByteDelta(cursors map[string]connByteCursor, conn clashConnection, nowUnix int64) (deltaUp, deltaDown int64, isNew bool) {
+func computeConnByteDelta(cursors map[string]connByteCursor, conn clashConnection, now time.Time) (deltaUp, deltaDown int64, isNew bool, startTime time.Time, startLabel string) {
 	prev, seen := cursors[conn.ID]
+	startParsed := prev.StartParsed
+	startTime = prev.StartTime
+	startLabel = prev.StartLabel
+	if !seen || !startParsed {
+		if st, ok := parseConnStartTime(conn.Start); ok {
+			startTime = st
+			startLabel = st.In(now.Location()).Format("15:04:05")
+		}
+		startParsed = true
+	}
 	cursors[conn.ID] = connByteCursor{
-		Upload:   conn.Upload,
-		Download: conn.Download,
-		SeenUnix: nowUnix,
+		Upload:      conn.Upload,
+		Download:    conn.Download,
+		SeenUnix:    now.Unix(),
+		StartTime:   startTime,
+		StartLabel:  startLabel,
+		StartParsed: startParsed,
 	}
 	if !seen {
-		return conn.Upload, conn.Download, true
+		return conn.Upload, conn.Download, true, startTime, startLabel
 	}
 	deltaUp = conn.Upload
 	if conn.Upload >= prev.Upload {
@@ -65,10 +78,48 @@ func computeConnByteDelta(cursors map[string]connByteCursor, conn clashConnectio
 	if conn.Download >= prev.Download {
 		deltaDown = conn.Download - prev.Download
 	}
-	return deltaUp, deltaDown, false
+	return deltaUp, deltaDown, false, startTime, startLabel
+}
+
+func chainsMatchReversed(existing, raw []string) bool {
+	if len(existing) == 0 {
+		return false
+	}
+	ei := 0
+	for i := len(raw) - 1; i >= 0; i-- {
+		hop := strings.TrimSpace(raw[i])
+		if hop == "" {
+			continue
+		}
+		// 快速检查是否已在 existing[:ei] 中出现过（典型链路长度 1~4）
+		dup := false
+		for j := 0; j < ei; j++ {
+			if existing[j] == hop {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		if ei >= len(existing) || existing[ei] != hop {
+			return false
+		}
+		ei++
+	}
+	return ei == len(existing)
 }
 
 func dedupReverseChains(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	if len(raw) == 1 {
+		if hop := strings.TrimSpace(raw[0]); hop != "" {
+			return []string{hop}
+		}
+		return nil
+	}
 	chains := make([]string, 0, len(raw))
 	for i := len(raw) - 1; i >= 0; i-- {
 		hop := strings.TrimSpace(raw[i])
@@ -77,6 +128,17 @@ func dedupReverseChains(raw []string) []string {
 		}
 	}
 	return chains
+}
+
+func ruleMatchesEntry(existing, rule, payload string) bool {
+	if payload == "" {
+		return existing == rule
+	}
+	return len(existing) == len(rule)+len(payload)+2 &&
+		strings.HasPrefix(existing, rule) &&
+		existing[len(rule)] == '(' &&
+		strings.HasPrefix(existing[len(rule)+1:], payload) &&
+		existing[len(existing)-1] == ')'
 }
 
 func updateFlowEntryMetadata(
@@ -105,20 +167,20 @@ func updateFlowEntryMetadata(
 			entry.Outbound = conn.Chains[0]
 			mutated = true
 		}
-		if chains := dedupReverseChains(conn.Chains); len(chains) > 0 && !slices.Equal(entry.Chains, chains) {
-			entry.Chains = chains
-			mutated = true
+		if !chainsMatchReversed(entry.Chains, conn.Chains) {
+			if chains := dedupReverseChains(conn.Chains); len(chains) > 0 && !slices.Equal(entry.Chains, chains) {
+				entry.Chains = chains
+				mutated = true
+			}
 		}
 	}
-	if conn.Rule != "" {
+	if conn.Rule != "" && !ruleMatchesEntry(entry.Rule, conn.Rule, conn.RulePayload) {
 		newRule := conn.Rule
 		if conn.RulePayload != "" {
 			newRule = conn.Rule + "(" + conn.RulePayload + ")"
 		}
-		if entry.Rule != newRule {
-			entry.Rule = newRule
-			mutated = true
-		}
+		entry.Rule = newRule
+		mutated = true
 	}
 	if devInfo, ok := devDir[srcIP]; ok && (entry.DeviceName != devInfo.Name || entry.DeviceMAC != devInfo.MAC) {
 		entry.DeviceName = devInfo.Name
@@ -128,14 +190,14 @@ func updateFlowEntryMetadata(
 	return mutated
 }
 
-func recordNewConnArrival(entry *persistedFlowEntry, connStart string, nowUnix int64, isNight bool, deltaUp int64) {
+func recordNewConnArrival(entry *persistedFlowEntry, connStartTime time.Time, nowUnix int64, isNight bool, deltaUp int64) {
 	entry.ConnCount++
 	if isNight && deltaUp > 0 {
 		entry.NightHits++
 	}
 	connStartUnix := nowUnix
-	if parsedStart, err := time.Parse(time.RFC3339Nano, connStart); err == nil {
-		connStartUnix = parsedStart.Unix()
+	if !connStartTime.IsZero() {
+		connStartUnix = connStartTime.Unix()
 	}
 	entry.ArrivalsUnix = append(entry.ArrivalsUnix, connStartUnix)
 	if len(entry.ArrivalsUnix) > maxArrivalSamples {
@@ -150,18 +212,26 @@ const (
 	maxActiveDetailsPerFlow = 8
 )
 
-func buildActiveConnDetail(conn clashConnection, upBps, downBps float64, now time.Time) ActiveConnDetail {
-	rule := strings.TrimSpace(conn.Rule)
-	if rule != "" && strings.TrimSpace(conn.RulePayload) != "" {
-		rule = rule + "(" + strings.TrimSpace(conn.RulePayload) + ")"
+func buildActiveConnDetail(conn clashConnection, startTime time.Time, startLabel string, cachedChains []string, cachedRule string, upBps, downBps float64, now time.Time) ActiveConnDetail {
+	rule := cachedRule
+	if rule == "" {
+		rule = strings.TrimSpace(conn.Rule)
+		if rule != "" && strings.TrimSpace(conn.RulePayload) != "" {
+			rule = rule + "(" + strings.TrimSpace(conn.RulePayload) + ")"
+		}
 	}
 	var durSec int64
-	var startLabel string
-	if st, ok := parseConnStartTime(conn.Start); ok {
-		startLabel = st.In(now.Location()).Format("15:04:05")
-		if d := int64(now.Sub(st).Seconds()); d > 0 {
+	if !startTime.IsZero() {
+		if startLabel == "" {
+			startLabel = startTime.In(now.Location()).Format("15:04:05")
+		}
+		if d := int64(now.Sub(startTime).Seconds()); d > 0 {
 			durSec = d
 		}
+	}
+	chains := cachedChains
+	if len(chains) == 0 && len(conn.Chains) > 0 {
+		chains = dedupReverseChains(conn.Chains)
 	}
 	return ActiveConnDetail{
 		ID:          conn.ID,
@@ -170,7 +240,7 @@ func buildActiveConnDetail(conn clashConnection, upBps, downBps float64, now tim
 		DestPort:    strings.TrimSpace(conn.Metadata.DestinationPort),
 		InboundType: strings.TrimSpace(conn.Metadata.Type),
 		Rule:        rule,
-		Chains:      dedupReverseChains(conn.Chains),
+		Chains:      chains,
 		Upload:      conn.Upload,
 		Download:    conn.Download,
 		UploadBps:   math.Round(upBps*10) / 10,
@@ -196,6 +266,7 @@ func computeConnLiveRate(
 	hadPrev bool,
 	lastPollAt time.Time,
 	conn clashConnection,
+	connStart time.Time,
 	now time.Time,
 ) (upBps, downBps float64) {
 	if hadPrev {
@@ -215,8 +286,7 @@ func computeConnLiveRate(
 	if lastPollAt.IsZero() {
 		return 0, 0
 	}
-	connStart, ok := parseConnStartTime(conn.Start)
-	if !ok || !connStart.After(lastPollAt) || connStart.After(now) {
+	if connStart.IsZero() || !connStart.After(lastPollAt) || connStart.After(now) {
 		return 0, 0
 	}
 	dt := max(1.0, now.Sub(connStart).Seconds())
@@ -238,7 +308,6 @@ func (c *Collector) ingestConnectionsLocked(
 	engine *NonlinearEngine,
 	now time.Time,
 ) bool {
-	nowUnix := now.Unix()
 	hour := now.Hour()
 	isNight := hour >= 1 && hour <= 5
 	mutated := false
@@ -257,7 +326,7 @@ func (c *Collector) ingestConnectionsLocked(
 	profileSamples := make([]profileConnDelta, 0, len(conns))
 
 	for _, conn := range conns {
-		flowKey, changed, pSample, hasSample := ingestSingleConnection(state, conn, devDir, selfIPs, activeByKey, engine, nowUnix, isNight)
+		flowKey, changed, pSample, hasSample, startTime, startLabel, cachedChains, cachedRule := ingestSingleConnection(state, conn, devDir, selfIPs, activeByKey, engine, now, isNight)
 		if changed {
 			mutated = true
 		}
@@ -270,7 +339,7 @@ func (c *Collector) ingestConnectionsLocked(
 		var upBps, downBps float64
 		if !debounceRapidPoll {
 			prev, hadPrev := c.connRateCursors[conn.ID]
-			upBps, downBps = computeConnLiveRate(prev, hadPrev, c.lastPollAt, conn, now)
+			upBps, downBps = computeConnLiveRate(prev, hadPrev, c.lastPollAt, conn, startTime, now)
 			if upBps > 0 || downBps > 0 {
 				cur := nextRates[flowKey]
 				cur.upBps += upBps
@@ -283,7 +352,7 @@ func (c *Collector) ingestConnectionsLocked(
 				SampleAt: now,
 			}
 		}
-		nextDetails[flowKey] = append(nextDetails[flowKey], buildActiveConnDetail(conn, upBps, downBps, now))
+		nextDetails[flowKey] = append(nextDetails[flowKey], buildActiveConnDetail(conn, startTime, startLabel, cachedChains, cachedRule, upBps, downBps, now))
 	}
 
 	for key, list := range nextDetails {
@@ -329,31 +398,32 @@ func ingestSingleConnection(
 	selfIPs map[string]bool,
 	activeByKey map[string][]string,
 	engine *NonlinearEngine,
-	nowUnix int64,
+	now time.Time,
 	isNight bool,
-) (string, bool, profileConnDelta, bool) {
+) (string, bool, profileConnDelta, bool, time.Time, string, []string, string) {
+	nowUnix := now.Unix()
 	rawSrc := cmp.Or(strings.TrimSpace(conn.Metadata.SourceIP), "127.0.0.1")
 	srcIP := normalizeSourceDeviceIP(rawSrc, selfIPs, devDir)
 	rawHost, destIP, target, isDirectIP := resolveConnTarget(conn)
 	if target == "" {
-		return "", false, profileConnDelta{}, false
+		return "", false, profileConnDelta{}, false, time.Time{}, "", nil, ""
 	}
 	if len(conn.Chains) > 0 && strings.EqualFold(conn.Chains[0], "block") {
-		return "", false, profileConnDelta{}, false
+		return "", false, profileConnDelta{}, false, time.Time{}, "", nil, ""
 	}
 	if engine != nil && engine.IsBlocked(srcIP, target) {
-		return "", false, profileConnDelta{}, false
+		return "", false, profileConnDelta{}, false, time.Time{}, "", nil, ""
 	}
 
-	network := strings.ToLower(cmp.Or(strings.TrimSpace(conn.Metadata.Network), "tcp"))
+	network := toLowerASCIIFast(cmp.Or(strings.TrimSpace(conn.Metadata.Network), "tcp"))
 	destPort, _ := strconv.Atoi(strings.TrimSpace(conn.Metadata.DestinationPort))
-	deltaUp, deltaDown, isNewConn := computeConnByteDelta(state.ConnCursors, conn, nowUnix)
+	deltaUp, deltaDown, isNewConn, connStart, startLabel := computeConnByteDelta(state.ConnCursors, conn, now)
 
 	key := srcIP + "|" + target + "|" + network
 	activeByKey[key] = append(activeByKey[key], conn.ID)
 
 	firstSeenCandidate := nowUnix
-	if connStart, ok := parseConnStartTime(conn.Start); ok {
+	if !connStart.IsZero() {
 		startUnix := connStart.Unix()
 		if startUnix > 0 && startUnix < nowUnix && nowUnix-startUnix <= maxValidConnStartAge {
 			firstSeenCandidate = startUnix
@@ -388,15 +458,22 @@ func ingestSingleConnection(
 		mutated = true
 	}
 	if isNewConn {
-		recordNewConnArrival(entry, conn.Start, nowUnix, isNight, deltaUp)
+		recordNewConnArrival(entry, connStart, nowUnix, isNight, deltaUp)
+	}
+	hasSample := deltaUp > 0 || deltaDown > 0 || isNewConn
+	if !hasSample {
+		return key, mutated, profileConnDelta{}, false, connStart, startLabel, entry.Chains, entry.Rule
 	}
 	outbound := ""
 	if len(conn.Chains) > 0 {
 		outbound = conn.Chains[0]
 	}
-	ruleStr := strings.TrimSpace(conn.Rule)
-	if ruleStr != "" && strings.TrimSpace(conn.RulePayload) != "" {
-		ruleStr = ruleStr + "(" + strings.TrimSpace(conn.RulePayload) + ")"
+	ruleStr := entry.Rule
+	if ruleStr == "" {
+		ruleStr = strings.TrimSpace(conn.Rule)
+		if ruleStr != "" && strings.TrimSpace(conn.RulePayload) != "" {
+			ruleStr = ruleStr + "(" + strings.TrimSpace(conn.RulePayload) + ")"
+		}
 	}
 	sample := profileConnDelta{
 		DeviceIP:     srcIP,
@@ -405,7 +482,7 @@ func ingestSingleConnection(
 		Target:       target,
 		RawHost:      rawHost,
 		DestIP:       destIP,
-		Rule:         cmp.Or(entry.Rule, ruleStr),
+		Rule:         ruleStr,
 		Outbound:     cmp.Or(entry.Outbound, outbound),
 		DeltaUp:      deltaUp,
 		DeltaDown:    deltaDown,
@@ -413,7 +490,7 @@ func ingestSingleConnection(
 		ArrivalCount: len(entry.ArrivalsUnix),
 		IntervalCV:   computeIntervalCV(entry.ArrivalsUnix),
 	}
-	return key, mutated, sample, deltaUp > 0 || deltaDown > 0 || isNewConn
+	return key, mutated, sample, true, connStart, startLabel, entry.Chains, entry.Rule
 }
 
 // computeIntervalCV 计算建连时间序列的间隔变异系数 CV = sigma / mu。

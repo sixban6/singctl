@@ -1,16 +1,23 @@
-// 文件职责：提供 Tailscale 软件包安装、合体软链接部署、在线热切换启动与停止编排。
+// 文件职责：提供 Tailscale 软件包安装、低内存服务护栏、启停热重配、内核 TUN/UDP GRO、OpenWrt UCI 与状态聚合。
 package tailscale
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
+	"maps"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"singctl/internal/common/fsx"
@@ -23,9 +30,7 @@ import (
 	"singctl/internal/platform/servicemgr"
 )
 
-const (
-	installDir = "/usr/sbin"
-)
+const installDir = "/usr/sbin"
 
 type Tailscale struct {
 	httpClient   *http.Client
@@ -33,92 +38,70 @@ type Tailscale struct {
 	DownloadURL  string
 	config       *config.TailscaleConfig
 }
+type StartOptions struct {
+	AdvertiseExitNode, IsMainRouter, Reconfigure bool
+	AcceptRoutesOverride                         *bool
+}
+type tsVersionCacheEntry struct {
+	mtimeNano, size int64
+	version         string
+}
+
+var (
+	tsVersionCacheMu            sync.Mutex
+	tsVersionCache              = make(map[string]tsVersionCacheEntry)
+	tsCGNATPrefix, tsULA6Prefix = netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+	tsArchAliases               = map[string]string{"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64", "armv7l": "arm", "armv7": "arm", "i386": "386", "i686": "386"}
+)
+
+type BackendStatus struct {
+	Running, AcceptRoutes, NeedsLogin         bool
+	State, Mode, LiveSubnets, SelfIP, AuthURL string
+}
+type HostStatusOptions struct {
+	BinPath, ConfiguredSubnets string
+	LocalAPI                   *UnixLocalAPIClient
+	AuthKeyConfigured          bool
+	DaemonProcProbe            func() bool
+}
 
 func New(downloadURL string, config *config.TailscaleConfig) *Tailscale {
-	return &Tailscale{
-		httpClient:   http.DefaultClient,
-		OpenWrtCheck: sysinfo.IsOpenWrt,
-		DownloadURL:  downloadURL,
-		config:       config,
-	}
+	return &Tailscale{httpClient: http.DefaultClient, OpenWrtCheck: sysinfo.IsOpenWrt, DownloadURL: downloadURL, config: config}
 }
-
-// SelectTailscaleAsset 过滤合适的 Tailscale 发布包
-func (t *Tailscale) SelectTailscaleAsset(assetName string) bool {
-	arch, err := t.GetSystemArchitecture()
-	if err != nil {
-		arch = "amd64" // fallback
-	}
-	return SelectTailscaleAssetForArch(assetName, arch)
-}
-
-// GetSystemArchitecture 检测系统架构并映射到 Tailscale 的架构命名
 func (t *Tailscale) GetSystemArchitecture() (string, error) {
 	out, err := exec.Command("uname", "-m").Output()
 	if err != nil {
 		return "", fmt.Errorf("failed to detect architecture: %w", err)
 	}
-
-	arch := strings.TrimSpace(string(out))
-
-	// 映射系统架构到 Tailscale 的架构命名
-	switch arch {
-	case "x86_64", "amd64":
-		return "amd64", nil
-	case "aarch64", "arm64":
-		return "arm64", nil
-	case "armv7l", "armv7":
-		return "arm", nil
-	case "i386", "i686":
-		return "386", nil
-	default:
-		return "", fmt.Errorf("unsupported architecture: %s", arch)
+	raw := strings.TrimSpace(string(out))
+	if arch, ok := tsArchAliases[raw]; ok {
+		return arch, nil
 	}
+	return "", fmt.Errorf("unsupported architecture: %s", raw)
 }
-
+func (t *Tailscale) serviceMgr(isOpenWrt bool) (servicemgr.Manager, string) {
+	if isOpenWrt {
+		return servicemgr.NewProcd(nil, filepath.Dir(constant.TailscaleInitdScript)), filepath.Base(constant.TailscaleInitdScript)
+	}
+	return servicemgr.NewSystemd(nil), "tailscaled.service"
+}
 func (t *Tailscale) Install() error {
 	logger.Info("Starting Tailscale installation...")
-
 	ctx := context.Background()
-
 	tempDir, err := os.MkdirTemp("", "tailscale-install-*")
 	if err != nil {
 		return fmt.Errorf("create temp dir: %w", err)
 	}
 	defer os.RemoveAll(tempDir)
-
-	// 直连获取发布元数据（信任锚，不走镜像）；压缩包按连通性选择直连/镜像
-	mirror := ""
-	if !netx.CheckGoogleConnectivity() {
-		mirror = t.DownloadURL
-		logger.Info("Google appears unreachable, applying mirror config: %s", mirror)
-	}
-	client := releasepkg.NewClient(mirror)
-	client.DirectFirst = netx.CheckGoogleConnectivity()
-	info, sourceRepo, _, err := fetchTailscaleReleaseInfo(ctx, client)
+	client := t.newReleaseClient(nil)
+	arch, err := t.resolveArch("")
 	if err != nil {
-		return fmt.Errorf("无法直连 GitHub API 获取 tailscale 发布信息（为保证供应链安全，元数据不走镜像）: %w", err)
-	}
-
-	var asset *releasepkg.Asset
-	for i := range info.Assets {
-		if t.SelectTailscaleAsset(info.Assets[i].Name) {
-			asset = &info.Assets[i]
-			break
-		}
-	}
-	if asset == nil {
 		return fmt.Errorf("no suitable asset found for OS: %s, Arch: %s", runtime.GOOS, runtime.GOARCH)
 	}
-
-	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(asset.Digest)), "sha256:") {
-		if sums, err := client.FetchChecksums(ctx, sourceRepo, info.TagName, nil, info); err == nil {
-			if sum, ok := sums[asset.Name]; ok && sum != "" {
-				asset.Digest = "sha256:" + sum
-			}
-		}
+	_, asset, _, err := resolveTailscaleReleaseAsset(ctx, client, arch)
+	if err != nil {
+		return err
 	}
-
 	res, err := client.Download(ctx, *asset, tempDir)
 	if err != nil {
 		return fmt.Errorf("download tailscale failed: %w", err)
@@ -128,111 +111,56 @@ func (t *Tailscale) Install() error {
 	} else if res.ViaMirror {
 		logger.Warn("⚠️ tailscale 经镜像下载；官方元数据无 digest，仅按大小校验（%d 字节），无法进行加密校验", asset.Size)
 	}
-
 	extractDir := filepath.Join(tempDir, "extracted")
 	if err := releasepkg.Extract(res.Path, extractDir); err != nil {
 		return fmt.Errorf("extract tailscale archive failed: %w", err)
 	}
 	_ = os.Remove(res.Path)
-
 	tsBin, err := fsx.FindExecutable(extractDir, "tailscale")
 	if err != nil {
 		return fmt.Errorf("tailscale binary not found: %w", err)
 	}
-
 	tsdBin, err := fsx.FindExecutable(extractDir, "tailscaled")
 	if err != nil {
 		return fmt.Errorf("tailscaled binary not found: %w", err)
 	}
-
 	if err := InstallTailscaleBinaries(tsBin, tsdBin, installDir); err != nil {
 		return err
 	}
-
-	isOpenWrt := t.OpenWrtCheck()
-	logger.Info("Checking for kmod-tun...")
-	hasTun := CheckTunModule()
-	if hasTun {
-		logger.Info("kmod-tun detected, using Scheme 2 (Kernel Mode)")
-	} else {
-		logger.Info("kmod-tun NOT detected, using Scheme 1 (Userspace Mode)")
-	}
-
+	isOpenWrt, hasTun := t.OpenWrtCheck(), CheckTunModule()
+	logger.Info("Checking for kmod-tun... (%v)", hasTun)
 	if isOpenWrt {
-		logger.Info("Creating procd init script...")
-		if err := CreateInitScript(hasTun); err != nil {
-			return err
-		}
-		mgr := servicemgr.NewProcd(nil, filepath.Dir(constant.TailscaleInitdScript))
-		svcName := filepath.Base(constant.TailscaleInitdScript)
-		logger.Info("Enabling and starting service...")
-		if err := mgr.Enable(ctx, svcName); err != nil {
-			return fmt.Errorf("enable service failed: %w", err)
-		}
-		if err := mgr.Start(ctx, svcName); err != nil {
-			return fmt.Errorf("start service failed: %w", err)
-		}
+		err = CreateInitScript(hasTun)
 	} else {
-		logger.Info("Creating systemd service script...")
-		if err := createSystemdScript(hasTun); err != nil {
-			return err
+		_ = os.MkdirAll("/var/lib/tailscale", 0700)
+		_ = os.MkdirAll("/var/run/tailscale", 0755)
+		if err = os.WriteFile(constant.TailscaleSystemdService, []byte(RenderSystemdScriptWithMem(hasTun, sysinfo.TotalRAMBytes())), 0644); err != nil {
+			return fmt.Errorf("write systemd script failed: %w", err)
 		}
-		mgr := servicemgr.NewSystemd(nil)
-		logger.Info("Enabling and starting service via servicemgr...")
-		if err := mgr.DaemonReload(ctx); err != nil {
-			logger.Warn("systemctl daemon-reload failed: %v", err)
-		}
-		if err := mgr.Enable(ctx, "tailscaled.service"); err != nil {
-			return fmt.Errorf("enable tailscaled service failed: %w", err)
-		}
-		if err := mgr.Start(ctx, "tailscaled.service"); err != nil {
-			return fmt.Errorf("start tailscaled service failed: %w", err)
+		if rErr := servicemgr.NewSystemd(nil).DaemonReload(ctx); rErr != nil {
+			logger.Warn("systemctl daemon-reload failed: %v", rErr)
 		}
 	}
-
+	if err != nil {
+		return err
+	}
+	mgr, svcName := t.serviceMgr(isOpenWrt)
+	if err := mgr.Enable(ctx, svcName); err != nil {
+		return fmt.Errorf("enable service failed: %w", err)
+	}
+	if err := mgr.Start(ctx, svcName); err != nil {
+		return fmt.Errorf("start service failed: %w", err)
+	}
 	logger.Success("Tailscale installed successfully")
-	logger.Info("Run 'singctl start tailscale' to configure and authenticate your device")
 	return nil
 }
-
-// StartOptions 控制 Tailscale 启动或在线热重配行为。
-type StartOptions struct {
-	AdvertiseExitNode    bool
-	IsMainRouter         bool
-	AcceptRoutesOverride *bool
-	Reconfigure          bool // 运行中时强制执行 tailscale up --reset 热切换模式/路由参数
-}
-
-// StartWithOptions 按给定选项启动 Tailscale；当 Reconfigure=true 时，允许在已 Running 状态在线热切换模式。
 func (t *Tailscale) StartWithOptions(opts StartOptions) error {
-	advertiseExitNode := opts.AdvertiseExitNode
-	IsMainRouter := opts.IsMainRouter
-	acceptRoutesOverride := opts.AcceptRoutesOverride
-
-	logger.Info("Starting Tailscale configuration...")
-
-	hasTun := CheckTunModule()
-	if hasTun {
-		logger.Info("kmod-tun detected, configuring for Kernel Mode")
-	} else {
-		logger.Info("kmod-tun NOT detected, configuring for Userspace Mode")
-	}
-
+	logger.Info("Starting Tailscale configuration (tun=%v)...", CheckTunModule())
 	isOpenWrt := t.OpenWrtCheck()
-
-	logger.Info("Ensuring tailscaled service is running...")
-	svcCtx := context.Background()
-	if isOpenWrt {
-		mgr := servicemgr.NewProcd(nil, filepath.Dir(constant.TailscaleInitdScript))
-		if err := mgr.Start(svcCtx, filepath.Base(constant.TailscaleInitdScript)); err != nil {
-			logger.Warn("Failed to start tailscaled service: %v", err)
-		}
-	} else {
-		if err := servicemgr.NewSystemd(nil).Start(svcCtx, "tailscaled.service"); err != nil {
-			logger.Warn("Failed to start tailscaled service: %v", err)
-		}
+	mgr, svcName := t.serviceMgr(isOpenWrt)
+	if err := mgr.Start(context.Background(), svcName); err != nil {
+		logger.Warn("Failed to start tailscaled service: %v", err)
 	}
-	logger.Info("Waiting for tailscaled socket to initialize...")
 	socketPath := DefaultTailscaledSocket
 	for range 20 {
 		if _, err := os.Stat(socketPath); err == nil {
@@ -240,103 +168,76 @@ func (t *Tailscale) StartWithOptions(opts StartOptions) error {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-
 	if _, err := os.Stat(socketPath); err != nil {
 		out, _ := exec.Command("logread", "-e", "tailscale").Output()
-		logSnippet := string(out)
-		if len(logSnippet) > 1000 {
-			logSnippet = logSnippet[len(logSnippet)-1000:]
+		if len(out) > 1000 {
+			out = out[len(out)-1000:]
 		}
-		logger.Warn("tailscaled logs before crash:\n%s", logSnippet)
+		logger.Warn("tailscaled logs before crash:\n%s", string(out))
 		return fmt.Errorf("tailscaled socket didn't become available at %s within timeout", socketPath)
 	}
-
-	statusOut, statusErr := exec.Command(filepath.Join(installDir, "tailscale"), "status", "--json").Output()
-	var tsStatus struct {
-		BackendState string `json:"BackendState"`
-	}
-	alreadyRunning := statusErr == nil && json.Unmarshal(statusOut, &tsStatus) == nil && tsStatus.BackendState == "Running"
-	shouldRunUp := !alreadyRunning || opts.Reconfigure
-	if alreadyRunning {
-		if opts.Reconfigure {
+	tsBin := filepath.Join(installDir, "tailscale")
+	st, statusOK := queryStatusJSON(context.Background(), tsBin, "")
+	alreadyRunning := statusOK && st.BackendState == "Running"
+	if alreadyRunning && !opts.Reconfigure {
+		logger.Success("Tailscale is already Running, skipping authorization step.")
+	} else {
+		if alreadyRunning {
 			logger.Info("🔄 正在在线热切换 Tailscale 启动模式与路由参数（无需重启服务）...")
-		} else {
-			logger.Success("Tailscale is already Running, skipping authorization step.")
 		}
-	}
-
-	if shouldRunUp {
-		args := []string{"up", "--reset", "--accept-dns=false"}
-		if acceptRoutesOverride != nil {
-			args = append(args, fmt.Sprintf("--accept-routes=%t", *acceptRoutesOverride))
-		} else if IsMainRouter || advertiseExitNode {
-			args = append(args, "--accept-routes=false")
-		} else {
-			args = append(args, "--accept-routes=true")
+		acceptRoutes := !opts.IsMainRouter && !opts.AdvertiseExitNode
+		if opts.AcceptRoutesOverride != nil {
+			acceptRoutes = *opts.AcceptRoutesOverride
 		}
-
-		var lanSubnet string
-		if t.config != nil {
-			lanSubnet = strings.TrimSpace(t.config.Subnets)
-		}
-		var err error
-		if IsMainRouter && lanSubnet == "" {
-			logger.Warn("subnets not config will auto detect")
-			lanSubnet, err = netx.GetLANSubnet()
-		}
-		if IsMainRouter && err == nil && lanSubnet != "" {
-			logger.Info("Detected private LAN subnet: %s, adding to advertise-routes", lanSubnet)
-			args = append(args, "--advertise-routes="+lanSubnet)
-			if isOpenWrt {
-				args = append(args, "--snat-subnet-routes=false")
+		args := []string{"up", "--reset", "--accept-dns=false", fmt.Sprintf("--accept-routes=%t", acceptRoutes)}
+		if opts.IsMainRouter {
+			lanSubnet := ""
+			if t.config != nil {
+				lanSubnet = strings.TrimSpace(t.config.Subnets)
 			}
-		} else if IsMainRouter && err != nil {
-			logger.Warn("Failed to detect LAN subnet: %v", err)
-		} else if IsMainRouter {
-			logger.Info("Detected subnet %s is not a private LAN, skipping advertise-routes", lanSubnet)
+			var err error
+			if lanSubnet == "" {
+				lanSubnet, err = netx.GetLANSubnet()
+			}
+			if err != nil {
+				logger.Warn("Failed to detect LAN subnet: %v", err)
+			} else if lanSubnet != "" {
+				logger.Info("Detected private LAN subnet: %s, adding to advertise-routes", lanSubnet)
+				args = append(args, "--advertise-routes="+lanSubnet)
+				if isOpenWrt {
+					args = append(args, "--snat-subnet-routes=false")
+				}
+			}
 		}
 		args = append(args, "--netfilter-mode=off")
-		if advertiseExitNode {
+		if opts.AdvertiseExitNode {
 			args = append(args, "--advertise-exit-node")
-			logger.Info("Exit node advertisement enabled")
 		}
-
 		cmdEnv := os.Environ()
 		if !alreadyRunning && t.config != nil && strings.TrimSpace(t.config.AuthKey) != "" {
 			cmdEnv = append(cmdEnv, "TS_AUTHKEY="+strings.TrimSpace(t.config.AuthKey))
-			logger.Info("Using configured Auth Key for automatic authorization (via TS_AUTHKEY env)")
 		}
-
-		cmd := exec.Command(filepath.Join(installDir, "tailscale"), args...)
-		cmd.Env = cmdEnv
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
+		cmd := exec.Command(tsBin, args...)
+		cmd.Env, cmd.Stdout, cmd.Stderr = cmdEnv, os.Stdout, os.Stderr
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("tailscale up failed: %w", err)
 		}
 	}
-
-	logger.Info("Optimizing UDP GRO settings for better performance...")
 	if err := OptimizeUDPGRO(); err != nil {
 		logger.Warn("Failed to optimize UDP GRO (non-critical): %v", err)
 	}
-
 	if isOpenWrt {
 		configureOpenWrtTailscaleFirewall()
 	}
-
 	if runtime.GOOS == "linux" {
-		t.syncLANShieldBestEffort(isOpenWrt, IsMainRouter)
+		t.syncLANShieldBestEffort(isOpenWrt, opts.IsMainRouter)
 	}
-
 	logger.Success("Tailscale configured and started")
 	return nil
 }
-
 func (t *Tailscale) syncLANShieldBestEffort(isOpenWrt, advertiseLAN bool) {
 	sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
 	var localCIDRs []string
 	if t.config != nil && strings.TrimSpace(t.config.Subnets) != "" {
 		localCIDRs = append(localCIDRs, t.config.Subnets)
@@ -349,91 +250,69 @@ func (t *Tailscale) syncLANShieldBestEffort(isOpenWrt, advertiseLAN bool) {
 		lanIP = ni.LANIPv4
 	}
 	if err := SyncLANCoexistenceShield(sCtx, LANShieldOptions{
-		BinPath:            filepath.Join(installDir, "tailscale"),
-		LocalCIDRs:         localCIDRs,
-		LocalLANIP:         lanIP,
-		AdvertiseLocalLAN:  advertiseLAN,
-		IsOpenWrt:          isOpenWrt,
-		EnsureNetfilterOff: isOpenWrt,
+		BinPath: filepath.Join(installDir, "tailscale"), LocalCIDRs: localCIDRs, LocalLANIP: lanIP,
+		AdvertiseLocalLAN: advertiseLAN, IsOpenWrt: isOpenWrt, EnsureNetfilterOff: isOpenWrt,
 	}); err != nil {
 		logger.Warn("同步 Tailscale 内网防劫持护盾失败（非致命）: %v", err)
 	}
 }
-
 func (t *Tailscale) Stop() error {
 	logger.Info("Stopping Tailscale...")
-
 	if err := exec.Command(filepath.Join(installDir, "tailscale"), "down").Run(); err != nil {
 		logger.Warn("tailscale down failed: %v", err)
 	}
-
 	if runtime.GOOS == "linux" {
 		rCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = RemoveLANCoexistenceShield(rCtx, nil)
 		cancel()
 	}
-
-	stopCtx := context.Background()
-	if t.OpenWrtCheck() {
-		mgr := servicemgr.NewProcd(nil, filepath.Dir(constant.TailscaleInitdScript))
-		if err := mgr.Stop(stopCtx, filepath.Base(constant.TailscaleInitdScript)); err != nil {
-			return fmt.Errorf("stop service failed: %w", err)
-		}
-	} else {
-		if err := servicemgr.NewSystemd(nil).Stop(stopCtx, "tailscaled.service"); err != nil {
-			return fmt.Errorf("stop systemd service failed: %w", err)
-		}
+	mgr, svcName := t.serviceMgr(t.OpenWrtCheck())
+	if err := mgr.Stop(context.Background(), svcName); err != nil {
+		return fmt.Errorf("stop service failed: %w", err)
 	}
-
-	logger.Info("Restoring UDP GRO settings to default...")
 	if err := RestoreUDPGRO(); err != nil {
 		logger.Warn("Failed to restore UDP GRO (non-critical): %v", err)
 	}
-
 	logger.Success("Tailscale stopped successfully")
 	return nil
 }
-
-// ParseVersionOutput 从 "tailscale version" 输出中提取版本号（首行）
 func ParseVersionOutput(out string) (string, error) {
-	lines := strings.SplitN(strings.TrimSpace(out), "\n", 2)
-	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
+	first, _, _ := strings.Cut(strings.TrimSpace(out), "\n")
+	if first = strings.TrimSpace(first); first == "" {
 		return "", fmt.Errorf("unexpected tailscale version output: %s", out)
 	}
-	return strings.TrimSpace(lines[0]), nil
+	return first, nil
 }
-
+func runVersionCheck(ctx context.Context, binPath, arg string, timeout time.Duration) (string, string, error) {
+	vCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	out, err := exec.CommandContext(vCtx, binPath, arg).CombinedOutput()
+	if err != nil {
+		return "", strings.TrimSpace(string(out)), err
+	}
+	ver, parseErr := ParseVersionOutput(string(out))
+	return ver, strings.TrimSpace(string(out)), parseErr
+}
 func (t *Tailscale) getInstalledVersionOf(binPath string) (string, error) {
 	arg := "version"
 	if strings.Contains(filepath.Base(binPath), "tailscaled") {
 		arg = "--version"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, binPath, arg).Output()
+	ver, _, err := runVersionCheck(context.Background(), binPath, arg, 3*time.Second)
 	if err != nil {
 		return "", fmt.Errorf("failed to run %s %s: %w", binPath, arg, err)
 	}
-	return ParseVersionOutput(string(out))
+	return ver, nil
 }
-
-// InstallTailscaleBinaries 安装或替换 tailscaled 与 tailscale；若包内 tailscale 为指向 tailscaled 的合体软链接，
-// 则保留相对软链接（避免把单二进制重复复制两份导致双倍 Flash 占用）。
 func InstallTailscaleBinaries(tsBin, tsdBin, targetDir string) error {
-	targetTSD := filepath.Join(targetDir, "tailscaled")
-	targetTS := filepath.Join(targetDir, "tailscale")
-
+	targetTSD, targetTS := filepath.Join(targetDir, "tailscaled"), filepath.Join(targetDir, "tailscale")
 	if err := fsx.InstallOrReplace(tsdBin, targetTSD); err != nil {
 		return fmt.Errorf("install tailscaled binary failed: %w", err)
 	}
-
 	linfo, lErr := os.Lstat(tsBin)
 	tsStat, sErr := os.Stat(tsBin)
 	tsdStat, dErr := os.Stat(tsdBin)
-	isCombined := (lErr == nil && linfo.Mode()&os.ModeSymlink != 0) ||
-		(sErr == nil && dErr == nil && os.SameFile(tsStat, tsdStat))
-
-	if isCombined {
+	if (lErr == nil && linfo.Mode()&os.ModeSymlink != 0) || (sErr == nil && dErr == nil && os.SameFile(tsStat, tsdStat)) {
 		tmpLink := filepath.Join(targetDir, ".tailscale.tmp-link")
 		_ = os.Remove(tmpLink)
 		if err := os.Symlink("tailscaled", tmpLink); err != nil {
@@ -445,9 +324,456 @@ func InstallTailscaleBinaries(tsBin, tsdBin, targetDir string) error {
 		}
 		return nil
 	}
-
 	if err := fsx.InstallOrReplace(tsBin, targetTS); err != nil {
 		return fmt.Errorf("install tailscale binary failed: %w", err)
 	}
 	return nil
+}
+func configureOpenWrtTailscaleFirewall() {
+	logger.Info("Configuring firewall and network for OpenWrt...")
+	CleanupTailscaleFirewall()
+	batch := strings.Join([]string{
+		"set network.tailscale=interface", "set network.tailscale.device=tailscale0", "set network.tailscale.proto=unmanaged",
+		"set firewall.tailscale_zone=zone", "set firewall.tailscale_zone.name=tailscale", "set firewall.tailscale_zone.network=tailscale",
+		"set firewall.tailscale_zone.input=ACCEPT", "set firewall.tailscale_zone.output=ACCEPT", "set firewall.tailscale_zone.forward=ACCEPT", "set firewall.tailscale_zone.masq=1",
+		"set firewall.ts_fwd_to_lan=forwarding", "set firewall.ts_fwd_to_lan.src=tailscale", "set firewall.ts_fwd_to_lan.dest=lan",
+		"set firewall.ts_fwd_from_lan=forwarding", "set firewall.ts_fwd_from_lan.src=lan", "set firewall.ts_fwd_from_lan.dest=tailscale",
+		"set firewall.ts_fwd_to_wan=forwarding", "set firewall.ts_fwd_to_wan.src=tailscale", "set firewall.ts_fwd_to_wan.dest=wan", "commit network", "commit firewall",
+	}, "\n") + "\n"
+	cmd := exec.Command("uci", "batch")
+	cmd.Stdin = strings.NewReader(batch)
+	_ = cmd.Run()
+	_ = exec.Command("/etc/init.d/network", "reload").Run()
+	_ = exec.Command("/etc/init.d/firewall", "reload").Run()
+}
+func CleanupTailscaleFirewall() {
+	for _, item := range [][3]string{{"zone", "name", "tailscale"}, {"forwarding", "src", "tailscale"}, {"forwarding", "dest", "tailscale"}} {
+		RemoveAnonymousUCISections("firewall", item[0], item[1], item[2])
+	}
+}
+func RemoveAnonymousUCISections(config, sectionType, key, value string) {
+	out, err := exec.Command("uci", "show", config).Output()
+	if err != nil {
+		return
+	}
+	targetPrefix, matchSuffix, indexSet := config+".@"+sectionType+"[", "."+key+"='"+value+"'", map[int]struct{}{}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if !strings.HasPrefix(line, targetPrefix) || !strings.HasSuffix(strings.TrimRight(line, "\r"), matchSuffix) {
+			continue
+		}
+		if rest, _, ok := strings.Cut(strings.TrimPrefix(line, targetPrefix), "]"); ok {
+			var idx int
+			if _, err := fmt.Sscanf(rest, "%d", &idx); err == nil {
+				indexSet[idx] = struct{}{}
+			}
+		}
+	}
+	indices := slices.Sorted(maps.Keys(indexSet))
+	slices.Reverse(indices)
+	if len(indices) > 0 {
+		var batch strings.Builder
+		for _, idx := range indices {
+			sec := fmt.Sprintf("%s.@%s[%d]", config, sectionType, idx)
+			batch.WriteString("delete " + sec + "\n")
+			logger.Info("Removed duplicate anonymous section: %s", sec)
+		}
+		batch.WriteString("commit " + config + "\n")
+		cmd := exec.Command("uci", "batch")
+		cmd.Stdin = strings.NewReader(batch.String())
+		_ = cmd.Run()
+	}
+}
+func setUDPGRO(fwd, groList, msg string) error {
+	if _, err := exec.LookPath("ethtool"); err != nil {
+		return fmt.Errorf("ethtool not found")
+	}
+	out, err := exec.Command("ip", "-o", "route", "get", "8.8.8.8").Output()
+	if err != nil {
+		return fmt.Errorf("failed to get default route: %w", err)
+	}
+	netdev := ""
+	for fields, i := strings.Fields(string(out)), 0; i+1 < len(fields); i++ {
+		if fields[i] == "dev" {
+			netdev = fields[i+1]
+			break
+		}
+	}
+	if netdev == "" {
+		return fmt.Errorf("could not determine network interface")
+	}
+	if err := exec.Command("ethtool", "-K", netdev, "rx-udp-gro-forwarding", fwd, "rx-gro-list", groList).Run(); err != nil {
+		return fmt.Errorf("ethtool command failed: %w", err)
+	}
+	logger.Success("%s", msg)
+	return nil
+}
+func OptimizeUDPGRO() error { return setUDPGRO("on", "off", "UDP GRO optimization applied") }
+func RestoreUDPGRO() error  { return setUDPGRO("off", "on", "UDP GRO settings restored to default") }
+func CheckTunModule() bool {
+	if slices.ContainsFunc([]string{"/dev/net/tun", "/sys/class/misc/tun"}, func(p string) bool { _, err := os.Stat(p); return err == nil }) ||
+		exec.Command("modprobe", "tun").Run() == nil {
+		return true
+	}
+	if out, err := exec.Command("lsmod").Output(); err == nil {
+		for line := range strings.SplitSeq(string(out), "\n") {
+			if parts := strings.Fields(line); len(parts) > 0 && parts[0] == "tun" {
+				return true
+			}
+		}
+	}
+	return false
+}
+func CreateInitScript(hasTun bool) error {
+	if err := os.WriteFile(constant.TailscaleInitdScript, []byte(RenderInitScriptWithMem(hasTun, sysinfo.TotalRAMBytes())), 0755); err != nil {
+		return fmt.Errorf("write init script failed: %w", err)
+	}
+	return nil
+}
+func ComputeMemoryEnv(totalRAMBytes uint64) map[string]string {
+	const mib uint64 = 1024 * 1024
+	switch {
+	case totalRAMBytes == 0:
+		return nil
+	case sysinfo.IsUltraLowMemoryRAM(totalRAMBytes):
+		return map[string]string{"GOMEMLIMIT": "14MiB", "GOGC": "25", "TS_NO_LOGS_NO_SUPPORT": "true"}
+	case sysinfo.IsLowMemoryRAM(totalRAMBytes):
+		return map[string]string{"GOMEMLIMIT": "22MiB", "GOGC": "40", "TS_NO_LOGS_NO_SUPPORT": "true"}
+	case totalRAMBytes <= 1024*mib:
+		return map[string]string{"GOMEMLIMIT": "48MiB"}
+	case totalRAMBytes <= 2048*mib:
+		return map[string]string{"GOMEMLIMIT": "64MiB"}
+	default:
+		return map[string]string{"GOMEMLIMIT": "128MiB"}
+	}
+}
+func RenderInitScriptWithMem(hasTun bool, totalRAMBytes uint64) string {
+	prep, modeFlag := "    sysctl -w net.ipv4.ip_forward=1 > /dev/null\n", "    procd_append_param command --tun=userspace-networking\n"
+	if hasTun {
+		prep = "    modprobe tun > /dev/null 2>&1\n    if [ ! -c /dev/net/tun ]; then\n        mkdir -p /dev/net\n        mknod /dev/net/tun c 10 200\n        chmod 0666 /dev/net/tun\n    fi\n" + prep
+		modeFlag = ""
+	}
+	base := fmt.Sprintf(`#!/bin/sh /etc/rc.common
+USE_PROCD=1
+START=99
+STOP=10
+
+start_service() {
+%s    mkdir -p %s
+    mkdir -p /var/run/tailscale
+
+    procd_open_instance
+    procd_set_param command /usr/sbin/tailscaled
+%s    procd_append_param command --state=%s/tailscaled.state
+    procd_append_param command --socket=/var/run/tailscale/tailscaled.sock
+    procd_append_param command --port=41641
+
+    procd_set_param respawn
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+`, prep, constant.TailscaleStateDir, modeFlag, constant.TailscaleStateDir)
+	if env := ComputeMemoryEnv(totalRAMBytes); len(env) > 0 {
+		if rendered, err := servicemgr.RenderProcdBody(servicemgr.UnitSpec{Name: "tailscale", ProcdBody: base, Env: env}); err == nil {
+			return rendered
+		}
+	}
+	return base
+}
+func RenderSystemdScriptWithMem(hasTun bool, totalRAMBytes uint64) string {
+	tunFlag := "--tun=userspace-networking "
+	if hasTun {
+		tunFlag = ""
+	}
+	base := fmt.Sprintf(`[Unit]
+Description=Tailscale node agent
+Documentation=https://tailscale.com/kb/
+Wants=network-pre.target
+After=network-pre.target NetworkManager.service systemd-resolved.service
+
+[Service]
+ExecStartPre=/usr/sbin/tailscaled --cleanup
+ExecStart=/usr/sbin/tailscaled %s--state=/var/lib/tailscale/tailscaled.state --socket=/var/run/tailscale/tailscaled.sock --port=41641
+ExecStopPost=/usr/sbin/tailscaled --cleanup
+Restart=on-failure
+RuntimeDirectory=tailscale
+RuntimeDirectoryMode=0755
+StateDirectory=tailscale
+StateDirectoryMode=0700
+CacheDirectory=tailscale
+CacheDirectoryMode=0750
+Type=notify
+
+[Install]
+WantedBy=multi-user.target
+`, tunFlag)
+	if env := ComputeMemoryEnv(totalRAMBytes); len(env) > 0 {
+		if rendered, err := servicemgr.RenderSystemdBody(servicemgr.UnitSpec{Name: "tailscaled", SystemdBody: base, Env: env}); err == nil {
+			return rendered
+		}
+	}
+	return base
+}
+func EnsureLowMemServiceEnv(initdPath, systemdPath, rcdDir string, totalRAMBytes uint64) (bool, string, error) {
+	env := ComputeMemoryEnv(totalRAMBytes)
+	if len(env) == 0 {
+		return false, "", nil
+	}
+	rcCleaned := false
+	if strings.TrimSpace(rcdDir) != "" {
+		_, err99 := os.Lstat(filepath.Join(rcdDir, "S99tailscale"))
+		_, err80 := os.Lstat(filepath.Join(rcdDir, "S80tailscale"))
+		rcCleaned = err99 == nil && err80 == nil && os.Remove(filepath.Join(rcdDir, "S80tailscale")) == nil
+	}
+	for _, target := range []struct {
+		path, kind, marker string
+		perm               fs.FileMode
+		drop               func(string) bool
+		render             func(string) (string, error)
+	}{
+		{initdPath, "procd", "procd_open_instance", 0755,
+			func(t string) bool {
+				return strings.HasPrefix(t, "procd_set_param env ") && strings.Contains(t, "GOMEMLIMIT=")
+			},
+			func(body string) (string, error) {
+				return servicemgr.RenderProcdBody(servicemgr.UnitSpec{Name: "tailscale", ProcdBody: body, Env: env})
+			}},
+		{systemdPath, "systemd", "[Service]", 0644,
+			func(t string) bool {
+				return strings.HasPrefix(t, `Environment="GOMEMLIMIT=`) || strings.HasPrefix(t, `Environment="GOGC=`) || strings.HasPrefix(t, `Environment="TS_NO_LOGS_NO_SUPPORT=`)
+			},
+			func(body string) (string, error) {
+				return servicemgr.RenderSystemdBody(servicemgr.UnitSpec{Name: "tailscaled", SystemdBody: body, Env: env})
+			}},
+	} {
+		if strings.TrimSpace(target.path) == "" {
+			continue
+		}
+		raw, err := os.ReadFile(target.path)
+		if err != nil || !strings.Contains(string(raw), target.marker) {
+			continue
+		}
+		orig := string(raw)
+		var kept []string
+		for _, line := range strings.Split(orig, "\n") {
+			if !target.drop(strings.TrimSpace(line)) {
+				kept = append(kept, line)
+			}
+		}
+		rendered, rErr := target.render(strings.Join(kept, "\n"))
+		if rErr != nil {
+			return rcCleaned, target.kind, rErr
+		}
+		if rendered != orig {
+			if wErr := os.WriteFile(target.path, []byte(rendered), target.perm); wErr != nil {
+				return rcCleaned, target.kind, wErr
+			}
+			return true, target.kind, nil
+		}
+		return rcCleaned, target.kind, nil
+	}
+	return rcCleaned, "", nil
+}
+func cachedTailscaleVersion(ctx context.Context, binPath string) string {
+	if strings.TrimSpace(binPath) == "" {
+		return ""
+	}
+	info, statErr := os.Stat(binPath)
+	if statErr == nil {
+		tsVersionCacheMu.Lock()
+		ent, ok := tsVersionCache[binPath]
+		tsVersionCacheMu.Unlock()
+		if ok && ent.mtimeNano == info.ModTime().UnixNano() && ent.size == info.Size() {
+			return ent.version
+		}
+	}
+	ver, _, err := runVersionCheck(ctx, binPath, "version", 3*time.Second)
+	if err != nil {
+		return ""
+	}
+	if statErr == nil {
+		tsVersionCacheMu.Lock()
+		tsVersionCache[binPath] = tsVersionCacheEntry{mtimeNano: info.ModTime().UnixNano(), size: info.Size(), version: ver}
+		tsVersionCacheMu.Unlock()
+	}
+	return ver
+}
+func pickTSIP(ips []string) string {
+	for _, raw := range ips {
+		if addr, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil && addr.Unmap().Is4() {
+			return addr.Unmap().String()
+		}
+	}
+	if len(ips) > 0 {
+		return strings.TrimSpace(ips[0])
+	}
+	return ""
+}
+func IsTailscaleAddr(rawIP string) bool {
+	s := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(rawIP), "["), "]")
+	if i := strings.LastIndexByte(s, '%'); i > 0 {
+		s = s[:i]
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return tsCGNATPrefix.Contains(addr) || tsULA6Prefix.Contains(addr)
+}
+func IsTailscaleRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	remote := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(remote); err == nil {
+		remote = host
+	}
+	if IsTailscaleAddr(remote) {
+		return true
+	}
+	if addr, err := netip.ParseAddr(remote); err == nil && addr.Unmap().IsLoopback() {
+		if first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ","); first != "" && IsTailscaleAddr(first) {
+			return true
+		}
+		if xri := r.Header.Get("X-Real-IP"); xri != "" && IsTailscaleAddr(xri) {
+			return true
+		}
+	}
+	return false
+}
+func (c *UnixLocalAPIClient) RouteAllPrefs(ctx context.Context) (bool, error) {
+	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var prefs struct{ RouteAll bool }
+	if err := c.doLocalJSON(pCtx, "prefs", http.MethodGet, "/localapi/v0/prefs", 16*1024, &prefs); err != nil {
+		return false, err
+	}
+	return prefs.RouteAll, nil
+}
+func QueryAcceptRoutes(ctx context.Context, localAPI *UnixLocalAPIClient, binPath string) bool {
+	if routeAll, err := cmp.Or(localAPI, defaultUnixLocalAPIClient).RouteAllPrefs(ctx); err == nil {
+		return routeAll
+	}
+	if strings.TrimSpace(binPath) != "" {
+		if out, err := exec.CommandContext(ctx, binPath, "debug", "prefs").Output(); err == nil {
+			var prefs struct{ RouteAll bool }
+			if json.Unmarshal(out, &prefs) == nil {
+				return prefs.RouteAll
+			}
+		}
+	}
+	return false
+}
+
+type tsStatusPayload struct {
+	BackendState, AuthURL string
+	Self                  struct {
+		TailscaleIPs, AdvertisedRoutes, PrimaryRoutes, AllowedIPs []string
+		ExitNodeOption                                            bool
+	}
+}
+
+func queryStatusJSON(ctx context.Context, binPath, socketPath string) (tsStatusPayload, bool) {
+	args := []string{"status", "--json"}
+	if socketPath != "" {
+		args = []string{"--socket=" + socketPath, "status", "--json"}
+	}
+	out, err := exec.CommandContext(ctx, binPath, args...).Output()
+	var st tsStatusPayload
+	return st, err == nil && json.Unmarshal(out, &st) == nil && st.BackendState != ""
+}
+func QueryBackendStatus(ctx context.Context, binPath string, localAPI *UnixLocalAPIClient) BackendStatus {
+	if strings.TrimSpace(binPath) == "" {
+		return BackendStatus{}
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	st, ok := queryStatusJSON(qCtx, binPath, "")
+	if !ok {
+		return BackendStatus{}
+	}
+	seenRoutes, lanRoutes := make(map[string]struct{}), []string(nil)
+	appendSubnet := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed == "0.0.0.0/0" || trimmed == "::/0" {
+			return
+		}
+		if pfx, err := netip.ParsePrefix(trimmed); err == nil {
+			addr := pfx.Addr().Unmap()
+			if (addr.Is4() && pfx.Bits() >= 32) || (addr.Is6() && pfx.Bits() >= 128) || tsCGNATPrefix.Contains(addr) || tsULA6Prefix.Contains(addr) {
+				return
+			}
+			trimmed = netip.PrefixFrom(addr, pfx.Bits()).Masked().String()
+		}
+		if _, dup := seenRoutes[trimmed]; !dup {
+			seenRoutes[trimmed], lanRoutes = struct{}{}, append(lanRoutes, trimmed)
+		}
+	}
+	for _, list := range [][]string{st.Self.AdvertisedRoutes, st.Self.PrimaryRoutes} {
+		for _, r := range list {
+			appendSubnet(r)
+		}
+	}
+	if len(lanRoutes) == 0 {
+		for _, r := range st.Self.AllowedIPs {
+			appendSubnet(r)
+		}
+	}
+	mode := ""
+	if len(lanRoutes) > 0 {
+		mode = "router"
+	}
+	if st.Self.ExitNodeOption {
+		mode = "exit"
+		if len(lanRoutes) > 0 {
+			mode = "gateway"
+		}
+	}
+	return BackendStatus{Running: true, State: st.BackendState, Mode: mode, AcceptRoutes: QueryAcceptRoutes(qCtx, localAPI, binPath), LiveSubnets: strings.Join(lanRoutes, ", "), SelfIP: pickTSIP(st.Self.TailscaleIPs), NeedsLogin: strings.EqualFold(st.BackendState, "NeedsLogin"), AuthURL: strings.TrimSpace(st.AuthURL)}
+}
+func FindInstalledTailscaleBin() string {
+	for _, c := range []string{"/usr/sbin/tailscale", "/usr/bin/tailscale", "/usr/local/bin/tailscale"} {
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			return c
+		}
+	}
+	if p, err := exec.LookPath("tailscale"); err == nil {
+		return p
+	}
+	return ""
+}
+func InspectHostStatus(ctx context.Context, opts HostStatusOptions) map[string]any {
+	binPath := cmp.Or(strings.TrimSpace(opts.BinPath), FindInstalledTailscaleBin())
+	version, skip := cachedTailscaleVersion(ctx, binPath), false
+	var bs BackendStatus
+	if opts.LocalAPI == nil {
+		if opts.DaemonProcProbe != nil && !opts.DaemonProcProbe() {
+			skip = true
+		} else if runtime.GOOS == "linux" {
+			_, e1 := os.Stat("/var/run/tailscale/tailscaled.sock")
+			_, e2 := os.Stat("/run/tailscale/tailscaled.sock")
+			skip = e1 != nil && e2 != nil
+		}
+	}
+	if !skip {
+		bs = QueryBackendStatus(ctx, binPath, opts.LocalAPI)
+	}
+	daemonUp := bs.Running || (binPath == "" && opts.DaemonProcProbe != nil && opts.DaemonProcProbe())
+	out := map[string]any{
+		"installed": binPath != "", "running": daemonUp, "state": bs.State, "mode": bs.Mode,
+		"acceptRoutes": bs.AcceptRoutes, "subnets": cmp.Or(strings.TrimSpace(opts.ConfiguredSubnets), bs.LiveSubnets),
+		"liveSubnets": bs.LiveSubnets, "selfIp": bs.SelfIP, "needsLogin": bs.NeedsLogin, "version": version, "authKeySet": opts.AuthKeyConfigured,
+	}
+	if bs.AuthURL != "" {
+		out["authUrl"] = bs.AuthURL
+	}
+	if runtime.GOOS == "linux" && binPath != "" {
+		td := InspectTunDiagnostics(ctx, daemonUp, TunProbeDeps{})
+		out["tunAvailable"], out["userspaceMode"], out["tunInterfaceUp"], out["canSwitchToKernel"] = td.TunAvailable, td.UserspaceMode, td.TunInterfaceUp, td.CanSwitchToKernel
+		if td.Reason != "" {
+			out["tunReason"] = td.Reason
+		}
+	}
+	return out
 }

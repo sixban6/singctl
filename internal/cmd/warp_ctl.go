@@ -26,25 +26,15 @@ func newServerWarpCtlCmd(configPath string) *cobra.Command {
 		Hidden: true,
 		Args:   cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			resolvedPath := resolveConfigPath(cmd, configPath)
-			sub := args[0]
-
+			resolvedPath, sub := resolveConfigFlag(cmd, configPath), args[0]
 			var payload []byte
-			switch sub {
-			case "status":
+			switch {
+			case sub == "status":
 				payload, _ = json.Marshal(map[string]any{"refresh": refresh})
-			case "connections":
+			case sub == "connections":
 				payload, _ = json.Marshal(map[string]any{"q": query, "outbound": outbound})
-			case "action":
-				if actionName != "" {
-					payload, _ = json.Marshal(map[string]any{"action": actionName})
-				} else {
-					raw, err := io.ReadAll(os.Stdin)
-					if err != nil {
-						return err
-					}
-					payload = raw
-				}
+			case sub == "action" && actionName != "":
+				payload, _ = json.Marshal(map[string]any{"action": actionName})
 			default:
 				raw, err := io.ReadAll(os.Stdin)
 				if err != nil {
@@ -52,10 +42,7 @@ func newServerWarpCtlCmd(configPath string) *cobra.Command {
 				}
 				payload = raw
 			}
-
-			out, err := deploy.ExecuteLocalWarpCLI(cmd.Context(), sub, payload, deploy.LocalWarpCLIOptions{
-				ConfigPath: resolvedPath,
-			})
+			out, err := deploy.ExecuteLocalWarpCLI(cmd.Context(), sub, payload, deploy.LocalWarpCLIOptions{ConfigPath: resolvedPath})
 			if err != nil {
 				return err
 			}

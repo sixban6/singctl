@@ -32,8 +32,8 @@ const (
 )
 
 const (
-	catalogModeMerge         = "merge"
-	catalogModeReplace       = "replace"
+	catalogModeMerge          = "merge"
+	catalogModeReplace        = "replace"
 	defaultAppCatalogCheckTTL = 5 * time.Second
 	maxAppCatalogFileBytes    = 2 << 20 // 2 MiB 安全上限，防止异常超大文件拖慢路由器解析
 )
@@ -89,10 +89,7 @@ type appCatalogStoreConfig struct {
 
 // WithBaseYAML 指定基础词典 YAML 内容（未设置时默认使用 configs.DefaultAppCatalogYAML）。
 func WithBaseYAML(data []byte) AppCatalogOption {
-	return func(c *appCatalogStoreConfig) {
-		c.baseYAML = data
-		c.hasBaseYAML = true
-	}
+	return func(c *appCatalogStoreConfig) { c.baseYAML, c.hasBaseYAML = data, true }
 }
 
 // WithCatalogNowFunc 注入自定义时钟（便于单测确定性验证热重载 TTL 节流）。
@@ -126,11 +123,6 @@ var categoryDisplayLabels = map[AppCategory]string{
 // CategoryDisplayLabel 返回应用品类的中文显示名称。
 func CategoryDisplayLabel(cat AppCategory) string {
 	return cmp.Or(categoryDisplayLabels[cat], "其他网站")
-}
-
-func isValidAppCategory(cat AppCategory) bool {
-	_, ok := categoryDisplayLabels[cat]
-	return ok
 }
 
 type compiledAppCatalog struct {
@@ -182,6 +174,43 @@ func normalizeCatalogSuffix(raw string) (string, error) {
 	return s, nil
 }
 
+func normalizeCatalogItem(idx int, item *AppCatalogItem, seenSuffixes map[string]string) error {
+	name := strings.TrimSpace(item.Name)
+	if name == "" {
+		return fmt.Errorf("app catalog entry #%d has empty name", idx)
+	}
+	item.Name = name
+
+	cat := AppCategory(strings.ToLower(strings.TrimSpace(item.Category)))
+	if _, ok := categoryDisplayLabels[cat]; cat != "" && !ok {
+		return fmt.Errorf("invalid category %q for app %q", item.Category, name)
+	}
+	item.Category = string(cat)
+
+	normAliases := item.Aliases[:0]
+	for _, a := range item.Aliases {
+		if t := strings.TrimSpace(a); t != "" {
+			normAliases = append(normAliases, t)
+		}
+	}
+	item.Aliases = normAliases
+
+	normSuffixes := make([]string, 0, len(item.Suffixes))
+	for _, rawSuffix := range item.Suffixes {
+		norm, err := normalizeCatalogSuffix(rawSuffix)
+		if err != nil {
+			return fmt.Errorf("app %q invalid suffix: %w", name, err)
+		}
+		if prevApp, dup := seenSuffixes[norm]; dup {
+			return fmt.Errorf("duplicate domain suffix %q (defined in %q and %q)", norm, prevApp, name)
+		}
+		seenSuffixes[norm] = name
+		normSuffixes = append(normSuffixes, norm)
+	}
+	item.Suffixes = normSuffixes
+	return nil
+}
+
 func parseAppCatalogFile(data []byte) (*AppCatalogFile, error) {
 	var parsed AppCatalogFile
 	if err := yaml.Unmarshal(data, &parsed); err != nil {
@@ -190,8 +219,7 @@ func parseAppCatalogFile(data []byte) (*AppCatalogFile, error) {
 	if parsed.Version != 0 && parsed.Version != 1 {
 		return nil, fmt.Errorf("unsupported app catalog version %d (expected 1)", parsed.Version)
 	}
-	mode := strings.ToLower(strings.TrimSpace(parsed.Mode))
-	switch mode {
+	switch strings.ToLower(strings.TrimSpace(parsed.Mode)) {
 	case "", catalogModeMerge:
 		parsed.Mode = catalogModeMerge
 	case catalogModeReplace:
@@ -202,40 +230,9 @@ func parseAppCatalogFile(data []byte) (*AppCatalogFile, error) {
 
 	seenSuffixes := make(map[string]string)
 	for i := range parsed.Apps {
-		item := &parsed.Apps[i]
-		name := strings.TrimSpace(item.Name)
-		if name == "" {
-			return nil, fmt.Errorf("app catalog entry #%d has empty name", i)
+		if err := normalizeCatalogItem(i, &parsed.Apps[i], seenSuffixes); err != nil {
+			return nil, err
 		}
-		item.Name = name
-
-		cat := AppCategory(strings.ToLower(strings.TrimSpace(item.Category)))
-		if cat != "" && !isValidAppCategory(cat) {
-			return nil, fmt.Errorf("invalid category %q for app %q", item.Category, name)
-		}
-		item.Category = string(cat)
-
-		normAliases := make([]string, 0, len(item.Aliases))
-		for _, a := range item.Aliases {
-			if trimmed := strings.TrimSpace(a); trimmed != "" {
-				normAliases = append(normAliases, trimmed)
-			}
-		}
-		item.Aliases = normAliases
-
-		normSuffixes := make([]string, 0, len(item.Suffixes))
-		for _, rawSuffix := range item.Suffixes {
-			norm, err := normalizeCatalogSuffix(rawSuffix)
-			if err != nil {
-				return nil, fmt.Errorf("app %q invalid suffix: %w", name, err)
-			}
-			if prevApp, dup := seenSuffixes[norm]; dup {
-				return nil, fmt.Errorf("duplicate domain suffix %q (defined in %q and %q)", norm, prevApp, name)
-			}
-			seenSuffixes[norm] = name
-			normSuffixes = append(normSuffixes, norm)
-		}
-		item.Suffixes = normSuffixes
 	}
 	return &parsed, nil
 }
@@ -247,7 +244,7 @@ func applyCatalogLayer(dst *compiledAppCatalog, layer *AppCatalogFile) {
 	for _, item := range layer.Apps {
 		meta, exists := dst.appMeta[item.Name]
 		if !exists {
-			meta = appCategoryMeta{Category: AppCategoryOther, IsInfra: false}
+			meta = appCategoryMeta{Category: AppCategoryOther}
 		}
 		if item.Category != "" {
 			meta.Category = AppCategory(item.Category)
@@ -256,7 +253,6 @@ func applyCatalogLayer(dst *compiledAppCatalog, layer *AppCatalogFile) {
 			meta.IsInfra = *item.Infra
 		}
 		dst.appMeta[item.Name] = meta
-
 		for _, alias := range item.Aliases {
 			if alias != "" && alias != item.Name {
 				dst.aliases[alias] = item.Name
@@ -273,9 +269,7 @@ func compileAppCatalog(base, override *AppCatalogFile) *compiledAppCatalog {
 	if override == nil || override.Mode != catalogModeReplace {
 		applyCatalogLayer(out, base)
 	}
-	if override != nil {
-		applyCatalogLayer(out, override)
-	}
+	applyCatalogLayer(out, override)
 	return out
 }
 
@@ -307,10 +301,7 @@ type AppCatalogStore struct {
 
 // NewAppCatalogStore 构建词典存储实例并加载内置基线及可选本地覆盖文件。
 func NewAppCatalogStore(overridePath string, opts ...AppCatalogOption) *AppCatalogStore {
-	cfg := appCatalogStoreConfig{
-		nowFn:    time.Now,
-		checkTTL: defaultAppCatalogCheckTTL,
-	}
+	cfg := appCatalogStoreConfig{nowFn: time.Now, checkTTL: defaultAppCatalogCheckTTL}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -327,7 +318,6 @@ func NewAppCatalogStore(overridePath string, opts ...AppCatalogOption) *AppCatal
 		nowFn:        cfg.nowFn,
 		baseSnap:     newEmptyCompiledCatalog(),
 	}
-
 	if baseFile, err := parseAppCatalogFile(baseData); err != nil {
 		s.lastErr = err
 		logger.Warn("内置应用词典 YAML 解析失败: %v", err)
@@ -336,7 +326,6 @@ func NewAppCatalogStore(overridePath string, opts ...AppCatalogOption) *AppCatal
 		s.baseSnap = compileAppCatalog(baseFile, nil)
 	}
 	s.snap.Store(s.baseSnap)
-
 	if s.overridePath != "" {
 		_, _ = s.ReloadIfChanged(true)
 	}
@@ -347,11 +336,23 @@ func (s *AppCatalogStore) maybeRefresh() {
 	if s == nil || s.overridePath == "" {
 		return
 	}
-	nowNano := s.nowFn().UnixNano()
-	if last := s.lastCheckUnixNano.Load(); last > 0 && nowNano-last < int64(s.checkTTL) {
+	if last := s.lastCheckUnixNano.Load(); last > 0 && s.nowFn().UnixNano()-last < int64(s.checkTTL) {
 		return
 	}
 	_, _ = s.ReloadIfChanged(false)
+}
+
+func (s *AppCatalogStore) recordOverrideStat(fi os.FileInfo, err error) {
+	s.modTime, s.size, s.hasStat, s.lastErr = fi.ModTime(), fi.Size(), true, err
+}
+
+func (s *AppCatalogStore) resetOverride() bool {
+	had := s.hasOverride
+	if s.hasOverride || s.hasStat || s.lastErr != nil {
+		s.snap.Store(s.baseSnap)
+		s.hasOverride, s.hasStat, s.modTime, s.size, s.lastErr = false, false, time.Time{}, 0, nil
+	}
+	return had
 }
 
 // ReloadIfChanged 按 mtime+size 指纹按需热重载本地覆盖文件（force=true 强制重新读取解析）。
@@ -371,31 +372,17 @@ func (s *AppCatalogStore) ReloadIfChanged(force bool) (bool, error) {
 	fi, statErr := os.Stat(s.overridePath)
 	if statErr != nil {
 		if os.IsNotExist(statErr) {
-			hadOverride := s.hasOverride
-			if s.hasOverride || s.hasStat || s.lastErr != nil {
-				s.snap.Store(s.baseSnap)
-				s.hasOverride = false
-				s.hasStat = false
-				s.modTime = time.Time{}
-				s.size = 0
-				s.lastErr = nil
-			}
-			return hadOverride, nil
+			return s.resetOverride(), nil
 		}
 		s.lastErr = fmt.Errorf("stat override catalog: %w", statErr)
 		return false, s.lastErr
 	}
-
 	if !force && s.hasStat && fi.ModTime().Equal(s.modTime) && fi.Size() == s.size {
 		return false, s.lastErr
 	}
-
 	if fi.Size() > maxAppCatalogFileBytes {
 		err := fmt.Errorf("override catalog %s size %d exceeds limit %d bytes", s.overridePath, fi.Size(), maxAppCatalogFileBytes)
-		s.modTime = fi.ModTime()
-		s.size = fi.Size()
-		s.hasStat = true
-		s.lastErr = err
+		s.recordOverrideStat(fi, err)
 		logger.Warn("应用词典覆盖文件过大，已保留上次有效快照: %v", err)
 		return false, err
 	}
@@ -405,24 +392,16 @@ func (s *AppCatalogStore) ReloadIfChanged(force bool) (bool, error) {
 		s.lastErr = fmt.Errorf("read override catalog: %w", readErr)
 		return false, s.lastErr
 	}
-
 	overrideFile, parseErr := parseAppCatalogFile(data)
 	if parseErr != nil {
-		s.modTime = fi.ModTime()
-		s.size = fi.Size()
-		s.hasStat = true
-		s.lastErr = parseErr
+		s.recordOverrideStat(fi, parseErr)
 		logger.Warn("应用词典覆盖文件 %s 解析失败，已保留上次有效快照: %v", s.overridePath, parseErr)
 		return false, parseErr
 	}
 
-	compiled := compileAppCatalog(s.baseFile, overrideFile)
-	s.snap.Store(compiled)
-	s.modTime = fi.ModTime()
-	s.size = fi.Size()
-	s.hasStat = true
+	s.snap.Store(compileAppCatalog(s.baseFile, overrideFile))
+	s.recordOverrideStat(fi, nil)
 	s.hasOverride = true
-	s.lastErr = nil
 	return true, nil
 }
 
@@ -449,36 +428,26 @@ func (s *AppCatalogStore) Stats() AppCatalogStats {
 
 // ClassifyApp 使用当前词典快照对连接目标执行细粒度应用与品类识别。
 func (s *AppCatalogStore) ClassifyApp(target, destIP, ruleStr string, rawHints ...string) AppCatalogEntry {
+	fallback := AppCatalogEntry{Category: AppCategoryOther, CategoryLabel: CategoryDisplayLabel(AppCategoryOther)}
 	if s == nil {
-		return AppCatalogEntry{
-			Category:      AppCategoryOther,
-			CategoryLabel: CategoryDisplayLabel(AppCategoryOther),
-		}
+		return fallback
 	}
 	s.maybeRefresh()
 	snap := s.snap.Load()
 	if snap == nil {
-		snap = newEmptyCompiledCatalog()
+		return fallback
 	}
 
-	name := snap.lookupSuffix(target)
-	if name == "" {
-		name = IdentifyApp(target, destIP, ruleStr, rawHints...)
-	}
+	name := cmp.Or(snap.lookupSuffix(target), IdentifyApp(target, destIP, ruleStr, rawHints...))
 	if canonical, aliased := snap.aliases[name]; aliased {
 		name = canonical
 	}
 	if name == "" {
-		return AppCatalogEntry{
-			Name:          "",
-			Category:      AppCategoryOther,
-			CategoryLabel: CategoryDisplayLabel(AppCategoryOther),
-			IsInfra:       false,
-		}
+		return fallback
 	}
 	meta, ok := snap.appMeta[name]
 	if !ok {
-		meta = appCategoryMeta{Category: AppCategoryOther, IsInfra: false}
+		meta = appCategoryMeta{Category: AppCategoryOther}
 	}
 	return AppCatalogEntry{
 		Name:          name,

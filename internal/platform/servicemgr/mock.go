@@ -2,10 +2,10 @@ package servicemgr
 
 import (
 	"context"
+	"slices"
 	"sync"
 )
 
-// MockManager 为并发安全的纯内存服务管理器替身，供上层单测验证启停与单元安装序列。
 type MockManager struct {
 	mu      sync.Mutex
 	active  map[string]bool
@@ -13,146 +13,97 @@ type MockManager struct {
 	calls   []string
 }
 
-// NewMock 创建纯内存 Mock 服务管理器。
 func NewMock() *MockManager {
-	return &MockManager{
-		active:  make(map[string]bool),
-		enabled: make(map[string]bool),
-	}
+	return &MockManager{active: make(map[string]bool), enabled: make(map[string]bool)}
 }
 
-func (m *MockManager) record(op, name string) {
+func (m *MockManager) recordOp(op, name string, setActive, setEnabled *bool) error {
+	if err := ValidateUnitName(name); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls = append(m.calls, op+" "+name)
+	if setActive != nil {
+		m.active[name] = *setActive
+	}
+	if setEnabled != nil {
+		if m.enabled == nil {
+			m.enabled = make(map[string]bool)
+		}
+		m.enabled[name] = *setEnabled
+	}
+	return nil
 }
 
-func (m *MockManager) setActive(name string, v bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.active[name] = v
-}
-
-// SetEnabled 显式设置 Mock 服务的开机自启状态（供上层单测构造初始场景）。
 func (m *MockManager) SetEnabled(name string, v bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.enabled == nil {
 		m.enabled = make(map[string]bool)
 	}
 	m.enabled[name] = v
+	m.mu.Unlock()
 }
 
-// Calls 返回当前已记录的所有操作序列快照。
 func (m *MockManager) Calls() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]string, len(m.calls))
-	copy(out, m.calls)
-	return out
+	return slices.Clone(m.calls)
 }
-
 func (m *MockManager) Kind() InitKind { return InitSystemd }
 
-func (m *MockManager) Start(_ context.Context, name string) error {
-	if err := ValidateUnitName(name); err != nil {
-		return err
-	}
-	m.record("start", name)
-	m.setActive(name, true)
-	return nil
-}
+var (
+	mockTrue  = true
+	mockFalse = false
+)
 
-func (m *MockManager) Stop(_ context.Context, name string) error {
-	if err := ValidateUnitName(name); err != nil {
-		return err
-	}
-	m.record("stop", name)
-	m.setActive(name, false)
-	return nil
+func (m *MockManager) Start(_ context.Context, n string) error {
+	return m.recordOp("start", n, &mockTrue, nil)
 }
-
-func (m *MockManager) Restart(_ context.Context, name string) error {
-	if err := ValidateUnitName(name); err != nil {
-		return err
-	}
-	m.record("restart", name)
-	m.setActive(name, true)
-	return nil
+func (m *MockManager) Stop(_ context.Context, n string) error {
+	return m.recordOp("stop", n, &mockFalse, nil)
 }
-
-func (m *MockManager) Reload(_ context.Context, name string) error {
-	if err := ValidateUnitName(name); err != nil {
-		return err
-	}
-	m.record("reload", name)
-	return nil
+func (m *MockManager) Restart(_ context.Context, n string) error {
+	return m.recordOp("restart", n, &mockTrue, nil)
 }
-
-func (m *MockManager) ReloadOrRestart(ctx context.Context, name string) error {
-	return m.Reload(ctx, name)
+func (m *MockManager) Reload(_ context.Context, n string) error {
+	return m.recordOp("reload", n, nil, nil)
 }
-
-func (m *MockManager) Enable(_ context.Context, name string) error {
-	if err := ValidateUnitName(name); err != nil {
-		return err
-	}
-	m.record("enable", name)
-	m.SetEnabled(name, true)
-	return nil
+func (m *MockManager) ReloadOrRestart(ctx context.Context, n string) error { return m.Reload(ctx, n) }
+func (m *MockManager) Enable(_ context.Context, n string) error {
+	return m.recordOp("enable", n, nil, &mockTrue)
 }
-
-func (m *MockManager) Disable(_ context.Context, name string) error {
-	if err := ValidateUnitName(name); err != nil {
-		return err
-	}
-	m.record("disable", name)
-	m.SetEnabled(name, false)
-	return nil
+func (m *MockManager) Disable(_ context.Context, n string) error {
+	return m.recordOp("disable", n, nil, &mockFalse)
 }
-
 func (m *MockManager) DaemonReload(context.Context) error {
-	m.record("daemon-reload", "")
+	m.mu.Lock()
+	m.calls = append(m.calls, "daemon-reload ")
+	m.mu.Unlock()
 	return nil
 }
-
-func (m *MockManager) IsActive(_ context.Context, name string) bool {
-	if ValidateUnitName(name) != nil {
+func (m *MockManager) IsActive(_ context.Context, n string) bool {
+	if ValidateUnitName(n) != nil {
 		return false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.active[name]
+	return m.active[n]
 }
-
-func (m *MockManager) IsEnabled(_ context.Context, name string) bool {
-	if ValidateUnitName(name) != nil {
+func (m *MockManager) IsEnabled(_ context.Context, n string) bool {
+	if ValidateUnitName(n) != nil {
 		return false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.enabled[name]
+	return m.enabled[n]
 }
-
 func (m *MockManager) InstallUnit(_ context.Context, spec UnitSpec) error {
-	if err := ValidateUnitName(spec.Name); err != nil {
-		return err
-	}
 	if err := ValidateEnvMap(spec.Env); err != nil {
 		return err
 	}
-	m.record("install-unit", spec.Name)
-	m.setActive(spec.Name, true)
-	m.SetEnabled(spec.Name, true)
-	return nil
+	return m.recordOp("install-unit", spec.Name, &mockTrue, &mockTrue)
 }
-
 func (m *MockManager) RemoveUnit(_ context.Context, spec UnitSpec) error {
-	if err := ValidateUnitName(spec.Name); err != nil {
-		return err
-	}
-	m.record("remove-unit", spec.Name)
-	m.setActive(spec.Name, false)
-	m.SetEnabled(spec.Name, false)
-	return nil
+	return m.recordOp("remove-unit", spec.Name, &mockFalse, &mockFalse)
 }

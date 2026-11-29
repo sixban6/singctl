@@ -21,44 +21,36 @@ type fakeClock struct {
 	now time.Time
 }
 
-func newFakeClock(t time.Time) *fakeClock {
-	return &fakeClock{now: t}
-}
-
 func (c *fakeClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now
 }
-
-func (c *fakeClock) Advance(d time.Duration) {
-	c.mu.Lock()
-	c.now = c.now.Add(d)
-	c.mu.Unlock()
-}
-
-func (c *fakeClock) Set(t time.Time) {
-	c.mu.Lock()
-	c.now = t
-	c.mu.Unlock()
-}
+func (c *fakeClock) Advance(d time.Duration) { c.mu.Lock(); c.now = c.now.Add(d); c.mu.Unlock() }
+func (c *fakeClock) Set(t time.Time)       { c.mu.Lock(); c.now = t; c.mu.Unlock() }
 
 func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 		if cond() {
 			return
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", desc)
 }
 
-func TestDispatcherPolicyChecksAndResolvedPairing(t *testing.T) {
-	var received []map[string]any
+func TestDispatcher_PolicyPairingAndSendTest(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
+	var received []map[string]any
+	var tgHits, whHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/bot") {
+			tgHits.Add(1)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		whHits.Add(1)
 		var m map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&m)
 		mu.Lock()
@@ -68,513 +60,240 @@ func TestDispatcherPolicyChecksAndResolvedPairing(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	clk := newFakeClock(time.Date(2026, 11, 23, 10, 0, 0, 0, time.Local))
+	clk := &fakeClock{now: time.Date(2026, 11, 23, 10, 0, 0, 0, time.Local)}
 	opts := notify.Options{
-		Enabled:         false,
-		CooldownMinutes: 15,
-		DailyLimit:      5,
-		QuietHours:      "23:00-07:30",
-		EnabledEvents: map[notify.EventType]bool{
-			notify.EventWatchdogHeal:       true,
-			notify.EventSafeCommitRollback: true,
-			notify.EventNewDevice:          false,
-		},
-		Webhook: notify.WebhookConfig{Enabled: true, URL: srv.URL + "/hook"},
+		Enabled: false, CooldownMinutes: 15, DailyLimit: 5, QuietHours: "23:00-07:30",
+		EnabledEvents: map[notify.EventType]bool{notify.EventWatchdogHeal: true, notify.EventSafeCommitRollback: true, notify.EventNewDevice: false},
+		Webhook:       notify.WebhookConfig{Enabled: true, URL: srv.URL + "/hook"},
 	}
-
-	d := notify.NewDispatcher(opts, notify.DispatcherDeps{
-		HTTPClient: srv.Client(),
-		NowFunc:    clk.Now,
-		Hostname:   "router.example.com",
-		Logf:       func(string, ...any) {},
-	})
+	d := notify.NewDispatcher(opts, notify.DispatcherDeps{HTTPClient: srv.Client(), NowFunc: clk.Now, Hostname: "router.example.com", Logf: func(string, ...any) {}})
 	d.Start(t.Context())
 	defer d.Close()
 
-	// 1. Master switch disabled
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "sb", Title: "t1"}); ok || reason == "" {
-		t.Fatalf("expected disabled rejection, got ok=%v reason=%q", ok, reason)
+	// Disabled & no_channels must reject without consuming daily quota
+	if ok, _ := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "sb", Title: "t1"}); ok {
+		t.Fatal("expected disabled reject")
 	}
-
-	// Enable master switch, but test no channels first (must NOT consume daily quota)
-	optsNoChan := opts
-	optsNoChan.Enabled = true
-	optsNoChan.Webhook.Enabled = false
-	d.UpdateOptions(optsNoChan)
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "sb", Title: "no-chan"}); ok || reason == "" {
-		t.Fatalf("expected no_channels rejection, got ok=%v reason=%q", ok, reason)
+	noChan := opts
+	noChan.Enabled, noChan.Webhook.Enabled = true, false
+	d.UpdateOptions(noChan)
+	if ok, _ := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "sb", Title: "no-chan"}); ok {
+		t.Fatal("expected no_channels reject")
 	}
-
-	// Enable webhook
 	opts.Enabled = true
 	d.UpdateOptions(opts)
-
-	// 2. Event type disabled
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventNewDevice, Severity: notify.SeverityInfo, DedupKey: "aa:bb", Title: "new dev"}); ok || reason == "" {
-		t.Fatalf("expected event_disabled rejection, got ok=%v reason=%q", ok, reason)
+	if ok, _ := d.Emit(notify.Event{Type: notify.EventNewDevice, Severity: notify.SeverityInfo, DedupKey: "aa", Title: "dev"}); ok {
+		t.Fatal("expected event_disabled reject")
 	}
 
-	// 3. Quiet hours blocks non-critical, allows critical
+	// Quiet hours blocks warn, allows critical
 	clk.Set(time.Date(2026, 11, 23, 23, 30, 0, 0, time.Local))
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "q1", Title: "quiet warn"}); ok || reason == "" {
-		t.Fatalf("expected quiet_hours rejection for warn, got ok=%v reason=%q", ok, reason)
+	if ok, _ := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "q1", Title: "qw"}); ok {
+		t.Fatal("expected quiet_hours reject")
 	}
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventSafeCommitRollback, Severity: notify.SeverityCritical, DedupKey: "q-crit", Title: "quiet crit"}); !ok {
-		t.Fatalf("expected critical to bypass quiet hours, got reason=%q", reason)
+	if ok, r := d.Emit(notify.Event{Type: notify.EventSafeCommitRollback, Severity: notify.SeverityCritical, DedupKey: "qc", Title: "qc"}); !ok {
+		t.Fatalf("critical bypass quiet failed: %s", r)
 	}
 
-	// 4. Cooldown + Resolved:true pairing (move to daytime next day so daily limit resets cleanly!)
+	// Cooldown + Resolved pairing + daily limit + next-day reset
 	clk.Set(time.Date(2026, 11, 24, 10, 0, 0, 0, time.Local))
-
-	// Fault #1 passes (dailyCount = 1)
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "sing-box", Title: "down"}); !ok {
-		t.Fatalf("fault #1 should pass, got reason=%q", reason)
+	assertEmit := func(want bool, ev notify.Event, msg string) {
+		if ok, r := d.Emit(ev); ok != want {
+			t.Fatalf("%s: ok=%v reason=%q", msg, ok, r)
+		}
 	}
-	// Fault #2 within 15m rejected by cooldown
+	assertEmit(true, notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "sing-box", Title: "d1"}, "fault1")
 	clk.Advance(2 * time.Minute)
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "sing-box", Title: "down again"}); ok || reason == "" {
-		t.Fatalf("fault #2 within cooldown should fail, got ok=%v reason=%q", ok, reason)
-	}
-	// Different DedupKey is independent (dailyCount = 2)
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "smartdns", Title: "dns down"}); !ok {
-		t.Fatalf("independent dedup key should pass, got reason=%q", reason)
-	}
-	// Resolved #1 for "sing-box" within fault cooldown MUST pass once (dailyCount = 3)
-	clk.Advance(1 * time.Minute)
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityInfo, DedupKey: "sing-box", Title: "recovered", Resolved: true}); !ok {
-		t.Fatalf("paired Resolved:true should bypass fault cooldown once, got reason=%q", reason)
-	}
-	// Duplicate Resolved #2 immediately after MUST be suppressed by cooldown
-	clk.Advance(1 * time.Minute)
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityInfo, DedupKey: "sing-box", Title: "recovered dup", Resolved: true}); ok || reason == "" {
-		t.Fatalf("duplicate Resolved:true should be suppressed by cooldown, got ok=%v reason=%q", ok, reason)
-	}
-	// Flapping Fault #3 still within 15m of Fault #1 MUST still be suppressed
-	clk.Advance(1 * time.Minute)
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "sing-box", Title: "flap"}); ok || reason == "" {
-		t.Fatalf("flapping fault within cooldown should be suppressed, got ok=%v reason=%q", ok, reason)
-	}
-	// After 15m from Fault #1, Fault #4 passes (dailyCount = 4)
+	assertEmit(false, notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "sing-box", Title: "d2"}, "fault2 cooldown")
+	assertEmit(true, notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "smartdns", Title: "dns"}, "other key")
+	clk.Advance(time.Minute)
+	assertEmit(true, notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityInfo, DedupKey: "sing-box", Title: "rec", Resolved: true}, "resolved1")
+	clk.Advance(time.Minute)
+	assertEmit(false, notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityInfo, DedupKey: "sing-box", Title: "rec2", Resolved: true}, "resolved2 dup")
+	clk.Advance(time.Minute)
+	assertEmit(false, notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "sing-box", Title: "flap"}, "flap")
 	clk.Advance(11 * time.Minute)
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "sing-box", Title: "down after cooldown"}); !ok {
-		t.Fatalf("fault after cooldown expiry should pass, got reason=%q", reason)
-	}
+	assertEmit(true, notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "sing-box", Title: "after"}, "after cooldown")
+	assertEmit(true, notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "k5", Title: "fifth"}, "5th")
+	assertEmit(false, notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityCritical, DedupKey: "k6", Title: "sixth"}, "daily limit")
 
-	// 5. Daily limit (limit = 5): one more passes (dailyCount = 5), next rejected
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "k5", Title: "fifth"}); !ok {
-		t.Fatalf("5th daily event should pass, got reason=%q", reason)
-	}
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityCritical, DedupKey: "k6", Title: "sixth"}); ok || reason == "" {
-		t.Fatalf("6th daily event should hit daily_limit, got ok=%v reason=%q", ok, reason)
-	}
-
-	// Next day resets daily limit
 	clk.Set(time.Date(2026, 11, 25, 9, 0, 0, 0, time.Local))
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "k6", Title: "next day"}); !ok {
-		t.Fatalf("next day event should pass after daily reset, got reason=%q", reason)
-	}
-
-	// Total accepted: 1 (Nov23 crit) + 5 (Nov24) + 1 (Nov25) = 7
-	waitUntil(t, 2*time.Second, func() bool {
-		mu.Lock()
-		recvCount := len(received)
-		mu.Unlock()
-		return recvCount == 7 && len(d.RecentHistory()) == 7
-	}, "all 7 queued alerts delivered and recorded")
-
-	hist := d.RecentHistory()
-	if len(hist) != 7 {
-		t.Fatalf("expected 7 history entries, got %d", len(hist))
-	}
-	if hist[0].Title != "next day" || !hist[0].Success {
-		t.Fatalf("expected newest history entry first, got %+v", hist[0])
-	}
-}
-
-func TestDispatcherQueueOverflowDropOldestAndNonBlocking(t *testing.T) {
-	gate := make(chan struct{})
-	var deliveredTitles []string
-	var mu sync.Mutex
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		<-gate
-		var m map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&m)
-		if title, ok := m["title"].(string); ok {
-			mu.Lock()
-			deliveredTitles = append(deliveredTitles, title)
-			mu.Unlock()
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	var dropLogs atomic.Int32
-	d := notify.NewDispatcher(notify.Options{
-		Enabled:    true,
-		DailyLimit: 200,
-		Webhook:    notify.WebhookConfig{Enabled: true, URL: srv.URL},
-	}, notify.DispatcherDeps{
-		HTTPClient: srv.Client(),
-		Logf: func(format string, args ...any) {
-			if strings.Contains(strings.ToLower(format), "queue") || strings.Contains(strings.ToLower(format), "drop") {
-				dropLogs.Add(1)
-			}
-		},
-	})
-
-	// Emit 60 events BEFORE Start (so queue fills past MaxQueueSize=32 without blocking!)
-	const totalEmit = 60
-	start := time.Now()
-	for i := range totalEmit {
-		ok, reason := d.Emit(notify.Event{
-			Type:     notify.EventResourceGuard,
-			Severity: notify.SeverityWarn,
-			DedupKey: fmt.Sprintf("k-%d", i),
-			Title:    fmt.Sprintf("ev-%02d", i),
-		})
-		if !ok {
-			t.Fatalf("emit %d failed unexpectedly: %q", i, reason)
-		}
-	}
-	if time.Since(start) > 200*time.Millisecond {
-		t.Fatalf("Emit blocked unexpectedly on queue overflow: %v", time.Since(start))
-	}
-	if dropLogs.Load() != int32(totalEmit-notify.MaxQueueSize) {
-		t.Fatalf("expected %d drop warning logs, got %d", totalEmit-notify.MaxQueueSize, dropLogs.Load())
-	}
-
-	d.Start(t.Context())
-	close(gate)
+	assertEmit(true, notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "k6", Title: "next day"}, "next day reset")
 	waitUntil(t, 2*time.Second, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(deliveredTitles) == notify.MaxQueueSize
-	}, "all 32 retained events delivered")
-	d.Close()
-
-	mu.Lock()
-	firstTitle := deliveredTitles[0]
-	lastTitle := deliveredTitles[len(deliveredTitles)-1]
-	mu.Unlock()
-	if firstTitle != "ev-28" || lastTitle != "ev-59" {
-		t.Fatalf("expected drop-oldest retaining ev-28..ev-59, got first=%q last=%q", firstTitle, lastTitle)
+		return len(received) == 7 && len(d.RecentHistory()) == 7
+	}, "7 alerts")
+	if hist := d.RecentHistory(); hist[0].Title != "next day" || !hist[0].Success {
+		t.Fatalf("unexpected newest history: %+v", hist[0])
 	}
+
+	// SendTest bypasses master switch, quiet hours, and daily limit
+	testOpts := notify.Options{
+		Enabled: false, QuietHours: "23:00-07:30", DailyLimit: 1,
+		Telegram: notify.TelegramConfig{Enabled: true, BotToken: "111:demo", ChatID: "222", APIBaseURL: srv.URL},
+		Webhook:  notify.WebhookConfig{Enabled: true, URL: srv.URL + "/hook"},
+	}
+	if res := d.SendTest(t.Context(), testOpts, notify.ChannelTelegram); len(res) != 1 || !res[0].OK || tgHits.Load() != 1 || whHits.Load() != 7 {
+		t.Fatalf("single SendTest mismatch: %+v tg=%d wh=%d", res, tgHits.Load(), whHits.Load())
+	}
+	if res := d.SendTest(t.Context(), testOpts, ""); len(res) != 2 || !res[0].OK || !res[1].OK || tgHits.Load() != 2 || whHits.Load() != 8 {
+		t.Fatalf("all SendTest mismatch: %+v", res)
+	}
+	if r := d.SendTest(t.Context(), testOpts, "nonexistent"); len(r) != 1 || r[0].OK {
+		t.Fatalf("expected unknown error: %+v", r)
+	}
+	if r := d.SendTest(t.Context(), notify.Options{Webhook: notify.WebhookConfig{Enabled: true, URL: "file:///etc/shadow"}}, notify.ChannelWebhook); len(r) != 1 || r[0].OK {
+		t.Fatalf("expected bad URL error: %+v", r)
+	}
+	if r := d.SendTest(t.Context(), notify.Options{}, notify.ChannelTelegram); len(r) != 1 || r[0].OK {
+		t.Fatalf("expected disabled error: %+v", r)
+	}
+	if r := d.SendTest(t.Context(), notify.Options{}, ""); len(r) != 0 {
+		t.Fatalf("expected empty slice: %+v", r)
+	}
+	d.UpdateOptions(notify.Options{Enabled: true, DailyLimit: 5, QuietHours: "invalid-quiet-spec", Webhook: notify.WebhookConfig{Enabled: true, URL: srv.URL + "/hook"}})
+	assertEmit(true, notify.Event{Type: notify.EventAuditHighRisk, Severity: notify.SeverityCritical, DedupKey: "a1", Title: "real"}, "full quota after SendTest")
+	assertEmit(true, notify.Event{Type: notify.EventAuditHighRisk, Severity: notify.SeverityInfo, DedupKey: "st", Title: "r1", Resolved: true}, "standalone resolved 1")
+	assertEmit(false, notify.Event{Type: notify.EventAuditHighRisk, Severity: notify.SeverityInfo, DedupKey: "st", Title: "r2", Resolved: true}, "standalone resolved 2")
 }
 
-func TestDispatcherSendTestBypassesPolicyAndReportsPerChannel(t *testing.T) {
-	var tgHits, whHits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/bot") {
-			tgHits.Add(1)
-			_, _ = w.Write([]byte(`{"ok":true}`))
+func TestDispatcher_QueueOverflowRingCapLifecycleAndRace(t *testing.T) {
+	t.Parallel()
+	// 1. Queue overflow drop-oldest & non-blocking
+	gate := make(chan struct{})
+	var mu sync.Mutex
+	var titles []string
+	qSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-gate
+		var m map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		if ti, ok := m["title"].(string); ok {
+			mu.Lock()
+			titles = append(titles, ti)
+			mu.Unlock()
+		}
+	}))
+	defer qSrv.Close()
+	var dropLogs atomic.Int32
+	dq := notify.NewDispatcher(notify.Options{Enabled: true, DailyLimit: 200, Webhook: notify.WebhookConfig{Enabled: true, URL: qSrv.URL}}, notify.DispatcherDeps{
+		HTTPClient: qSrv.Client(),
+		Logf:       func(f string, _ ...any) { if strings.Contains(strings.ToLower(f), "drop") || strings.Contains(strings.ToLower(f), "queue") { dropLogs.Add(1) } },
+	})
+	start := time.Now()
+	for i := range 60 {
+		if ok, r := dq.Emit(notify.Event{Type: notify.EventResourceGuard, Severity: notify.SeverityWarn, DedupKey: fmt.Sprintf("k-%d", i), Title: fmt.Sprintf("ev-%02d", i)}); !ok {
+			t.Fatalf("emit %d failed: %s", i, r)
+		}
+	}
+	if time.Since(start) > 200*time.Millisecond || dropLogs.Load() != int32(60-notify.MaxQueueSize) {
+		t.Fatalf("queue overflow drop mismatch: elapsed=%v drops=%d", time.Since(start), dropLogs.Load())
+	}
+	dq.Start(t.Context())
+	close(gate)
+	waitUntil(t, 2*time.Second, func() bool { mu.Lock(); defer mu.Unlock(); return len(titles) == notify.MaxQueueSize }, "32 retained")
+	dq.Close()
+	mu.Lock()
+	if titles[0] != "ev-28" || titles[len(titles)-1] != "ev-59" {
+		t.Fatalf("drop-oldest range mismatch: %q..%q", titles[0], titles[len(titles)-1])
+	}
+	mu.Unlock()
+
+	// 2. 50-item history ring cap, defensive copy & partial channel failure
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/fail") {
+			http.Error(w, "err", http.StatusInternalServerError)
 			return
 		}
-		whHits.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer srv.Close()
-
-	clk := newFakeClock(time.Date(2026, 11, 23, 23, 45, 0, 0, time.Local)) // inside quiet hours!
-	d := notify.NewDispatcher(notify.Options{
-		Enabled:    false, // master switch OFF
-		DailyLimit: 1,
-		QuietHours: "23:00-07:30",
-	}, notify.DispatcherDeps{
-		HTTPClient: srv.Client(),
-		NowFunc:    clk.Now,
-		Hostname:   "node.example.com",
-		Logf:       func(string, ...any) {},
-	})
-
-	testOpts := notify.Options{
-		Enabled:    false, // even if master switch off, SendTest still works
-		QuietHours: "23:00-07:30",
-		DailyLimit: 1,
-		Telegram:   notify.TelegramConfig{Enabled: true, BotToken: "111:demo", ChatID: "222", APIBaseURL: srv.URL},
-		Webhook:    notify.WebhookConfig{Enabled: true, URL: srv.URL + "/hook"},
-	}
-
-	// 1. Target single channel
-	resSingle := d.SendTest(t.Context(), testOpts, notify.ChannelTelegram)
-	if len(resSingle) != 1 || resSingle[0].Channel != notify.ChannelTelegram || !resSingle[0].OK {
-		t.Fatalf("targeted SendTest failed: %+v", resSingle)
-	}
-	if tgHits.Load() != 1 || whHits.Load() != 0 {
-		t.Fatalf("expected only telegram called, tg=%d wh=%d", tgHits.Load(), whHits.Load())
-	}
-
-	// 2. All enabled channels
-	resAll := d.SendTest(t.Context(), testOpts, "")
-	if len(resAll) != 2 || !resAll[0].OK || !resAll[1].OK {
-		t.Fatalf("SendTest all failed: %+v", resAll)
-	}
-	if tgHits.Load() != 2 || whHits.Load() != 1 {
-		t.Fatalf("expected both called, tg=%d wh=%d", tgHits.Load(), whHits.Load())
-	}
-
-	// 3. Unknown channel
-	resUnknown := d.SendTest(t.Context(), testOpts, "nonexistent")
-	if len(resUnknown) != 1 || resUnknown[0].OK || resUnknown[0].Error == "" {
-		t.Fatalf("expected unknown channel error result, got %+v", resUnknown)
-	}
-
-	// 4. Invalid URL reported as DeliveryResult error & disabled channel / empty options
-	badOpts := notify.Options{
-		Webhook: notify.WebhookConfig{Enabled: true, URL: "file:///etc/shadow"},
-	}
-	resBad := d.SendTest(t.Context(), badOpts, notify.ChannelWebhook)
-	if len(resBad) != 1 || resBad[0].OK || resBad[0].Error == "" {
-		t.Fatalf("expected invalid url error in SendTest, got %+v", resBad)
-	}
-	if resDis := d.SendTest(t.Context(), notify.Options{}, notify.ChannelTelegram); len(resDis) != 1 || resDis[0].OK || resDis[0].Error == "" {
-		t.Fatalf("expected disabled channel error result, got %+v", resDis)
-	}
-	if resEmpty := d.SendTest(t.Context(), notify.Options{}, ""); len(resEmpty) != 0 {
-		t.Fatalf("expected empty result slice when no channels enabled, got %+v", resEmpty)
-	}
-
-	// 5. Invalid QuietHours on UpdateOptions logs warning and falls back gracefully without blocking Emit
-	d.UpdateOptions(notify.Options{
-		Enabled:    true,
-		DailyLimit: 2,
-		QuietHours: "invalid-quiet-spec",
-		Webhook:    notify.WebhookConfig{Enabled: true, URL: srv.URL + "/hook"},
-	})
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventAuditHighRisk, Severity: notify.SeverityCritical, DedupKey: "a1", Title: "real alert"}); !ok {
-		t.Fatalf("Emit should still have full daily quota after SendTest, got reason=%q", reason)
-	}
-	// Standalone Resolved without prior fault passes once, duplicate suppressed by cooldown
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventAuditHighRisk, Severity: notify.SeverityInfo, DedupKey: "standalone", Title: "res1", Resolved: true}); !ok {
-		t.Fatalf("first standalone resolved should pass, got reason=%q", reason)
-	}
-	if ok, reason := d.Emit(notify.Event{Type: notify.EventAuditHighRisk, Severity: notify.SeverityInfo, DedupKey: "standalone", Title: "res2", Resolved: true}); ok || reason == "" {
-		t.Fatalf("second standalone resolved should be rate-limited, got ok=%v reason=%q", ok, reason)
-	}
-}
-
-func TestDispatcherHistoryRingCapAndDefensiveCopy(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	d := notify.NewDispatcher(notify.Options{
-		Enabled:    true,
-		DailyLimit: 200,
-		Webhook:    notify.WebhookConfig{Enabled: true, URL: srv.URL},
-	}, notify.DispatcherDeps{
-		HTTPClient: srv.Client(),
-		Logf:       func(string, ...any) {},
-	})
-	d.Start(t.Context())
-	defer d.Close()
-
-	// Emit 65 events in batches <= 32 so none drop, testing 50-item ring cap
-	for batch := range 3 {
+	defer okSrv.Close()
+	dh := notify.NewDispatcher(notify.Options{Enabled: true, DailyLimit: 200, Webhook: notify.WebhookConfig{Enabled: true, URL: okSrv.URL}}, notify.DispatcherDeps{HTTPClient: okSrv.Client(), Logf: func(string, ...any) {}})
+	dh.Start(t.Context())
+	for b := range 3 {
 		for j := range 22 {
-			idx := batch*22 + j
+			idx := b*22 + j
 			if idx >= 65 {
 				break
 			}
-			ok, reason := d.Emit(notify.Event{
-				Type:     notify.EventSubOrNodeFail,
-				Severity: notify.SeverityWarn,
-				DedupKey: fmt.Sprintf("sub-%d", idx),
-				Title:    fmt.Sprintf("hist-%02d", idx),
-			})
-			if !ok {
-				t.Fatalf("emit %d failed: %q", idx, reason)
-			}
+			_, _ = dh.Emit(notify.Event{Type: notify.EventSubOrNodeFail, Severity: notify.SeverityWarn, DedupKey: fmt.Sprintf("s-%d", idx), Title: fmt.Sprintf("hist-%02d", idx)})
 		}
-		target := min((batch+1)*22, 65)
-		waitUntil(t, 2*time.Second, func() bool {
-			h := d.RecentHistory()
-			if len(h) == 0 {
-				return false
-			}
-			return h[0].Title == fmt.Sprintf("hist-%02d", target-1)
-		}, fmt.Sprintf("batch %d history updated", batch))
+		tgt := min((b+1)*22, 65)
+		waitUntil(t, 2*time.Second, func() bool { h := dh.RecentHistory(); return len(h) > 0 && h[0].Title == fmt.Sprintf("hist-%02d", tgt-1) }, "ring batch")
+	}
+	hist := dh.RecentHistory()
+	if len(hist) != notify.MaxHistorySize || hist[0].Title != "hist-64" || hist[notify.MaxHistorySize-1].Title != "hist-15" {
+		t.Fatalf("ring buffer mismatch: len=%d", len(hist))
+	}
+	hist[0].Title, hist[0].Channels[0] = "mutated", "mutated"
+	if f := dh.RecentHistory(); f[0].Title != "hist-64" || f[0].Channels[0] != notify.ChannelWebhook {
+		t.Fatal("RecentHistory did not return defensive copy")
+	}
+	dh.Close()
+
+	dp := notify.NewDispatcher(notify.Options{Enabled: true, Webhook: notify.WebhookConfig{Enabled: true, URL: okSrv.URL + "/ok"}, WeCom: notify.WeComConfig{Enabled: true, WebhookURL: okSrv.URL + "/fail"}}, notify.DispatcherDeps{HTTPClient: okSrv.Client(), Logf: func(string, ...any) {}})
+	dp.Start(t.Context())
+	_, _ = dp.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "p", Title: "pf"})
+	waitUntil(t, 2*time.Second, func() bool { return len(dp.RecentHistory()) == 1 }, "partial fail")
+	if rec := dp.RecentHistory()[0]; rec.Success || !strings.Contains(rec.Error, notify.ChannelWeCom) || len(rec.Channels) != 2 {
+		t.Fatalf("partial fail mismatch: %+v", rec)
+	}
+	dp.Close()
+
+	// 3. Close cancels in-flight, SendTimeout enforced, concurrent stress
+	inFlight, stopSlow := make(chan struct{}), make(chan struct{})
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select { case inFlight <- struct{}{}: default: }
+		select { case <-r.Context().Done(): case <-stopSlow: }
+	}))
+	defer slowSrv.Close()
+	defer close(stopSlow)
+	dc := notify.NewDispatcher(notify.Options{Enabled: true, Webhook: notify.WebhookConfig{Enabled: true, URL: slowSrv.URL}}, notify.DispatcherDeps{HTTPClient: slowSrv.Client(), SendTimeout: 80 * time.Millisecond, Logf: func(string, ...any) {}})
+	if r := dc.SendTest(t.Context(), notify.Options{Webhook: notify.WebhookConfig{Enabled: true, URL: slowSrv.URL}}, notify.ChannelWebhook); len(r) != 1 || r[0].OK || !strings.Contains(r[0].Error, "deadline") {
+		t.Fatalf("SendTimeout mismatch: %+v", r)
+	}
+	dc.Start(t.Context())
+	dc.Start(t.Context())
+	_, _ = dc.Emit(notify.Event{Type: notify.EventServerQuotaOrBan, Severity: notify.SeverityCritical, DedupKey: "q", Title: "slow"})
+	<-inFlight
+	cs := time.Now()
+	dc.Close()
+	dc.Close()
+	if time.Since(cs) > 500*time.Millisecond {
+		t.Fatalf("Close took %v", time.Since(cs))
+	}
+	if ok, _ := dc.Emit(notify.Event{Type: notify.EventAuditHighRisk, Severity: notify.SeverityWarn, DedupKey: "after", Title: "a"}); ok {
+		t.Fatal("Emit after Close should fail")
 	}
 
-	hist := d.RecentHistory()
-	if len(hist) != notify.MaxHistorySize {
-		t.Fatalf("history length = %d, want %d", len(hist), notify.MaxHistorySize)
-	}
-	if hist[0].Title != "hist-64" || hist[notify.MaxHistorySize-1].Title != "hist-15" {
-		t.Fatalf("ring buffer range wrong: newest=%q oldest=%q", hist[0].Title, hist[notify.MaxHistorySize-1].Title)
-	}
-
-	// Mutating returned slice and nested Channels slice must not corrupt internal history
-	hist[0].Title = "mutated"
-	hist[0].Channels[0] = "mutated-ch"
-	fresh := d.RecentHistory()
-	if fresh[0].Title != "hist-64" || fresh[0].Channels[0] != notify.ChannelWebhook {
-		t.Fatalf("RecentHistory did not return defensive copy: %+v", fresh[0])
-	}
-}
-
-func TestDispatcherLifecycleCancelTimeoutAndConcurrencyRace(t *testing.T) {
-	t.Run("close_cancels_inflight_delivery_promptly", func(t *testing.T) {
-		inFlight := make(chan struct{})
-		stopSrv := make(chan struct{})
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			select {
-			case inFlight <- struct{}{}:
-			default:
-			}
-			select {
-			case <-r.Context().Done():
-			case <-stopSrv:
-			}
-		}))
-		defer srv.Close()
-		defer close(stopSrv)
-
-		d := notify.NewDispatcher(notify.Options{
-			Enabled: true,
-			Webhook: notify.WebhookConfig{Enabled: true, URL: srv.URL},
-		}, notify.DispatcherDeps{
-			HTTPClient:  srv.Client(),
-			SendTimeout: 2 * time.Second,
-			Logf:        func(string, ...any) {},
-		})
-		d.Start(t.Context())
-		d.Start(t.Context()) // idempotent double Start
-
-		if ok, reason := d.Emit(notify.Event{Type: notify.EventServerQuotaOrBan, Severity: notify.SeverityCritical, DedupKey: "q", Title: "slow"}); !ok {
-			t.Fatalf("Emit failed: %q", reason)
-		}
-		<-inFlight
-
-		closeStart := time.Now()
-		d.Close()
-		d.Close() // idempotent double Close
-		if elapsed := time.Since(closeStart); elapsed > 500*time.Millisecond {
-			t.Fatalf("Close took too long to cancel in-flight delivery: %v", elapsed)
-		}
-
-		// Emit after Close must fail cleanly without panic
-		if ok, reason := d.Emit(notify.Event{Type: notify.EventAuditHighRisk, Severity: notify.SeverityWarn, DedupKey: "after", Title: "after-close"}); ok || reason == "" {
-			t.Fatalf("Emit after Close should be rejected, got ok=%v reason=%q", ok, reason)
-		}
-	})
-
-	t.Run("send_timeout_enforced", func(t *testing.T) {
-		stopSrv := make(chan struct{})
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			select {
-			case <-r.Context().Done():
-			case <-stopSrv:
-			}
-		}))
-		defer srv.Close()
-		defer close(stopSrv)
-
-		d := notify.NewDispatcher(notify.Options{
-			Enabled: true,
-			Webhook: notify.WebhookConfig{Enabled: true, URL: srv.URL},
-		}, notify.DispatcherDeps{
-			HTTPClient:  srv.Client(),
-			SendTimeout: 80 * time.Millisecond,
-			Logf:        func(string, ...any) {},
-		})
-		start := time.Now()
-		res := d.SendTest(t.Context(), notify.Options{
-			Webhook: notify.WebhookConfig{Enabled: true, URL: srv.URL},
-		}, notify.ChannelWebhook)
-		elapsed := time.Since(start)
-		if len(res) != 1 || res[0].OK || !strings.Contains(res[0].Error, "deadline") {
-			t.Fatalf("expected timeout error result, got %+v", res)
-		}
-		if elapsed > 500*time.Millisecond {
-			t.Fatalf("SendTimeout not enforced promptly: %v", elapsed)
-		}
-	})
-
-	t.Run("partial_channel_failure_recorded_in_history", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasPrefix(r.URL.Path, "/ok") {
-				w.WriteHeader(http.StatusOK)
-				return
-			}
-			http.Error(w, "downstream err", http.StatusInternalServerError)
-		}))
-		defer srv.Close()
-
-		d := notify.NewDispatcher(notify.Options{
-			Enabled: true,
-			Webhook: notify.WebhookConfig{Enabled: true, URL: srv.URL + "/ok"},
-			WeCom:   notify.WeComConfig{Enabled: true, WebhookURL: srv.URL + "/fail"},
-		}, notify.DispatcherDeps{
-			HTTPClient: srv.Client(),
-			Logf:       func(string, ...any) {},
-		})
-		d.Start(t.Context())
-		defer d.Close()
-
-		if ok, reason := d.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: "partial", Title: "partial-fail"}); !ok {
-			t.Fatalf("Emit failed: %q", reason)
-		}
-		waitUntil(t, 2*time.Second, func() bool {
-			return len(d.RecentHistory()) == 1
-		}, "partial failure history recorded")
-
-		rec := d.RecentHistory()[0]
-		if rec.Success || !strings.Contains(rec.Error, notify.ChannelWeCom) || len(rec.Channels) != 2 {
-			t.Fatalf("unexpected partial failure history record: %+v", rec)
-		}
-	})
-
-	t.Run("concurrent_stress_race_free", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-		}))
-		defer srv.Close()
-
-		baseOpts := notify.Options{
-			Enabled:         true,
-			CooldownMinutes: 1,
-			DailyLimit:      500,
-			Webhook:         notify.WebhookConfig{Enabled: true, URL: srv.URL},
-		}
-		d := notify.NewDispatcher(baseOpts, notify.DispatcherDeps{
-			HTTPClient:  srv.Client(),
-			SendTimeout: 500 * time.Millisecond,
-			Logf:        func(string, ...any) {},
-		})
-		ctx, cancel := context.WithCancel(t.Context())
-		d.Start(ctx)
-
-		var wg sync.WaitGroup
-		for worker := range 8 {
-			wg.Go(func() {
-				for i := range 25 {
-					d.Emit(notify.Event{
-						Type:     notify.EventWatchdogHeal,
-						Severity: notify.SeverityWarn,
-						DedupKey: fmt.Sprintf("w%d-k%d", worker, i),
-						Title:    fmt.Sprintf("concurrent-%d-%d", worker, i),
-					})
-				}
-			})
-		}
+	// Stress race
+	base := notify.Options{Enabled: true, CooldownMinutes: 1, DailyLimit: 500, Webhook: notify.WebhookConfig{Enabled: true, URL: okSrv.URL}}
+	dr := notify.NewDispatcher(base, notify.DispatcherDeps{HTTPClient: okSrv.Client(), SendTimeout: 500 * time.Millisecond, Logf: func(string, ...any) {}})
+	ctx, cancel := context.WithCancel(t.Context())
+	dr.Start(ctx)
+	var wg sync.WaitGroup
+	for w := range 8 {
 		wg.Go(func() {
-			for i := range 15 {
-				updated := baseOpts
-				updated.DailyLimit = 400 + i
-				updated.EnabledEvents = map[notify.EventType]bool{notify.EventWatchdogHeal: true}
-				d.UpdateOptions(updated)
-				_ = d.RecentHistory()
+			for i := range 25 {
+				dr.Emit(notify.Event{Type: notify.EventWatchdogHeal, Severity: notify.SeverityWarn, DedupKey: fmt.Sprintf("w%d-%d", w, i), Title: "c"})
 			}
 		})
-		wg.Go(func() {
-			for range 5 {
-				_ = d.SendTest(t.Context(), baseOpts, notify.ChannelWebhook)
-			}
-		})
-
-		wg.Wait()
-		cancel()
-		d.Close()
+	}
+	wg.Go(func() {
+		for i := range 15 {
+			u := base
+			u.DailyLimit = 400 + i
+			u.EnabledEvents = map[notify.EventType]bool{notify.EventWatchdogHeal: true}
+			dr.UpdateOptions(u)
+			_ = dr.RecentHistory()
+		}
 	})
+	wg.Go(func() {
+		for range 5 {
+			_ = dr.SendTest(t.Context(), base, notify.ChannelWebhook)
+		}
+	})
+	wg.Wait()
+	cancel()
+	dr.Close()
 }

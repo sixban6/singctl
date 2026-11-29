@@ -17,27 +17,19 @@ import (
 
 const defaultCloudflareAPIBase = "https://api.cloudflare.com/client/v4"
 
-// CloudflareDNSClient manages automatic DNS A/AAAA provisioning and cleanup for Fleet nodes.
 type CloudflareDNSClient struct {
 	BaseURL    string
 	HTTPClient *http.Client
 }
 
-// NewCloudflareDNSClient creates a Cloudflare DNS API v4 client.
 func NewCloudflareDNSClient() *CloudflareDNSClient {
-	return &CloudflareDNSClient{
-		BaseURL: defaultCloudflareAPIBase,
-		HTTPClient: &http.Client{
-			Timeout: 12 * time.Second,
-		},
-	}
+	return &CloudflareDNSClient{BaseURL: defaultCloudflareAPIBase, HTTPClient: &http.Client{Timeout: 12 * time.Second}}
 }
 
 type CFZone struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 }
-
 type CFDNSRecord struct {
 	ID      string `json:"id"`
 	Type    string `json:"type"`
@@ -46,7 +38,6 @@ type CFDNSRecord struct {
 	Proxied bool   `json:"proxied"`
 	TTL     int    `json:"ttl"`
 }
-
 type cfEnvelope[T any] struct {
 	Success bool `json:"success"`
 	Errors  []struct {
@@ -59,15 +50,13 @@ type cfEnvelope[T any] struct {
 func (c *CloudflareDNSClient) baseURL() string {
 	return strings.TrimRight(cmp.Or(strings.TrimSpace(c.BaseURL), defaultCloudflareAPIBase), "/")
 }
-
 func (c *CloudflareDNSClient) client() *http.Client {
 	if c != nil && c.HTTPClient != nil {
 		return c.HTTPClient
 	}
 	return &http.Client{Timeout: 12 * time.Second}
 }
-
-func (c *CloudflareDNSClient) doJSON(ctx context.Context, token, method, path string, reqBody any, out any) error {
+func (c *CloudflareDNSClient) doJSON(ctx context.Context, token, method, path string, reqBody, out any) error {
 	var bodyReader io.Reader
 	if reqBody != nil {
 		b, err := json.Marshal(reqBody)
@@ -82,13 +71,11 @@ func (c *CloudflareDNSClient) doJSON(ctx context.Context, token, method, path st
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
 	req.Header.Set("Content-Type", "application/json")
-
 	resp, err := c.client().Do(req)
 	if err != nil {
 		return fmt.Errorf("请求 Cloudflare API 失败: %w", err)
 	}
 	defer resp.Body.Close()
-
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return fmt.Errorf("读取 Cloudflare 响应失败: %w", err)
@@ -104,27 +91,31 @@ func (c *CloudflareDNSClient) doJSON(ctx context.Context, token, method, path st
 	}
 	return nil
 }
-
-// ListActiveZones returns active Cloudflare zones accessible by token.
+func cfFirstErr[T any](env cfEnvelope[T], fallback string) error {
+	if len(env.Errors) > 0 && strings.TrimSpace(env.Errors[0].Message) != "" {
+		return fmt.Errorf("%s: %s", fallback, env.Errors[0].Message)
+	}
+	return errors.New(fallback)
+}
+func trimZoneDomain(s string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
+}
+func doCFEnvelope[T any](c *CloudflareDNSClient, ctx context.Context, token, method, path string, reqBody any, failMsg string) (T, error) {
+	var env cfEnvelope[T]
+	if err := c.doJSON(ctx, token, method, path, reqBody, &env); err != nil {
+		return env.Result, err
+	}
+	if !env.Success {
+		return env.Result, cfFirstErr(env, failMsg)
+	}
+	return env.Result, nil
+}
 func (c *CloudflareDNSClient) ListActiveZones(ctx context.Context, token string) ([]CFZone, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, errors.New("Cloudflare API Token 为空")
 	}
-	var env cfEnvelope[[]CFZone]
-	if err := c.doJSON(ctx, token, http.MethodGet, "/zones?status=active&per_page=50", nil, &env); err != nil {
-		return nil, err
-	}
-	if !env.Success {
-		if len(env.Errors) > 0 {
-			return nil, fmt.Errorf("Cloudflare Zone 查询失败: %s", env.Errors[0].Message)
-		}
-		return nil, errors.New("Cloudflare Zone 查询失败（请确认 Token 具备 Zone.DNS 权限）")
-	}
-	return env.Result, nil
+	return doCFEnvelope[[]CFZone](c, ctx, token, http.MethodGet, "/zones?status=active&per_page=50", nil, "Cloudflare Zone 查询失败（请确认 Token 具备 Zone.DNS 权限）")
 }
-
-// FindZone locates the best matching Cloudflare zone for domainHint.
-// If strictMatch is false and domainHint does not match any zone, falls back when exactly one zone exists.
 func (c *CloudflareDNSClient) FindZone(ctx context.Context, token, domainHint string, strictMatch bool) (*CFZone, error) {
 	zones, err := c.ListActiveZones(ctx, token)
 	if err != nil {
@@ -133,20 +124,14 @@ func (c *CloudflareDNSClient) FindZone(ctx context.Context, token, domainHint st
 	if len(zones) == 0 {
 		return nil, errors.New("当前 Cloudflare Token 名下未找到任何活跃域名 Zone")
 	}
-
-	hint := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domainHint)), ".")
+	hint := trimZoneDomain(domainHint)
 	var best *CFZone
 	for i := range zones {
-		zn := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(zones[i].Name)), ".")
-		if zn == "" {
-			continue
-		}
-		if hint == zn || strings.HasSuffix(hint, "."+zn) {
-			if best == nil || len(zn) > len(best.Name) {
-				cp := zones[i]
-				cp.Name = zn
-				best = &cp
-			}
+		zn := trimZoneDomain(zones[i].Name)
+		if zn != "" && (hint == zn || strings.HasSuffix(hint, "."+zn)) && (best == nil || len(zn) > len(best.Name)) {
+			cp := zones[i]
+			cp.Name = zn
+			best = &cp
 		}
 	}
 	if best != nil {
@@ -154,7 +139,7 @@ func (c *CloudflareDNSClient) FindZone(ctx context.Context, token, domainHint st
 	}
 	if !strictMatch && len(zones) == 1 {
 		cp := zones[0]
-		cp.Name = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(cp.Name)), ".")
+		cp.Name = trimZoneDomain(cp.Name)
 		return &cp, nil
 	}
 	if strictMatch {
@@ -162,8 +147,7 @@ func (c *CloudflareDNSClient) FindZone(ctx context.Context, token, domainHint st
 	}
 	return nil, fmt.Errorf("无法从主控域名 %q 自动匹配 Cloudflare 根域名，请显式指定 --domain", domainHint)
 }
-
-func resolveTargetRecordIP(host string) (ipStr string, recType string, err error) {
+func resolveTargetRecordIP(host string) (ipStr, recType string, err error) {
 	h := strings.TrimSpace(host)
 	if parsed := net.ParseIP(h); parsed != nil {
 		if parsed.To4() != nil {
@@ -182,72 +166,69 @@ func resolveTargetRecordIP(host string) (ipStr string, recType string, err error
 	}
 	return ips[0].String(), "AAAA", nil
 }
-
 func (c *CloudflareDNSClient) listRecordsByName(ctx context.Context, token, zoneID, fqdn string) ([]CFDNSRecord, error) {
-	q := url.Values{}
-	q.Set("name", strings.ToLower(strings.TrimSpace(fqdn)))
-	q.Set("per_page", "20")
-	var env cfEnvelope[[]CFDNSRecord]
-	if err := c.doJSON(ctx, token, http.MethodGet, "/zones/"+zoneID+"/dns_records?"+q.Encode(), nil, &env); err != nil {
-		return nil, err
-	}
-	if !env.Success {
-		if len(env.Errors) > 0 {
-			return nil, fmt.Errorf("查询 DNS 记录失败: %s", env.Errors[0].Message)
-		}
-		return nil, errors.New("查询 Cloudflare DNS 记录失败")
-	}
-	return env.Result, nil
+	q := url.Values{"name": {strings.ToLower(strings.TrimSpace(fqdn))}, "per_page": {"20"}}
+	return doCFEnvelope[[]CFDNSRecord](c, ctx, token, http.MethodGet, "/zones/"+zoneID+"/dns_records?"+q.Encode(), nil, "查询 Cloudflare DNS 记录失败")
 }
-
-func (c *CloudflareDNSClient) createOrUpdateRecord(ctx context.Context, token, zoneID string, existingID string, recType, fqdn, ipStr string) error {
-	payload := map[string]any{
-		"type":    recType,
-		"name":    fqdn,
-		"content": ipStr,
-		"ttl":     60,
-		"proxied": false, // 强制灰云仅 DNS，杜绝套小黄云导致 Reality / Hysteria2 握手失败
-		"comment": "Managed by SingCtl Fleet",
-	}
-	var env cfEnvelope[CFDNSRecord]
-	method := http.MethodPost
-	path := "/zones/" + zoneID + "/dns_records"
+func (c *CloudflareDNSClient) createOrUpdateRecord(ctx context.Context, token, zoneID, existingID, recType, fqdn, ipStr string) error {
+	payload := map[string]any{"type": recType, "name": fqdn, "content": ipStr, "ttl": 60, "proxied": false, "comment": "Managed by SingCtl Fleet"}
+	method, path := http.MethodPost, "/zones/"+zoneID+"/dns_records"
 	if existingID != "" {
-		method = http.MethodPut
-		path = "/zones/" + zoneID + "/dns_records/" + existingID
+		method, path = http.MethodPut, "/zones/"+zoneID+"/dns_records/"+existingID
 	}
-	if err := c.doJSON(ctx, token, method, path, payload, &env); err != nil {
-		return err
-	}
-	if !env.Success {
-		if len(env.Errors) > 0 {
-			return fmt.Errorf("写入 DNS 记录 [%s -> %s] 失败: %s", fqdn, ipStr, env.Errors[0].Message)
-		}
-		return fmt.Errorf("写入 DNS 记录 [%s -> %s] 失败", fqdn, ipStr)
-	}
-	return nil
+	_, err := doCFEnvelope[CFDNSRecord](c, ctx, token, method, path, payload, fmt.Sprintf("写入 DNS 记录 [%s -> %s] 失败", fqdn, ipStr))
+	return err
 }
-
-// ProvisionNodeDNS automatically allocates (if explicitDomain is empty) and provisions a grey-cloud A/AAAA record.
-// When auto-deriving, it never overwrites existing DNS records pointing to a different IP.
-func (c *CloudflareDNSClient) ProvisionNodeDNS(
-	ctx context.Context,
-	token string,
-	masterDomain string,
-	nodeID string,
-	explicitDomain string,
-	targetHost string,
-) (finalDomain string, autoManaged bool, err error) {
+func buildCDNCandidates(label, zoneName string) []string {
+	basePrefix := cmp.Or(trailingDigitRe.ReplaceAllString(label, ""), "node")
+	candidates := []string{fmt.Sprintf("%s.cdn.%s", label, zoneName)}
+	for i := 1; i <= 9; i++ {
+		if cand := fmt.Sprintf("%s%d.cdn.%s", basePrefix, i, zoneName); !strings.EqualFold(cand, candidates[0]) {
+			candidates = append(candidates, cand)
+		}
+	}
+	if flCand := fmt.Sprintf("fl-%s.cdn.%s", label, zoneName); !strings.EqualFold(flCand, candidates[0]) {
+		candidates = append(candidates, flCand)
+	}
+	return candidates
+}
+func inspectCandidateRecords(records []CFDNSRecord, recType, ipStr string) (conflict bool, matchID string, needsDeproxy bool) {
+	for _, r := range records {
+		switch rt := strings.ToUpper(strings.TrimSpace(r.Type)); rt {
+		case "CNAME":
+			return true, "", false
+		case "A", "AAAA":
+			if rt != recType || strings.TrimSpace(r.Content) != ipStr {
+				return true, "", false
+			}
+			matchID, needsDeproxy = r.ID, needsDeproxy || r.Proxied
+		}
+	}
+	return false, matchID, needsDeproxy
+}
+func (c *CloudflareDNSClient) findFreeCandidate(ctx context.Context, token, zoneID, zoneName, label, skipDomain, recType, ipStr string) (cand, matchID string, needsDeproxy, ok bool, err error) {
+	for _, cName := range buildCDNCandidates(label, zoneName) {
+		if skipDomain != "" && strings.EqualFold(cName, strings.TrimSpace(skipDomain)) {
+			continue
+		}
+		records, rErr := c.listRecordsByName(ctx, token, zoneID, cName)
+		if rErr != nil {
+			return "", "", false, false, rErr
+		}
+		if conflict, mID, deproxy := inspectCandidateRecords(records, recType, ipStr); !conflict {
+			return cName, mID, deproxy, true, nil
+		}
+	}
+	return "", "", false, false, nil
+}
+func (c *CloudflareDNSClient) ProvisionNodeDNS(ctx context.Context, token, masterDomain, nodeID, explicitDomain, targetHost string) (finalDomain string, autoManaged bool, err error) {
 	ipStr, recType, err := resolveTargetRecordIP(targetHost)
 	if err != nil {
 		return "", false, err
 	}
-
-	explicit := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(explicitDomain)), ".")
-	if explicit != "" {
+	if explicit := trimZoneDomain(explicitDomain); explicit != "" {
 		zone, zErr := c.FindZone(ctx, token, explicit, true)
 		if zErr != nil {
-			// 若用户显式传了不属于当前 CF 账号的外部域名（极少见），只要已提前手动解析则不阻断，交给后续 Caddy 验证
 			return explicit, false, zErr
 		}
 		records, rErr := c.listRecordsByName(ctx, token, zone.ID, explicit)
@@ -259,9 +240,8 @@ func (c *CloudflareDNSClient) ProvisionNodeDNS(
 			if strings.EqualFold(records[i].Type, "CNAME") {
 				return "", false, fmt.Errorf("域名 %s 已存在 CNAME 记录 (%s)，拒绝覆盖，请换用其他子域名", explicit, records[i].Content)
 			}
-			if strings.EqualFold(records[i].Type, recType) {
+			if strings.EqualFold(records[i].Type, recType) && sameTypeRec == nil {
 				sameTypeRec = &records[i]
-				break
 			}
 		}
 		existingID := ""
@@ -276,98 +256,32 @@ func (c *CloudflareDNSClient) ProvisionNodeDNS(
 		}
 		return explicit, true, nil
 	}
-
-	// 自动推导 .cdn 子域名（如 sg1.cdn.example.com）：绝不覆盖指向其他 IP 的既有记录
 	zone, err := c.FindZone(ctx, token, masterDomain, false)
 	if err != nil {
 		return "", false, err
 	}
-
-	primaryLabel := NormalizeCDNNodeLabel(nodeID)
-	basePrefix := trailingDigitRe.ReplaceAllString(primaryLabel, "")
-	if basePrefix == "" {
-		basePrefix = "node"
+	cand, matchID, needsDeproxy, ok, err := c.findFreeCandidate(ctx, token, zone.ID, zone.Name, NormalizeCDNNodeLabel(nodeID), masterDomain, recType, ipStr)
+	if err != nil {
+		return "", false, err
 	}
-
-	candidates := []string{
-		fmt.Sprintf("%s.cdn.%s", primaryLabel, zone.Name),
+	if !ok {
+		return "", false, fmt.Errorf("在根域名 %s 下未能找到空闲子域名，请使用 --domain 手动指定", zone.Name)
 	}
-	for i := 1; i <= 9; i++ {
-		seqCand := fmt.Sprintf("%s%d.cdn.%s", basePrefix, i, zone.Name)
-		if !strings.EqualFold(seqCand, candidates[0]) {
-			candidates = append(candidates, seqCand)
-		}
-	}
-	candidates = append(candidates, fmt.Sprintf("fl-%s.cdn.%s", primaryLabel, zone.Name))
-
-	for _, cand := range candidates {
-		if strings.EqualFold(cand, strings.TrimSpace(masterDomain)) {
-			continue
-		}
-		records, rErr := c.listRecordsByName(ctx, token, zone.ID, cand)
-		if rErr != nil {
-			return "", false, rErr
-		}
-		if len(records) == 0 {
-			if err := c.createOrUpdateRecord(ctx, token, zone.ID, "", recType, cand, ipStr); err != nil {
-				return "", false, err
-			}
-			return cand, true, nil
-		}
-
-		// 若同名记录已存在，仅当全部现存地址记录都指向当前这台新机 IP 时才直接复用（并自动修正小黄云为灰云）
-		conflict := false
-		var matchID string
-		var needsDeproxy bool
-		for _, r := range records {
-			rt := strings.ToUpper(r.Type)
-			if rt == "A" || rt == "AAAA" || rt == "CNAME" {
-				if rt != recType || strings.TrimSpace(r.Content) != ipStr {
-					conflict = true
-					break
-				}
-				matchID = r.ID
-				if r.Proxied {
-					needsDeproxy = true
-				}
-			}
-		}
-		if conflict {
-			continue
-		}
-		if matchID != "" {
-			if needsDeproxy {
-				if err := c.createOrUpdateRecord(ctx, token, zone.ID, matchID, recType, cand, ipStr); err != nil {
-					return "", false, err
-				}
-			}
-			return cand, true, nil
-		}
-		if err := c.createOrUpdateRecord(ctx, token, zone.ID, "", recType, cand, ipStr); err != nil {
+	if matchID == "" || needsDeproxy {
+		if err := c.createOrUpdateRecord(ctx, token, zone.ID, matchID, recType, cand, ipStr); err != nil {
 			return "", false, err
 		}
-		return cand, true, nil
 	}
-
-	return "", false, fmt.Errorf("在根域名 %s 下未能找到空闲子域名，请使用 --domain 手动指定", zone.Name)
+	return cand, true, nil
 }
-
-// VerifyToken checks whether the Cloudflare API Token is active.
 func (c *CloudflareDNSClient) VerifyToken(ctx context.Context, token string) (bool, string) {
 	trimmed := strings.TrimSpace(token)
 	if trimmed == "" {
 		return false, "Cloudflare API Token 为空"
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	vCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	vCtx, cancel := context.WithTimeout(cmp.Or(ctx, context.Background()), 6*time.Second)
 	defer cancel()
-
-	var env cfEnvelope[struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
-	}]
+	var env cfEnvelope[struct{ ID, Status string }]
 	if err := c.doJSON(vCtx, trimmed, http.MethodGet, "/user/tokens/verify", nil, &env); err != nil {
 		return false, "请求 Cloudflare 校验失败: " + err.Error()
 	}
@@ -379,15 +293,11 @@ func (c *CloudflareDNSClient) VerifyToken(ctx context.Context, token string) (bo
 	}
 	return false, "Token 无效或未处于活跃状态（请确保使用 Edit zone DNS 生成的 API Token，勿填 Global API Key）"
 }
-
-// InspectDomainRecords lists DNS records currently configured for fqdn in zoneID.
 func (c *CloudflareDNSClient) InspectDomainRecords(ctx context.Context, token, zoneID, fqdn string) ([]CFDNSRecord, error) {
 	return c.listRecordsByName(ctx, token, zoneID, fqdn)
 }
-
-// SuggestFreeSubdomain finds an unoccupied or self-matching <label>.cdn.<zone> subdomain for targetHost.
 func (c *CloudflareDNSClient) SuggestFreeSubdomain(ctx context.Context, token, zoneID, zoneName, nodeLabel, targetHost string) (string, bool, error) {
-	zone := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(zoneName)), ".")
+	zone := trimZoneDomain(zoneName)
 	if zone == "" || strings.TrimSpace(zoneID) == "" {
 		return "", false, errors.New("Cloudflare Zone 信息无效")
 	}
@@ -395,65 +305,18 @@ func (c *CloudflareDNSClient) SuggestFreeSubdomain(ctx context.Context, token, z
 	if err != nil {
 		return "", false, err
 	}
-
-	clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(nodeLabel)), ".cdn")
-	clean = strings.Trim(cleanIDCharsRe.ReplaceAllString(clean, "-"), "-")
-	if clean == "" {
-		clean = "node"
+	clean := cmp.Or(strings.Trim(cleanIDCharsRe.ReplaceAllString(strings.TrimSuffix(strings.ToLower(strings.TrimSpace(nodeLabel)), ".cdn"), "-"), "-"), "node")
+	cand, matchID, _, ok, err := c.findFreeCandidate(ctx, token, zoneID, zone, clean, "", recType, ipStr)
+	if err != nil {
+		return "", false, err
 	}
-	basePrefix := trailingDigitRe.ReplaceAllString(clean, "")
-	if basePrefix == "" {
-		basePrefix = "node"
+	if !ok {
+		return "", false, fmt.Errorf("在根域名 %s 下默认候选子域名均已被其他主机占用", zone)
 	}
-
-	candidates := []string{
-		fmt.Sprintf("%s.cdn.%s", clean, zone),
-	}
-	for i := 1; i <= 9; i++ {
-		seqCand := fmt.Sprintf("%s%d.cdn.%s", basePrefix, i, zone)
-		if !strings.EqualFold(seqCand, candidates[0]) {
-			candidates = append(candidates, seqCand)
-		}
-	}
-	flCand := fmt.Sprintf("fl-%s.cdn.%s", clean, zone)
-	if !strings.EqualFold(flCand, candidates[0]) {
-		candidates = append(candidates, flCand)
-	}
-
-	for _, cand := range candidates {
-		records, rErr := c.listRecordsByName(ctx, token, zoneID, cand)
-		if rErr != nil {
-			return "", false, rErr
-		}
-		if len(records) == 0 {
-			return cand, false, nil
-		}
-		conflict := false
-		hasTargetType := false
-		for _, r := range records {
-			rt := strings.ToUpper(strings.TrimSpace(r.Type))
-			if rt == "CNAME" {
-				conflict = true
-				break
-			}
-			if rt == "A" || rt == "AAAA" {
-				if rt != recType || strings.TrimSpace(r.Content) != ipStr {
-					conflict = true
-					break
-				}
-				hasTargetType = true
-			}
-		}
-		if !conflict {
-			return cand, hasTargetType, nil
-		}
-	}
-	return "", false, fmt.Errorf("在根域名 %s 下默认候选子域名均已被其他主机占用", zone)
+	return cand, matchID != "", nil
 }
-
-// DeleteNodeDNSIfMatching removes the A/AAAA DNS record for domain ONLY if its content matches expectedHostIP.
 func (c *CloudflareDNSClient) DeleteNodeDNSIfMatching(ctx context.Context, token, domain, expectedHost string) (bool, error) {
-	fqdn := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	fqdn := trimZoneDomain(domain)
 	if fqdn == "" || strings.TrimSpace(token) == "" || strings.TrimSpace(expectedHost) == "" {
 		return false, nil
 	}
@@ -471,8 +334,7 @@ func (c *CloudflareDNSClient) DeleteNodeDNSIfMatching(ctx context.Context, token
 	}
 	deletedAny := false
 	for _, r := range records {
-		rt := strings.ToUpper(r.Type)
-		if (rt == "A" || rt == "AAAA") && strings.TrimSpace(r.Content) == ipStr {
+		if rt := strings.ToUpper(r.Type); (rt == "A" || rt == "AAAA") && strings.TrimSpace(r.Content) == ipStr {
 			var env cfEnvelope[map[string]any]
 			if dErr := c.doJSON(ctx, token, http.MethodDelete, "/zones/"+zone.ID+"/dns_records/"+r.ID, nil, &env); dErr != nil {
 				return deletedAny, dErr

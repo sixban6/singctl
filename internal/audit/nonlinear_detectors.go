@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // ───────────────────────── 5 大非线性基础检测算子 ─────────────────────────
@@ -141,6 +142,16 @@ func (d *directIPUploadDetector) Evaluate(f *FlowRecord) (float64, string) {
 	return score, "绕过DNS直连公网IP上传"
 }
 
+var protectedBootstrapAddrSet = func() map[netip.Addr]struct{} {
+	m := make(map[netip.Addr]struct{}, len(ProtectedBootstrapIPs))
+	for _, raw := range ProtectedBootstrapIPs {
+		if a, err := netip.ParseAddr(raw); err == nil {
+			m[a.Unmap()] = struct{}{}
+		}
+	}
+	return m
+}()
+
 // directIPPublicAddr 解析并过滤出非私网/非回环/非保留段的公网单播 IP。
 func directIPPublicAddr(rawIP string) (netip.Addr, bool) {
 	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
@@ -156,7 +167,7 @@ func directIPPublicAddr(rawIP string) (netip.Addr, bool) {
 			return netip.Addr{}, false
 		}
 	}
-	if slices.Contains(ProtectedBootstrapIPs, addr.String()) {
+	if _, ok := protectedBootstrapAddrSet[addr]; ok {
 		return netip.Addr{}, false
 	}
 	return addr, true
@@ -414,9 +425,10 @@ func (d *beaconHeartbeatDetector) Evaluate(f *FlowRecord) (float64, string) {
 	effConns := effectiveConnCountPerHour(f)
 	isKnownQUIC443 := f.IsDirectIP && f.DestPort == 443 && isKnownStandardHTTPSInfraApp(f.AppName) && f.UploadRatio < 1.8
 	matchedPCDN, _ := matchPCDNDomain(f.Target)
+	_, matchedPrivacyKW := matchPrivacyTrackerKeyword(f.Target)
 	hasSuspectTrait := f.UploadRatio >= 1.35 ||
 		(f.IsDirectIP && !isKnownQUIC443) ||
-		matchesAnyKeyword(f.Target, privacyTrackerKeywords) ||
+		matchedPrivacyKW ||
 		matchedPCDN ||
 		(f.IntervalCV > 0 && f.IntervalCV < 0.45)
 
@@ -479,11 +491,8 @@ func (d *telemetryFingerprintDetector) Evaluate(f *FlowRecord) (float64, string)
 	if f.UploadBytes < 2048 {
 		return 0, ""
 	}
-	lower := strings.ToLower(f.Target)
-	for _, kw := range privacyTrackerKeywords {
-		if strings.Contains(lower, kw) {
-			return 24.0, "命中隐私遥测/画像上报指纹 (" + strings.Trim(kw, ".") + ")"
-		}
+	if kw, matched := matchPrivacyTrackerKeyword(f.Target); matched {
+		return 24.0, "命中隐私遥测/画像上报指纹 (" + kw + ")"
 	}
 	return 0, ""
 }
@@ -493,7 +502,7 @@ func evaluatePrivacyAxisExtras(f *FlowRecord) (float64, []string) {
 	var score float64
 	var reasons []string
 
-	hasPrivacyKW := matchesAnyKeyword(f.Target, privacyTrackerKeywords)
+	_, hasPrivacyKW := matchPrivacyTrackerKeyword(f.Target)
 	// 下行显著大于上行（下载超过上传 2 倍且平滑比值 < 0.6）且未命中任何隐私遥测词根时，属于正常网页浏览/流媒体/下载
 	isDownloadDominantBrowsing := !hasPrivacyKW && !f.IsDirectIP &&
 		f.DownloadBytes > f.UploadBytes*2 && f.UploadRatio < 0.6
@@ -541,10 +550,77 @@ func mapRawToSigmoidScore(raw, center, scale float64) int {
 	return int(math.Round(min(100.0, max(0.0, normalized*100.0))))
 }
 
+type privacyKWEntry struct {
+	raw     string
+	trimmed string
+}
+
+var privacyKWBuckets = func() [256][]privacyKWEntry {
+	var buckets [256][]privacyKWEntry
+	for _, kw := range privacyTrackerKeywords {
+		b := kw[0]
+		e := privacyKWEntry{raw: kw, trimmed: strings.Trim(kw, ".")}
+		buckets[b] = append(buckets[b], e)
+		if b >= 'a' && b <= 'z' {
+			buckets[b-('a'-'A')] = append(buckets[b-('a'-'A')], e)
+		}
+	}
+	return buckets
+}()
+
+func hasPrefixFoldASCII(s, prefixLower string) bool {
+	if len(s) < len(prefixLower) {
+		return false
+	}
+	for i := 0; i < len(prefixLower); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != prefixLower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func matchPrivacyTrackerKeyword(target string) (string, bool) {
+	n := len(target)
+	for i := 0; i < n; i++ {
+		entries := privacyKWBuckets[target[i]]
+		if len(entries) == 0 {
+			continue
+		}
+		rem := target[i:]
+		for _, e := range entries {
+			if hasPrefixFoldASCII(rem, e.raw) {
+				return e.trimmed, true
+			}
+		}
+	}
+	return "", false
+}
+
+func containsFoldASCII(haystack, needleLower string) bool {
+	n := len(needleLower)
+	if n == 0 {
+		return true
+	}
+	if len(haystack) < n {
+		return false
+	}
+	limit := len(haystack) - n
+	for i := 0; i <= limit; i++ {
+		if hasPrefixFoldASCII(haystack[i:], needleLower) {
+			return true
+		}
+	}
+	return false
+}
+
 func matchesAnyKeyword(target string, keywords []string) bool {
-	lower := strings.ToLower(target)
 	for _, kw := range keywords {
-		if strings.Contains(lower, kw) {
+		if containsFoldASCII(target, kw) {
 			return true
 		}
 	}
@@ -555,7 +631,7 @@ func matchesAnyKeyword(target string, keywords []string) bool {
 
 // ShannonEntropy 计算字符串的香农信息熵 H(X) = - sum P(x) * log2(P(x))。
 func ShannonEntropy(s string) float64 {
-	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.TrimSpace(s)
 	n := len(s)
 	if n <= 1 {
 		return 0
@@ -564,6 +640,9 @@ func ShannonEntropy(s string) float64 {
 	total := 0
 	for i := 0; i < n; i++ {
 		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
 		if c == '.' || c == '-' {
 			continue
 		}
@@ -584,42 +663,73 @@ func ShannonEntropy(s string) float64 {
 	return entropy
 }
 
-func extractPrimaryLabel(domain string) string {
-	parts := strings.Split(strings.ToLower(strings.TrimSpace(domain)), ".")
-	if len(parts) <= 2 {
-		return parts[0]
+func shannonEntropyPrimaryLabel(domain string) float64 {
+	s := strings.TrimSpace(domain)
+	if s == "" {
+		return 0
 	}
-	// 拼接除顶级和二级域名外的子域名前缀，用于计算随机子域名信息熵
-	return strings.Join(parts[:len(parts)-2], "")
+	lastDot := -1
+	secondLastDot := -1
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == '.' {
+			if lastDot < 0 {
+				lastDot = i
+			} else {
+				secondLastDot = i
+				break
+			}
+		}
+	}
+	end := len(s)
+	if secondLastDot >= 0 {
+		end = secondLastDot
+	} else if lastDot >= 0 {
+		end = lastDot
+	}
+	return ShannonEntropy(s[:end])
 }
+
+var (
+	routerRoleKeywords  = []string{"immortalwrt", "openwrt", "istoreos", "router", "ikuai", "mikrotik", "routeros", "padavan", "asuswrt", "merlin", "gl-inet", "glinet"}
+	desktopRoleKeywords = []string{"macbook", "imac", "mac-mini", "pc", "desktop", "thinkpad", "ubuntu", "debian", "win"}
+	mobileRoleKeywords  = []string{"iphone", "ipad", "android", "redmi", "pixel", "galaxy", "mate", "pura"}
+)
+
+var (
+	deviceRoleCache   sync.Map
+	deviceRoleCacheSz sync.Mutex
+	deviceRoleCount   int
+)
 
 // InferDeviceRole 根据局域网设备名推断设备角色 ("router" / "iot" / "desktop" / "mobile" / "unknown")。
 func InferDeviceRole(deviceName string) string {
-	lower := strings.ToLower(strings.TrimSpace(deviceName))
-	if lower == "" {
+	s := strings.TrimSpace(deviceName)
+	if s == "" {
 		return "unknown"
 	}
-	for _, kw := range []string{"immortalwrt", "openwrt", "istoreos", "router", "ikuai", "mikrotik", "routeros", "padavan", "asuswrt", "merlin", "gl-inet", "glinet"} {
-		if strings.Contains(lower, kw) {
-			return "router"
-		}
+	if cached, ok := deviceRoleCache.Load(s); ok {
+		return cached.(string)
 	}
-	for _, kw := range iotDeviceKeywords {
-		if strings.Contains(lower, kw) {
-			return "iot"
-		}
+	role := "unknown"
+	switch {
+	case matchesAnyKeyword(s, routerRoleKeywords):
+		role = "router"
+	case matchesAnyKeyword(s, iotDeviceKeywords):
+		role = "iot"
+	case matchesAnyKeyword(s, desktopRoleKeywords):
+		role = "desktop"
+	case matchesAnyKeyword(s, mobileRoleKeywords):
+		role = "mobile"
 	}
-	for _, kw := range []string{"macbook", "imac", "mac-mini", "pc", "desktop", "thinkpad", "ubuntu", "debian", "win"} {
-		if strings.Contains(lower, kw) {
-			return "desktop"
-		}
+	deviceRoleCacheSz.Lock()
+	if deviceRoleCount >= 512 {
+		deviceRoleCache.Clear()
+		deviceRoleCount = 0
 	}
-	for _, kw := range []string{"iphone", "ipad", "android", "redmi", "pixel", "galaxy", "mate", "pura"} {
-		if strings.Contains(lower, kw) {
-			return "mobile"
-		}
-	}
-	return "unknown"
+	deviceRoleCache.Store(s, role)
+	deviceRoleCount++
+	deviceRoleCacheSz.Unlock()
+	return role
 }
 
 func appendUniqueReason(reasons []string, r string) []string {

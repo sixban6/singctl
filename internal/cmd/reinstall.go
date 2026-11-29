@@ -5,7 +5,6 @@ package cmd
 import (
 	"fmt"
 
-	"singctl/internal/component"
 	"singctl/internal/config"
 	"singctl/internal/deploy"
 	"singctl/internal/logger"
@@ -18,41 +17,24 @@ import (
 func NewReinstallServerCmd(configPath string) *cobra.Command {
 	var force bool
 
-	cmd := &cobra.Command{
-		Use:     "reinstall [target]",
-		Aliases: []string{"ri"},
-		Short:   "重装服务端组件(简写singctl sr ri) / Reinstall server components (all|common|caddy|singbox|warp)",
-		Args:    cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			resolvedPath := resolveConfigPath(cmd, configPath)
-			cfg, err := config.Load(resolvedPath)
+	cmd := cfgLeaf("reinstall [target]", []string{"ri"}, "重装服务端组件(简写singctl sr ri) / Reinstall server components (all|common|caddy|singbox|warp)", configPath, cobra.MaximumNArgs(1), func(_ *cobra.Command, cfg *config.Config, resolvedPath string, args []string) error {
+		target := "all"
+		if len(args) > 0 {
+			target = args[0]
+		}
+		switch target {
+		case "all":
+			return reinstallAll(cfg, resolvedPath)
+		case "common":
+			return deploy.DeployCommonWithConfig(cfg)
+		default:
+			life, err := resolveServerTarget(target, "unknown target: %s (must be all, common, caddy, singbox, or warp)")
 			if err != nil {
-				return fmt.Errorf("failed to load config: %w", err)
+				return err
 			}
-
-			target := "all"
-			if len(args) > 0 {
-				target = args[0]
-			}
-
-			switch target {
-			case "all":
-				return reinstallAll(cfg, resolvedPath)
-			case "common":
-				return deploy.DeployCommonWithConfig(cfg)
-			default:
-				comp, resErr := deploy.ServerRegistry().Resolve(target)
-				if resErr != nil {
-					return fmt.Errorf("unknown target: %s (must be all, common, caddy, singbox, or warp)", target)
-				}
-				life, ok := comp.(component.ServerLifecycle)
-				if !ok {
-					return fmt.Errorf("unknown target: %s (must be all, common, caddy, singbox, or warp)", target)
-				}
-				return life.ReinstallServer(cfg)
-			}
-		},
-	}
+			return life.ReinstallServer(cfg)
+		}
+	})
 
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "强制重装 / Force reinstall")
 	return cmd

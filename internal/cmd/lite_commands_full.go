@@ -4,33 +4,21 @@
 package cmd
 
 import (
+	"singctl/internal/common/netx"
 	"singctl/internal/subhub"
 
 	"github.com/spf13/cobra"
 )
 
-func isLiteEdition() bool {
-	return false
-}
+func isLiteEdition() bool { return false }
 
 func registerEditionGroups(rootCmd *cobra.Command) {
-	rootCmd.AddGroup(
-		&cobra.Group{ID: "server", Title: "【服务端核心运维 (Server Fleet)】"},
-	)
+	rootCmd.AddGroup(&cobra.Group{ID: "server", Title: "【服务端核心运维 (Server Fleet)】"})
 }
 
-func mountEditionCommands(rootCmd *cobra.Command, cfgPath string, info BuildInfo, addGrouped func(groupID string, cmds ...*cobra.Command)) {
-	addGrouped("server",
-		NewServerCmd(cfgPath, info.Version),
-		NewFleetCmd(cfgPath),
-		NewReinstallServerCmd(cfgPath),
-		NewCfTokenCmd(cfgPath),
-	)
-	addGrouped("system",
-		NewTerminalCmd(cfgPath),
-		NewSSHCmd(),
-		NewUtilCmd(),
-	)
+func mountEditionCommands(_ *cobra.Command, cfgPath string, info BuildInfo, addGrouped func(groupID string, cmds ...*cobra.Command)) {
+	addGrouped("server", NewServerCmd(cfgPath, info.Version), NewFleetCmd(cfgPath), NewReinstallServerCmd(cfgPath), NewCfTokenCmd(cfgPath))
+	addGrouped("system", NewTerminalCmd(cfgPath), NewSSHCmd(), NewUtilCmd())
 }
 
 func restartServerServicesAfterSelfUpdate(resolvedPath string) {
@@ -40,4 +28,12 @@ func restartServerServicesAfterSelfUpdate(resolvedPath string) {
 	if isServerUIServiceRunning(resolvedPath) {
 		_ = restartServerUIService()
 	}
+}
+
+func NewUtilCmd() *cobra.Command {
+	cmd := &cobra.Command{Use: "util", Aliases: []string{"ut"}, Short: "工具  : 其他命令工具集合(简写:singctl ut)"}
+	cmd.AddCommand(newCmd("testbd", nil, "测试网络上下行带宽(upload/download speed)", nil, func(*cobra.Command, []string) error {
+		return netx.RunSpeedTest()
+	}))
+	return cmd
 }

@@ -1,0 +1,498 @@
+// 文件职责：覆盖 OpenWrt/Rocky 脚本 OCP 隔离、sh/bash 语法与运行时、Dataplane 回滚、Flash 优化、低内存、三路合并 0600 与 sing-box-lite 策略安装测试。
+package singbox_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	releasepkg "singctl/internal/common/release"
+	"singctl/internal/common/sysinfo"
+	"singctl/internal/config"
+	"singctl/internal/constant"
+	"singctl/internal/platform/rtnl"
+	"singctl/internal/platform/servicemgr"
+	"singctl/internal/singbox"
+	"singctl/internal/singbox/sboption"
+	"singctl/internal/singbox/scripts"
+)
+
+func TestOpenWrtFirewallBackendAndScripts_OCPIsolationAndParity(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		osRel, owRel string
+		hasNFT       bool
+		want         scripts.OpenWrtFirewallBackend
+	}{
+		{"NAME=\"OpenWrt\"\nVERSION=\"23.05.3\"\nID=\"openwrt\"\n", "", true, scripts.BackendNFTables}, {"NAME=\"OpenWrt\"\nVERSION=\"24.10.0\"\nID=\"openwrt\"\n", "", true, scripts.BackendNFTables},
+		{"NAME=\"OpenWrt\"\nVERSION=\"SNAPSHOT\"\nID=\"openwrt\"\n", "", true, scripts.BackendNFTables}, {"NAME=\"OpenWrt\"\nVERSION=\"23.05.3\"\nID=\"openwrt\"\n", "", false, scripts.BackendIPTables},
+		{"NAME=\"ImmortalWrt\"\nVERSION=\"21.02-SNAPSHOT\"\nID=\"immortalwrt\"\n", "", false, scripts.BackendIPTables}, {"NAME=\"OpenWrt\"\nVERSION=\"21.02.7\"\nID=\"openwrt\"\n", "", true, scripts.BackendIPTables},
+		{"NAME=\"OpenWrt\"\nVERSION=\"22.03.5\"\nID=\"openwrt\"\n", "", true, scripts.BackendIPTables}, {"NAME=\"OpenWrt\"\nVERSION=\"22.03.5\"\nID=\"openwrt\"\n", "", false, scripts.BackendIPTables},
+		{"NAME=\"OpenWrt\"\nVERSION=\"SNAPSHOT\"\n", "DISTRIB_RELEASE='21.02.7'\n", true, scripts.BackendIPTables}, {"", "DISTRIB_RELEASE='23.05.4'\n", true, scripts.BackendNFTables},
+		{"ID=openwrt\nVERSION_ID=\"21.02.3\"\n", "", true, scripts.BackendIPTables}, {"", "", true, scripts.BackendNFTables}, {"", "", false, scripts.BackendIPTables},
+		{"VERSION=\"$(rm -rf /)\"\nVERSION_ID=\"bad\"\n", "", true, scripts.BackendNFTables}, {"VERSION=\";echo bad\"\n", "", false, scripts.BackendIPTables},
+	} {
+		chk(t, scripts.ResolveOpenWrtFirewallBackend(tc.osRel, tc.owRel, tc.hasNFT) == tc.want, "backend(%q)", tc.osRel)
+	}
+	b := scripts.DetectOpenWrtFirewallBackend()
+	chk(t, b == scripts.BackendNFTables || b == scripts.BackendIPTables, "backend=%q", b)
+	nftStart, nftStop := scripts.GetOpenWrtStartScript(scripts.BackendNFTables), scripts.GetOpenWrtStopScript(scripts.BackendNFTables)
+	iptStart, iptStop := scripts.GetOpenWrtStartScript(scripts.BackendIPTables), scripts.GetOpenWrtStopScript(scripts.BackendIPTables)
+	for _, sc := range []struct {
+		n, s string
+		st   bool
+	}{{"ow_nft_start.sh", nftStart, true}, {"ow_nft_stop.sh", nftStop, false}, {"ow_ipt_start.sh", iptStart, true}, {"ow_ipt_stop.sh", iptStop, false}} {
+		chk(t, strings.HasPrefix(sc.s, "#!/bin/sh\n") && strings.Count(sc.s, "#!/bin/sh") == 1 && (!sc.st || strings.Contains(sc.s, "OpenWrt sing-box TProxy模式")), "%s", sc.n)
+		noSub(t, sc.s, "#!/bin/bash", "sort -h", "grep -P", "[[ ", "<<<")
+		runShSyntaxCheck(t, sc.n, sc.s)
+	}
+	for _, tc := range []struct{ s, want, b1, b2, b3 string }{
+		{nftStart, "nft", "iptables", "ip6tables", ""}, {nftStop, "nft", "iptables", "ip6tables", ""},
+		{iptStart, "iptables", "nft", "-F PREROUTING", "-F OUTPUT"}, {iptStop, "iptables", "nft", "-F PREROUTING", "-F OUTPUT"},
+	} {
+		hasAll(t, strings.ToLower(tc.s), tc.want)
+		noSub(t, strings.ToLower(tc.s), tc.b1, tc.b2)
+		chk(t, tc.b3 == "" || !strings.Contains(tc.s, tc.b3), "forbid %s", tc.b3)
+	}
+	for _, bad := range []scripts.OpenWrtFirewallBackend{"", "unknown", "foo;rm -rf /"} {
+		chk(t, scripts.GetOpenWrtStartScript(bad) == nftStart && scripts.GetOpenWrtStopScript(bad) == nftStop, "bad %q", bad)
+	}
+	for _, leg := range []string{"start_singbox.sh", "stop_singbox.sh"} {
+		_, err := os.Stat(filepath.Join("..", "scripts", leg))
+		chk(t, os.IsNotExist(err), "legacy %s", leg)
+	}
+	for _, mod := range []string{"openwrt_common.sh", "openwrt_fw_nftables.sh", "openwrt_fw_iptables.sh", "openwrt_start_main.sh", "openwrt_stop_main.sh"} {
+		_, err := os.Stat(filepath.Join("..", "scripts", mod))
+		ok(t, err)
+	}
+	noSub(t, iptStart, "-i tailscale+ -j RETURN")
+	hasAll(t, iptStart, "fw_check_deps", "fw_cleanup_pre", "fw_apply", "fw_stop_cleanup", "SING_BOX_OUTPUT", "-D PREROUTING -j SING_BOX", "-D OUTPUT -j SING_BOX_OUTPUT",
+		"-m addrtype --dst-type LOCAL", "ip -4 addr show", "-m conntrack --ctstate DNAT -j RETURN", "-p udp --dport 67:68 -j RETURN", "100.64.0.0/10", "0x80000", "41641",
+		"-o tailscale+ -j RETURN", "iptables -t mangle -A SING_BOX -p udp --sport 41641 -j RETURN", "iptables -t mangle -A SING_BOX -p udp --dport 41641 -j RETURN",
+		"ip6tables -t mangle -A SING_BOX -p udp --sport 41641 -j RETURN", "ip6tables -t mangle -A SING_BOX -p udp --dport 41641 -j RETURN",
+		"BYPASS_DNS_V4_IPS", "BYPASS_DNS_V6_IPS", "LAN_IPV6_PFXS", "fd7a:115c:a1e0::/48", "icmpv6", "fc00::/7", "fe80::/10", "ff00::/8",
+		"ensure_openwrt_ujail", "procd-ujail", "collect_bypass_dns_ips", "collect_lan_ipv6_prefixes", "stop_singbox_proc", "cleanup_sandbox_work", "sync_dnsmasq_ipv4_only",
+		`ujail -n test-basic -w /tmp -- /bin/echo "test"`, `ujail -n test-env -w /tmp -e PATH -- /bin/echo "ok"`, `ujail -n test-proc -w /tmp -r /proc -- /bin/echo "ok"`, `ujail -n test-proc -w /tmp -p -- /bin/echo "ok"`, `/tmp/sing-box-work/config.json`)
+	chk(t, strings.Index(iptStart, "--dport 53 -j TPROXY") < strings.Index(iptStart, "-d 192.168.0.0/16 -j RETURN"), "DNS 53 TPROXY order")
+	hasAll(t, nftStart, "fw_check_deps", "fw_cleanup_pre", "fw_apply", "table inet sing-box", "LOCAL_IPV4_SET", "LOCAL_IPV6_SET", "fib daddr type local", "ct status dnat accept", "/etc/singctl/smartdns.conf", "/etc/AdGuardHome/AdGuardHome.yaml", "ensure_openwrt_ujail", "sync_dnsmasq_ipv4_only")
+	hasAll(t, nftStop, "fw_stop_cleanup", "nft delete table inet sing-box")
+}
+
+func TestOpenWrtCommon_RuntimeShAndMockIPTablesExecution(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	libPath, aghPath, sdnsPath := filepath.Join(dir, "openwrt_lib.sh"), filepath.Join(dir, "AdGuardHome.yaml"), filepath.Join(dir, "smartdns.conf")
+	wFile(t, libPath, stripMainInvocation(scripts.GetOpenWrtStartScript(scripts.BackendIPTables)), 0700)
+	wFile(t, aghPath, "dns:\n  upstream_dns:\n    - https://223.5.5.5/dns-query\n    - https://198.51.100.11/dns-query\n    - tls://203.0.113.22:853\n    - quic://192.0.2.33:853\n    - https://[2001:db8::11]/dns-query\n    - tls://[2001:db8::22]:853\n    - https://dns.example.com/dns-query\n    - https://198.51.100.44.example.com/dns-query\n    - https://127.0.0.1/dns-query\n    - https://999.999.999.999/dns-query\n    # - https://198.51.100.99/dns-query\n", 0600)
+	wFile(t, sdnsPath, "server-https https://198.51.100.11/dns-query\nserver-https https://198.51.100.55:443/dns-query\nserver-https https://[2001:db8::55]/dns-query\nserver-tls 203.0.113.66:853\nserver-tls [2001:db8::66]:853\nserver-quic 192.0.2.77:853\nserver-quic [2001:db8::77]:853\n# server-tls 198.51.100.88:853\n", 0600)
+	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", `. "$1"; collect_bypass_dns_ips; printf 'V4=%s\nV6=%s\n' "$BYPASS_DNS_V4_IPS" "$BYPASS_DNS_V6_IPS"`, "_", libPath)
+	cmd.Env = append(os.Environ(), "ADGUARD_CONFIG_FILE="+aghPath, "SMARTDNS_CONFIG_FILE="+sdnsPath)
+	out, err := cmd.CombinedOutput()
+	ok(t, err)
+	v4Line, v6Line, _ := strings.Cut(strings.TrimPrefix(strings.TrimSpace(string(out)), "V4="), "\nV6=")
+	hasAll(t, " "+v4Line+" ", " 223.5.5.5 ", " 198.51.100.11 ", " 203.0.113.22 ", " 192.0.2.33 ", " 198.51.100.55 ", " 203.0.113.66 ", " 192.0.2.77 ")
+	noSub(t, " "+v4Line+" ", " 198.51.100.99 ", " 198.51.100.88 ", " 198.51.100.44 ", " 127.0.0.1 ", " 999.999.999.999 ")
+	chk(t, strings.Count(" "+v4Line+" ", " 198.51.100.11 ") == 1 && strings.Contains(" "+v6Line+" ", " 2001:db8::55 ") && !strings.Contains(" "+v6Line+" ", " ::1 "), "v4/v6")
+	bypassFile := filepath.Join(dir, "vlan-bypass.list")
+	wFile(t, bypassFile, "# c\n192.168.20.0/24\n192.168.20.0/24\n10.10.20.0/24\n192.168.30.0/24;rm -rf /\nbad\n127.0.0.0/8\n", 0600)
+	cmdV := exec.CommandContext(t.Context(), "/bin/sh", "-c", `. "$1"; collect_vlan_proxy_bypass_cidrs; printf 'CIDRS=%s\n' "$BYPASS_VLAN_V4_CIDRS"`, "_", libPath)
+	cmdV.Env = append(os.Environ(), "VLAN_PROXY_BYPASS_FILE="+bypassFile)
+	vOut, err := cmdV.CombinedOutput()
+	chk(t, err == nil && strings.TrimSpace(string(vOut)) == "CIDRS=192.168.20.0/24 10.10.20.0/24", "vlan=%q err=%v", vOut, err)
+	for _, sc := range []struct {
+		name, dfOut, opkgBody, relBody, extraEnv, wantSub, shTail string
+		wantErr, forbidOpkg                                       bool
+	}{
+		{"low_space", "overlayfs:/overlay 8192 7900 292 96% /overlay", `echo "$@" >> "$OPKG_LOG"`, "DISTRIB_ID='ImmortalWrt'\n", "", "512 KB", "", true, true},
+		{"cached_list", "overlayfs:/overlay 16384 4096 12288 25% /overlay", "echo \"$@\" >> \"$OPKG_LOG\"\n[ \"$1\" = \"list\" ] && { echo \"procd-ujail - 1\"; exit 0; }\n[ \"$1\" = \"install\" ] && { touch \"$BIN_DIR/ujail\"; chmod +x \"$BIN_DIR/ujail\"; exit 0; }\nexit 1", "DISTRIB_ID='ImmortalWrt'\n", "", "", "", false, false},
+		{"update_timeout", "overlayfs:/overlay 16384 4096 12288 25% /overlay", `[ "$1" = "list" ] && exit 0; [ "$1" = "update" ] && sleep 10; exit 1`, "DISTRIB_ID='ImmortalWrt'\n", "UJAIL_OPKG_TIMEOUT=1", "超时", ` || echo "GRACEFUL_FALLBACK"`, false, false},
+		{"non_openwrt", "", `echo "$@" >> "$OPKG_LOG"`, "", "", "NON_OPENWRT", ` || echo "NON_OPENWRT"`, false, true},
+	} {
+		bDir, oDir := filepath.Join(dir, "bin_"+sc.name), filepath.Join(dir, "ov_"+sc.name)
+		ok(t, os.MkdirAll(oDir, 0755))
+		relFile, opkgLog := filepath.Join(dir, "rel_"+sc.name), filepath.Join(dir, "opkg_"+sc.name+".log")
+		if sc.relBody != "" {
+			wFile(t, relFile, sc.relBody, 0600)
+		}
+		if sc.dfOut != "" {
+			writeMockExec(t, bDir, "df", fmt.Sprintf("echo Fs; echo %q", sc.dfOut))
+		}
+		writeMockExec(t, bDir, "opkg", sc.opkgBody)
+		c := exec.CommandContext(t.Context(), "/bin/sh", "-c", `. "$1"; ensure_openwrt_ujail`+sc.shTail, "_", libPath)
+		c.Env = slices.DeleteFunc([]string{"PATH=" + bDir + ":/usr/bin:/bin", "OPENWRT_RELEASE_FILE=" + relFile, "OVERLAY_DIR=" + oDir, "OPKG_LOG=" + opkgLog, "BIN_DIR=" + bDir, sc.extraEnv}, func(s string) bool { return s == "" })
+		cOut, cErr := c.CombinedOutput()
+		_, sErr := os.Stat(opkgLog)
+		chk(t, sc.wantErr == (cErr != nil) && (sc.wantSub == "" || strings.Contains(string(cOut), sc.wantSub)) && (!sc.forbidOpkg || os.IsNotExist(sErr)), "%s: err=%v out=%s", sc.name, cErr, cOut)
+	}
+	logFile := filepath.Join(dir, "sing-box-basic.log")
+	ok(t, os.WriteFile(logFile, append(bytes.Repeat([]byte("A123456789012345678901234567890\n"), 10000), []byte("TAIL_MARKER\n")...), 0644))
+	_, err = exec.CommandContext(t.Context(), "/bin/sh", "-c", `. "$1"; SINGCTL_LOW_MEMORY=1; cap_singbox_log_256k "$2"`, "_", libPath, logFile).CombinedOutput()
+	st, sErr := os.Stat(logFile)
+	chk(t, err == nil && sErr == nil && st.Size() <= 262144 && st.Mode().Perm() == 0600, "log=%+v", st)
+	for _, sc := range []struct {
+		name, iptRule, ip6Rule, ipBody string
+		wantTokens, forbidTokens       []string
+	}{
+		{"degraded", `*"-m addrtype"*) exit 1 ;; *"-j REJECT"*) exit 1 ;;`, `*"-j TPROXY"*) exit 1 ;;`, `[ "$1" = "-4" ] && { echo "    inet 192.168.1.1/24 scope global br-lan"; exit 0; }; exit 0`, []string{"iptables -t mangle -A SING_BOX -d 192.168.1.1 -p tcp --dport 7895 -j DROP", "iptables -t mangle -X SING_BOX_OUTPUT"}, []string{"-F PREROUTING", "ip6tables -t mangle -A PREROUTING -j SING_BOX"}},
+		{"dual_stack", ``, ``, `[ "$1" = "link" ] && exit 0; [ "$1" = "-6" ] && [ "$2" = "route" ] && { echo "2001:db8:1234::/64 proto kernel"; exit 0; }; exit 1`, []string{"-m addrtype --dst-type LOCAL -p tcp --dport 7895 -j REJECT", "ip6tables -t mangle -A SING_BOX -d 2001:db8:1234::/64 -j RETURN", "ip6tables -t mangle -A SING_BOX_OUTPUT -p icmpv6 -j RETURN"}, nil},
+	} {
+		bDir, logF := filepath.Join(dir, "fw_"+sc.name), filepath.Join(dir, "fw_"+sc.name+".log")
+		writeMockExec(t, bDir, "iptables", fmt.Sprintf("echo \"iptables $*\" >> %q\ncase \"$*\" in\n%s\n*\"-D PREROUTING\"*|*\"-D OUTPUT\"*) exit 1 ;;\nesac\nexit 0", logF, sc.iptRule))
+		writeMockExec(t, bDir, "ip6tables", fmt.Sprintf("echo \"ip6tables $*\" >> %q\ncase \"$*\" in\n%s\n*\"-D PREROUTING\"*|*\"-D OUTPUT\"*) exit 1 ;;\nesac\nexit 0", logF, sc.ip6Rule))
+		writeMockExec(t, bDir, "ip", sc.ipBody)
+		c := exec.CommandContext(t.Context(), "/bin/sh", "-c", `. "$1"; fw_apply && fw_stop_cleanup`, "_", libPath)
+		c.Env = []string{"PATH=" + bDir + ":/usr/bin:/bin", "ADGUARD_CONFIG_FILE=" + filepath.Join(dir, "none.yaml"), "SMARTDNS_CONFIG_FILE=" + filepath.Join(dir, "none.conf")}
+		_, e := c.CombinedOutput()
+		ok(t, e)
+		lBytes, _ := os.ReadFile(logF)
+		hasAll(t, string(lBytes), sc.wantTokens...)
+		noSub(t, string(lBytes), sc.forbidTokens...)
+	}
+	sDir := t.TempDir()
+	chk(t, strings.Contains(scripts.GetStartScriptForTarget("darwin", false), "macOS") && strings.Contains(scripts.GetStartScriptForTarget("linux", true), "Debian sing-box TProxy模式") &&
+		scripts.WriteStartScript(filepath.Join(sDir, "start.sh")) == nil && scripts.WriteStopScript(filepath.Join(sDir, "stop.sh")) == nil, "scripts/target")
+	raceN(6, func() {
+		_ = scripts.GetOpenWrtStartScript(scripts.BackendNFTables)
+		_ = scripts.DetectOpenWrtFirewallBackend()
+	})
+}
+
+func TestRockyDistro_Dataplane_GatewayRollback_And_Reload(t *testing.T) {
+	for _, tc := range []struct {
+		osRel         string
+		ow, deb, rhel bool
+		want          scripts.LinuxScriptDistro
+	}{
+		{"ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n", false, false, false, scripts.LinuxDistroRocky}, {"ID=\"almalinux\"\n", false, false, false, scripts.LinuxDistroRocky},
+		{"ID=\"rhel\"\n", false, false, false, scripts.LinuxDistroRocky}, {"ID=\"centos\"\n", false, false, false, scripts.LinuxDistroRocky},
+		{"ID=fedora\n", false, false, false, scripts.LinuxDistroRocky}, {"", false, false, true, scripts.LinuxDistroRocky},
+		{"ID=debian\n", false, false, false, scripts.LinuxDistroDebian}, {"ID=ubuntu\n", false, false, false, scripts.LinuxDistroDebian},
+		{"", false, true, false, scripts.LinuxDistroDebian}, {"ID=\"openwrt\"\n", true, false, false, scripts.LinuxDistroOpenWrt},
+		{"ID=\"immortalwrt\"\n", false, false, false, scripts.LinuxDistroOpenWrt}, {"", false, false, false, scripts.LinuxDistroOpenWrt},
+	} {
+		chk(t, scripts.ResolveLinuxScriptDistro(tc.osRel, tc.ow, tc.deb, tc.rhel) == tc.want, "ResolveLinuxScriptDistro(%q)", tc.osRel)
+	}
+	rStart, rStop := scripts.GetStartScriptForDistro("linux", scripts.LinuxDistroRocky), scripts.GetStopScriptForDistro("linux", scripts.LinuxDistroRocky)
+	chk(t, strings.Contains(rStart, "Rocky/RHEL sing-box TProxy模式") && !strings.Contains(rStart, `pkill -f "sing-box"`) && strings.Contains(rStop, "cleanup_firewall"), "Rocky script")
+	if bashPath, err := exec.LookPath("bash"); err == nil {
+		for name, body := range map[string]string{"start.sh": rStart, "stop.sh": rStop} {
+			p := filepath.Join(t.TempDir(), name)
+			_ = os.WriteFile(p, []byte(body), 0600)
+			out, bErr := exec.CommandContext(t.Context(), bashPath, "-n", p).CombinedOutput()
+			chk(t, bErr == nil, "bash -n %s: %v\n%s", name, bErr, out)
+		}
+	}
+	fwRunner := &mockFWTxRunner{fn: func(_, name string, args ...string) ([]byte, error) {
+		if name+" "+strings.Join(args, " ") == "nft -a list chain inet firewalld filter_INPUT" {
+			return []byte("table inet firewalld {\n\tchain filter_INPUT {\n\t\tmeta mark 0x1 accept comment \"singctl-tproxy\" # handle 42\n\t}\n}"), nil
+		}
+		return nil, nil
+	}}
+	singbox.SyncFirewalldTProxyPassThrough(t.Context(), fwRunner, true)
+	chk(t, len(fwRunner.calls) >= 4, "firewalld add")
+	fwRunner.calls = nil
+	singbox.SyncFirewalldTProxyPassThrough(t.Context(), fwRunner, false)
+	chk(t, len(fwRunner.calls) == 2, "firewalld cleanup")
+	in := singbox.DataplaneInput{TProxyPort: 7895, EnableIPv6: true, LocalIPv4s: []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("192.168.1.1")}, LANIPv6Prefixes: []netip.Prefix{netip.MustParsePrefix("2001:db8:1234::/64")}, BypassDNSV4: []netip.Addr{netip.MustParseAddr("223.5.5.5"), netip.MustParseAddr("198.51.100.53")}, BypassDNSV6: []netip.Addr{netip.MustParseAddr("2001:db8::53")}, BypassVLANCIDRs: []netip.Prefix{netip.MustParsePrefix("192.168.20.0/24")}}
+	spec := singbox.BuildTProxyRouteSpec(in)
+	nftBatch, err := singbox.RenderSingBoxNFTBatch(in)
+	_, eZero := singbox.RenderSingBoxNFTBatch(singbox.DataplaneInput{})
+	v4Deg, v6Deg, e1 := singbox.RenderSingBoxIPTablesRestore(in, singbox.IPTablesCaps{})
+	v4Full, v6Full, e2 := singbox.RenderSingBoxIPTablesRestore(in, singbox.IPTablesCaps{HasAddrType: true, HasMangleReject: true, HasIPv6TProxy: true})
+	chk(t, err == nil && eZero != nil && e1 == nil && e2 == nil && spec.ForwardFwMark == 0x1 && spec.LocalTable == 101 && slices.Contains(spec.ThrowV4Prefixes, netip.MustParsePrefix("100.64.0.0/10")) &&
+		strings.Index(nftBatch, "th dport 53 tproxy") < strings.Index(nftBatch, "ip daddr @LOCAL_IPV4_SET accept") &&
+		!strings.Contains(nftBatch[strings.Index(nftBatch, "chain prerouting {"):strings.Index(nftBatch, "chain output {")], "3478") &&
+		strings.Contains(nftBatch, `udp sport 41641 accept`) && v6Deg == "" && !strings.Contains(v4Deg, "-m addrtype") && strings.Contains(v4Deg, "-d 192.168.1.1 -p tcp --dport 7895 -j DROP") &&
+		strings.Contains(v4Full, "-m addrtype --dst-type LOCAL -p tcp --dport 7895 -j REJECT") && strings.Contains(v6Full, "-p icmpv6 -j RETURN"), "dataplane render")
+	failNL := rtnl.NewMockClient()
+	err = singbox.ApplyDataplane(t.Context(), in, singbox.IPTablesCaps{}, true, failNL, &mockFWTxRunner{fn: func(_, _ string, _ ...string) ([]byte, error) { return nil, errors.New("nft fail") }})
+	chk(t, err != nil && len(failNL.CleanedTables()) == 1, "route rollback: %v", err)
+	for _, nft := range []bool{true, false} {
+		nl, runner := rtnl.NewMockClient(), &mockFWTxRunner{}
+		chk(t, singbox.ApplyDataplane(t.Context(), in, singbox.IPTablesCaps{HasAddrType: true, HasMangleReject: true, HasIPv6TProxy: true}, nft, nl, runner) == nil && singbox.CleanupDataplane(t.Context(), nft, nl, runner) == nil, "Dataplane nft=%v", nft)
+	}
+	cDir := t.TempDir()
+	aghF, sdnsF, vlanF, fw3Path := filepath.Join(cDir, "agh.yaml"), filepath.Join(cDir, "sdns.conf"), filepath.Join(cDir, "vlan.list"), filepath.Join(cDir, "singbox.fw3.sh")
+	wFile(t, aghF, "dns:\n  upstream_dns:\n    - https://198.51.100.11/dns-query\n", 0600)
+	wFile(t, sdnsF, "server-https https://203.0.113.22/dns-query\n", 0600)
+	wFile(t, vlanF, "192.168.50.0/24\n127.0.0.0/8\nbad;inject\n", 0600)
+	colNL := rtnl.NewMockClient()
+	colNL.Addresses = []rtnl.InterfaceAddr{{IfIndex: 2, IfName: "br-lan", IsUp: true, Prefix: netip.MustParsePrefix("192.168.1.1/24")}}
+	got := singbox.CollectDataplaneInput(&config.Config{Gateway: config.GatewayConfig{IPv6Mode: "cn_only"}}, colNL, aghF, sdnsF, vlanF)
+	uciRunner := &mockFWTxRunner{}
+	ok(t, singbox.SyncSingBoxFW3Include(t.Context(), fw3Path, "*mangle\n:SING_BOX - [0:0]\nCOMMIT\n", "*mangle\nCOMMIT\n", uciRunner))
+	st, stErr := os.Stat(fw3Path)
+	ok(t, singbox.SyncSingBoxFW3Include(t.Context(), fw3Path, "", "", uciRunner))
+	_, rmErr := os.Stat(fw3Path)
+	chk(t, slices.Contains(got.BypassDNSV4, netip.MustParseAddr("198.51.100.11")) && slices.Contains(got.BypassDNSV4, netip.MustParseAddr("203.0.113.22")) && stErr == nil && st.Mode().Perm() == 0600 && os.IsNotExist(rmErr), "collect/fw3")
+	chkGW := func(linux bool, cfg config.GatewayConfig, sErr error, wa, wt int) {
+		gw := &stubGatewayOrchestrator{}
+		_ = singbox.StartWithGateway(t.Context(), linux, cfg, gw, func() error { return sErr })
+		chk(t, gw.applyCalls == wa && gw.teardownCalls == wt, "StartWithGateway(%+v)", cfg)
+	}
+	chkGW(true, config.GatewayConfig{Mode: "side", MainRouterIP: "192.168.100.1"}, errors.New("fail"), 1, 1)
+	chkGW(true, config.GatewayConfig{Mode: "side", MainRouterIP: "192.168.100.1"}, nil, 1, 0)
+	chkGW(true, config.GatewayConfig{Mode: "main"}, errors.New("fail"), 1, 0)
+	chkGW(false, config.GatewayConfig{Mode: "side"}, errors.New("fail"), 0, 0)
+	binDir := t.TempDir()
+	marker := filepath.Join(binDir, "signal_sent")
+	for _, nm := range []string{"pkill", "killall"} {
+		writeMockExec(t, binDir, nm, fmt.Sprintf("echo x >> %q", marker))
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	singbox.ReloadSingBoxProcess()
+	_, err = os.Stat(marker)
+	chk(t, err != nil, "ReloadSingBoxProcess invoked pkill/killall")
+}
+
+func TestFlashOpt_And_LowMemory(t *testing.T) {
+	const mib, n60Pro uint64 = 1024 * 1024, 491040 * 1024
+	chk(t, singbox.TmpCacheFilePath == "/tmp/sing-box-cache.db", "TmpCacheFilePath")
+	seedJSON := `{"log":{"level":"info"},"outbounds":[{"tag":"n1","type":"vless","server":"198.51.100.1","server_port":443},{"tag":"Proxy","type":"selector","outbounds":["n1"]},{"tag":"#DC","type":"direct"}],"dns":{"servers":[{"tag":"dns_local","type":"udp","server":"223.5.5.5"}],"rules":[{"rule_set":["geosite-ad1","geosite-ad2"],"action":"reject"},{"rule_set":"geosite-ad2","action":"reject"},{"type":"logical","mode":"or","rules":[{"rule_set":"geosite-ad2"}],"action":"reject"},{"rule_set":["geosite-cn"],"server":"dns_local"}]},"route":{"default_mark":1,"rules":[{"action":"sniff"},{"rule_set":["geosite-ad1","geosite-ad2"],"action":"reject"},{"rule_set":"geosite-ad2","action":"reject"},{"type":"logical","mode":"and","rules":[{"rule_set":["geosite-ad2"]}],"action":"reject"},{"rule_set":["geosite-cn"],"outbound":"#DC"}],"rule_set":[{"tag":"geosite-ad1","type":"remote","format":"binary","url":"https://example.com/ad1.srs"},{"tag":"geosite-ad2","type":"remote","format":"binary","url":"https://example.com/ad2.srs"},{"tag":"geosite-cn","type":"remote","format":"binary","url":"https://example.com/cn.srs"}]},"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090"},"cache_file":{"enabled":true,"path":"/etc/sing-box/cache.db","store_dns":true}}}`
+	for _, tc := range []struct {
+		ram             uint64
+		ow, lowF        bool
+		plat, wantCache string
+		cfg             *config.Config
+	}{
+		{2048 * mib, true, false, "linux", singbox.TmpCacheFilePath, &config.Config{}}, {479 * mib, false, false, "linux", singbox.TmpCacheFilePath, &config.Config{}},
+		{1024 * mib, false, true, "linux", singbox.TmpCacheFilePath, &config.Config{}}, {2048 * mib, false, false, "linux", "/etc/sing-box/cache.db", &config.Config{}},
+		{256 * mib, true, true, singbox.PlatformIOS, "", &config.Config{LowMemory: config.LowMemoryOn}}, {256 * mib, true, true, "darwin", "/etc/sing-box/cache.db", &config.Config{LowMemory: config.LowMemoryOn}},
+	} {
+		g := singbox.NewOfflineConfigGenerator(tc.cfg)
+		g.SetTotalRAMBytes(tc.ram)
+		g.SetHostFlashProbes(func() bool { return tc.ow }, func() bool { return tc.lowF })
+		out, err := g.RunCompilePipeline(seedJSON, tc.plat)
+		ok(t, err)
+		doc, _ := sboption.ParseDocument([]byte(out))
+		chk(t, (tc.wantCache == "" && (doc.Experimental == nil || doc.Experimental.CacheFile == nil)) || (doc.Experimental != nil && doc.Experimental.CacheFile != nil && doc.Experimental.CacheFile.Path == tc.wantCache), "%s want %q", tc.plat, tc.wantCache)
+	}
+	chk(t, singbox.NewOfflineConfigGenerator(&config.Config{LowMemory: config.LowMemoryOn}).EffectiveLowMemory() && !singbox.NewOfflineConfigGenerator(&config.Config{LowMemory: config.LowMemoryOff}).EffectiveLowMemory() &&
+		strings.Contains(singbox.RewriteSandboxWorkConfig(`{"experimental":{"cache_file":{"enabled":true,"path":"/tmp/sing-box-cache.db"}}}`, "/etc/sing-box", "/tmp/sing-box-work"), `"/tmp/sing-box-work/cache.db"`), "lowmem/sandbox")
+	cDir := t.TempDir()
+	cfgP, oldC := filepath.Join(cDir, "config.json"), filepath.Join(cDir, "cache.db")
+	wFile(t, oldC, "old", 0600)
+	chk(t, !singbox.CleanupLegacyFlashCacheDB(cfgP, `{"experimental":{"cache_file":{"enabled":true,"path":"/etc/sing-box/cache.db"}}}`), "keep /etc")
+	origLP := singbox.LookPathFunc
+	singbox.LookPathFunc = func(string) (string, error) { return "", os.ErrNotExist }
+	t.Cleanup(func() { singbox.LookPathFunc = origLP })
+	wFile(t, cfgP, `{"experimental":{"cache_file":{"enabled":true,"path":"/etc/sing-box/cache.db"}}}`, 0600)
+	ok(t, singbox.ApplyLiveSingBoxConfig(t.Context(), cfgP, "", `{"experimental":{"cache_file":{"enabled":true,"path":"/tmp/sing-box-cache.db"}}}`, "flashopt"))
+	_, err := os.Stat(oldC)
+	chk(t, os.IsNotExist(err), "legacy cache.db")
+	cacheDir := t.TempDir()
+	wFile(t, filepath.Join(cacheDir, "geosite-ad1.srs"), "SRS\x02ad1", 0644)
+	ok(t, os.WriteFile(filepath.Join(cacheDir, "geosite-ad2.srs"), append([]byte("SRS\x02"), make([]byte, 2048)...), 0644))
+	wFile(t, filepath.Join(cacheDir, "README.txt"), "keep", 0644)
+	for _, empty := range []map[string]struct{}{nil, {}, {"": {}}} {
+		r, _ := singbox.PruneOrphanRuleSetFiles(cacheDir, empty)
+		chk(t, r == 0, "empty activeTags")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(append([]byte("SRS\x02"), []byte(r.URL.Path)...))
+	}))
+	defer srv.Close()
+	for _, rs := range [][2]string{{"geosite-ad1", "/ad1.srs"}, {"geosite-ad2", "/ad2.srs"}, {"geosite-cn", "/cn.srs"}} {
+		singbox.RecordRuleSetManifest(cacheDir, rs[0], srv.URL+rs[1], "binary")
+	}
+	lmGen := singbox.NewOfflineConfigGenerator(&config.Config{})
+	lmGen.SetTotalRAMBytes(479 * mib)
+	compLM, _ := lmGen.RunCompilePipeline(strings.ReplaceAll(seedJSON, "https://example.com/", srv.URL+"/"), "linux")
+	_, _, err = singbox.LocalizeRuleSets(compLM, singbox.LocalizeOptions{CacheDir: cacheDir, Client: srv.Client(), OfflineFirst: true})
+	_, eAd2 := os.Stat(filepath.Join(cacheDir, "geosite-ad2.srs"))
+	_, eRM := os.Stat(filepath.Join(cacheDir, "README.txt"))
+	chk(t, !strings.Contains(compLM, "geosite-ad2") && err == nil && os.IsNotExist(eAd2) && eRM == nil, "orphan GC")
+	for _, tc := range []struct {
+		ram       uint64
+		lim, gogc string
+	}{
+		{0, "", ""}, {128 * mib, "28MiB", "30"}, {288 * mib, "28MiB", "30"}, {288*mib + 1, "44MiB", "50"}, {n60Pro, "44MiB", "50"},
+		{512 * mib, "44MiB", "50"}, {1024 * mib, "160MiB", ""}, {2048 * mib, "256MiB", ""}, {4096 * mib, "512MiB", ""}, {math.MaxUint64, "512MiB", ""},
+	} {
+		l, g := singbox.ComputeSingBoxMemoryEnv(tc.ram)
+		chk(t, l == tc.lim && g == tc.gogc, "ComputeMemEnv(%d)", tc.ram)
+	}
+	l, g := singbox.ComputeSingBoxMemoryEnvForMode(224*mib, config.WorkModeAudit)
+	spec := singbox.BuildSingBoxClientUnitSpec("/usr/bin/sing-box", "/etc/sing-box/config.json", n60Pro)
+	procd, _ := servicemgr.RenderProcdBody(spec)
+	sysd, _ := servicemgr.RenderSystemdBody(spec)
+	env := strings.Join(singbox.BuildSingBoxCommandEnv(nil, &config.Config{}, 224*mib), "\n")
+	env2G := strings.Join(singbox.BuildSingBoxCommandEnv(nil, &config.Config{Subs: []config.Subscription{{URL: "https://example.com"}}}, 2048*mib), "\n")
+	envOff := strings.Join(singbox.BuildSingBoxCommandEnv(nil, &config.Config{LowMemory: config.LowMemoryOff}, 224*mib), "\n")
+	logP := filepath.Join(t.TempDir(), "sing-box-basic.log")
+	ok(t, os.WriteFile(logP, append(bytes.Repeat([]byte("NOISE_12345678901234567890123456\n"), 12000), []byte("TAIL_OK\n")...), 0644))
+	ok(t, singbox.EnforceLowMemoryBasicLogCap(&config.Config{LowMemory: config.LowMemoryOff}, 224*mib, logP))
+	ok(t, singbox.EnforceLowMemoryBasicLogCap(&config.Config{}, 224*mib, logP))
+	st, sErr := os.Stat(logP)
+	outP, chP, ePrune := singbox.PruneLowMemoryRuleSetsJSON(seedJSON)
+	_, _, eBad := singbox.PruneLowMemoryRuleSetsJSON("{bad")
+	chk(t, l == "20MiB" && g == "25" && strings.Contains(procd, "GOGC=50 GOMEMLIMIT=44MiB") && strings.Contains(sysd, `Environment="GOMEMLIMIT=44MiB"`) &&
+		strings.Contains(env, "GOMEMLIMIT=20MiB") && strings.Contains(env, "SINGCTL_LOW_MEMORY=1") && strings.Contains(env2G, "GOMEMLIMIT=256MiB") &&
+		!strings.Contains(env2G, "GOGC=") && !strings.Contains(envOff, "GOMEMLIMIT=") && sErr == nil && st.Size() <= singbox.LowMemoryBasicLogMaxBytes && st.Mode().Perm() == 0600 &&
+		strings.Contains(scripts.GetStartScriptForTarget("linux", true), "20MiB") && ePrune == nil && chP && !strings.Contains(outP, "geosite-ad2") && eBad != nil, "mem/log/prune")
+}
+
+func TestManualMerge_PreserveMalformedLegacyAnd0600(t *testing.T) {
+	base := `{"log":{"level":"warn"},"dns":{"servers":[{"tag":"dns_proxy","type":"https","server":"1.1.1.1"},{"tag":"dns_local","type":"udp","server":"223.5.5.5"}],"rules":[{"clash_mode":"Direct","server":"dns_local"}],"final":"dns_proxy"},"inbounds":[{"tag":"tproxy-in","type":"tproxy","listen":"::","listen_port":7893}],"outbounds":[{"tag":"Proxy","type":"selector","outbounds":["#Auto","HK-01","JP-01"]},{"tag":"#Auto","type":"urltest","outbounds":["HK-01","JP-01"],"interval":"3m"},{"tag":"HK-01","type":"vless","server":"198.51.100.10","server_port":443,"uuid":"11111111-1111-1111-1111-111111111111"},{"tag":"JP-01","type":"vless","server":"198.51.100.11","server_port":443,"uuid":"11111111-1111-1111-1111-111111111111"},{"tag":"#DC","type":"direct"}],"route":{"rules":[{"action":"sniff"},{"protocol":"dns","action":"hijack-dns"},{"ip_is_private":true,"outbound":"#DC"}],"final":"Proxy"},"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"keep-secret"}}}`
+	cur := `{"log":{"level":"info"},"dns":{"servers":[{"tag":"dns_proxy","type":"https","server":"1.1.1.1"},{"tag":"dns_local","type":"udp","server":"223.5.5.5"},{"tag":"dns_corp","type":"udp","server":"192.168.1.2"}],"rules":[{"clash_mode":"Direct","server":"dns_local"},{"domain_suffix":["corp.example.com"],"server":"dns_corp"}],"final":"dns_proxy"},"inbounds":[{"tag":"tproxy-in","type":"tproxy","listen":"::","listen_port":7893},{"tag":"mixed-lan","type":"mixed","listen":"0.0.0.0","listen_port":7890}],"outbounds":[{"tag":"Proxy","type":"selector","outbounds":["#Auto","HK-01","JP-01","home-socks"]},{"tag":"#Auto","type":"urltest","outbounds":["HK-01","JP-01"],"interval":"5m"},{"tag":"HK-01","type":"vless","server":"198.51.100.10","server_port":443,"uuid":"11111111-1111-1111-1111-111111111111"},{"tag":"JP-01","type":"vless","server":"198.51.100.11","server_port":443,"uuid":"11111111-1111-1111-1111-111111111111"},{"tag":"home-socks","type":"socks","server":"203.0.113.55","server_port":1080},{"tag":"#DC","type":"direct"}],"route":{"rules":[{"action":"sniff"},{"protocol":"dns","action":"hijack-dns"},{"domain_suffix":["corp.example.com"],"outbound":"#DC"},{"domain_suffix":["old-jp.example.com"],"outbound":"JP-01"},{"ip_is_private":true,"outbound":"#DC"}],"final":"Proxy"},"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"keep-secret"}}}`
+	fresh := `{"log":{"level":"warn"},"dns":{"servers":[{"tag":"dns_proxy","type":"https","server":"1.1.1.1"},{"tag":"dns_local","type":"udp","server":"223.5.5.5"}],"rules":[{"clash_mode":"Direct","server":"dns_local"}],"final":"dns_proxy"},"inbounds":[{"tag":"tproxy-in","type":"tproxy","listen":"::","listen_port":7893}],"outbounds":[{"tag":"Proxy","type":"selector","outbounds":["#Auto","HK-01","SG-01"]},{"tag":"#Auto","type":"urltest","outbounds":["HK-01","SG-01"],"interval":"3m"},{"tag":"HK-01","type":"vless","server":"198.51.100.10","server_port":443,"uuid":"22222222-2222-2222-2222-222222222222"},{"tag":"SG-01","type":"vless","server":"198.51.100.99","server_port":443,"uuid":"22222222-2222-2222-2222-222222222222"},{"tag":"#DC","type":"direct"}],"route":{"rules":[{"action":"sniff"},{"protocol":"dns","action":"hijack-dns"},{"ip_is_private":true,"outbound":"#DC"}],"final":"Proxy"},"experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"new-secret"}}}`
+	merged, changes, err := singbox.MergeManualConfig(base, cur, fresh)
+	chk(t, err == nil && changes != 0, "MergeManualConfig=%v", err)
+	hasAll(t, merged, `"keep-secret"`, `"mixed-lan"`, `"home-socks"`, `"corp.example.com"`, `"22222222-2222-2222-2222-222222222222"`)
+	noSub(t, merged, `"JP-01"`, `"old-jp.example.com"`)
+	m2, _, _ := singbox.MergeManualConfig(fresh, merged, fresh)
+	h1, c1, _ := singbox.ProxyOutboundsFingerprint(merged)
+	h2, c2, _ := singbox.ProxyOutboundsFingerprint(m2)
+	sbPath := filepath.Join(t.TempDir(), "config.json")
+	ok(t, singbox.SaveBaseSnapshot(sbPath, `{"log":{"level":"warn"},"dns":{"servers":[{"tag":"dns-local","type":"local"}]},"inbounds":[{"tag":"tun-in","type":"tun"}],"outbounds":[{"tag":"#DC","type":"direct"}],"route":{"default_domain_resolver":"dns-local","rules":[{"action":"sniff"}]}}`))
+	st, sErr := os.Stat(singbox.BaseSnapshotPath(sbPath))
+	wFile(t, sbPath, `{"log":{"level":"debug"},"dns":{"servers":[{"tag":"dns-local","type":"local"}]},"inbounds":[{"tag":"tun-in","type":"tun"},{"tag":"socks-in","type":"socks","listen_port":1080}],"outbounds":[{"tag":"#DC","type":"direct"}],"route":{"default_domain_resolver":"dns-local","rules":[{"action":"sniff"}]}}`, 0600)
+	fresh2 := `{"log":{"level":"warn"},"dns":{"servers":[{"tag":"dns-local","type":"local"}]},"inbounds":[{"tag":"tun-in","type":"tun"}],"outbounds":[{"tag":"US-01","type":"vless","server":"198.51.100.20","server_port":443,"uuid":"11111111-1111-1111-1111-111111111111"},{"tag":"#DC","type":"direct"}],"route":{"default_domain_resolver":"dns-local","rules":[{"action":"sniff"}]}}`
+	on, cntOn := singbox.PrepareRegeneratedConfig(t.Context(), sbPath, fresh2, true)
+	off, cntOff := singbox.PrepareRegeneratedConfig(t.Context(), sbPath, fresh2, false)
+	badBase := `{"dns":{"servers":[{"tag":"dns-local","address":"223.5.5.5"}],"rules":[{"clash_mode":"Direct","server":"dns-local"}]},"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rule_set":[{"tag":"rs-keep","type":"remote","url":"https://example.com/a.srs"}],"rules":[{"action":"sniff"}]}}`
+	badCur := `{"dns":{"servers":[{"tag":"dns-local","address":"223.5.5.5"}],"rules":[{"clash_mode":"Direct","server":"dns-local"},"corrupt",{"rule_set":"rs-gone","server":"dns-local"},{"rule_set":"rs-keep","server":"dns-local"}]},"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rule_set":[{"tag":"rs-keep","type":"remote","url":"https://example.com/a.srs"}],"rules":[{"action":"sniff"},12345,null,{"domain_suffix":["example.com"],"outbound":"direct"}]}}`
+	badM, chB, eB := singbox.MergeManualConfig(badBase, badCur, badBase)
+	oldProto := `{"outbounds":[{"type":"direct","tag":"#DC"}],"route":{"rules":[{"action":"reject","port":443,"protocol":"udp"}]}}`
+	legM, _, _ := singbox.MergeManualConfig(oldProto, oldProto, strings.ReplaceAll(oldProto, `"protocol"`, `"network"`))
+	norm, _ := singbox.NormalizeClientLogLevel(oldProto)
+	chk(t, h1 == h2 && c1 == c2 && sErr == nil && st.Mode().Perm() == 0600 && cntOn != 0 && strings.Contains(on, `"socks-in"`) && strings.Contains(on, `"US-01"`) &&
+		cntOff == 0 && !strings.Contains(off, `"socks-in"`) && eB == nil && chB != 0 && !strings.Contains(badM, "corrupt") && !strings.Contains(badM, "rs-gone") && strings.Contains(badM, "rs-keep") &&
+		!strings.Contains(legM, `"protocol"`) && strings.Contains(legM, `"network": "udp"`) && !strings.Contains(norm, `"protocol"`) && strings.Contains(norm, `"network":"udp"`), "merge/0600/legacy")
+}
+
+func TestSingBoxLite_PolicyAssetsInstallAnd404Fallback(t *testing.T) {
+	t.Parallel()
+	const mib uint64 = 1024 * 1024
+	for _, tc := range []struct {
+		goos, arch string
+		isL, lowM  bool
+		disk       uint64
+		env        string
+		want       bool
+	}{
+		{"linux", "arm64", true, true, 40 * mib, "", true}, {"linux", "amd64", true, false, 20 << 30, "", true}, {"linux", "arm64", false, true, 20 << 30, "", true},
+		{"linux", "amd64", false, false, 120*mib - 1, "", true}, {"linux", "amd64", false, false, 120 * mib, "", false}, {"linux", "amd64", false, false, 0, "", false},
+		{"linux", "arm64", false, false, math.MaxUint64, "", false}, {"linux", "amd64", false, false, 50 << 30, "1", true}, {"linux", "arm64", false, false, 50 << 30, " TRUE ", true},
+		{"linux", "arm64", true, true, 40 * mib, "0", false}, {"linux", "amd64", true, true, 10 * mib, " False ", false}, {"linux", "arm64", false, false, 40 * mib, "auto", true},
+		{"darwin", "arm64", true, true, 10 * mib, "1", false}, {"windows", "amd64", true, true, 10 * mib, "true", false}, {"linux", "386", true, true, 10 * mib, "1", false},
+		{"linux", "mipsle", true, true, 10 * mib, "", false}, {"", "", false, false, 0, "", false},
+	} {
+		chk(t, singbox.ShouldUseSingBoxLite(tc.goos, tc.arch, tc.isL, tc.lowM, tc.disk, tc.env) == tc.want, "ShouldUseLite(%+v)", tc)
+	}
+	assets := []releasepkg.Asset{{Name: "checksums.txt"}, {Name: "sing-box-1.14.4-linux-amd64.tar.gz"}, {Name: "sing-box-1.14.4-linux-amd64-lite.tar.gz"}, {Name: "sing-box-1.14.4-linux-arm64-lite.tar.gz"}}
+	chk(t, singbox.SelectSingBoxLiteAsset(assets, "amd64").Name == "sing-box-1.14.4-linux-amd64-lite.tar.gz" && singbox.SelectSingBoxLiteAsset(assets, "riscv64") == nil, "SelectLiteAsset")
+	for nm, want := range map[string]string{"sing-box-1.14.4-linux-amd64-lite.tar.gz": "1.14.4", "sing-box-1.15.0-rc.1-linux-arm64-lite.tar.gz": "1.15.0-rc.1"} {
+		got, err := singbox.ParseSingBoxLiteAssetVersion(nm)
+		chk(t, err == nil && got == want, "ParseVersion(%s)", nm)
+	}
+	for _, bad := range []string{"", "checksums.txt", "sing-box-1.14.4-linux-amd64.tar.gz", "sing-box-../1.14.4-linux-amd64-lite.tar.gz", "sing-box-1.14.4;rm -rf /-linux-arm64-lite.tar.gz"} {
+		_, err := singbox.ParseSingBoxLiteAssetVersion(bad)
+		chk(t, err != nil, "bad %q", bad)
+	}
+	liteArc, liteSHA := buildSingBoxTarGz(t, "sing-box-1.14.4-linux-arm64-lite/sing-box", "#!/bin/sh\necho 'sing-box version 1.14.4'\n")
+	upArc, upSHA := buildSingBoxTarGz(t, "sing-box-1.14.5-linux-arm64/sing-box", "upstream-1.14.5")
+	l145Arc, l145SHA := buildSingBoxTarGz(t, "sing-box-1.14.5-linux-arm64-lite/sing-box", "lite-1.14.5")
+	checksumsBody := fmt.Sprintf("%s  sing-box-1.14.4-linux-arm64-lite.tar.gz\n", liteSHA)
+	var srvURL string
+	var mirrorCorrupt, directCorrupt, omitDigest, omitChecksums, mirrorMeta atomic.Bool
+	var chanMode, dlHits atomic.Int32
+	chanMode.Store(1)
+	corruptIf := func(raw []byte, flag bool) []byte {
+		b := slices.Clone(raw)
+		if flag {
+			b[len(b)-1] ^= 0xff
+		}
+		return b
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		if strings.HasPrefix(p, "/mirror/") {
+			if strings.Contains(p, "/repos/") || strings.HasSuffix(p, "checksums.txt") {
+				mirrorMeta.Store(true)
+				http.Error(w, "no", 403)
+				return
+			}
+			_, _ = w.Write(corruptIf(liteArc, mirrorCorrupt.Load()))
+			return
+		}
+		encInfo := func(tag string, as ...releasepkg.Asset) {
+			_ = json.NewEncoder(w).Encode(releasepkg.Info{TagName: tag, Assets: as})
+		}
+		switch p {
+		case "/repos/" + constant.GitHubRepo + "/releases/tags/" + constant.SingBoxLiteReleaseTag:
+			switch chanMode.Load() {
+			case 0:
+				http.NotFound(w, r)
+			case 1:
+				as := []releasepkg.Asset{{Name: "sing-box-1.14.4-linux-arm64-lite.tar.gz", Size: int64(len(liteArc)), Digest: map[bool]string{false: "sha256:" + liteSHA}[omitDigest.Load()], BrowserDownloadURL: srvURL + "/dl/lite144.tgz"}}
+				if !omitChecksums.Load() {
+					as = append(as, releasepkg.Asset{Name: "checksums.txt", Size: int64(len(checksumsBody)), BrowserDownloadURL: srvURL + "/dl/checksums.txt"})
+				}
+				encInfo(constant.SingBoxLiteReleaseTag, as...)
+			case 2:
+				encInfo(constant.SingBoxLiteReleaseTag, releasepkg.Asset{Name: "sing-box-1.14.5-linux-arm64-lite.tar.gz", Size: int64(len(l145Arc)), Digest: "sha256:" + l145SHA, BrowserDownloadURL: srvURL + "/dl/lite145.tgz"})
+			}
+		case "/repos/SagerNet/sing-box/releases/latest":
+			encInfo("v1.14.5", releasepkg.Asset{Name: "sing-box-1.14.5-linux-arm64.tar.gz", Size: int64(len(upArc)), Digest: "sha256:" + upSHA, BrowserDownloadURL: srvURL + "/dl/up.tgz"})
+		case "/dl/checksums.txt", "/dl/up.tgz":
+			_, _ = w.Write(map[string][]byte{"/dl/checksums.txt": []byte(checksumsBody), "/dl/up.tgz": upArc}[p])
+		case "/dl/lite144.tgz":
+			_, _ = w.Write(corruptIf(liteArc, directCorrupt.Load()))
+		case "/dl/lite145.tgz":
+			dlHits.Add(1)
+			_, _ = w.Write(l145Arc)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+	root := t.TempDir()
+	fakeTmp, ovDir := filepath.Join(root, "tmp"), filepath.Join(root, "ov", "usr", "bin")
+	ok(t, os.MkdirAll(fakeTmp, 0755))
+	ramBin, targetBin := filepath.Join(fakeTmp, "old-ram"), filepath.Join(ovDir, "sing-box")
+	wFile(t, ramBin, "ram-old", 0755)
+	ok(t, os.MkdirAll(ovDir, 0755))
+	ok(t, os.Symlink(ramBin, targetBin))
+	isLite, directFirst, curVer := true, false, "1.14.4"
+	cfg := &config.Config{GitHub: config.GitHubConfig{MirrorURL: srv.URL + "/mirror"}}
+	mkSB := func() *singbox.SingBox {
+		return singbox.NewWithDeps(cfg, singbox.InstallDeps{GOOS: "linux", GOARCH: "arm64", IsLiteBinary: &isLite, ReadTotalRAMBytes: func() uint64 { return 491040 * 1024 }, StatDiskSpace: func(string) (sysinfo.DiskSpace, error) { return sysinfo.DiskSpace{AvailBytes: 41 * mib}, nil }, Getenv: func(string) string { return "" }, TargetPath: targetBin, TempDir: fakeTmp, CurrentVersionFn: func() (string, error) { return curVer, nil }, APIBase: srv.URL, DLBase: srv.URL, HTTPClient: srv.Client(), DirectFirst: &directFirst})
+	}
+	mirrorCorrupt.Store(true)
+	omitDigest.Store(true)
+	err := mkSB().Install()
+	fi, _ := os.Lstat(targetBin)
+	ram, _ := os.ReadFile(ramBin)
+	chk(t, err == nil && !mirrorMeta.Load() && fi.Mode()&os.ModeSymlink == 0 && string(ram) == "ram-old", "tamper/symlink")
+	directCorrupt.Store(true)
+	chk(t, mkSB().Install() != nil, "dual corrupt")
+	mirrorCorrupt.Store(false)
+	directCorrupt.Store(false)
+	omitChecksums.Store(true)
+	chk(t, mkSB().Install() != nil, "unverified")
+	directFirst = true
+	chanMode.Store(0)
+	ok(t, mkSB().Install())
+	b, _ := os.ReadFile(targetBin)
+	chanMode.Store(1)
+	eU1 := mkSB().Update()
+	chanMode.Store(2)
+	eU2 := mkSB().Update()
+	curVer = "1.14.5"
+	eU3 := mkSB().Update()
+	chk(t, string(b) == "upstream-1.14.5" && eU1 == nil && eU2 == nil && eU3 == nil && dlHits.Load() == 1, "404 fallback/update")
+}

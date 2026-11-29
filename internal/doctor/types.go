@@ -12,32 +12,20 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"strings"
-	"time"
-
 	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/platform/servicemgr"
+	"strings"
+	"time"
 )
 
-const (
-	defaultSmartDNSConfPath = "/etc/singctl/smartdns.conf"
-	defaultAdGuardConfPath  = "/etc/AdGuardHome/AdGuardHome.yaml"
-	defaultSingBoxConfPath  = "/etc/sing-box/config.json"
-)
+const defaultSmartDNSConfPath, defaultAdGuardConfPath, defaultSingBoxConfPath = "/etc/singctl/smartdns.conf", "/etc/AdGuardHome/AdGuardHome.yaml", "/etc/sing-box/config.json"
 
-// Status 表示单项深度体检或总体报告的健康状态。
 type Status string
 
-const (
-	StatusPass Status = "pass"
-	StatusWarn Status = "warn"
-	StatusFail Status = "fail"
-	StatusSkip Status = "skip"
-)
+const StatusPass, StatusWarn, StatusFail, StatusSkip Status = "pass", "warn", "fail", "skip"
 
-// CheckResult 描述单项深度体检算子的结构化诊断结论与一键修复建议。
 type CheckResult struct {
 	ID         string `json:"id"`
 	Category   string `json:"category"`
@@ -50,8 +38,6 @@ type CheckResult struct {
 	FixLabel   string `json:"fixLabel,omitzero"`
 	DurationMs int64  `json:"durationMs"`
 }
-
-// Report 汇总全部深度体检算子的评分、状态分布、耗时与按注册顺序排列的结果列表。
 type Report struct {
 	Score      int           `json:"score"`
 	Overall    Status        `json:"overall"`
@@ -63,34 +49,26 @@ type Report struct {
 	CheckedAt  string        `json:"checkedAt"`
 	Checks     []CheckResult `json:"checks"`
 }
-
-// Checker 定义 OCP 声明式深度体检算子接口，新增检查项无需修改调度主干。
 type Checker interface {
 	ID() string
 	Run(ctx context.Context, env *Env) CheckResult
 }
-
-// Env 封装深度体检所需的全部外部 I/O、命令执行、网络探针与快捷修复依赖；零值自动回退生产默认实现。
 type Env struct {
-	Config            *config.Config
-	ConfigPath        string
-	SingBoxConfigPath string
-	SmartDNSConfPath  string
-	AdGuardConfPath   string
-	ProcRoot          string
-	NowFunc           func() time.Time
-	RunCmd            func(ctx context.Context, name string, args ...string) ([]byte, error)
-	LookPath          func(file string) (string, error)
-	HTTPProbe         func(ctx context.Context, url string) (statusCode int, latencyMs int64, err error)
-	HTTPProbeIPv6     func(ctx context.Context, url string) (statusCode int, latencyMs int64, err error)
-	DialTCP           func(ctx context.Context, addr string) error
-	ReadFile          func(path string) ([]byte, error)
-	WriteFile         func(path string, data []byte) error
-	Statfs            func(path string) (sysinfo.DiskSpace, error)
-	ReadMemInfo       func() (sysinfo.MemInfo, error)
-	IsOpenWrt         func() bool
-	ServiceManager    servicemgr.Manager
-	QuickFixHandlers  map[string]func(ctx context.Context) (string, error)
+	Config                                                                     *config.Config
+	ConfigPath, SingBoxConfigPath, SmartDNSConfPath, AdGuardConfPath, ProcRoot string
+	NowFunc                                                                    func() time.Time
+	RunCmd                                                                     func(ctx context.Context, name string, args ...string) ([]byte, error)
+	LookPath                                                                   func(file string) (string, error)
+	HTTPProbe                                                                  func(ctx context.Context, url string) (statusCode int, latencyMs int64, err error)
+	HTTPProbeIPv6                                                              func(ctx context.Context, url string) (statusCode int, latencyMs int64, err error)
+	DialTCP                                                                    func(ctx context.Context, addr string) error
+	ReadFile                                                                   func(path string) ([]byte, error)
+	WriteFile                                                                  func(path string, data []byte) error
+	Statfs                                                                     func(path string) (sysinfo.DiskSpace, error)
+	ReadMemInfo                                                                func() (sysinfo.MemInfo, error)
+	IsOpenWrt                                                                  func() bool
+	ServiceManager                                                             servicemgr.Manager
+	QuickFixHandlers                                                           map[string]func(ctx context.Context) (string, error)
 }
 
 func (e *Env) withDefaults() *Env {
@@ -105,7 +83,6 @@ func (e *Env) withDefaults() *Env {
 	out.SmartDNSConfPath = cmp.Or(strings.TrimSpace(out.SmartDNSConfPath), defaultSmartDNSConfPath)
 	out.AdGuardConfPath = cmp.Or(strings.TrimSpace(out.AdGuardConfPath), constant.AdGuardConfigFile, defaultAdGuardConfPath)
 	out.ProcRoot = strings.TrimSpace(out.ProcRoot)
-
 	if out.NowFunc == nil {
 		out.NowFunc = time.Now
 	}
@@ -142,7 +119,6 @@ func (e *Env) withDefaults() *Env {
 	}
 	return &out
 }
-
 func (e *Env) lookPathOK(file string) bool {
 	if e == nil || e.LookPath == nil {
 		return false
@@ -150,22 +126,18 @@ func (e *Env) lookPathOK(file string) bool {
 	p, err := e.LookPath(file)
 	return err == nil && strings.TrimSpace(p) != ""
 }
-
 func (e *Env) effectiveIPv6Mode() string {
 	if e != nil && e.Config != nil {
 		return e.Config.Gateway.EffectiveIPv6Mode()
 	}
 	return config.GatewayIPv6Off
 }
-
 func defaultRunCmd(ctx context.Context, name string, args ...string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	return exec.CommandContext(ctx, name, args...).CombinedOutput()
 }
-
-// ProbeLocalDNS 探测本地防劫持 DNS 端口（优先 TCP 兼容 AdGuard Home，失败时回退标准 RFC 1035 UDP DNS 探活以兼容纯 UDP 的 SmartDNS）。
 func ProbeLocalDNS(ctx context.Context, addr string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -176,32 +148,19 @@ func ProbeLocalDNS(ctx context.Context, addr string) error {
 		_ = conn.Close()
 		return nil
 	}
-
 	udpConn, err := d.DialContext(ctx, "udp", addr)
 	if err != nil {
 		return err
 	}
 	defer udpConn.Close()
-
 	deadline := time.Now().Add(probeTimeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
 	}
 	_ = udpConn.SetDeadline(deadline)
-
 	var txid [2]byte
 	_, _ = rand.Read(txid[:])
-	query := []byte{
-		txid[0], txid[1],
-		0x01, 0x00, // Standard query, RD=1
-		0x00, 0x01, // QDCOUNT=1
-		0x00, 0x00, // ANCOUNT=0
-		0x00, 0x00, // NSCOUNT=0
-		0x00, 0x00, // ARCOUNT=0
-		0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0x00,
-		0x00, 0x01, // QTYPE=A
-		0x00, 0x01, // QCLASS=IN
-	}
+	query := []byte{txid[0], txid[1], 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0x00, 0x00, 0x01, 0x00, 0x01}
 	if _, err := udpConn.Write(query); err != nil {
 		return err
 	}
@@ -221,8 +180,7 @@ func ProbeLocalDNS(ctx context.Context, addr string) error {
 	}
 	return nil
 }
-
-func defaultHTTPProbe(ctx context.Context, targetURL string) (int, int64, error) {
+func probeHTTPWithTransport(ctx context.Context, targetURL string, tr *http.Transport) (int, int64, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -232,6 +190,10 @@ func defaultHTTPProbe(ctx context.Context, targetURL string) (int, int64, error)
 	}
 	req.Header.Set("User-Agent", "singctl-doctor/1.0")
 	client := &http.Client{Timeout: 4 * time.Second}
+	if tr != nil {
+		client.Transport = tr
+		defer tr.CloseIdleConnections()
+	}
 	start := time.Now()
 	resp, err := client.Do(req)
 	latencyMs := max(1, time.Since(start).Milliseconds())
@@ -242,63 +204,62 @@ func defaultHTTPProbe(ctx context.Context, targetURL string) (int, int64, error)
 	_ = resp.Body.Close()
 	return resp.StatusCode, latencyMs, nil
 }
-
-// DefaultHTTPProbeIPv6 使用显式强制 tcp6 拨号的独立传输层执行 IPv6 连通性探测，避免双栈域名回落 IPv4 造成假通过。
+func defaultHTTPProbe(ctx context.Context, targetURL string) (int, int64, error) {
+	return probeHTTPWithTransport(ctx, targetURL, nil)
+}
 func DefaultHTTPProbeIPv6(ctx context.Context, targetURL string) (int, int64, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return 0, 0, err
-	}
-	req.Header.Set("User-Agent", "singctl-doctor/1.0")
-
-	tr := &http.Transport{
+	return probeHTTPWithTransport(ctx, targetURL, &http.Transport{
 		DialContext: func(dCtx context.Context, _, addr string) (net.Conn, error) {
 			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(dCtx, "tcp6", addr)
 		},
-		TLSHandshakeTimeout: 3 * time.Second,
-		DisableKeepAlives:   true,
-	}
-	defer tr.CloseIdleConnections()
-
-	client := &http.Client{
-		Transport: tr,
-		Timeout:   4 * time.Second,
-	}
-	start := time.Now()
-	resp, err := client.Do(req)
-	latencyMs := max(1, time.Since(start).Milliseconds())
-	if err != nil {
-		return 0, latencyMs, err
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
-	return resp.StatusCode, latencyMs, nil
+		TLSHandshakeTimeout: 3 * time.Second, DisableKeepAlives: true,
+	})
 }
 
+var statusRanks = map[Status]int{StatusFail: 4, StatusWarn: 3, StatusPass: 2, StatusSkip: 1}
+
 func worstStatus(a, b Status) Status {
-	rank := func(s Status) int {
-		switch s {
-		case StatusFail:
-			return 4
-		case StatusWarn:
-			return 3
-		case StatusPass:
-			return 2
-		case StatusSkip:
-			return 1
-		default:
-			return 0
-		}
-	}
-	if rank(b) > rank(a) {
+	if statusRanks[b] > statusRanks[a] {
 		return b
 	}
 	return a
 }
+func formatMiB(bytes uint64) string { return fmt.Sprintf("%.1fMB", float64(bytes)/(1024.0*1024.0)) }
 
-func formatMiB(bytes uint64) string {
-	return fmt.Sprintf("%.1fMB", float64(bytes)/(1024.0*1024.0))
+type checkAcc struct {
+	res              CheckResult
+	details, advices []string
+}
+
+func newCheckAcc(id, category, title string) *checkAcc {
+	return &checkAcc{res: CheckResult{ID: id, Category: category, Title: title, Status: StatusPass}}
+}
+func (a *checkAcc) note(detail string) {
+	if detail != "" {
+		a.details = append(a.details, detail)
+	}
+}
+func (a *checkAcc) issue(sev Status, detail, advice string) {
+	a.res.Status = worstStatus(a.res.Status, sev)
+	a.note(detail)
+	if advice != "" {
+		a.advices = append(a.advices, advice)
+	}
+}
+func (a *checkAcc) fix(action, label string) {
+	if a.res.FixAction == "" {
+		a.res.FixAction, a.res.FixLabel = action, label
+	}
+}
+func (a *checkAcc) finish(passSummary, warnSummary, failSummary string) CheckResult {
+	a.res.Detail, a.res.Advice = strings.Join(a.details, " | "), strings.Join(a.advices, "；")
+	switch a.res.Status {
+	case StatusFail:
+		a.res.Summary = failSummary
+	case StatusWarn:
+		a.res.Summary = warnSummary
+	default:
+		a.res.Summary = passSummary
+	}
+	return a.res
 }

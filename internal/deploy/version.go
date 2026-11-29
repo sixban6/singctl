@@ -5,172 +5,96 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"strings"
-	"time"
-
 	"singctl/internal/component"
 	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/singbox"
 	"singctl/internal/subhub"
+	"strings"
+	"time"
 )
 
-// ReleaseClient is an optional HTTP client used for fetching GitHub releases (useful for testing).
 var ReleaseClient *http.Client
 
-// NormalizeVersion trims leading/trailing whitespace and removes any leading "v" prefix.
-func NormalizeVersion(v string) string {
-	v = strings.TrimSpace(v)
-	v = strings.TrimPrefix(v, "v")
-	return v
-}
-
-// ParseCaddyVersion extracts the version number from `caddy version` output.
-func ParseCaddyVersion(raw string) (string, error) {
-	lines := strings.Split(strings.TrimSpace(raw), "\n")
-	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
-		return "", fmt.Errorf("unexpected caddy version output: %q", raw)
-	}
-	fields := strings.Fields(lines[0])
+func NormalizeVersion(v string) string { return strings.TrimPrefix(strings.TrimSpace(v), "v") }
+func parseVersionField(raw, label string, reverse bool) (string, error) {
+	firstLine, _, _ := strings.Cut(strings.TrimSpace(raw), "\n")
+	fields := strings.Fields(strings.TrimSpace(firstLine))
 	if len(fields) == 0 {
-		return "", fmt.Errorf("unexpected caddy version output: %q", raw)
+		return "", fmt.Errorf("unexpected %s version output: %q", label, raw)
 	}
-	for _, f := range fields {
-		clean := strings.TrimPrefix(f, "v")
-		if len(clean) > 0 && clean[0] >= '0' && clean[0] <= '9' && strings.Contains(clean, ".") {
+	for idx := range fields {
+		i := idx
+		if reverse {
+			i = len(fields) - 1 - idx
+		}
+		if clean := NormalizeVersion(fields[i]); len(clean) > 0 && clean[0] >= '0' && clean[0] <= '9' && strings.Contains(clean, ".") {
 			return clean, nil
 		}
 	}
-	return strings.TrimPrefix(fields[0], "v"), nil
+	fb := fields[0]
+	if reverse {
+		fb = fields[len(fields)-1]
+	}
+	return NormalizeVersion(fb), nil
 }
-
-// ParseWireproxyVersion extracts the version number from `wireproxy --version` output.
+func ParseCaddyVersion(raw string) (string, error) { return parseVersionField(raw, "caddy", false) }
 func ParseWireproxyVersion(raw string) (string, error) {
-	lines := strings.Split(strings.TrimSpace(raw), "\n")
-	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
-		return "", fmt.Errorf("unexpected wireproxy version output: %q", raw)
+	return parseVersionField(raw, "wireproxy", true)
+}
+func execParsedVersion(fallback string, candidates []string, label string, reverse bool, flags ...string) string {
+	binPath := locateFirstBin(fallback, candidates...)
+	if binPath == "" {
+		return ""
 	}
-	fields := strings.Fields(lines[0])
-	if len(fields) == 0 {
-		return "", fmt.Errorf("unexpected wireproxy version output: %q", raw)
-	}
-	for i := len(fields) - 1; i >= 0; i-- {
-		clean := strings.TrimPrefix(fields[i], "v")
-		if len(clean) > 0 && clean[0] >= '0' && clean[0] <= '9' && strings.Contains(clean, ".") {
-			return clean, nil
+	for _, flag := range flags {
+		if out, err := exec.Command(binPath, flag).Output(); err == nil {
+			ver, _ := parseVersionField(string(out), label, reverse)
+			return ver
 		}
 	}
-	return strings.TrimPrefix(fields[len(fields)-1], "v"), nil
+	return ""
 }
-
-// GetInstalledSingBoxVersion returns the locally installed sing-box version.
 func GetInstalledSingBoxVersion() string {
-	binPath := constant.SingBoxInstallDir
-	if _, err := os.Stat(binPath); err != nil {
-		if path, err := exec.LookPath("sing-box"); err == nil {
-			binPath = path
-		} else {
-			return ""
-		}
-	}
-	out, err := exec.Command(binPath, "version").Output()
-	if err != nil {
+	binPath := locateFirstBin("sing-box", constant.SingBoxInstallDir)
+	if binPath == "" {
 		return ""
 	}
-	ver, err := singbox.ParseSingBoxVersionOutput(string(out))
-	if err != nil {
-		return ""
+	if out, err := exec.Command(binPath, "version").Output(); err == nil {
+		ver, _ := singbox.ParseSingBoxVersionOutput(string(out))
+		return ver
 	}
-	return ver
+	return ""
 }
-
-// GetInstalledCaddyVersion returns the locally installed Caddy version.
 func GetInstalledCaddyVersion() string {
-	binPath := ""
-	for _, p := range []string{"/usr/bin/caddy", "/usr/local/bin/caddy"} {
-		if _, err := os.Stat(p); err == nil {
-			binPath = p
-			break
-		}
-	}
-	if binPath == "" {
-		if path, err := exec.LookPath("caddy"); err == nil {
-			binPath = path
-		} else {
-			return ""
-		}
-	}
-	out, err := exec.Command(binPath, "version").Output()
-	if err != nil {
-		return ""
-	}
-	ver, err := ParseCaddyVersion(string(out))
-	if err != nil {
-		return ""
-	}
-	return ver
+	return execParsedVersion("caddy", []string{"/usr/bin/caddy", "/usr/local/bin/caddy"}, "caddy", false, "version")
 }
-
-// GetInstalledWarpVersion returns the locally installed wireproxy version.
 func GetInstalledWarpVersion() string {
-	binPath := ""
-	for _, p := range []string{"/usr/local/bin/wireproxy", "/usr/bin/wireproxy"} {
-		if _, err := os.Stat(p); err == nil {
-			binPath = p
-			break
-		}
-	}
-	if binPath == "" {
-		if path, err := exec.LookPath("wireproxy"); err == nil {
-			binPath = path
-		} else {
-			return ""
-		}
-	}
-	out, err := exec.Command(binPath, "--version").Output()
-	if err != nil {
-		out, err = exec.Command(binPath, "-v").Output()
-	}
-	if err != nil {
-		return ""
-	}
-	ver, err := ParseWireproxyVersion(string(out))
-	if err != nil {
-		return ""
-	}
-	return ver
+	return execParsedVersion("wireproxy", []string{DefaultWireproxyBin, "/usr/bin/wireproxy"}, "wireproxy", true, "--version", "-v")
 }
-
-// GetInstalledSubhubVersion returns the running SubHub version from local port 3001, falling back to the on-disk singctl binary version.
 func GetInstalledSubhubVersion() string {
-	client := http.Client{Timeout: 500 * time.Millisecond}
-	resp, err := client.Get("http://" + subhub.DefaultListenAddr + "/")
-	if err == nil {
+	if resp, err := (&http.Client{Timeout: 500 * time.Millisecond}).Get("http://" + subhub.DefaultListenAddr + "/"); err == nil {
 		defer resp.Body.Close()
 		buf := make([]byte, 4096)
 		n, _ := resp.Body.Read(buf)
-		html := string(buf[:n])
-		if idx := strings.Index(html, `name="version" content="`); idx != -1 {
-			start := idx + len(`name="version" content="`)
-			if end := strings.Index(html[start:], `"`); end != -1 {
-				return NormalizeVersion(html[start : start+end])
+		if _, after, ok := strings.Cut(string(buf[:n]), `name="version" content="`); ok {
+			if ver, _, ok := strings.Cut(after, `"`); ok {
+				return NormalizeVersion(ver)
 			}
 		}
 	}
 	return GetDiskSingctlVersion()
 }
-
-// GetDiskSingctlVersion returns the version reported by the on-disk singctl binary.
 func GetDiskSingctlVersion() string {
 	for _, p := range []string{"/usr/local/bin/singctl", "/usr/bin/singctl"} {
-		if _, err := os.Stat(p); err == nil {
-			if out, err := exec.Command(p, "version").CombinedOutput(); err == nil {
-				for line := range strings.SplitSeq(string(out), "\n") {
-					if idx := strings.Index(line, "SingCtl v"); idx != -1 {
-						fields := strings.Fields(line[idx:])
-						if len(fields) >= 2 {
-							return NormalizeVersion(fields[1])
-						}
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		if out, err := exec.Command(p, "version").CombinedOutput(); err == nil {
+			for line := range strings.SplitSeq(string(out), "\n") {
+				if _, after, ok := strings.Cut(line, "SingCtl v"); ok {
+					if fields := strings.Fields("SingCtl v" + after); len(fields) >= 2 {
+						return NormalizeVersion(fields[1])
 					}
 				}
 			}
@@ -178,8 +102,6 @@ func GetDiskSingctlVersion() string {
 	}
 	return ""
 }
-
-// GetCoreServiceVersions collects the currently installed versions of all core services.
 func GetCoreServiceVersions() map[string]string {
 	all := ServerRegistry().All()
 	versions := make(map[string]string, len(all))
@@ -190,9 +112,8 @@ func GetCoreServiceVersions() map[string]string {
 	}
 	return versions
 }
-
 func getMirrorURL(cfg *config.Config) string {
-	if cfg != nil && cfg.GitHub.MirrorURL != "" {
+	if cfg != nil {
 		return cfg.GitHub.MirrorURL
 	}
 	return ""

@@ -1,3 +1,4 @@
+// 文件职责：定义服务端 WARP 出口智能分流配置模型（WarpRoutingConfig）、规则语法清洗校验与域名/CIDR 匹配器。
 package config
 
 import (
@@ -9,13 +10,8 @@ import (
 	"strings"
 )
 
-const (
-	WarpModeSplit      = "split"
-	WarpModeGlobalWarp = "global_warp"
-	WarpModeBypass     = "bypass"
-)
+const WarpModeSplit, WarpModeGlobalWarp, WarpModeBypass = "split", "global_warp", "bypass"
 
-// WarpRoutingConfig 定义服务端 WARP 智能分流策略（持久化于 singctl.yaml server.warp_routing）
 type WarpRoutingConfig struct {
 	Mode          string          `yaml:"mode,omitempty" json:"mode"`
 	Presets       map[string]bool `yaml:"presets,omitempty" json:"presets,omitempty"`
@@ -25,90 +21,47 @@ type WarpRoutingConfig struct {
 	DirectCIDRs   []string        `yaml:"direct_cidrs,omitempty" json:"directCidrs"`
 }
 
-// IsEmpty 判断分流配置是否处于完全未定制的默认态
 func (w WarpRoutingConfig) IsEmpty() bool {
 	mode := strings.TrimSpace(w.Mode)
-	if mode != "" && mode != WarpModeSplit {
-		return false
-	}
-	return len(w.Presets) == 0 &&
-		len(w.WarpDomains) == 0 &&
-		len(w.WarpCIDRs) == 0 &&
-		len(w.DirectDomains) == 0 &&
-		len(w.DirectCIDRs) == 0
+	return (mode == "" || mode == WarpModeSplit) &&
+		len(w.Presets) == 0 && len(w.WarpDomains) == 0 && len(w.WarpCIDRs) == 0 &&
+		len(w.DirectDomains) == 0 && len(w.DirectCIDRs) == 0
 }
-
-// IsZero 供 yaml.v3 omitempty 判断是否省略空结构体
-func (w WarpRoutingConfig) IsZero() bool {
-	return w.IsEmpty()
-}
-
-// NormalizedMode 返回规范化后的全局分流模式
+func (w WarpRoutingConfig) IsZero() bool { return w.IsEmpty() }
 func (w WarpRoutingConfig) NormalizedMode() string {
-	switch strings.ToLower(strings.TrimSpace(w.Mode)) {
-	case "", WarpModeSplit:
-		return WarpModeSplit
-	case WarpModeGlobalWarp:
-		return WarpModeGlobalWarp
-	case WarpModeBypass:
-		return WarpModeBypass
-	default:
-		return WarpModeSplit
+	switch m := strings.ToLower(strings.TrimSpace(w.Mode)); m {
+	case WarpModeGlobalWarp, WarpModeBypass:
+		return m
 	}
+	return WarpModeSplit
 }
-
-// IsPresetEnabled 返回指定预设的生效状态（未显式覆盖时使用 defaultOn）
 func (w WarpRoutingConfig) IsPresetEnabled(id string, defaultOn bool) bool {
-	if w.Presets != nil {
-		if v, ok := w.Presets[strings.ToLower(strings.TrimSpace(id))]; ok {
-			return v
-		}
+	if v, ok := w.Presets[strings.ToLower(strings.TrimSpace(id))]; ok {
+		return v
 	}
 	return defaultOn
 }
-
-// Clone 深拷贝配置
 func (w WarpRoutingConfig) Clone() WarpRoutingConfig {
-	out := WarpRoutingConfig{
-		Mode:          w.NormalizedMode(),
-		WarpDomains:   slices.Clone(w.WarpDomains),
-		WarpCIDRs:     slices.Clone(w.WarpCIDRs),
-		DirectDomains: slices.Clone(w.DirectDomains),
-		DirectCIDRs:   slices.Clone(w.DirectCIDRs),
-	}
-	if w.Presets != nil {
-		out.Presets = maps.Clone(w.Presets)
-	}
-	return out
+	return WarpRoutingConfig{Mode: w.NormalizedMode(), Presets: maps.Clone(w.Presets), WarpDomains: slices.Clone(w.WarpDomains), WarpCIDRs: slices.Clone(w.WarpCIDRs), DirectDomains: slices.Clone(w.DirectDomains), DirectCIDRs: slices.Clone(w.DirectCIDRs)}
 }
-
-// CleanWarpDomainRule 清理并校验域名分流规则。
-// 支持直接粘贴完整 URL（自动剥离协议、路径、查询参数、端口与通配前缀），
-// 以及 full:（精确域名）和 keyword:（关键词）修饰符；默认编译为 domain_suffix。
 func CleanWarpDomainRule(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "", fmt.Errorf("域名规则不能为空")
 	}
-	// 先做基础安全拦截：任何空白/引号/控制字符/Shell 元字符一律拒绝
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f {
 			return "", fmt.Errorf("规则 %q 包含非法控制字符", raw)
 		}
-		switch r {
-		case ' ', '\t', '\r', '\n', '"', '\'', '`', ';', '|', '&', '$', '<', '>', '(', ')', '{', '}', '[', ']', '\\':
+		if strings.ContainsRune(" \t\r\n\"'`;|&$<>()[]{}\\", r) {
 			return "", fmt.Errorf("规则 %q 包含非法字符 %q", raw, r)
 		}
 	}
-
-	lower := strings.ToLower(s)
-	prefix := ""
+	lower, prefix := strings.ToLower(s), ""
 	switch {
 	case strings.HasPrefix(lower, "full:"):
-		prefix = "full:"
-		lower = strings.TrimPrefix(lower, "full:")
+		prefix, lower = "full:", strings.TrimPrefix(lower, "full:")
 	case strings.HasPrefix(lower, "domain:"):
-		// 统一规范为默认后缀匹配
 		lower = strings.TrimPrefix(lower, "domain:")
 	case strings.HasPrefix(lower, "keyword:"):
 		kw := strings.TrimPrefix(lower, "keyword:")
@@ -122,7 +75,6 @@ func CleanWarpDomainRule(raw string) (string, error) {
 		}
 		return "keyword:" + kw, nil
 	}
-
 	host := lower
 	if strings.Contains(host, "://") {
 		parsed, err := url.Parse(host)
@@ -130,40 +82,28 @@ func CleanWarpDomainRule(raw string) (string, error) {
 			return "", fmt.Errorf("无法解析 URL %q 中的域名", raw)
 		}
 		host = parsed.Host
-	} else {
-		// 处理未带 scheme 的 "missav.ws/dm13/cn?x=1"
-		if idx := strings.IndexAny(host, "/?#"); idx >= 0 {
-			host = host[:idx]
-		}
+	} else if idx := strings.IndexAny(host, "/?#"); idx >= 0 {
+		host = host[:idx]
 	}
-
-	// 去掉 userinfo@
 	if at := strings.LastIndex(host, "@"); at >= 0 {
 		host = host[at+1:]
 	}
-	// 去掉端口
 	if colon := strings.LastIndex(host, ":"); colon >= 0 && !strings.Contains(host[colon+1:], "]") {
 		host = host[:colon]
 	}
-
-	host = strings.TrimPrefix(host, "*.")
-	host = strings.Trim(host, ".")
-
+	host = strings.Trim(strings.TrimPrefix(host, "*."), ".")
 	if host == "" || len(host) > 253 {
 		return "", fmt.Errorf("域名 %q 格式无效或长度超限", raw)
 	}
 	if strings.Contains(host, "..") {
 		return "", fmt.Errorf("域名 %q 格式无效（包含连续点号）", raw)
 	}
-	// 如果粘贴的是纯 IP 地址，提示走 CIDR 或当作 IP 处理由调用方识别
 	for label := range strings.SplitSeq(host, ".") {
 		if label == "" || len(label) > 63 {
 			return "", fmt.Errorf("域名 %q 包含无效标签", raw)
 		}
 		for i, r := range label {
-			isAlphaNum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
-			isMidChar := r == '-' || r == '_'
-			if !isAlphaNum && !isMidChar {
+			if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
 				return "", fmt.Errorf("域名 %q 包含非法字符 %q", raw, r)
 			}
 			if (i == 0 || i == len(label)-1) && r == '-' {
@@ -171,36 +111,38 @@ func CleanWarpDomainRule(raw string) (string, error) {
 			}
 		}
 	}
-
 	return prefix + host, nil
 }
-
-// CleanWarpCIDRRule 清理并校验 IP 或 CIDR 规则（单 IP 自动补全 /32 或 /128）
 func CleanWarpCIDRRule(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "", fmt.Errorf("IP/CIDR 规则不能为空")
 	}
-	if strings.Contains(s, "/") {
-		p, err := netip.ParsePrefix(s)
-		if err != nil {
+	p, isCIDR, err := parseIPOrPrefix(s)
+	if err != nil {
+		if isCIDR {
 			return "", fmt.Errorf("无效的 CIDR %q: %w", raw, err)
 		}
-		return p.Masked().String(), nil
-	}
-	addr, err := netip.ParseAddr(s)
-	if err != nil {
 		return "", fmt.Errorf("无效的 IP 地址 %q: %w", raw, err)
 	}
-	addr = addr.Unmap()
-	bits := 32
-	if addr.Is6() {
-		bits = 128
-	}
-	return netip.PrefixFrom(addr, bits).String(), nil
+	return p.String(), nil
 }
-
-// NormalizeWarpRouting 对 WarpRoutingConfig 进行全局模式、预设表与域名/CIDR 规则的归一化与安全校验
+func cleanWarpRuleList(items []string, cleanFn func(string) (string, error)) ([]string, error) {
+	res := make([]string, 0, len(items))
+	for _, item := range items {
+		if strings.TrimSpace(item) == "" {
+			continue
+		}
+		cleaned, err := cleanFn(item)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(res, cleaned) {
+			res = append(res, cleaned)
+		}
+	}
+	return res, nil
+}
 func NormalizeWarpRouting(in WarpRoutingConfig) (WarpRoutingConfig, error) {
 	mode := strings.ToLower(strings.TrimSpace(in.Mode))
 	switch mode {
@@ -210,15 +152,7 @@ func NormalizeWarpRouting(in WarpRoutingConfig) (WarpRoutingConfig, error) {
 	default:
 		return WarpRoutingConfig{}, fmt.Errorf("不支持的分流模式 %q（仅支持 split / global_warp / bypass）", in.Mode)
 	}
-
-	out := WarpRoutingConfig{
-		Mode:          mode,
-		WarpDomains:   []string{},
-		WarpCIDRs:     []string{},
-		DirectDomains: []string{},
-		DirectCIDRs:   []string{},
-	}
-
+	out := WarpRoutingConfig{Mode: mode, WarpDomains: []string{}, WarpCIDRs: []string{}, DirectDomains: []string{}, DirectCIDRs: []string{}}
 	if len(in.Presets) > 0 {
 		out.Presets = make(map[string]bool, len(in.Presets))
 		for k, v := range in.Presets {
@@ -234,58 +168,21 @@ func NormalizeWarpRouting(in WarpRoutingConfig) (WarpRoutingConfig, error) {
 			out.Presets[id] = v
 		}
 	}
-
-	cleanDomains := func(items []string) ([]string, error) {
-		res := make([]string, 0, len(items))
-		for _, item := range items {
-			if strings.TrimSpace(item) == "" {
-				continue
-			}
-			cleaned, err := CleanWarpDomainRule(item)
-			if err != nil {
-				return nil, err
-			}
-			if !slices.Contains(res, cleaned) {
-				res = append(res, cleaned)
-			}
+	for _, pair := range []struct {
+		dst *[]string
+		src []string
+		fn  func(string) (string, error)
+	}{
+		{&out.WarpDomains, in.WarpDomains, CleanWarpDomainRule}, {&out.DirectDomains, in.DirectDomains, CleanWarpDomainRule},
+		{&out.WarpCIDRs, in.WarpCIDRs, CleanWarpCIDRRule}, {&out.DirectCIDRs, in.DirectCIDRs, CleanWarpCIDRRule},
+	} {
+		var err error
+		if *pair.dst, err = cleanWarpRuleList(pair.src, pair.fn); err != nil {
+			return WarpRoutingConfig{}, err
 		}
-		return res, nil
-	}
-
-	cleanCIDRs := func(items []string) ([]string, error) {
-		res := make([]string, 0, len(items))
-		for _, item := range items {
-			if strings.TrimSpace(item) == "" {
-				continue
-			}
-			cleaned, err := CleanWarpCIDRRule(item)
-			if err != nil {
-				return nil, err
-			}
-			if !slices.Contains(res, cleaned) {
-				res = append(res, cleaned)
-			}
-		}
-		return res, nil
-	}
-
-	var err error
-	if out.WarpDomains, err = cleanDomains(in.WarpDomains); err != nil {
-		return WarpRoutingConfig{}, err
-	}
-	if out.DirectDomains, err = cleanDomains(in.DirectDomains); err != nil {
-		return WarpRoutingConfig{}, err
-	}
-	if out.WarpCIDRs, err = cleanCIDRs(in.WarpCIDRs); err != nil {
-		return WarpRoutingConfig{}, err
-	}
-	if out.DirectCIDRs, err = cleanCIDRs(in.DirectCIDRs); err != nil {
-		return WarpRoutingConfig{}, err
 	}
 	return out, nil
 }
-
-// ExtractRootDomain 从域名中提取适合规则收敛的主域名（如 cdn.missav.ws -> missav.ws）；若为 IP 则原样返回
 func ExtractRootDomain(host string) string {
 	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "."))
 	if h == "" {
@@ -299,7 +196,6 @@ func ExtractRootDomain(host string) string {
 		return h
 	}
 	lastTwo := parts[len(parts)-2] + "." + parts[len(parts)-1]
-	// 常见双段公共后缀，保留 3 段作为主域
 	switch lastTwo {
 	case "co.uk", "org.uk", "ac.uk", "co.jp", "ne.jp", "or.jp",
 		"com.cn", "net.cn", "org.cn", "gov.cn", "com.hk", "com.tw", "com.sg", "com.au", "com.br":
@@ -309,11 +205,8 @@ func ExtractRootDomain(host string) string {
 	}
 	return lastTwo
 }
-
-// MatchDomainRule 判断主机名是否命中指定 WARP 域名规则（无前缀为 suffix，full: 为精确，keyword: 为关键词）
 func MatchDomainRule(rule, host string) bool {
-	r := strings.ToLower(strings.TrimSpace(rule))
-	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "."))
+	r, h := strings.ToLower(strings.TrimSpace(rule)), strings.ToLower(strings.Trim(strings.TrimSpace(host), "."))
 	if r == "" || h == "" {
 		return false
 	}
@@ -326,11 +219,8 @@ func MatchDomainRule(rule, host string) bool {
 	suffix := strings.TrimPrefix(strings.TrimPrefix(r, "domain:"), ".")
 	return h == suffix || strings.HasSuffix(h, "."+suffix)
 }
-
-// MatchCIDRRule 判断目标 IP 是否命中指定 IP/CIDR 规则
 func MatchCIDRRule(rule, dstIP string) bool {
-	r := strings.TrimSpace(rule)
-	ipStr := strings.TrimSpace(dstIP)
+	r, ipStr := strings.TrimSpace(rule), strings.TrimSpace(dstIP)
 	if r == "" || ipStr == "" {
 		return false
 	}

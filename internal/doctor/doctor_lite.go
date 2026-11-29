@@ -5,10 +5,9 @@ package doctor
 
 import (
 	"os"
-	"time"
-
 	"singctl/internal/config"
 	"singctl/internal/logger"
+	"time"
 )
 
 // DoctorItem 单个旧版体检检查项。
@@ -49,25 +48,12 @@ func IsServerEnvironment(cfg *config.Config) bool {
 }
 
 // RunDoctor 在 -tags lite 纯客户端精简版中返回轻量兼容体检报告，零服务端重包依赖。
-func RunDoctor(cfg *config.Config) *DoctorReport {
-	return RunServerDoctor(cfg)
-}
+func RunDoctor(cfg *config.Config) *DoctorReport { return RunServerDoctor(cfg) }
 
 // RunServerDoctor 在 -tags lite 纯客户端精简版中返回友好提示，避免拉入 deploy/subhub 等服务端重包。
 func RunServerDoctor(_ *config.Config) *DoctorReport {
 	const msg = "当前为 SingCtl -lite 路由器客户端精简版，不含服务端体检模块；请运行 'singctl doctor --mode client' 或使用标准完整版。"
-	return &DoctorReport{
-		Score:     0,
-		CheckedAt: time.Now().Format("2006-01-02 15:04:05"),
-		Items: []DoctorItem{{
-			Name:     "服务端体检模块",
-			Category: "system",
-			Status:   "warn",
-			Summary:  "当前 -lite 精简版仅包含客户端 8 项深度体检",
-			Detail:   msg,
-		}},
-		Summary: msg,
-	}
+	return &DoctorReport{Score: 0, CheckedAt: time.Now().Format("2006-01-02 15:04:05"), Items: []DoctorItem{{Name: "服务端体检模块", Category: "system", Status: "warn", Summary: "当前 -lite 精简版仅包含客户端 8 项深度体检", Detail: msg}}, Summary: msg}
 }
 
 // PrintDoctorReport 终端输出兼容报告。

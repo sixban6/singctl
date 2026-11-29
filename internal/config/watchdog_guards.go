@@ -2,36 +2,18 @@
 package config
 
 import (
+	"gopkg.in/yaml.v3"
 	"slices"
 	"strings"
-
-	"gopkg.in/yaml.v3"
-)
-
-// 看门狗细分守护项 ID 常量（9 项常规守护 + 1 项条件守护）。
-const (
-	GuardSingBoxProcess     = "singbox_process"
-	GuardSingBoxDNS         = "singbox_dns"
-	GuardFailover           = "failover"
-	GuardSubSync            = "sub_sync"
-	GuardRuleSetRefresh     = "ruleset_refresh"
-	GuardLocalDNS           = "local_dns"
-	GuardWebUIGuard         = "webui_guard"
-	GuardResourceGuard      = "resource_guard"
-	GuardTailscaleOOM       = "tailscale_oom"
-	GuardSideRouterFailover = "side_router_failover"
 )
 
 const (
-	GuardCategoryProxy  = "proxy"
-	GuardCategorySync   = "sync"
-	GuardCategorySystem = "system"
+	GuardSingBoxProcess, GuardSingBoxDNS, GuardFailover, GuardSubSync, GuardRuleSetRefresh         = "singbox_process", "singbox_dns", "failover", "sub_sync", "ruleset_refresh"
+	GuardLocalDNS, GuardWebUIGuard, GuardResourceGuard, GuardTailscaleOOM, GuardSideRouterFailover = "local_dns", "webui_guard", "resource_guard", "tailscale_oom", "side_router_failover"
+	GuardCategoryProxy, GuardCategorySync, GuardCategorySystem                                     = "proxy", "sync", "system"
 )
 
-func boolPtrOrTrue(p *bool) bool {
-	return p == nil || *p
-}
-
+func boolPtrOrTrue(p *bool) bool { return p == nil || *p }
 func setDefaultTrueBoolPtr(dst **bool, enabled bool) {
 	if enabled {
 		*dst = nil
@@ -40,7 +22,6 @@ func setDefaultTrueBoolPtr(dst **bool, enabled bool) {
 	*dst = new(false)
 }
 
-// WatchdogGuardsConfig 承载看门狗各子任务的独立开关（nil 表示默认开启，显式关闭写入 false）。
 type WatchdogGuardsConfig struct {
 	SingBoxProcess *bool `yaml:"singbox_process,omitempty" json:"singbox_process,omitempty"`
 	SingBoxDNS     *bool `yaml:"singbox_dns,omitempty" json:"singbox_dns,omitempty"`
@@ -51,30 +32,13 @@ type WatchdogGuardsConfig struct {
 	ResourceGuard  *bool `yaml:"resource_guard,omitempty" json:"resource_guard,omitempty"`
 }
 
-// IsEmpty 判断是否所有细分守护项均处于默认开启（未显式落盘）状态。
 func (g WatchdogGuardsConfig) IsEmpty() bool {
-	return g.SingBoxProcess == nil &&
-		g.SingBoxDNS == nil &&
-		g.SubSync == nil &&
-		g.RuleSetRefresh == nil &&
-		g.LocalDNS == nil &&
-		g.WebUIGuard == nil &&
-		g.ResourceGuard == nil
+	return g.SingBoxProcess == nil && g.SingBoxDNS == nil && g.SubSync == nil &&
+		g.RuleSetRefresh == nil && g.LocalDNS == nil && g.WebUIGuard == nil && g.ResourceGuard == nil
 }
-
-// Clone 返回 WatchdogGuardsConfig 的深拷贝。
 func (g WatchdogGuardsConfig) Clone() WatchdogGuardsConfig {
-	return WatchdogGuardsConfig{
-		SingBoxProcess: cloneBoolPtr(g.SingBoxProcess),
-		SingBoxDNS:     cloneBoolPtr(g.SingBoxDNS),
-		SubSync:        cloneBoolPtr(g.SubSync),
-		RuleSetRefresh: cloneBoolPtr(g.RuleSetRefresh),
-		LocalDNS:       cloneBoolPtr(g.LocalDNS),
-		WebUIGuard:     cloneBoolPtr(g.WebUIGuard),
-		ResourceGuard:  cloneBoolPtr(g.ResourceGuard),
-	}
+	return WatchdogGuardsConfig{SingBoxProcess: cloneBoolPtr(g.SingBoxProcess), SingBoxDNS: cloneBoolPtr(g.SingBoxDNS), SubSync: cloneBoolPtr(g.SubSync), RuleSetRefresh: cloneBoolPtr(g.RuleSetRefresh), LocalDNS: cloneBoolPtr(g.LocalDNS), WebUIGuard: cloneBoolPtr(g.WebUIGuard), ResourceGuard: cloneBoolPtr(g.ResourceGuard)}
 }
-
 func (g WatchdogGuardsConfig) IsSingBoxProcessEnabled() bool { return boolPtrOrTrue(g.SingBoxProcess) }
 func (g WatchdogGuardsConfig) IsSingBoxDNSEnabled() bool     { return boolPtrOrTrue(g.SingBoxDNS) }
 func (g WatchdogGuardsConfig) IsSubSyncEnabled() bool        { return boolPtrOrTrue(g.SubSync) }
@@ -82,82 +46,54 @@ func (g WatchdogGuardsConfig) IsRuleSetRefreshEnabled() bool { return boolPtrOrT
 func (g WatchdogGuardsConfig) IsLocalDNSEnabled() bool       { return boolPtrOrTrue(g.LocalDNS) }
 func (g WatchdogGuardsConfig) IsWebUIGuardEnabled() bool     { return boolPtrOrTrue(g.WebUIGuard) }
 func (g WatchdogGuardsConfig) IsResourceGuardEnabled() bool  { return boolPtrOrTrue(g.ResourceGuard) }
-
-func (g *WatchdogGuardsConfig) SetSingBoxProcess(enabled bool) {
+func (g *WatchdogGuardsConfig) SetSingBoxProcess(v bool) {
 	if g != nil {
-		setDefaultTrueBoolPtr(&g.SingBoxProcess, enabled)
+		setDefaultTrueBoolPtr(&g.SingBoxProcess, v)
 	}
 }
-
-func (g *WatchdogGuardsConfig) SetSingBoxDNS(enabled bool) {
+func (g *WatchdogGuardsConfig) SetSingBoxDNS(v bool) {
 	if g != nil {
-		setDefaultTrueBoolPtr(&g.SingBoxDNS, enabled)
+		setDefaultTrueBoolPtr(&g.SingBoxDNS, v)
 	}
 }
-
-func (g *WatchdogGuardsConfig) SetSubSync(enabled bool) {
+func (g *WatchdogGuardsConfig) SetSubSync(v bool) {
 	if g != nil {
-		setDefaultTrueBoolPtr(&g.SubSync, enabled)
+		setDefaultTrueBoolPtr(&g.SubSync, v)
 	}
 }
-
-func (g *WatchdogGuardsConfig) SetRuleSetRefresh(enabled bool) {
+func (g *WatchdogGuardsConfig) SetRuleSetRefresh(v bool) {
 	if g != nil {
-		setDefaultTrueBoolPtr(&g.RuleSetRefresh, enabled)
+		setDefaultTrueBoolPtr(&g.RuleSetRefresh, v)
 	}
 }
-
-func (g *WatchdogGuardsConfig) SetLocalDNS(enabled bool) {
+func (g *WatchdogGuardsConfig) SetLocalDNS(v bool) {
 	if g != nil {
-		setDefaultTrueBoolPtr(&g.LocalDNS, enabled)
+		setDefaultTrueBoolPtr(&g.LocalDNS, v)
 	}
 }
-
-func (g *WatchdogGuardsConfig) SetWebUIGuard(enabled bool) {
+func (g *WatchdogGuardsConfig) SetWebUIGuard(v bool) {
 	if g != nil {
-		setDefaultTrueBoolPtr(&g.WebUIGuard, enabled)
+		setDefaultTrueBoolPtr(&g.WebUIGuard, v)
 	}
 }
-
-func (g *WatchdogGuardsConfig) SetResourceGuard(enabled bool) {
+func (g *WatchdogGuardsConfig) SetResourceGuard(v bool) {
 	if g != nil {
-		setDefaultTrueBoolPtr(&g.ResourceGuard, enabled)
+		setDefaultTrueBoolPtr(&g.ResourceGuard, v)
 	}
 }
-
-// UnmarshalYAML 解析 watchdog.guards 子块（对 true 保持 nil 以保持配置整洁，仅对 false 显式保存）。
 func (g *WatchdogGuardsConfig) UnmarshalYAML(node *yaml.Node) error {
-	var raw struct {
-		SingBoxProcess *bool `yaml:"singbox_process"`
-		SingBoxDNS     *bool `yaml:"singbox_dns"`
-		SubSync        *bool `yaml:"sub_sync"`
-		RuleSetRefresh *bool `yaml:"ruleset_refresh"`
-		LocalDNS       *bool `yaml:"local_dns"`
-		WebUIGuard     *bool `yaml:"webui_guard"`
-		ResourceGuard  *bool `yaml:"resource_guard"`
-	}
-	if err := node.Decode(&raw); err != nil {
+	type plain WatchdogGuardsConfig
+	if err := node.Decode((*plain)(g)); err != nil {
 		return err
 	}
-	g.SetSingBoxProcess(boolPtrOrTrue(raw.SingBoxProcess))
-	g.SetSingBoxDNS(boolPtrOrTrue(raw.SingBoxDNS))
-	g.SetSubSync(boolPtrOrTrue(raw.SubSync))
-	g.SetRuleSetRefresh(boolPtrOrTrue(raw.RuleSetRefresh))
-	g.SetLocalDNS(boolPtrOrTrue(raw.LocalDNS))
-	g.SetWebUIGuard(boolPtrOrTrue(raw.WebUIGuard))
-	g.SetResourceGuard(boolPtrOrTrue(raw.ResourceGuard))
+	for _, p := range []**bool{&g.SingBoxProcess, &g.SingBoxDNS, &g.SubSync, &g.RuleSetRefresh, &g.LocalDNS, &g.WebUIGuard, &g.ResourceGuard} {
+		setDefaultTrueBoolPtr(p, boolPtrOrTrue(*p))
+	}
 	return nil
 }
-
-// IsSubSyncEnabled 返回是否开启后台订阅节点自动同步（兼容历史 sub_sync_interval: -1 与 guards.sub_sync）。
 func (w WatchdogConfig) IsSubSyncEnabled() bool {
-	if w.SubSyncInterval < 0 {
-		return false
-	}
-	return w.Guards.IsSubSyncEnabled()
+	return w.SubSyncInterval >= 0 && w.Guards.IsSubSyncEnabled()
 }
-
-// SetSubSyncEnabled 设置后台订阅自动同步开关（关闭时保留用户已设正数间隔，开启时若间隔为负数则恢复默认 600 秒）。
 func (w *WatchdogConfig) SetSubSyncEnabled(enabled bool) {
 	if w == nil {
 		return
@@ -168,128 +104,43 @@ func (w *WatchdogConfig) SetSubSyncEnabled(enabled bool) {
 	}
 }
 
-// WatchdogGuardSpec 声明单个看门狗守护项的元数据与读写回调（单一事实来源，供后端与 WebUI 复用）。
 type WatchdogGuardSpec struct {
-	ID          string
-	Category    string
-	Title       string
-	Description string
-	Conditional bool
-	Applicable  func(cfg *Config) bool
-	Get         func(cfg *Config) bool
-	Set         func(cfg *Config, enabled bool)
+	ID, Category, Title, Description string
+	Conditional                      bool
+	Applicable                       func(cfg *Config) bool
+	Get                              func(cfg *Config) bool
+	Set                              func(cfg *Config, enabled bool)
 }
 
 func alwaysApplicable(_ *Config) bool { return true }
 
 var watchdogGuardSpecs = []WatchdogGuardSpec{
-	{
-		ID:          GuardSingBoxProcess,
-		Category:    GuardCategoryProxy,
-		Title:       "sing-box 进程崩溃拉起",
-		Description: "周期检测 sing-box 进程存活，异常退出或 OOM 后二次确认并自动拉起",
-		Applicable:  alwaysApplicable,
-		Get:         func(cfg *Config) bool { return cfg == nil || cfg.Watchdog.Guards.IsSingBoxProcessEnabled() },
-		Set:         func(cfg *Config, enabled bool) { cfg.Watchdog.Guards.SetSingBoxProcess(enabled) },
-	},
-	{
-		ID:          GuardSingBoxDNS,
-		Category:    GuardCategoryProxy,
-		Title:       "sing-box 内部 DNS 假死自愈",
-		Description: "经 Clash API 探测内部 DNS 解析，连续假死时二次确认并自动重启恢复",
-		Applicable:  alwaysApplicable,
-		Get:         func(cfg *Config) bool { return cfg == nil || cfg.Watchdog.Guards.IsSingBoxDNSEnabled() },
-		Set:         func(cfg *Config, enabled bool) { cfg.Watchdog.Guards.SetSingBoxDNS(enabled) },
-	},
-	{
-		ID:          GuardFailover,
-		Category:    GuardCategoryProxy,
-		Title:       "策略组自动故障切换",
-		Description: "巡检受保护策略组节点连通性，失效无缝切备、主节点恢复后自动回切",
-		Applicable:  alwaysApplicable,
-		Get:         func(cfg *Config) bool { return cfg == nil || cfg.Watchdog.Failover.IsEnabled() },
-		Set: func(cfg *Config, enabled bool) {
-			if enabled {
-				cfg.Watchdog.Failover.Enabled = nil
-				return
-			}
-			cfg.Watchdog.Failover.Enabled = new(false)
+	{GuardSingBoxProcess, GuardCategoryProxy, "sing-box 进程崩溃拉起", "周期检测 sing-box 进程存活，异常退出或 OOM 后二次确认并自动拉起", false, alwaysApplicable,
+		func(c *Config) bool { return c == nil || c.Watchdog.Guards.IsSingBoxProcessEnabled() }, func(c *Config, v bool) { c.Watchdog.Guards.SetSingBoxProcess(v) }},
+	{GuardSingBoxDNS, GuardCategoryProxy, "sing-box 内部 DNS 假死自愈", "经 Clash API 探测内部 DNS 解析，连续假死时二次确认并自动重启恢复", false, alwaysApplicable,
+		func(c *Config) bool { return c == nil || c.Watchdog.Guards.IsSingBoxDNSEnabled() }, func(c *Config, v bool) { c.Watchdog.Guards.SetSingBoxDNS(v) }},
+	{GuardFailover, GuardCategoryProxy, "策略组自动故障切换", "巡检受保护策略组节点连通性，失效无缝切备、主节点恢复后自动回切", false, alwaysApplicable,
+		func(c *Config) bool { return c == nil || c.Watchdog.Failover.IsEnabled() }, func(c *Config, v bool) { setDefaultTrueBoolPtr(&c.Watchdog.Failover.Enabled, v) }},
+	{GuardSubSync, GuardCategorySync, "订阅节点无感热同步", "后台比对订阅节点指纹变化，预检通过后原子热切换并保留手动修改", false, alwaysApplicable,
+		func(c *Config) bool { return c == nil || c.Watchdog.IsSubSyncEnabled() }, func(c *Config, v bool) { c.Watchdog.SetSubSyncEnabled(v) }},
+	{GuardRuleSetRefresh, GuardCategorySync, "规则集 (.srs) 静默刷新", "每 24 小时检查规则集缓存 TTL 并静默更新分流数据库", false, alwaysApplicable,
+		func(c *Config) bool { return c == nil || c.Watchdog.Guards.IsRuleSetRefreshEnabled() }, func(c *Config, v bool) { c.Watchdog.Guards.SetRuleSetRefresh(v) }},
+	{GuardLocalDNS, GuardCategorySystem, "本地防劫持 DNS 自愈与降级", "守护 AdGuard Home / SmartDNS，失活自愈失败时临时切换安全应急上游防断网", false, alwaysApplicable,
+		func(c *Config) bool { return c == nil || c.Watchdog.Guards.IsLocalDNSEnabled() }, func(c *Config, v bool) { c.Watchdog.Guards.SetLocalDNS(v) }},
+	{GuardWebUIGuard, GuardCategorySystem, "WebUI 面板保活与自愈", "合体模式隔离协程崩溃并退避拉起；独立后台模式进程退出或假死自动恢复", false, alwaysApplicable,
+		func(c *Config) bool { return c == nil || c.Watchdog.Guards.IsWebUIGuardEnabled() }, func(c *Config, v bool) { c.Watchdog.Guards.SetWebUIGuard(v) }},
+	{GuardResourceGuard, GuardCategorySystem, "宿主机内存与闪存预警", "巡检根分区/闪存占用 (≥88%) 与可用内存 (<48 MiB) 并推送预警与恢复通知", false, alwaysApplicable,
+		func(c *Config) bool { return c == nil || c.Watchdog.Guards.IsResourceGuardEnabled() }, func(c *Config, v bool) { c.Watchdog.Guards.SetResourceGuard(v) }},
+	{GuardTailscaleOOM, GuardCategorySystem, "Tailscale 防 OOM 免疫保护", "持续锁定 tailscaled 进程 oom_score_adj=-1000，防止内存紧张时丢失远程运维通道", false, alwaysApplicable,
+		func(c *Config) bool { return c == nil || c.SafeCommit.IsProtectTailscaleOOM() }, func(c *Config, v bool) { c.SafeCommit.SetProtectTailscaleOOM(v) }},
+	{GuardSideRouterFailover, GuardCategorySystem, "旁路由离线救生艇", "主路由托管模式下探活旁路由，连续失联自动摘除策略路由切回主路由直连逃生", true,
+		func(c *Config) bool {
+			return c != nil && !c.Gateway.IsSideRouter() && strings.TrimSpace(c.Gateway.SideRouterIP) != ""
 		},
-	},
-	{
-		ID:          GuardSubSync,
-		Category:    GuardCategorySync,
-		Title:       "订阅节点无感热同步",
-		Description: "后台比对订阅节点指纹变化，预检通过后原子热切换并保留手动修改",
-		Applicable:  alwaysApplicable,
-		Get:         func(cfg *Config) bool { return cfg == nil || cfg.Watchdog.IsSubSyncEnabled() },
-		Set:         func(cfg *Config, enabled bool) { cfg.Watchdog.SetSubSyncEnabled(enabled) },
-	},
-	{
-		ID:          GuardRuleSetRefresh,
-		Category:    GuardCategorySync,
-		Title:       "规则集 (.srs) 静默刷新",
-		Description: "每 24 小时检查规则集缓存 TTL 并静默更新分流数据库",
-		Applicable:  alwaysApplicable,
-		Get:         func(cfg *Config) bool { return cfg == nil || cfg.Watchdog.Guards.IsRuleSetRefreshEnabled() },
-		Set:         func(cfg *Config, enabled bool) { cfg.Watchdog.Guards.SetRuleSetRefresh(enabled) },
-	},
-	{
-		ID:          GuardLocalDNS,
-		Category:    GuardCategorySystem,
-		Title:       "本地防劫持 DNS 自愈与降级",
-		Description: "守护 AdGuard Home / SmartDNS，失活自愈失败时临时切换安全应急上游防断网",
-		Applicable:  alwaysApplicable,
-		Get:         func(cfg *Config) bool { return cfg == nil || cfg.Watchdog.Guards.IsLocalDNSEnabled() },
-		Set:         func(cfg *Config, enabled bool) { cfg.Watchdog.Guards.SetLocalDNS(enabled) },
-	},
-	{
-		ID:          GuardWebUIGuard,
-		Category:    GuardCategorySystem,
-		Title:       "WebUI 面板保活与自愈",
-		Description: "合体模式隔离协程崩溃并退避拉起；独立后台模式进程退出或假死自动恢复",
-		Applicable:  alwaysApplicable,
-		Get:         func(cfg *Config) bool { return cfg == nil || cfg.Watchdog.Guards.IsWebUIGuardEnabled() },
-		Set:         func(cfg *Config, enabled bool) { cfg.Watchdog.Guards.SetWebUIGuard(enabled) },
-	},
-	{
-		ID:          GuardResourceGuard,
-		Category:    GuardCategorySystem,
-		Title:       "宿主机内存与闪存预警",
-		Description: "巡检根分区/闪存占用 (≥88%) 与可用内存 (<48 MiB) 并推送预警与恢复通知",
-		Applicable:  alwaysApplicable,
-		Get:         func(cfg *Config) bool { return cfg == nil || cfg.Watchdog.Guards.IsResourceGuardEnabled() },
-		Set:         func(cfg *Config, enabled bool) { cfg.Watchdog.Guards.SetResourceGuard(enabled) },
-	},
-	{
-		ID:          GuardTailscaleOOM,
-		Category:    GuardCategorySystem,
-		Title:       "Tailscale 防 OOM 免疫保护",
-		Description: "持续锁定 tailscaled 进程 oom_score_adj=-1000，防止内存紧张时丢失远程运维通道",
-		Applicable:  alwaysApplicable,
-		Get:         func(cfg *Config) bool { return cfg == nil || cfg.SafeCommit.IsProtectTailscaleOOM() },
-		Set:         func(cfg *Config, enabled bool) { cfg.SafeCommit.SetProtectTailscaleOOM(enabled) },
-	},
-	{
-		ID:          GuardSideRouterFailover,
-		Category:    GuardCategorySystem,
-		Title:       "旁路由离线救生艇",
-		Description: "主路由托管模式下探活旁路由，连续失联自动摘除策略路由切回主路由直连逃生",
-		Conditional: true,
-		Applicable: func(cfg *Config) bool {
-			return cfg != nil && !cfg.Gateway.IsSideRouter() && strings.TrimSpace(cfg.Gateway.SideRouterIP) != ""
-		},
-		Get: func(cfg *Config) bool { return cfg == nil || cfg.Gateway.IsSideRouterFailoverEnabled() },
-		Set: func(cfg *Config, enabled bool) { cfg.Gateway.SetSideRouterFailover(enabled) },
-	},
+		func(c *Config) bool { return c == nil || c.Gateway.IsSideRouterFailoverEnabled() }, func(c *Config, v bool) { c.Gateway.SetSideRouterFailover(v) }},
 }
 
-// WatchdogGuardSpecs 返回所有看门狗守护项规格列表的副本。
-func WatchdogGuardSpecs() []WatchdogGuardSpec {
-	return slices.Clone(watchdogGuardSpecs)
-}
-
-// WatchdogGuardStates 返回所有看门狗守护项当前开关状态映射。
+func WatchdogGuardSpecs() []WatchdogGuardSpec { return slices.Clone(watchdogGuardSpecs) }
 func (c *Config) WatchdogGuardStates() map[string]bool {
 	out := make(map[string]bool, len(watchdogGuardSpecs))
 	for _, spec := range watchdogGuardSpecs {
@@ -297,8 +148,6 @@ func (c *Config) WatchdogGuardStates() map[string]bool {
 	}
 	return out
 }
-
-// SetWatchdogGuard 按 ID 设置单个看门狗守护项开关，未知 ID 返回 false。
 func (c *Config) SetWatchdogGuard(id string, enabled bool) bool {
 	if c == nil {
 		return false
@@ -312,8 +161,6 @@ func (c *Config) SetWatchdogGuard(id string, enabled bool) bool {
 	}
 	return false
 }
-
-// SetAllWatchdogGuards 批量开启或暂停所有适用当前拓扑的看门狗守护项。
 func (c *Config) SetAllWatchdogGuards(enabled bool) {
 	if c == nil {
 		return
@@ -324,9 +171,7 @@ func (c *Config) SetAllWatchdogGuards(enabled bool) {
 		}
 	}
 }
-
-// WatchdogGuardCounts 统计当前配置下已开启与总计适用的守护项数量及被关闭的 ID 列表。
-func (c *Config) WatchdogGuardCounts() (enabled int, total int, disabledIDs []string) {
+func (c *Config) WatchdogGuardCounts() (enabled, total int, disabledIDs []string) {
 	for _, spec := range watchdogGuardSpecs {
 		if !spec.Applicable(c) {
 			continue

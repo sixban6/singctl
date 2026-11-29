@@ -5,31 +5,17 @@ import "time"
 // ISPType 运营商分类
 type ISPType string
 
-const (
-	ISPTelecom  ISPType = "China Telecom (电信)"
-	ISPUnicom   ISPType = "China Unicom (联通)"
-	ISPMobile   ISPType = "China Mobile (移动)"
-	ISPBroadnet ISPType = "China Broadnet / CERNET (广电/教育网)"
-	ISPOverseas ISPType = "Overseas / Other (海外/其它)"
-)
+const ISPTelecom, ISPUnicom, ISPMobile, ISPBroadnet, ISPOverseas ISPType = "China Telecom (电信)", "China Unicom (联通)", "China Mobile (移动)", "China Broadnet / CERNET (广电/教育网)", "Overseas / Other (海外/其它)"
 
 // RouteQuality 线路质量评级
 type RouteQuality string
 
-const (
-	QualityExcellent RouteQuality = "极优 (Excellent)"
-	QualityGood      RouteQuality = "良好 (Good)"
-	QualityCongested RouteQuality = "拥堵 (Congested)"
-	QualitySevere    RouteQuality = "严重恶化 (Severely Degraded)"
-)
+const QualityExcellent, QualityGood, QualityCongested, QualitySevere RouteQuality = "极优 (Excellent)", "良好 (Good)", "拥堵 (Congested)", "严重恶化 (Severely Degraded)"
 
 // ProtocolType 推荐协议类型
 type ProtocolType string
 
-const (
-	ProtocolVLESSReality ProtocolType = "VLESS-Reality (TCP)"
-	ProtocolHysteria2    ProtocolType = "Hysteria 2 (UDP/QUIC)"
-)
+const ProtocolVLESSReality, ProtocolHysteria2 ProtocolType = "VLESS-Reality (TCP)", "Hysteria 2 (UDP/QUIC)"
 
 // ISPInfo 本地或远端公网出口与运营商画像
 type ISPInfo struct {
@@ -64,7 +50,6 @@ type PingResult struct {
 	QualityLevel RouteQuality    `json:"quality_level"`
 	PortClosed   bool            `json:"port_closed,omitempty"`
 	LocalProxied bool            `json:"local_proxied,omitempty"` // 本地 TUN / 透明代理接管了 TCP 握手
-
 	// 多维探测子结果 (TCP + UDP/QUIC + ICMP)
 	TCP  *PingResult `json:"tcp,omitempty"`
 	UDP  *PingResult `json:"udp,omitempty"`

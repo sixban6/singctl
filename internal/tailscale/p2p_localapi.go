@@ -1,4 +1,4 @@
-// 文件职责：提供 tailscaled Unix Socket LocalAPI 连接池客户端、NetMap 解析与公网候选端点安全过滤。
+// 文件职责：提供 tailscaled Unix Socket LocalAPI 连接池客户端、候选端点过滤及 OpenWrt procd/ujail 进程沙盒管理。
 package tailscale
 
 import (
@@ -13,29 +13,27 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"singctl/internal/config"
+	"singctl/internal/constant"
 )
 
 const (
-	DefaultTailscaledSocket = "/var/run/tailscale/tailscaled.sock"
-	maxCandidateIPsPerFam   = 4
+	DefaultTailscaledSocket, DefaultUjailBin, DefaultUjailCapsPath  = "/var/run/tailscale/tailscaled.sock", "/sbin/ujail", "/etc/capabilities/tailscale.json"
+	DefaultUjailMarker, DefaultUjailMarkerV2, maxCandidateIPsPerFam = "# SINGCTL_UJAIL_SANDBOX", "# SINGCTL_UJAIL_SANDBOX_V2", 4
 )
 
 var (
-	cgnatPrefix      = netip.MustParsePrefix("100.64.0.0/10")
-	thisNetPrefix    = netip.MustParsePrefix("0.0.0.0/8")
-	ietfProtoPrefix  = netip.MustParsePrefix("192.0.0.0/24")
-	reservedV4Prefix = netip.MustParsePrefix("240.0.0.0/4")
-	nat64Prefix      = netip.MustParsePrefix("64:ff9b::/96")
-	discardV6Prefix  = netip.MustParsePrefix("100::/64")
+	cgnatPrefix, thisNetPrefix        = netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("0.0.0.0/8")
+	ietfProtoPrefix, reservedV4Prefix = netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("240.0.0.0/4")
+	nat64Prefix, discardV6Prefix      = netip.MustParsePrefix("64:ff9b::/96"), netip.MustParsePrefix("100::/64")
 )
 
-// PeerStatus 描述 Tailscale LocalAPI 返回的节点快照。
 type PeerStatus struct {
 	ID            string    `json:"id"`
 	HostName      string    `json:"hostName"`
@@ -52,22 +50,16 @@ type PeerStatus struct {
 	TxBytes       int64     `json:"txBytes"`
 	LastHandshake time.Time `json:"lastHandshake,omitzero"`
 }
-
-// StatusSnapshot 描述 Tailscale Daemon 当前状态与所有对端节点。
 type StatusSnapshot struct {
 	BackendState string       `json:"backendState"`
 	Self         PeerStatus   `json:"self"`
 	Peers        []PeerStatus `json:"peers"`
 }
-
-// NetMapSnapshot 描述 `tailscale debug netmap` 提取出的候选公网端口映射与云端 ACL 过滤规则快照。
 type NetMapSnapshot struct {
 	SelfEndpoints []string
 	PeerEndpoints map[string][]string
 	PacketFilter  *PacketFilterSnapshot
 }
-
-// PingResult 描述 LocalAPI DISCO ping 响应。
 type PingResult struct {
 	IP             string  `json:"IP"`
 	Endpoint       string  `json:"Endpoint"`
@@ -75,163 +67,94 @@ type PingResult struct {
 	LatencySeconds float64 `json:"LatencySeconds"`
 	Err            string  `json:"Err"`
 }
-
-// LocalAPIClient 抽象 Tailscale 后端观测与 DISCO 唤醒操作。
 type LocalAPIClient interface {
 	Status(ctx context.Context) (*StatusSnapshot, error)
 	NetMap(ctx context.Context) (*NetMapSnapshot, error)
 	PingDisco(ctx context.Context, peerTSIP string) (*PingResult, error)
 }
-
-// UnixLocalAPIClient 通过 Unix socket 直连 tailscaled LocalAPI，并在需要候选公网端点时调用 netmap。
 type UnixLocalAPIClient struct {
-	SocketPath   string
-	TailscaleBin string
-	NetMapRunner func(ctx context.Context, binPath string) ([]byte, error)
-
-	clientOnce sync.Once
-	httpClient *http.Client
+	SocketPath, TailscaleBin string
+	NetMapRunner             func(ctx context.Context, binPath string) ([]byte, error)
+	clientOnce               sync.Once
+	httpClient               *http.Client
 }
 
 var defaultUnixLocalAPIClient = &UnixLocalAPIClient{}
 
-// DefaultLocalAPIClient 返回复用连接池的默认 tailscaled LocalAPI 客户端，避免高频轮询泄漏 Unix Socket。
-func DefaultLocalAPIClient() LocalAPIClient {
-	return defaultUnixLocalAPIClient
-}
-
-func (c *UnixLocalAPIClient) socketPath() string {
-	return cmp.Or(strings.TrimSpace(c.SocketPath), DefaultTailscaledSocket)
-}
-
-// HTTPClient 返回复用的 Unix Socket HTTP 客户端实例。
+func DefaultLocalAPIClient() LocalAPIClient { return defaultUnixLocalAPIClient }
 func (c *UnixLocalAPIClient) HTTPClient() *http.Client {
-	return c.client()
-}
-
-func (c *UnixLocalAPIClient) client() *http.Client {
 	c.clientOnce.Do(func() {
-		sock := c.socketPath()
-		tr := &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", sock)
-			},
-			MaxIdleConns:        4,
-			MaxIdleConnsPerHost: 2,
-			IdleConnTimeout:     30 * time.Second,
-		}
+		sock := cmp.Or(strings.TrimSpace(c.SocketPath), DefaultTailscaledSocket)
 		c.httpClient = &http.Client{
-			Transport: tr,
-			Timeout:   8 * time.Second,
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", sock)
+				}, MaxIdleConns: 4, MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second}, Timeout: 8 * time.Second,
 		}
 	})
 	return c.httpClient
 }
 
-func resolveTailscaleBin(explicit string) string {
-	if s := strings.TrimSpace(explicit); s != "" {
-		return s
-	}
-	for _, candidate := range []string{"/usr/sbin/tailscale", "/usr/bin/tailscale", "/usr/local/bin/tailscale"} {
-		if _, err := os.Stat(candidate); err == nil {
-			return candidate
-		}
-	}
-	if p, err := exec.LookPath("tailscale"); err == nil {
-		return p
-	}
-	return "tailscale"
-}
-
 type rawLocalPeer struct {
-	ID            string    `json:"ID"`
-	HostName      string    `json:"HostName"`
-	DNSName       string    `json:"DNSName"`
-	TailscaleIPs  []string  `json:"TailscaleIPs"`
-	PrimaryRoutes []string  `json:"PrimaryRoutes"`
-	Online        bool      `json:"Online"`
-	Active        bool      `json:"Active"`
-	CurAddr       string    `json:"CurAddr"`
-	Relay         string    `json:"Relay"`
-	Addrs         []string  `json:"Addrs"`
-	RxBytes       int64     `json:"RxBytes"`
-	TxBytes       int64     `json:"TxBytes"`
-	LastHandshake time.Time `json:"LastHandshake"`
+	ID, HostName, DNSName, CurAddr, Relay string
+	TailscaleIPs, PrimaryRoutes, Addrs    []string
+	Online, Active                        bool
+	RxBytes, TxBytes                      int64
+	LastHandshake                         time.Time
 }
 
 func toPeerStatus(r rawLocalPeer) PeerStatus {
 	dns := strings.TrimSuffix(strings.TrimSpace(r.DNSName), ".")
-	short := dns
-	if idx := strings.IndexByte(dns, '.'); idx > 0 {
-		short = dns[:idx]
-	}
-	short = cmp.Or(short, strings.TrimSpace(r.HostName), strings.TrimSpace(r.ID))
+	short, _, _ := strings.Cut(dns, ".")
 	return PeerStatus{
-		ID:            strings.TrimSpace(r.ID),
-		HostName:      strings.TrimSpace(r.HostName),
-		DNSName:       dns,
-		ShortName:     short,
-		TailscaleIPs:  slices.Clone(r.TailscaleIPs),
-		PrimaryRoutes: slices.Clone(r.PrimaryRoutes),
-		Online:        r.Online,
-		Active:        r.Active,
-		CurAddr:       strings.TrimSpace(r.CurAddr),
-		Relay:         strings.TrimSpace(r.Relay),
-		Addrs:         slices.Clone(r.Addrs),
-		RxBytes:       r.RxBytes,
-		TxBytes:       r.TxBytes,
-		LastHandshake: r.LastHandshake,
+		ID: strings.TrimSpace(r.ID), HostName: strings.TrimSpace(r.HostName), DNSName: dns,
+		ShortName: cmp.Or(short, strings.TrimSpace(r.HostName), strings.TrimSpace(r.ID)), TailscaleIPs: slices.Clone(r.TailscaleIPs),
+		PrimaryRoutes: slices.Clone(r.PrimaryRoutes), Online: r.Online, Active: r.Active, CurAddr: strings.TrimSpace(r.CurAddr),
+		Relay: strings.TrimSpace(r.Relay), Addrs: slices.Clone(r.Addrs), RxBytes: r.RxBytes, TxBytes: r.TxBytes, LastHandshake: r.LastHandshake,
 	}
 }
-
-func (c *UnixLocalAPIClient) Status(ctx context.Context) (*StatusSnapshot, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://local-tailscaled.sock/localapi/v0/status", nil)
+func (c *UnixLocalAPIClient) doLocalJSON(ctx context.Context, op, method, path string, maxBytes int64, dst any) error {
+	req, err := http.NewRequestWithContext(ctx, method, "http://local-tailscaled.sock"+path, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	resp, err := c.client().Do(req)
+	resp, err := c.HTTPClient().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("localapi status: %w", err)
+		return fmt.Errorf("localapi %s: %w", op, err)
 	}
 	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 	if err != nil {
-		return nil, fmt.Errorf("read localapi status: %w", err)
+		return fmt.Errorf("read localapi %s: %w", op, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("localapi status http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("localapi %s http %d: %s", op, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-
+	if err := json.Unmarshal(body, dst); err != nil {
+		return fmt.Errorf("decode localapi %s: %w", op, err)
+	}
+	return nil
+}
+func (c *UnixLocalAPIClient) Status(ctx context.Context) (*StatusSnapshot, error) {
 	var raw struct {
-		BackendState string                  `json:"BackendState"`
-		Self         rawLocalPeer            `json:"Self"`
-		Peer         map[string]rawLocalPeer `json:"Peer"`
+		BackendState string
+		Self         rawLocalPeer
+		Peer         map[string]rawLocalPeer
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("decode localapi status: %w", err)
+	if err := c.doLocalJSON(ctx, "status", http.MethodGet, "/localapi/v0/status", 4<<20, &raw); err != nil {
+		return nil, err
 	}
-
 	peers := make([]PeerStatus, 0, len(raw.Peer))
 	for _, p := range raw.Peer {
 		peers = append(peers, toPeerStatus(p))
 	}
 	slices.SortFunc(peers, func(a, b PeerStatus) int {
-		if c := cmp.Compare(a.ShortName, b.ShortName); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.ID, b.ID)
+		return cmp.Or(cmp.Compare(a.ShortName, b.ShortName), cmp.Compare(a.ID, b.ID))
 	})
-
-	return &StatusSnapshot{
-		BackendState: strings.TrimSpace(raw.BackendState),
-		Self:         toPeerStatus(raw.Self),
-		Peers:        peers,
-	}, nil
+	return &StatusSnapshot{BackendState: strings.TrimSpace(raw.BackendState), Self: toPeerStatus(raw.Self), Peers: peers}, nil
 }
-
 func (c *UnixLocalAPIClient) NetMap(ctx context.Context) (*NetMapSnapshot, error) {
-	bin := resolveTailscaleBin(c.TailscaleBin)
+	bin := cmp.Or(strings.TrimSpace(c.TailscaleBin), FindInstalledTailscaleBin(), "tailscale")
 	var rawBytes []byte
 	var err error
 	if c.NetMapRunner != nil {
@@ -244,66 +167,31 @@ func (c *UnixLocalAPIClient) NetMap(ctx context.Context) (*NetMapSnapshot, error
 	if err != nil {
 		return nil, fmt.Errorf("tailscale debug netmap: %w", err)
 	}
-
 	var decoded struct {
-		SelfNode struct {
-			Endpoints []string `json:"Endpoints"`
-		} `json:"SelfNode"`
-		Peers []struct {
-			StableID  string   `json:"StableID"`
-			Endpoints []string `json:"Endpoints"`
-		} `json:"Peers"`
+		SelfNode struct{ Endpoints []string }
+		Peers    []struct {
+			StableID  string
+			Endpoints []string
+		}
 	}
 	if err := json.Unmarshal(rawBytes, &decoded); err != nil {
 		return nil, fmt.Errorf("decode netmap: %w", err)
 	}
-
-	snap := &NetMapSnapshot{
-		SelfEndpoints: slices.Clone(decoded.SelfNode.Endpoints),
-		PeerEndpoints: make(map[string][]string, len(decoded.Peers)),
-		PacketFilter:  ParseNetmapPacketFilter(rawBytes),
-	}
+	snap := &NetMapSnapshot{SelfEndpoints: slices.Clone(decoded.SelfNode.Endpoints), PeerEndpoints: make(map[string][]string, len(decoded.Peers)), PacketFilter: ParseNetmapPacketFilter(rawBytes)}
 	for _, p := range decoded.Peers {
-		id := strings.TrimSpace(p.StableID)
-		if id == "" || len(p.Endpoints) == 0 {
-			continue
+		if id := strings.TrimSpace(p.StableID); id != "" && len(p.Endpoints) > 0 {
+			snap.PeerEndpoints[id] = slices.Clone(p.Endpoints)
 		}
-		snap.PeerEndpoints[id] = slices.Clone(p.Endpoints)
 	}
 	return snap, nil
 }
-
 func (c *UnixLocalAPIClient) PingDisco(ctx context.Context, peerTSIP string) (*PingResult, error) {
-	q := url.Values{}
-	q.Set("ip", strings.TrimSpace(peerTSIP))
-	q.Set("type", "disco")
-	u := "http://local-tailscaled.sock/localapi/v0/ping?" + q.Encode()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.client().Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("localapi ping: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read localapi ping: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("localapi ping http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
 	var res PingResult
-	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, fmt.Errorf("decode localapi ping: %w", err)
+	if err := c.doLocalJSON(ctx, "ping", http.MethodPost, "/localapi/v0/ping?"+url.Values{"ip": {strings.TrimSpace(peerTSIP)}, "type": {"disco"}}.Encode(), 1<<20, &res); err != nil {
+		return nil, err
 	}
 	return &res, nil
 }
-
 func parseEndpointAddr(raw string) (netip.Addr, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -317,40 +205,19 @@ func parseEndpointAddr(raw string) (netip.Addr, bool) {
 	}
 	return netip.Addr{}, false
 }
-
-func isSafePublicCandidate(addr netip.Addr) bool {
-	if !addr.IsValid() || !addr.IsGlobalUnicast() {
-		return false
-	}
-	if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
-		return false
-	}
-	if addr.Is4() {
-		if cgnatPrefix.Contains(addr) || thisNetPrefix.Contains(addr) || ietfProtoPrefix.Contains(addr) || reservedV4Prefix.Contains(addr) {
-			return false
-		}
-		return true
-	}
-	if nat64Prefix.Contains(addr) || discardV6Prefix.Contains(addr) {
-		return false
-	}
-	return true
-}
-
-// FilterPublicCandidateIPs 严格过滤仅保留全局单播公网 IPv4/IPv6，排除私网、CGNAT、回环、链路本地、ULA 及本机自身公网 IP，
-// 并对双栈各去重上限截断为 4 个候选地址，防止恶意或污染端点扩大开放面。
-func FilterPublicCandidateIPs(endpoints []string, selfIPs []netip.Addr) (v4 []netip.Addr, v6 []netip.Addr) {
-	selfSet := make(map[netip.Addr]struct{}, len(selfIPs))
+func FilterPublicCandidateIPs(endpoints []string, selfIPs []netip.Addr) (v4, v6 []netip.Addr) {
+	selfSet, seen := make(map[netip.Addr]struct{}, len(selfIPs)), make(map[netip.Addr]struct{}, len(endpoints))
 	for _, ip := range selfIPs {
 		if u := ip.Unmap(); u.IsValid() {
 			selfSet[u] = struct{}{}
 		}
 	}
-
-	seen := make(map[netip.Addr]struct{}, len(endpoints))
 	for _, ep := range endpoints {
 		addr, ok := parseEndpointAddr(ep)
-		if !ok || !isSafePublicCandidate(addr) {
+		if !ok || !addr.IsValid() || !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() ||
+			addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() ||
+			(addr.Is4() && (cgnatPrefix.Contains(addr) || thisNetPrefix.Contains(addr) || ietfProtoPrefix.Contains(addr) || reservedV4Prefix.Contains(addr))) ||
+			(addr.Is6() && (nat64Prefix.Contains(addr) || discardV6Prefix.Contains(addr))) {
 			continue
 		}
 		if _, isSelf := selfSet[addr]; isSelf {
@@ -360,46 +227,36 @@ func FilterPublicCandidateIPs(endpoints []string, selfIPs []netip.Addr) (v4 []ne
 			continue
 		}
 		seen[addr] = struct{}{}
-		if addr.Is4() {
-			if len(v4) < maxCandidateIPsPerFam {
-				v4 = append(v4, addr)
-			}
-		} else if addr.Is6() {
-			if len(v6) < maxCandidateIPsPerFam {
-				v6 = append(v6, addr)
-			}
+		if addr.Is4() && len(v4) < maxCandidateIPsPerFam {
+			v4 = append(v4, addr)
+		} else if addr.Is6() && len(v6) < maxCandidateIPsPerFam {
+			v6 = append(v6, addr)
 		}
 	}
 	return v4, v6
 }
-
-// ExtractSelfIPs 汇总本机在 Tailscale 状态、NetMap 及本地网卡上的全部 IP，用于在打洞前排除自身公网地址。
 func ExtractSelfIPs(status *StatusSnapshot, netmap *NetMapSnapshot, ifaceAddrs []netip.Addr) []netip.Addr {
 	var out []netip.Addr
 	seen := make(map[netip.Addr]struct{})
 	addAddr := func(a netip.Addr) {
-		a = a.Unmap()
-		if !a.IsValid() {
-			return
+		if u := a.Unmap(); u.IsValid() {
+			if _, dup := seen[u]; !dup {
+				seen[u], out = struct{}{}, append(out, u)
+			}
 		}
-		if _, ok := seen[a]; ok {
-			return
-		}
-		seen[a] = struct{}{}
-		out = append(out, a)
 	}
 	for _, a := range ifaceAddrs {
 		addAddr(a)
 	}
+	var rawLists [][]string
 	if status != nil {
-		for _, raw := range status.Self.Addrs {
-			if a, ok := parseEndpointAddr(raw); ok {
-				addAddr(a)
-			}
-		}
+		rawLists = append(rawLists, status.Self.Addrs)
 	}
 	if netmap != nil {
-		for _, raw := range netmap.SelfEndpoints {
+		rawLists = append(rawLists, netmap.SelfEndpoints)
+	}
+	for _, rawList := range rawLists {
+		for _, raw := range rawList {
 			if a, ok := parseEndpointAddr(raw); ok {
 				addAddr(a)
 			}
@@ -407,8 +264,6 @@ func ExtractSelfIPs(status *StatusSnapshot, netmap *NetMapSnapshot, ifaceAddrs [
 	}
 	return out
 }
-
-// HostInterfaceAddrs 读取宿主机当前所有网卡的 IP 地址（用于排除本机 WAN IP）。
 func HostInterfaceAddrs() []netip.Addr {
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
@@ -423,60 +278,255 @@ func HostInterfaceAddrs() []netip.Addr {
 		case *net.IPAddr:
 			ip = v.IP
 		}
-		if ip == nil {
-			continue
-		}
-		if parsed, ok := netip.AddrFromSlice(ip); ok {
-			out = append(out, parsed.Unmap())
+		if ip != nil {
+			if parsed, ok := netip.AddrFromSlice(ip); ok {
+				out = append(out, parsed.Unmap())
+			}
 		}
 	}
 	return out
 }
-
-// MatchConfiguredPeer 按 ID > TailscaleIP > Name(ShortName/DNSName/HostName) 精确匹配配置项与在线节点，
-// 永不匹配本机 Self，避免重名 OpenWrt 设备（如均叫 ImmortalWrt）发生误匹配。
 func MatchConfiguredPeer(rule config.TailscaleP2PPeerConfig, peers []PeerStatus, selfID string) (*PeerStatus, bool) {
-	ruleID := strings.TrimSpace(rule.ID)
-	ruleIP := strings.TrimSpace(rule.TailscaleIP)
-	ruleName := strings.TrimSuffix(strings.TrimSpace(rule.Name), ".")
-
-	isSelf := func(p PeerStatus) bool {
-		return selfID != "" && p.ID == selfID
-	}
-
-	if ruleID != "" {
+	ruleID, ruleIP, ruleName := strings.TrimSpace(rule.ID), strings.TrimSpace(rule.TailscaleIP), strings.TrimSuffix(strings.TrimSpace(rule.Name), ".")
+	find := func(pred func(PeerStatus) bool) (*PeerStatus, bool) {
 		for i := range peers {
-			if !isSelf(peers[i]) && peers[i].ID == ruleID {
+			if (selfID == "" || peers[i].ID != selfID) && pred(peers[i]) {
 				cp := peers[i]
 				return &cp, true
 			}
 		}
+		return nil, false
 	}
-	if ruleIP != "" {
-		for i := range peers {
-			if isSelf(peers[i]) {
-				continue
-			}
-			if slices.Contains(peers[i].TailscaleIPs, ruleIP) {
-				cp := peers[i]
-				return &cp, true
-			}
-		}
-	}
-	if ruleName != "" {
-		for i := range peers {
-			if isSelf(peers[i]) {
-				continue
-			}
-			p := peers[i]
-			if strings.EqualFold(p.ShortName, ruleName) ||
-				strings.EqualFold(strings.TrimSuffix(p.DNSName, "."), ruleName) ||
-				strings.EqualFold(p.HostName, ruleName) ||
-				strings.EqualFold(p.ID, ruleName) {
-				cp := peers[i]
-				return &cp, true
+	for _, step := range []struct {
+		ok   bool
+		pred func(PeerStatus) bool
+	}{
+		{ruleID != "", func(p PeerStatus) bool { return p.ID == ruleID }},
+		{ruleIP != "", func(p PeerStatus) bool { return slices.Contains(p.TailscaleIPs, ruleIP) }},
+		{ruleName != "", func(p PeerStatus) bool {
+			return strings.EqualFold(p.ShortName, ruleName) || strings.EqualFold(strings.TrimSuffix(p.DNSName, "."), ruleName) || strings.EqualFold(p.HostName, ruleName) || strings.EqualFold(p.ID, ruleName)
+		}},
+	} {
+		if step.ok {
+			if p, ok := find(step.pred); ok {
+				return p, true
 			}
 		}
 	}
 	return nil, false
+}
+
+type UjailOptions struct {
+	InitScriptPath, BackupPath, CapsFilePath, UjailBin, SocketPath string
+	LookPath                                                       func(file string) (string, error)
+	CapabilitiesProbe                                              func(ctx context.Context, ujailBin string) bool
+	ServiceRunner                                                  func(ctx context.Context, script, action string) error
+	ProbeFunc                                                      func(ctx context.Context, sockPath string) error
+	ReadyTimeout                                                   time.Duration
+}
+
+func (o UjailOptions) runService(ctx context.Context, script, action string) error {
+	if o.ServiceRunner != nil {
+		return o.ServiceRunner(ctx, script, action)
+	}
+	if out, err := exec.CommandContext(ctx, script, action).CombinedOutput(); err != nil {
+		return fmt.Errorf("%s %s: %w (%s)", script, action, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+func (o UjailOptions) probe(ctx context.Context, sockPath string) error {
+	if o.ProbeFunc != nil {
+		return o.ProbeFunc(ctx, sockPath)
+	}
+	client := &UnixLocalAPIClient{SocketPath: sockPath}
+	defer client.HTTPClient().CloseIdleConnections()
+	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	st, err := client.Status(pCtx)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(st.BackendState) == "" {
+		return fmt.Errorf("empty BackendState in localapi status")
+	}
+	return nil
+}
+func BuildTailscaleCapabilitiesJSON() []byte {
+	caps := []string{"CAP_NET_BIND_SERVICE", "CAP_NET_ADMIN", "CAP_NET_RAW"}
+	raw, _ := json.MarshalIndent(struct {
+		Bounding    []string `json:"bounding"`
+		Effective   []string `json:"effective"`
+		Ambient     []string `json:"ambient"`
+		Permitted   []string `json:"permitted"`
+		Inheritable []string `json:"inheritable"`
+	}{caps, caps, caps, caps, caps}, "", "\t")
+	return append(raw, '\n')
+}
+func ResolveUjailBin(explicit string, lookPath func(string) (string, error)) (string, error) {
+	if p := strings.TrimSpace(explicit); p != "" {
+		if _, err := os.Stat(p); err != nil {
+			return "", fmt.Errorf("ujail binary not found at %s: %w", p, err)
+		}
+		return p, nil
+	}
+	for _, cand := range []string{DefaultUjailBin, "/usr/sbin/ujail"} {
+		if _, err := os.Stat(cand); err == nil {
+			return cand, nil
+		}
+	}
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	if p, err := lookPath("ujail"); err == nil && strings.TrimSpace(p) != "" {
+		if _, statErr := os.Stat(p); statErr == nil {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("ujail binary not found in /sbin/ujail, /usr/sbin/ujail or PATH")
+}
+func ParseUjailHelpSupportsCaps(helpText string) bool {
+	trimmed := strings.TrimSpace(helpText)
+	if trimmed == "" || (!strings.Contains(strings.ToLower(trimmed), "usage") && !strings.Contains(strings.ToLower(trimmed), "ujail")) {
+		return true
+	}
+	for line := range strings.SplitSeq(trimmed, "\n") {
+		lt := strings.TrimSpace(line)
+		if strings.HasPrefix(lt, "-C ") || strings.HasPrefix(lt, "-C\t") || strings.Contains(lt, " -C ") || strings.Contains(lt, "\t-C ") {
+			return true
+		}
+	}
+	return false
+}
+func IsUjailAvailable() bool {
+	_, binErr := ResolveUjailBin("", exec.LookPath)
+	_, initErr := os.Stat(constant.TailscaleInitdScript)
+	return binErr == nil && initErr == nil
+}
+func ApplyUjailSandbox(ctx context.Context, enable bool, opts UjailOptions) (bool, error) {
+	initPath := cmp.Or(strings.TrimSpace(opts.InitScriptPath), constant.TailscaleInitdScript)
+	backupPath := cmp.Or(strings.TrimSpace(opts.BackupPath), constant.TailscaleInitdScript+".singctl.bak")
+	capsPath := cmp.Or(strings.TrimSpace(opts.CapsFilePath), DefaultUjailCapsPath)
+	raw, err := os.ReadFile(initPath)
+	if err != nil {
+		if !enable && os.IsNotExist(err) {
+			_ = os.Remove(capsPath)
+			return false, nil
+		}
+		return false, fmt.Errorf("read tailscale init script: %w", err)
+	}
+	cur := string(raw)
+	hasMarker, hasV2 := strings.Contains(cur, DefaultUjailMarker), strings.Contains(cur, DefaultUjailMarkerV2)
+	if !enable {
+		_ = os.Remove(capsPath)
+		if !hasMarker {
+			return false, nil
+		}
+		restoreBytes, err := os.ReadFile(backupPath)
+		if err != nil {
+			return false, fmt.Errorf("read tailscale init backup %s: %w", backupPath, err)
+		}
+		if err := os.WriteFile(initPath, restoreBytes, 0755); err != nil {
+			return false, fmt.Errorf("restore init script: %w", err)
+		}
+		if err := opts.runService(ctx, initPath, "restart"); err != nil {
+			return false, fmt.Errorf("restart tailscaled after disabling ujail: %w", err)
+		}
+		return true, nil
+	}
+	resolvedBin, err := ResolveUjailBin(opts.UjailBin, opts.LookPath)
+	if err != nil {
+		return false, err
+	}
+	var supportsCaps bool
+	if opts.CapabilitiesProbe != nil {
+		supportsCaps = opts.CapabilitiesProbe(ctx, resolvedBin)
+	} else {
+		pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		out, _ := exec.CommandContext(pCtx, resolvedBin, "-h").CombinedOutput()
+		cancel()
+		supportsCaps = ParseUjailHelpSupportsCaps(string(out))
+	}
+	if supportsCaps {
+		if err := os.MkdirAll(filepath.Dir(capsPath), 0755); err != nil {
+			return false, fmt.Errorf("create capabilities dir: %w", err)
+		}
+		if err := os.WriteFile(capsPath, BuildTailscaleCapabilitiesJSON(), 0644); err != nil {
+			return false, fmt.Errorf("write capabilities file: %w", err)
+		}
+	} else {
+		_ = os.Remove(capsPath)
+	}
+	if hasV2 {
+		return false, nil
+	}
+	baseScript := cur
+	if hasMarker {
+		b, bErr := os.ReadFile(backupPath)
+		if bErr != nil || strings.Contains(string(b), DefaultUjailMarker) {
+			return false, fmt.Errorf("found legacy V1 ujail script without clean backup %s", backupPath)
+		}
+		baseScript = string(b)
+	} else if _, err := os.Stat(backupPath); os.IsNotExist(err) {
+		if err := os.WriteFile(backupPath, raw, 0755); err != nil {
+			return false, fmt.Errorf("backup init script: %w", err)
+		}
+	}
+	idx := strings.LastIndex(baseScript, "procd_close_instance")
+	if idx < 0 {
+		return false, fmt.Errorf("unexpected tailscale init script layout: missing procd_close_instance")
+	}
+	jailLines := []string{"    mkdir -p /etc/tailscale /var/run/tailscale /var/lib/tailscale", "    " + DefaultUjailMarkerV2, "    procd_add_jail tailscale log procfs sysfs ronly"}
+	if supportsCaps {
+		jailLines = append(jailLines, fmt.Sprintf("    [ -f %q ] && procd_set_param capabilities %q", capsPath, capsPath), "    procd_set_param no_new_privs 1")
+	}
+	jailLines = append(jailLines,
+		"    procd_add_jail_mount /usr/sbin/tailscaled /usr/sbin/tailscale /etc/ssl /etc/hosts /etc/resolv.conf",
+		"    for _singctl_ro in /etc/ssl/certs /etc/ssl/cert.pem /etc/protocols /etc/services /etc/TZ /tmp/resolv.conf.d /usr/sbin/nft /usr/sbin/iptables /usr/sbin/ip6tables /usr/sbin/ipset /sbin/ip /usr/libexec/ip-full /bin/busybox; do",
+		"        [ -e \"$_singctl_ro\" ] && procd_add_jail_mount \"$_singctl_ro\"",
+		"    done",
+		"    procd_add_jail_mount_rw /etc/tailscale /var/run/tailscale /var/lib/tailscale /dev/net/tun",
+	)
+	jailBlock, injected := strings.Join(jailLines, "\n")+"\n", ""
+	if lineStart := strings.LastIndex(baseScript[:idx], "\n"); lineStart >= 0 {
+		injected = baseScript[:lineStart+1] + jailBlock + baseScript[lineStart+1:]
+	} else {
+		injected = jailBlock + baseScript
+	}
+	if err := os.WriteFile(initPath, []byte(injected), 0755); err != nil {
+		return false, fmt.Errorf("write ujail init script: %w", err)
+	}
+	rollback := func() { _ = os.WriteFile(initPath, raw, 0755); _ = opts.runService(ctx, initPath, "restart") }
+	_ = opts.runService(ctx, initPath, "stop")
+	_ = waitLocalAPIState(ctx, opts, 3*time.Second, false, 150*time.Millisecond)
+	if err := opts.runService(ctx, initPath, "start"); err != nil {
+		rollback()
+		return false, fmt.Errorf("start jailed tailscaled failed (rolled back): %w", err)
+	}
+	if err := waitLocalAPIState(ctx, opts, cmp.Or(opts.ReadyTimeout, 8*time.Second), true, 200*time.Millisecond); err != nil {
+		rollback()
+		return false, fmt.Errorf("tailscaled LocalAPI unavailable under ujail (rolled back): %w", err)
+	}
+	return true, nil
+}
+func waitLocalAPIState(ctx context.Context, opts UjailOptions, maxWait time.Duration, wantReady bool, interval time.Duration) error {
+	sockPath, deadline := cmp.Or(strings.TrimSpace(opts.SocketPath), DefaultTailscaledSocket), time.Now().Add(maxWait)
+	var lastErr error
+	for {
+		err := opts.probe(ctx, sockPath)
+		if (wantReady && err == nil) || (!wantReady && err != nil) {
+			return nil
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			if wantReady {
+				return fmt.Errorf("timeout waiting for %s (%v)", sockPath, lastErr)
+			}
+			return fmt.Errorf("timeout waiting for previous %s shutdown", sockPath)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+	}
 }

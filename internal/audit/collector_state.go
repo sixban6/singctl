@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -18,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	json "github.com/goccy/go-json"
 
 	"singctl/internal/singbox"
 	"singctl/internal/singbox/clashapi"
@@ -61,9 +62,12 @@ type persistedFlowEntry struct {
 }
 
 type connByteCursor struct {
-	Upload   int64 `json:"up"`
-	Download int64 `json:"down"`
-	SeenUnix int64 `json:"ts"`
+	Upload      int64     `json:"up"`
+	Download    int64     `json:"down"`
+	SeenUnix    int64     `json:"ts"`
+	StartTime   time.Time `json:"-"`
+	StartLabel  string    `json:"-"`
+	StartParsed bool      `json:"-"`
 }
 
 type persistedAuditState struct {

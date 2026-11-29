@@ -5,6 +5,4 @@ package audit
 
 import "syscall"
 
-func ptrBypassDialControl(_, _ string, _ syscall.RawConn) error {
-	return nil
-}
+func ptrBypassDialControl(_, _ string, _ syscall.RawConn) error { return nil }

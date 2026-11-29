@@ -10,53 +10,24 @@ import (
 )
 
 func TestMaskURL_TableDriven(t *testing.T) {
-	tests := []struct {
-		name       string
-		in         string
-		wantExact  string
-		forbidSubs []string
+	for _, tc := range []struct {
+		in, want string
+		forbid   []string
 	}{
-		{name: "empty returns 未配置", in: "", wantExact: "未配置"},
-		{name: "missing scheme returns ***", in: "just-a-secret-token", wantExact: "***"},
-		{name: "scheme only returns ***", in: "https://", wantExact: "***"},
-		{
-			name:       "strips userinfo credentials on single-label host",
-			in:         "https://admin:my_super_secret_token@intranet/api/sub",
-			forbidSubs: []string{"admin", "my_super_secret_token", "/api/sub"},
-		},
-		{
-			name:       "masks IPv4 trailing octets and path secret",
-			in:         "https://203.0.113.45:8443/sub/secret_key",
-			wantExact:  "https://203.***.***.***:8443/***",
-			forbidSubs: []string{"113.45", "secret_key"},
-		},
-		{
-			name:       "masks IPv6 literal host and query",
-			in:         "https://[2001:db8::dead:beef]:8443/sub?token=abc123",
-			wantExact:  "https://[***]:8443/***",
-			forbidSubs: []string{"dead", "beef", "abc123"},
-		},
-		{
-			name:       "preserves valid UTF-8 on multi-byte IDN domain",
-			in:         "https://订阅节点.example.com/api/v1?token=secret",
-			forbidSubs: []string{"节点", "secret"},
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := redact.MaskURL(tc.in)
-			if !utf8.ValidString(got) {
-				t.Fatalf("MaskURL(%q) produced invalid UTF-8: %q", tc.in, got)
+		{"", "未配置", nil}, {"just-a-secret-token", "***", nil}, {"https://", "***", nil},
+		{"https://admin:my_super_secret_token@intranet/api/sub", "", []string{"admin", "my_super_secret_token", "/api/sub"}},
+		{"https://203.0.113.45:8443/sub/secret_key", "https://203.***.***.***:8443/***", []string{"113.45", "secret_key"}},
+		{"https://[2001:db8::dead:beef]:8443/sub?token=abc123", "https://[***]:8443/***", []string{"dead", "beef", "abc123"}},
+		{"https://订阅节点.example.com/api/v1?token=secret", "", []string{"节点", "secret"}},
+	} {
+		got := redact.MaskURL(tc.in)
+		if !utf8.ValidString(got) || (tc.want != "" && got != tc.want) {
+			t.Fatalf("MaskURL(%q)=%q want %q", tc.in, got, tc.want)
+		}
+		for _, bad := range tc.forbid {
+			if strings.Contains(got, bad) {
+				t.Fatalf("MaskURL(%q) leaked %q", tc.in, bad)
 			}
-			if tc.wantExact != "" && got != tc.wantExact {
-				t.Fatalf("MaskURL(%q) = %q, want %q", tc.in, got, tc.wantExact)
-			}
-			for _, bad := range tc.forbidSubs {
-				if strings.Contains(got, bad) {
-					t.Fatalf("MaskURL(%q) = %q leaked %q", tc.in, got, bad)
-				}
-			}
-		})
+		}
 	}
 }

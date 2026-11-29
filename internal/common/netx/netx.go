@@ -8,20 +8,44 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"singctl/internal/common/execx"
 	"singctl/internal/common/sysinfo"
 )
 
-const googleCacheTTL = 5 * time.Minute
+const (
+	googleCacheTTL  = 5 * time.Minute
+	localIPCacheTTL = 15 * time.Second
+	sysDNSCacheTTL  = 10 * time.Second
+)
+
+type localIPCacheEntry struct {
+	v4            string
+	v6            string
+	err           error
+	expiresAtNano int64
+}
+
+type sysDNSCacheEntry struct {
+	servers       []string
+	expiresAtNano int64
+}
 
 var (
 	googleProbeMu   sync.Mutex
 	googleCachedVal bool
 	googleCachedAt  time.Time
+
+	localIPCachePtr atomic.Pointer[localIPCacheEntry]
+	localIPMu       sync.Mutex
+
+	sysDNSCachePtr atomic.Pointer[sysDNSCacheEntry]
+	sysDNSMu       sync.Mutex
 )
 
 // NetInfoResult 汇总本机局域网地址与系统上游 DNS 列表。
@@ -40,6 +64,56 @@ func (r NetInfoResult) String() string {
 	return fmt.Sprintf("LAN IPv4: %s\nLAN IPv6: %s\nPublic IP: %s, DNS Server: %s", r.LANIPv4, r.LANIPv6, r.PublicIP, dns0)
 }
 
+// LocalIPsCached 返回带 15 秒无锁缓存的本机可用局域网 IPv4/IPv6（仅枚举网卡，不触发系统 DNS 探针）。
+func LocalIPsCached() (v4, v6 string, err error) {
+	now := time.Now().UnixNano()
+	if ent := localIPCachePtr.Load(); ent != nil && now < ent.expiresAtNano {
+		return ent.v4, ent.v6, ent.err
+	}
+	localIPMu.Lock()
+	defer localIPMu.Unlock()
+	now = time.Now().UnixNano()
+	if ent := localIPCachePtr.Load(); ent != nil && now < ent.expiresAtNano {
+		return ent.v4, ent.v6, ent.err
+	}
+	v4, v6, err = localIPs()
+	if err == nil {
+		localIPCachePtr.Store(&localIPCacheEntry{
+			v4:            v4,
+			v6:            v6,
+			expiresAtNano: now + int64(localIPCacheTTL),
+		})
+	}
+	return v4, v6, err
+}
+
+// LocalLANIPv4 返回本机首选可用局域网 IPv4（命中缓存时零分配零子进程）。
+func LocalLANIPv4() string {
+	v4, _, _ := LocalIPsCached()
+	return v4
+}
+
+func systemDNSCached() ([]string, error) {
+	now := time.Now().UnixNano()
+	if ent := sysDNSCachePtr.Load(); ent != nil && now < ent.expiresAtNano {
+		return slices.Clone(ent.servers), nil
+	}
+	sysDNSMu.Lock()
+	defer sysDNSMu.Unlock()
+	now = time.Now().UnixNano()
+	if ent := sysDNSCachePtr.Load(); ent != nil && now < ent.expiresAtNano {
+		return slices.Clone(ent.servers), nil
+	}
+	servers, err := systemDNS()
+	if err == nil && len(servers) > 0 {
+		sysDNSCachePtr.Store(&sysDNSCacheEntry{
+			servers:       slices.Clone(servers),
+			expiresAtNano: now + int64(sysDNSCacheTTL),
+		})
+	}
+	return servers, err
+}
+
 // Get 默认以 3 秒超时采集本机网卡与系统 DNS 信息。
 func Get() (*NetInfoResult, error) { return GetWithTimeout(3 * time.Second) }
 
@@ -50,10 +124,10 @@ func GetWithTimeout(d time.Duration) (*NetInfoResult, error) {
 
 	r := &NetInfoResult{}
 	var err error
-	if r.LANIPv4, r.LANIPv6, err = localIPs(); err != nil {
+	if r.LANIPv4, r.LANIPv6, err = LocalIPsCached(); err != nil {
 		return nil, fmt.Errorf("lan ip: %w", err)
 	}
-	if r.DNSServers, err = systemDNS(); err != nil {
+	if r.DNSServers, err = systemDNSCached(); err != nil {
 		return nil, fmt.Errorf("dns: %w", err)
 	}
 	return r, nil

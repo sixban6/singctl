@@ -33,12 +33,34 @@ var loadOnce = sync.OnceValue(func() *Snapshot {
 	return s
 })
 
-// 32KB 流式拷贝缓冲区对象池：避免释放几十个大体积内置规则集时反复分配临时切片或整块 readAll 堆膨胀。
-var extractCopyBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 32<<10)
-		return &b
-	},
+// 32KB 流式拷贝缓冲区与 gzip.Reader 对象池：避免释放内置规则集时反复分配大缓冲与解压状态。
+var (
+	extractCopyBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 32<<10)
+			return &b
+		},
+	}
+	gzipReaderPool sync.Pool
+)
+
+func acquireGzipReader(r io.Reader) (*gzip.Reader, error) {
+	if pooled := gzipReaderPool.Get(); pooled != nil {
+		zr := pooled.(*gzip.Reader)
+		if err := zr.Reset(r); err != nil {
+			gzipReaderPool.Put(zr)
+			return nil, err
+		}
+		return zr, nil
+	}
+	return gzip.NewReader(r)
+}
+
+func releaseGzipReader(zr *gzip.Reader) {
+	if zr != nil {
+		_ = zr.Close()
+		gzipReaderPool.Put(zr)
+	}
 }
 
 // Load 解析内置快照清单（并发安全进程内单例，重复调用开销可忽略）。
@@ -56,15 +78,23 @@ func (s *Snapshot) Extract(tag string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read embedded asset: %w", err)
 	}
-	zr, err := gzip.NewReader(bytes.NewReader(data))
+	zr, err := acquireGzipReader(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("gunzip %s: %w", e.File, err)
 	}
-	defer zr.Close()
-	raw, err := io.ReadAll(zr)
-	if err != nil {
-		return nil, fmt.Errorf("gunzip %s: %w", e.File, err)
+	defer releaseGzipReader(zr)
+
+	var out bytes.Buffer
+	if e.Size > 0 {
+		out.Grow(int(e.Size))
 	}
+	bufPtr := extractCopyBufPool.Get().(*[]byte)
+	_, copyErr := io.CopyBuffer(&out, zr, *bufPtr)
+	extractCopyBufPool.Put(bufPtr)
+	if copyErr != nil {
+		return nil, fmt.Errorf("gunzip %s: %w", e.File, copyErr)
+	}
+	raw := out.Bytes()
 	if e.SHA256 != "" {
 		sum := sha256.Sum256(raw)
 		if hex.EncodeToString(sum[:]) != e.SHA256 {
@@ -89,11 +119,11 @@ func (s *Snapshot) ExtractToFile(tag, destPath string, perm os.FileMode) error {
 	}
 	defer f.Close()
 
-	zr, err := gzip.NewReader(f)
+	zr, err := acquireGzipReader(f)
 	if err != nil {
 		return fmt.Errorf("gunzip %s: %w", e.File, err)
 	}
-	defer zr.Close()
+	defer releaseGzipReader(zr)
 
 	dir := filepath.Dir(destPath)
 	if err := os.MkdirAll(dir, 0755); err != nil {

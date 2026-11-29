@@ -1,26 +1,29 @@
-// 文件职责：提供局域网设备行为审计报告导出、一键双层拉黑/解封、上行限速与 L2 AI 研判接口。
+// 文件职责：提供局域网设备行为审计报告、单设备画像、AI 研判、双层拉黑/限速与快捷分流规则接口。
 package webui
 
 import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"io"
+	"errors"
 	"net"
 	"net/http"
+	"net/netip"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"singctl/internal/audit"
+	"singctl/internal/common/httpx"
 	"singctl/internal/config"
 	"singctl/internal/daemon"
 	"singctl/internal/logger"
 	"singctl/internal/singbox"
 )
 
-// AuditRateLimiter 针对审计与拉黑接口提供轻量滑动窗口防爬虫/防高频扫描限流。
 type AuditRateLimiter struct {
 	mu      sync.Mutex
 	windows map[string]*ipWindow
@@ -31,36 +34,24 @@ type ipWindow struct {
 	resetAt time.Time
 }
 
-// NewAuditRateLimiter 创建滑动窗口限流器实例。
 func NewAuditRateLimiter() *AuditRateLimiter {
-	return &AuditRateLimiter{
-		windows: make(map[string]*ipWindow),
-	}
+	return &AuditRateLimiter{windows: make(map[string]*ipWindow)}
 }
 
-// Allow 判断请求在给定 scope 内是否未超出每分钟配额且未命中恶意扫描器特征。
 func (l *AuditRateLimiter) Allow(r *http.Request, scope string, maxPerMin int) bool {
 	if l == nil {
 		return true
 	}
-	// 拦截典型恶意爬虫与批量扫描器 User-Agent
 	ua := strings.ToLower(strings.TrimSpace(r.Header.Get("User-Agent")))
 	for _, bot := range []string{"sqlmap", "nikto", "masscan", "zgrab", "nmap", "nuclei", "dirbuster", "gobuster", "scrapy", "petalbot", "bytespider", "semrushbot", "ahrefsbot"} {
 		if strings.Contains(ua, bot) {
 			return false
 		}
 	}
-
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err != nil || host == "" {
-		host = r.RemoteAddr
-	}
-	key := scope + "|" + host
-
+	key := scope + "|" + httpx.RemoteHost(r)
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-
 	if len(l.windows) > 512 {
 		for k, v := range l.windows {
 			if now.After(v.resetAt) {
@@ -68,26 +59,24 @@ func (l *AuditRateLimiter) Allow(r *http.Request, scope string, maxPerMin int) b
 			}
 		}
 	}
-
-	win, ok := l.windows[key]
-	if !ok || now.After(win.resetAt) {
-		l.windows[key] = &ipWindow{count: 1, resetAt: now.Add(time.Minute)}
-		return true
+	if win, ok := l.windows[key]; ok && !now.After(win.resetAt) {
+		win.count++
+		return win.count <= maxPerMin
 	}
-	win.count++
-	return win.count <= maxPerMin
+	l.windows[key] = &ipWindow{count: 1, resetAt: now.Add(time.Minute)}
+	return true
+}
+
+func (s *Server) auditGuardErr(r *http.Request, scope string, limit int, msg string) error {
+	if s.auditLimiter.Allow(r, scope, limit) {
+		return nil
+	}
+	return httpx.RateLimited(msg)
 }
 
 func (s *Server) collectDefaultAuditReport(ctx context.Context) (*audit.Report, error) {
 	cfg := s.readConfigOrEmpty()
-	opts := audit.CollectOptions{
-		Limit:  -1,
-		SortBy: "active",
-	}
-	if s.auditCollector != nil {
-		return s.auditCollector.CollectWithConfig(ctx, cfg, opts), nil
-	}
-	return audit.NewCollector(cfg).Collect(ctx, opts), nil
+	return s.activeAuditCollector(cfg).CollectWithConfig(ctx, cfg, audit.CollectOptions{Limit: -1, SortBy: "active"}), nil
 }
 
 func (s *Server) invalidateAuditCache() {
@@ -96,62 +85,52 @@ func (s *Server) invalidateAuditCache() {
 	}
 }
 
-func isDefaultWebUIAuditQuery(exportFormat string, opts audit.CollectOptions, fresh bool) bool {
-	if fresh || exportFormat != "" || opts.DeviceFilter != "" || opts.OnlySuspect || opts.EnableAI || opts.Limit != -1 || opts.SortAsc {
-		return false
+func (s *Server) activeAuditCollector(cfg *config.Config) *audit.Collector {
+	if s.auditCollector != nil {
+		return s.auditCollector
 	}
-	return opts.SortBy == "" || opts.SortBy == "active"
+	return audit.NewCollector(cfg)
 }
 
-// handleAuditGet 返回局域网设备行为审计报告（支持 ?device=...&suspicious=1&ai=1&format=csv|json）。
+func (s *Server) newAuditEnforcer(cfg *config.Config) *audit.Enforcer {
+	enforcer := audit.NewEnforcer(cfg, s.opts.ConfigPath)
+	if strings.TrimSpace(s.opts.SingBoxConfigPath) != "" || strings.TrimSpace(s.opts.SingBoxWorkConfigPath) != "" || strings.TrimSpace(s.opts.AdGuardConfigPath) != "" {
+		enforcer.SetStoragePaths(s.opts.SingBoxConfigPath, s.opts.SingBoxWorkConfigPath, s.opts.AdGuardConfigPath)
+	}
+	return enforcer
+}
+
 func (s *Server) handleAuditGet(w http.ResponseWriter, r *http.Request) {
-	if !s.auditLimiter.Allow(r, "read", 180) {
-		writeJSONError(w, http.StatusTooManyRequests, "请求过于频繁或触发反爬虫保护，请稍后再试")
+	if err := s.auditGuardErr(r, "read", 180, "请求过于频繁或触发反爬虫保护，请稍后再试"); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
-
-	cfg := s.readConfigOrEmpty()
-
-	q := r.URL.Query()
+	cfg, q := s.readConfigOrEmpty(), r.URL.Query()
 	exportFormat := strings.ToLower(strings.TrimSpace(q.Get("format")))
-	limit := -1 // WebUI 与导出默认返回全量明细，支持前端表格无限滚动与本地秒级筛选
+	limit := -1
 	if exportFormat == "" {
-		if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
-			if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 {
-				limit = parsed
-			}
+		if n, err := strconv.Atoi(strings.TrimSpace(q.Get("limit"))); err == nil && n > 0 {
+			limit = n
 		}
 	}
-
-	callerHost, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err != nil || callerHost == "" {
-		callerHost = strings.TrimSpace(r.RemoteAddr)
-	}
-
 	opts := audit.CollectOptions{
 		DeviceFilter: strings.TrimSpace(q.Get("device")),
 		OnlySuspect:  q.Get("suspicious") == "1" || q.Get("suspicious") == "true",
 		EnableAI:     q.Get("ai") == "1" || q.Get("ai") == "true" || exportFormat != "",
-		CallerIP:     callerHost,
-		Limit:        limit,
-		SortBy:       strings.ToLower(strings.TrimSpace(q.Get("sort"))),
-		SortAsc:      strings.EqualFold(strings.TrimSpace(q.Get("dir")), "asc"),
+		CallerIP:     httpx.RemoteHost(r), Limit: limit,
+		SortBy:  strings.ToLower(strings.TrimSpace(q.Get("sort"))),
+		SortAsc: strings.EqualFold(strings.TrimSpace(q.Get("dir")), "asc"),
 	}
-
 	var rep *audit.Report
-	if s.auditCache != nil && isDefaultWebUIAuditQuery(exportFormat, opts, q.Get("fresh") == "1") {
-		if cached, cErr := s.auditCache.Get(r.Context()); cErr == nil && cached != nil {
+	isDefQuery := q.Get("fresh") != "1" && exportFormat == "" && opts.DeviceFilter == "" && !opts.OnlySuspect && !opts.EnableAI && opts.Limit == -1 && !opts.SortAsc && (opts.SortBy == "" || opts.SortBy == "active")
+	if s.auditCache != nil && isDefQuery {
+		if cached, err := s.auditCache.Get(r.Context()); err == nil && cached != nil {
 			rep = cached
 		}
 	}
 	if rep == nil {
-		if s.auditCollector != nil {
-			rep = s.auditCollector.CollectWithConfig(r.Context(), cfg, opts)
-		} else {
-			rep = audit.NewCollector(cfg).Collect(r.Context(), opts)
-		}
+		rep = s.activeAuditCollector(cfg).CollectWithConfig(r.Context(), cfg, opts)
 	}
-
 	ts := time.Now().Format("20060102-150405")
 	switch exportFormat {
 	case "csv":
@@ -160,7 +139,6 @@ func (s *Server) handleAuditGet(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		_ = rep.WriteCSV(w)
-		return
 	case "json":
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Content-Disposition", `attachment; filename="singctl-audit-`+ts+`.json"`)
@@ -169,263 +147,134 @@ func (s *Server) handleAuditGet(w http.ResponseWriter, r *http.Request) {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(rep)
-		return
 	default:
-		writeJSON(w, http.StatusOK, rep)
+		httpx.WriteJSON(w, http.StatusOK, rep)
 	}
 }
 
-func (s *Server) newAuditEnforcer(cfg *config.Config) *audit.Enforcer {
-	enforcer := audit.NewEnforcer(cfg, s.opts.ConfigPath)
-	if strings.TrimSpace(s.opts.SingBoxConfigPath) != "" ||
-		strings.TrimSpace(s.opts.SingBoxWorkConfigPath) != "" ||
-		strings.TrimSpace(s.opts.AdGuardConfigPath) != "" {
-		enforcer.SetStoragePaths(s.opts.SingBoxConfigPath, s.opts.SingBoxWorkConfigPath, s.opts.AdGuardConfigPath)
-	}
-	return enforcer
+func (s *Server) finishAuditMutation(res any) (any, error) {
+	s.invalidateConfigStore()
+	s.invalidateIOSCache()
+	_ = daemon.NotifyReload()
+	return res, nil
 }
 
-type auditBlockRequest struct {
+func (s *Server) auditWritePrep(r *http.Request) error {
+	return s.auditGuardErr(r, "write", 120, "操作过于频繁，请稍后再试")
+}
+
+func (s *Server) runAuditEnforce(useSnap bool, fn func(*audit.Enforcer) (any, error)) (any, error) {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	var cfg *config.Config
+	if useSnap {
+		snap, err := s.loadConfigSnapshot()
+		if err != nil || snap == nil {
+			return nil, httpx.BadRequest("加载配置文件失败")
+		}
+		cfg = snap.Clone()
+	} else {
+		cfg = s.loadMutableConfig()
+	}
+	res, err := fn(s.newAuditEnforcer(cfg))
+	if err != nil {
+		return nil, httpx.BadRequest(err.Error())
+	}
+	return s.finishAuditMutation(res)
+}
+
+func (s *Server) handleAuditBlock(r *http.Request, req struct {
 	Target   string `json:"target"`
 	SourceIP string `json:"sourceIp"`
 	Reason   string `json:"reason"`
-}
-
-// handleAuditBlock 执行一键双层拉黑（Sing-Box 路由阻断 + AdGuard Home DNS 黑名单 + 立即掐断活跃连接）。
-func (s *Server) handleAuditBlock(w http.ResponseWriter, r *http.Request) {
-	if !s.auditLimiter.Allow(r, "write", 120) {
-		writeJSONError(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
-		return
-	}
-
-	var req auditBlockRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "无效的 JSON 请求体")
-		return
-	}
+}) (any, error) {
 	if strings.TrimSpace(req.Target) == "" {
-		writeJSONError(w, http.StatusBadRequest, "target 不能为空")
-		return
+		return nil, httpx.BadRequest("target 不能为空")
 	}
-
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
-
-	cfg := s.loadMutableConfig()
-
-	enforcer := s.newAuditEnforcer(cfg)
-	res, err := enforcer.Block(r.Context(), req.Target, req.SourceIP, req.Reason)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.invalidateConfigStore()
-	s.invalidateIOSCache()
-	_ = daemon.NotifyReload()
-	writeJSON(w, http.StatusOK, res)
-}
-
-type auditBlockBatchRequest struct {
-	Items []audit.BlockBatchItem `json:"items"`
-}
-
-// handleAuditBlockBatch 执行原子批量拉黑（单次持久化 + 单次 sing-box/DNS 热重载 + 存量连接批量斩断）。
-func (s *Server) handleAuditBlockBatch(w http.ResponseWriter, r *http.Request) {
-	if !s.auditLimiter.Allow(r, "write", 60) {
-		writeJSONError(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
-		return
-	}
-
-	var req auditBlockBatchRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "无效的 JSON 请求体")
-		return
-	}
-	if len(req.Items) == 0 {
-		writeJSONError(w, http.StatusBadRequest, "items 不能为空")
-		return
-	}
-	if len(req.Items) > 100 {
-		writeJSONError(w, http.StatusBadRequest, "单次批量拉黑最多支持 100 条目标")
-		return
-	}
-
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
-
-	cfg := s.loadMutableConfig()
-	enforcer := s.newAuditEnforcer(cfg)
-	res, err := enforcer.BlockBatch(r.Context(), req.Items)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.invalidateConfigStore()
-	s.invalidateIOSCache()
-	_ = daemon.NotifyReload()
-	writeJSON(w, http.StatusOK, res)
-}
-
-// handleAuditUnblock 从 Sing-Box 与 AdGuard Home DNS 黑名单中一键解封目标。
-func (s *Server) handleAuditUnblock(w http.ResponseWriter, r *http.Request) {
-	if !s.auditLimiter.Allow(r, "write", 120) {
-		writeJSONError(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
-		return
-	}
-
-	var req auditBlockRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "无效的 JSON 请求体")
-		return
-	}
-	if strings.TrimSpace(req.Target) == "" {
-		writeJSONError(w, http.StatusBadRequest, "target 不能为空")
-		return
-	}
-
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
-
-	snap, err := s.loadConfigSnapshot()
-	if err != nil || snap == nil {
-		writeJSONError(w, http.StatusBadRequest, "加载配置文件失败")
-		return
-	}
-	cfg := snap.Clone()
-
-	enforcer := s.newAuditEnforcer(cfg)
-	res, err := enforcer.Unblock(r.Context(), req.Target, req.SourceIP)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.invalidateConfigStore()
-	s.invalidateIOSCache()
-	_ = daemon.NotifyReload()
-	writeJSON(w, http.StatusOK, res)
-}
-
-type auditPCDNBlockRequest struct {
-	Enabled bool `json:"enabled"`
-}
-
-// handleAuditPCDNBlock 一键切换内置默认防 PCDN 规则集的开启/关闭状态（持久落盘并热重载 sing-box）。
-func (s *Server) handleAuditPCDNBlock(w http.ResponseWriter, r *http.Request) {
-	if !s.auditLimiter.Allow(r, "write", 120) {
-		writeJSONError(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
-		return
-	}
-
-	var req auditPCDNBlockRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "无效的 JSON 请求体")
-		return
-	}
-
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
-
-	cfg := s.loadMutableConfig()
-
-	enforcer := s.newAuditEnforcer(cfg)
-	res, err := enforcer.SetPCDNBlock(r.Context(), req.Enabled)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.invalidateConfigStore()
-	s.invalidateIOSCache()
-	_ = daemon.NotifyReload()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                true,
-		"pcdnBlockEnabled":  req.Enabled,
-		"target":            res.Target,
-		"configSaved":       res.ConfigSaved,
-		"singboxSynced":     res.SingBoxSynced,
-		"killedConnections": res.KilledConnections,
-		"message":           res.Message,
+	return s.runAuditEnforce(false, func(e *audit.Enforcer) (any, error) {
+		return e.Block(r.Context(), req.Target, req.SourceIP, req.Reason)
 	})
 }
 
-type auditWhitelistRequest struct {
-	Action string `json:"action"` // "add" | "remove"
-	Target string `json:"target"`
+func (s *Server) handleAuditBlockBatch(r *http.Request, req struct {
+	Items []audit.BlockBatchItem `json:"items"`
+}) (any, error) {
+	if len(req.Items) == 0 {
+		return nil, httpx.BadRequest("items 不能为空")
+	}
+	if len(req.Items) > 100 {
+		return nil, httpx.BadRequest("单次批量拉黑最多支持 100 条目标")
+	}
+	return s.runAuditEnforce(false, func(e *audit.Enforcer) (any, error) { return e.BlockBatch(r.Context(), req.Items) })
 }
 
-// handleAuditWhitelist 管理设备行为审计的信任放行白名单（写入 singctl.yaml audit.whitelist，0600 权限）。
-func (s *Server) handleAuditWhitelist(w http.ResponseWriter, r *http.Request) {
-	if !s.auditLimiter.Allow(r, "write", 120) {
-		writeJSONError(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
-		return
-	}
-
-	var req auditWhitelistRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "无效的 JSON 请求体")
-		return
-	}
+func (s *Server) handleAuditUnblock(r *http.Request, req struct {
+	Target   string `json:"target"`
+	SourceIP string `json:"sourceIp"`
+}) (any, error) {
 	if strings.TrimSpace(req.Target) == "" {
-		writeJSONError(w, http.StatusBadRequest, "target 不能为空")
-		return
+		return nil, httpx.BadRequest("target 不能为空")
 	}
+	return s.runAuditEnforce(true, func(e *audit.Enforcer) (any, error) { return e.Unblock(r.Context(), req.Target, req.SourceIP) })
+}
 
+func (s *Server) handleAuditPCDNBlock(r *http.Request, req struct {
+	Enabled bool `json:"enabled"`
+}) (any, error) {
+	return s.runAuditEnforce(false, func(e *audit.Enforcer) (any, error) {
+		res, err := e.SetPCDNBlock(r.Context(), req.Enabled)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"ok": true, "pcdnBlockEnabled": req.Enabled, "target": res.Target,
+			"configSaved": res.ConfigSaved, "singboxSynced": res.SingBoxSynced,
+			"killedConnections": res.KilledConnections, "message": res.Message,
+		}, nil
+	})
+}
+
+func (s *Server) handleAuditWhitelist(r *http.Request, req struct {
+	Action string `json:"action"`
+	Target string `json:"target"`
+}) (any, error) {
+	if strings.TrimSpace(req.Target) == "" {
+		return nil, httpx.BadRequest("target 不能为空")
+	}
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
-
 	cfg := s.loadMutableConfig()
 	oldManaged := singbox.EffectiveAdBlockWhitelist(cfg)
-
 	enforcer := audit.NewEnforcer(cfg, s.opts.ConfigPath)
-	action := strings.ToLower(cmp.Or(strings.TrimSpace(req.Action), "add"))
-	syncDomainWhitelist := func(target string, allow bool) {
-		dom, ok := singbox.NormalizeWhitelistDomain(target)
-		if !ok {
-			return
-		}
+	var normalized, msgPrefix string
+	var err error
+	var allow bool
+	switch strings.ToLower(cmp.Or(strings.TrimSpace(req.Action), "add")) {
+	case "add":
+		normalized, err = enforcer.WhitelistAdd(req.Target)
+		allow, msgPrefix = true, "已将 "+normalized+" 加入审计信任白名单 (自动豁免告警)"
+	case "remove", "delete", "rm":
+		normalized, err = enforcer.WhitelistRemove(req.Target)
+		allow, msgPrefix = false, "已将 "+normalized+" 移出审计信任白名单"
+	default:
+		return nil, httpx.BadRequest("不支持的 action 参数 (支持 add / remove)")
+	}
+	if err != nil {
+		return nil, httpx.BadRequest(err.Error())
+	}
+	s.invalidateConfigStore()
+	if dom, valid := singbox.NormalizeWhitelistDomain(normalized); valid {
 		if eng := s.newDNSRegistry(cfg).ActiveEngine(); eng != nil && eng.IsInstalled() {
-			if err := eng.SetWhitelist(r.Context(), dom, allow); err != nil {
-				logger.Warn("[Audit] 同步审计白名单至本地 DNS 引擎失败 (%s): %v", dom, err)
+			if wErr := eng.SetWhitelist(r.Context(), dom, allow); wErr != nil {
+				logger.Warn("[Audit] 同步审计白名单至本地 DNS 引擎失败 (%s): %v", dom, wErr)
 			}
 		}
-		newManaged := singbox.EffectiveAdBlockWhitelist(cfg)
-		if err := s.syncSingBoxAdBlockWhitelist(r.Context(), oldManaged, newManaged); err != nil {
-			logger.Warn("[Audit] 热同步审计白名单至 sing-box 失败 (%s): %v", dom, err)
+		if sErr := s.syncSingBoxAdBlockWhitelist(r.Context(), oldManaged, singbox.EffectiveAdBlockWhitelist(cfg)); sErr != nil {
+			logger.Warn("[Audit] 热同步审计白名单至 sing-box 失败 (%s): %v", dom, sErr)
 		}
 		_ = daemon.NotifyReload()
 	}
-
-	switch action {
-	case "add":
-		normalized, err := enforcer.WhitelistAdd(req.Target)
-		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		s.invalidateConfigStore()
-		syncDomainWhitelist(normalized, true)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":        true,
-			"target":    normalized,
-			"whitelist": cfg.Audit.Whitelist,
-			"message":   "已将 " + normalized + " 加入审计信任白名单 (自动豁免告警)",
-		})
-	case "remove", "delete", "rm":
-		normalized, err := enforcer.WhitelistRemove(req.Target)
-		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		s.invalidateConfigStore()
-		syncDomainWhitelist(normalized, false)
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":        true,
-			"target":    normalized,
-			"whitelist": cfg.Audit.Whitelist,
-			"message":   "已将 " + normalized + " 移出审计信任白名单",
-		})
-	default:
-		writeJSONError(w, http.StatusBadRequest, "不支持的 action 参数 (支持 add / remove)")
-	}
+	return map[string]any{"ok": true, "target": normalized, "whitelist": cfg.Audit.Whitelist, "message": msgPrefix}, nil
 }
 
 type auditAIConfigPayload struct {
@@ -435,183 +284,75 @@ type auditAIConfigPayload struct {
 	SuggestedLANURL string `json:"suggestedLanUrl,omitempty"`
 }
 
-// handleAuditAIConfigGet 返回当前配置的 AI 网关地址、密钥与模型（默认 antigravity/gemini-3.8-flash）。
-func (s *Server) handleAuditAIConfigGet(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAuditAIConfigGet(r *http.Request) (any, error) {
 	cfg := s.readConfigOrEmpty()
-
-	callerHost, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err != nil || callerHost == "" {
-		callerHost = strings.TrimSpace(r.RemoteAddr)
-	}
 	suggested := "http://127.0.0.1:3425/v1"
-	if ip := net.ParseIP(callerHost); ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
+	if ip := net.ParseIP(httpx.RemoteHost(r)); ip != nil && !ip.IsLoopback() && !ip.IsUnspecified() {
 		suggested = "http://" + net.JoinHostPort(ip.String(), "3425") + "/v1"
 	}
-
-	writeJSON(w, http.StatusOK, auditAIConfigPayload{
-		BaseURL:         strings.TrimSpace(cfg.Audit.AI.Endpoint),
-		APIKey:          strings.TrimSpace(cfg.Audit.AI.APIKey),
-		Model:           cmp.Or(strings.TrimSpace(cfg.Audit.AI.Model), "antigravity/gemini-3.8-flash"),
-		SuggestedLANURL: suggested,
-	})
+	return auditAIConfigPayload{
+		BaseURL: strings.TrimSpace(cfg.Audit.AI.Endpoint), APIKey: strings.TrimSpace(cfg.Audit.AI.APIKey),
+		Model: cmp.Or(strings.TrimSpace(cfg.Audit.AI.Model), "antigravity/gemini-3.8-flash"), SuggestedLANURL: suggested,
+	}, nil
 }
 
-// handleAuditAIConfigPost 保存用户自定义的 AI 网关请求地址 BaseURL、网关密钥与访问模型至 singctl.yaml (0600)。
-func (s *Server) handleAuditAIConfigPost(w http.ResponseWriter, r *http.Request) {
-	if !s.auditLimiter.Allow(r, "write", 120) {
-		writeJSONError(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
-		return
-	}
-
-	var req auditAIConfigPayload
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "无效的 JSON 请求体")
-		return
-	}
-
+func (s *Server) handleAuditAIConfigPost(_ *http.Request, req auditAIConfigPayload) (any, error) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
-
 	cfg := s.loadMutableConfig()
-
 	cfg.Audit.AI.Endpoint = strings.TrimSpace(req.BaseURL)
 	cfg.Audit.AI.APIKey = strings.TrimSpace(req.APIKey)
 	cfg.Audit.AI.Model = cmp.Or(strings.TrimSpace(req.Model), "antigravity/gemini-3.8-flash")
 	cfg.Audit.AI.Enabled = cfg.Audit.AI.Endpoint != "" || cfg.Audit.AI.APIKey != ""
-
 	if err := s.saveConfig(cfg); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "保存 AI 网关配置失败: "+err.Error())
-		return
+		return nil, httpx.Internal("保存 AI 网关配置失败: " + err.Error())
 	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"message": "AI 网关配置已保存生效",
-		"model":   cfg.Audit.AI.Model,
-	})
+	return map[string]any{"ok": true, "message": "AI 网关配置已保存生效", "model": cfg.Audit.AI.Model}, nil
 }
 
-// handleAuditAIModelsPost 动态连接用户填写（或自动探测）的 AI 网关拉取可用模型列表，失败时优雅降级供前端手动输入。
-func (s *Server) handleAuditAIModelsPost(w http.ResponseWriter, r *http.Request) {
-	if !s.auditLimiter.Allow(r, "write", 120) {
-		writeJSONError(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
-		return
+func (s *Server) handleAuditAIModelsPost(r *http.Request) (any, error) {
+	if err := s.auditWritePrep(r); err != nil {
+		return nil, err
 	}
-
 	var req struct {
 		BaseURL string `json:"baseUrl"`
 		APIKey  string `json:"apiKey"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
-
 	cfg := s.readConfigOrEmpty()
-
-	baseURL := strings.TrimSpace(req.BaseURL)
-	apiKey := strings.TrimSpace(req.APIKey)
+	baseURL, apiKey := strings.TrimSpace(req.BaseURL), strings.TrimSpace(req.APIKey)
 	if apiKey == "" && (baseURL == "" || baseURL == strings.TrimSpace(cfg.Audit.AI.Endpoint)) {
 		apiKey = strings.TrimSpace(cfg.Audit.AI.APIKey)
 	}
-
-	callerHost, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err != nil || callerHost == "" {
-		callerHost = strings.TrimSpace(r.RemoteAddr)
-	}
-
-	// 注意：此处若前端刻意清空了 BaseURL，则按空 BaseURL 走 :3425 自动探测，不被旧配置覆盖
-	aiCfg := config.AuditAIConfig{
-		Enabled:  true,
-		Endpoint: baseURL,
-		APIKey:   apiKey,
-	}
-	advisor := audit.NewAdvisor(aiCfg)
-	if baseURL == "" {
-		// 显式清空 Endpoint 以允许拉取默认探测网关模型（防止环境变量在用户自定义测探时干扰，但保留未填时的合理回退）
-	}
-	models, resolvedURL, fetchErr := advisor.FetchAvailableModels(r.Context(), callerHost)
+	models, resolvedURL, fetchErr := audit.NewAdvisor(config.AuditAIConfig{Enabled: true, Endpoint: baseURL, APIKey: apiKey}).FetchAvailableModels(r.Context(), httpx.RemoteHost(r))
 	if fetchErr != nil || len(models) == 0 {
 		errMsg := "未能自动获取模型列表，请手动填写模型名称"
 		if fetchErr != nil {
 			errMsg = fetchErr.Error()
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":     false,
-			"models": []string{},
-			"error":  errMsg,
-		})
-		return
+		return map[string]any{"ok": false, "models": []string{}, "error": errMsg}, nil
 	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"models":      models,
-		"resolvedUrl": resolvedURL,
-	})
+	return map[string]any{"ok": true, "models": models, "resolvedUrl": resolvedURL}, nil
 }
 
-type auditAIReviewRequest struct {
+func (s *Server) handleAuditAIReviewPost(r *http.Request, req struct {
 	Flows []audit.FlowRecord `json:"flows"`
 	Force bool               `json:"force,omitempty"`
-}
-
-// handleAuditAIReviewPost 针对前端传入的一批连接记录（最多 12 条/批）执行 L2 AI 深度研判，支持全量渐进式分批点亮与单行按需研判。
-func (s *Server) handleAuditAIReviewPost(w http.ResponseWriter, r *http.Request) {
-	if !s.auditLimiter.Allow(r, "ai", 300) {
-		writeJSONError(w, http.StatusTooManyRequests, "AI 研判请求过于频繁，请稍后再试")
-		return
-	}
-
-	var req auditAIReviewRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "无效的 JSON 请求体")
-		return
-	}
-
-	cfg := s.readConfigOrEmpty()
-
-	callerHost, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err != nil || callerHost == "" {
-		callerHost = strings.TrimSpace(r.RemoteAddr)
-	}
-
-	advisor := audit.NewAdvisor(cfg.Audit.AI)
-	results, usedRemote := advisor.ReviewFlowBatch(r.Context(), req.Flows, callerHost, req.Force)
+}) (any, error) {
+	results, usedRemote := audit.NewAdvisor(s.readConfigOrEmpty().Audit.AI).ReviewFlowBatch(r.Context(), req.Flows, httpx.RemoteHost(r), req.Force)
 	s.invalidateAuditCache()
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":         true,
-		"usedRemote": usedRemote,
-		"results":    results,
-	})
+	return map[string]any{"ok": true, "usedRemote": usedRemote, "results": results}, nil
 }
 
-// handleAuditCloseConnections 临时断开单条流或全部活跃连接，促使客户端立即重新握手走新节点或策略组。
-func (s *Server) handleAuditCloseConnections(w http.ResponseWriter, r *http.Request) {
-	if !s.auditLimiter.Allow(r, "write", 120) {
-		writeJSONError(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
-		return
-	}
-
-	var req audit.CloseConnectionsRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "无效的 JSON 请求体")
-		return
-	}
+func (s *Server) handleAuditCloseConnections(r *http.Request, req audit.CloseConnectionsRequest) (any, error) {
 	if !req.All && len(req.ConnIDs) == 0 && strings.TrimSpace(req.Target) == "" {
-		writeJSONError(w, http.StatusBadRequest, "请指定要断开的连接 ID、目标域名或 all=true")
-		return
+		return nil, httpx.BadRequest("请指定要断开的连接 ID、目标域名或 all=true")
 	}
-
-	collector := s.auditCollector
-	if collector == nil {
-		collector = audit.NewCollector(nil)
-	}
-	res, err := collector.CloseConnections(r.Context(), req)
+	res, err := s.activeAuditCollector(nil).CloseConnections(r.Context(), req)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "断开活跃连接失败: "+err.Error())
-		return
+		return nil, httpx.BadGateway("断开活跃连接失败: " + err.Error())
 	}
 	s.invalidateAuditCache()
-
 	msg := "已触发断开所有活跃连接，后续请求将重新选路"
 	if !res.All {
 		if res.Closed > 0 {
@@ -620,68 +361,35 @@ func (s *Server) handleAuditCloseConnections(w http.ResponseWriter, r *http.Requ
 			msg = "相关连接已自然结束或关闭"
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"closed":  res.Closed,
-		"all":     res.All,
-		"message": msg,
-	})
+	return map[string]any{"ok": true, "closed": res.Closed, "all": res.All, "message": msg}, nil
 }
 
-type auditThrottleRequest struct {
+func (s *Server) handleAuditThrottle(r *http.Request, req struct {
 	Target   string `json:"target"`
 	Port     int    `json:"port"`
 	RateKBps int    `json:"rateKbps"`
 	Comment  string `json:"comment"`
-}
-
-// handleAuditThrottle 配置单目标“限速不拉黑”策略（rateKbps <= 0 解除限速），落盘 0600 并实时下发 nftables 隔离限速表。
-func (s *Server) handleAuditThrottle(w http.ResponseWriter, r *http.Request) {
-	if !s.auditLimiter.Allow(r, "write", 120) {
-		writeJSONError(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
-		return
-	}
-
-	var req auditThrottleRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "无效的 JSON 请求体")
-		return
-	}
-
+}) (any, error) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
-
 	cfg := s.loadMutableConfig()
-
 	normTarget, _, err := audit.NormalizeThrottleTarget(cfg, req.Target, req.Port)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
+		return nil, httpx.BadRequest(err.Error())
 	}
-
-	action := "throttled"
-	var msg string
+	action, msg := "throttled", ""
 	if req.RateKBps <= 0 {
 		action = "removed"
-		removed := audit.RemoveThrottleRule(cfg, normTarget, req.Port)
-		if !removed && req.Port > 0 {
-			removed = audit.RemoveThrottleRule(cfg, normTarget, 0)
-		}
+		removed := audit.RemoveThrottleRule(cfg, normTarget, req.Port) || (req.Port > 0 && audit.RemoveThrottleRule(cfg, normTarget, 0))
 		if removed {
 			msg = "已解除 " + normTarget + " 的上行限速"
 		} else {
 			msg = normTarget + " 当前未启用上行限速"
 		}
 	} else {
-		rule, err := audit.UpsertThrottleRule(cfg, config.AuditThrottleRule{
-			Target:   normTarget,
-			Port:     req.Port,
-			RateKBps: req.RateKBps,
-			Comment:  strings.TrimSpace(req.Comment),
-		})
+		rule, err := audit.UpsertThrottleRule(cfg, config.AuditThrottleRule{Target: normTarget, Port: req.Port, RateKBps: req.RateKBps, Comment: strings.TrimSpace(req.Comment)})
 		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
+			return nil, httpx.BadRequest(err.Error())
 		}
 		portSuffix := ""
 		if rule.Port > 0 {
@@ -689,70 +397,261 @@ func (s *Server) handleAuditThrottle(w http.ResponseWriter, r *http.Request) {
 		}
 		msg = "已设置 " + rule.Target + portSuffix + " 上行限速 " + strconv.Itoa(rule.RateKBps) + " KB/s（不断网）"
 	}
-
 	if strings.TrimSpace(s.opts.ConfigPath) != "" {
 		if saveErr := s.saveConfig(cfg); saveErr != nil {
-			writeJSONError(w, http.StatusInternalServerError, "保存配置失败: "+saveErr.Error())
-			return
+			return nil, httpx.Internal("保存配置失败: " + saveErr.Error())
 		}
 	}
-
 	applyRes := audit.ApplyThrottleRules(r.Context(), cfg)
 	if applyRes.Message != "" {
-		msg = msg + "；" + applyRes.Message
+		msg += "；" + applyRes.Message
 	}
 	_ = daemon.NotifyReload()
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"action":      action,
-		"target":      normTarget,
-		"port":        req.Port,
-		"rateKbps":    req.RateKBps,
-		"throttles":   cfg.Audit.Throttles,
-		"applyResult": applyRes,
-		"message":     msg,
-	})
+	return map[string]any{
+		"ok": true, "action": action, "target": normTarget, "port": req.Port,
+		"rateKbps": req.RateKBps, "throttles": cfg.Audit.Throttles, "applyResult": applyRes, "message": msg,
+	}, nil
 }
 
-type auditDeviceAccessRequest struct {
+func (s *Server) handleAuditDeviceAccess(r *http.Request, req struct {
 	DeviceIP      string `json:"deviceIp"`
 	AllowOverseas *bool  `json:"allowOverseas"`
-}
-
-// handleAuditDeviceAccess 切换单个局域网设备的外网分流权限（true=正常分流, false=强制全部走 Direct + dns_local）。
-func (s *Server) handleAuditDeviceAccess(w http.ResponseWriter, r *http.Request) {
-	if !s.auditLimiter.Allow(r, "write", 120) {
-		writeJSONError(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
-		return
+}) (any, error) {
+	if req.AllowOverseas == nil {
+		return nil, httpx.BadRequest("请求参数无效：缺少 deviceIp 或 allowOverseas 布尔开关")
 	}
-
-	var req auditDeviceAccessRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || req.AllowOverseas == nil {
-		writeJSONError(w, http.StatusBadRequest, "请求参数无效：缺少 deviceIp 或 allowOverseas 布尔开关")
-		return
-	}
-
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
-
 	cfg := s.loadMutableConfig()
-	enforcer := s.newAuditEnforcer(cfg)
-	res, err := enforcer.SetDeviceOverseasAccess(r.Context(), req.DeviceIP, *req.AllowOverseas)
+	res, err := s.newAuditEnforcer(cfg).SetDeviceOverseasAccess(r.Context(), req.DeviceIP, *req.AllowOverseas)
 	if err != nil {
 		if res != nil && res.ConfigSaved && s.cfgStore != nil {
 			s.cfgStore.Set(cfg)
 		} else {
 			s.invalidateConfigStore()
 		}
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
+		return nil, httpx.BadRequest(err.Error())
 	}
-
 	if s.cfgStore != nil {
 		s.cfgStore.Set(cfg)
 	}
 	s.invalidateIOSCache()
 	_ = daemon.NotifyReload()
-	writeJSON(w, http.StatusOK, res)
+	return res, nil
+}
+
+func parseProfileRange(raw string) audit.DeviceProfileRange {
+	if strings.EqualFold(strings.TrimSpace(raw), string(audit.ProfileRange7d)) {
+		return audit.ProfileRange7d
+	}
+	return audit.ProfileRange24h
+}
+
+func (s *Server) handleAuditDeviceProfileGet(r *http.Request) (any, error) {
+	if err := s.auditGuardErr(r, "read", 180, "请求过于频繁或触发反爬虫保护，请稍后再试"); err != nil {
+		return nil, err
+	}
+	q := r.URL.Query()
+	rawIP := strings.TrimSpace(q.Get("ip"))
+	if net.ParseIP(rawIP) == nil {
+		return nil, httpx.BadRequest("请提供有效的局域网设备 IP (?ip=...)")
+	}
+	cfg := s.readConfigOrEmpty()
+	return s.activeAuditCollector(cfg).BuildDeviceProfile(r.Context(), cfg, rawIP, parseProfileRange(q.Get("range"))), nil
+}
+
+func (s *Server) handleAuditDeviceProfileAIPost(r *http.Request, req struct {
+	DeviceIP string `json:"deviceIp"`
+	Range    string `json:"range,omitempty"`
+}) (any, error) {
+	rawIP := strings.TrimSpace(req.DeviceIP)
+	if net.ParseIP(rawIP) == nil {
+		return nil, httpx.BadRequest("请提供有效的局域网设备 IP")
+	}
+	cfg := s.readConfigOrEmpty()
+	prof := s.activeAuditCollector(cfg).BuildDeviceProfile(r.Context(), cfg, rawIP, parseProfileRange(req.Range))
+	return audit.NewAdvisor(cfg.Audit.AI).SummarizeDeviceProfile(r.Context(), prof, httpx.RemoteHost(r)), nil
+}
+
+var (
+	tsRouteCGNAT = netip.MustParsePrefix("100.64.0.0/10")
+	tsRouteULA6  = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+)
+
+func validateRouteRuleSafety(rule config.TrafficCustomRule) error {
+	if audit.IsProtectedBootstrapDomain(rule.Target) {
+		return errors.New("受核心防断网基础设施保护，禁止修改此域名出口")
+	}
+	if rule.MatchType == config.TrafficMatchIPCIDR {
+		pfx, err := netip.ParsePrefix(rule.Target)
+		if err != nil {
+			return errors.New("无效的 IP/CIDR 目标")
+		}
+		addr := pfx.Addr().Unmap()
+		if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() || tsRouteCGNAT.Overlaps(pfx) || tsRouteULA6.Overlaps(pfx) {
+			return errors.New("禁止对内网、环回、组网隧道或保留地址段覆盖分流出口")
+		}
+		for _, protIP := range audit.ProtectedBootstrapIPs {
+			if pAddr, pErr := netip.ParseAddr(protIP); pErr == nil && pfx.Contains(pAddr.Unmap()) {
+				return errors.New("受核心引导 DNS 基础设施保护，禁止修改 " + protIP + " 出口")
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) validateRouteOutboundAgainstLiveSB(outbound string) (string, error) {
+	rawSBBytes, sbErr := os.ReadFile(s.sbConfigPath())
+	rawSB := string(rawSBBytes)
+	if sbErr != nil || strings.TrimSpace(rawSB) == "" {
+		return outbound, nil
+	}
+	groups, directTag := singbox.InspectClientRoutingOutbounds(rawSB)
+	if strings.EqualFold(outbound, config.TrafficOutboundDirect) || (directTag != "" && strings.EqualFold(outbound, directTag)) {
+		return config.TrafficOutboundDirect, nil
+	}
+	for _, g := range groups {
+		if g.Tag == outbound {
+			return outbound, nil
+		}
+	}
+	return "", errors.New("当前 sing-box 配置中不存在策略组: " + outbound)
+}
+
+func (s *Server) closeSwitchedConnections(ctx context.Context, cfg *config.Config, target, matchType, sourceIP, connTarget string, closeFlag *bool) int {
+	if closeFlag != nil && !*closeFlag {
+		return 0
+	}
+	collector, matchSuffix, closedTotal := s.activeAuditCollector(cfg), matchType == config.TrafficMatchDomainSuffix, 0
+	if res, err := collector.CloseConnections(ctx, audit.CloseConnectionsRequest{Target: target, MatchSuffix: matchSuffix, DeviceIP: sourceIP}); err == nil {
+		closedTotal += res.Closed
+	}
+	ct := strings.TrimSpace(connTarget)
+	if ct != "" && !strings.EqualFold(ct, target) && !(matchSuffix && strings.HasSuffix(strings.ToLower(strings.TrimSuffix(ct, ".")), "."+strings.ToLower(target))) {
+		if res2, err := collector.CloseConnections(ctx, audit.CloseConnectionsRequest{Target: ct, DeviceIP: sourceIP}); err == nil {
+			closedTotal += res2.Closed
+		}
+	}
+	return closedTotal
+}
+
+type routeRuleTxTarget struct {
+	target, matchType, sourceIP string
+	changed                     bool
+}
+
+func (s *Server) finishRouteRuleTx(ctx context.Context, saveErrPrefix string, liveGuard bool, connTarget string, closeFlag *bool, mutate func(*config.Config) (routeRuleTxTarget, error)) (cfg *config.Config, res routeRuleTxTarget, applied bool, closedCount int, liveJSON string, err error) {
+	var prevRules []config.TrafficCustomRule
+	cfg, err = s.updateConfigTx(configTxOptions{
+		InvalidateIOS: true, SaveErrPrefix: saveErrPrefix,
+		LiveApply: func(cfg *config.Config) error {
+			if liveGuard && !res.changed {
+				rawSBBytes, _ := os.ReadFile(s.sbConfigPath())
+				liveJSON = string(rawSBBytes)
+				return nil
+			}
+			var applyErr error
+			applied, liveJSON, applyErr = s.compileAndApplyTrafficRouting(ctx, prevRules, cfg)
+			return applyErr
+		},
+	}, func(cfg *config.Config) error {
+		prevRules = slices.Clone(cfg.TrafficRouting.Rules)
+		var mErr error
+		if res, mErr = mutate(cfg); mErr != nil {
+			return mErr
+		}
+		cfg.TrafficRouting = cfg.TrafficRouting.Normalized()
+		return nil
+	})
+	if err != nil {
+		return
+	}
+	if res.changed {
+		closedCount = s.closeSwitchedConnections(ctx, cfg, res.target, res.matchType, res.sourceIP, connTarget, closeFlag)
+		s.invalidateAuditCache()
+		_ = daemon.NotifyReload()
+	}
+	return
+}
+
+func (s *Server) handleAuditRouteRuleUpsert(r *http.Request, req struct {
+	Target           string `json:"target"`
+	MatchType        string `json:"matchType,omitempty"`
+	Outbound         string `json:"outbound"`
+	SourceIP         string `json:"sourceIp,omitempty"`
+	Note             string `json:"note,omitempty"`
+	ConnTarget       string `json:"connTarget,omitempty"`
+	CloseConnections *bool  `json:"closeConnections,omitempty"`
+}) (any, error) {
+	cand, err := config.NormalizeTrafficCustomRule(config.TrafficCustomRule{
+		Target: req.Target, MatchType: req.MatchType, Outbound: req.Outbound, SourceIP: req.SourceIP, Note: req.Note,
+	})
+	if err != nil {
+		return nil, httpx.BadRequest(err.Error())
+	}
+	if err := validateRouteRuleSafety(cand); err != nil {
+		return nil, httpx.BadRequest(err.Error())
+	}
+	var savedRule config.TrafficCustomRule
+	cfg, _, applied, closedCount, liveJSON, txErr := s.finishRouteRuleTx(r.Context(), "保存自定义分流规则失败: ", false, req.ConnTarget, req.CloseConnections, func(cfg *config.Config) (routeRuleTxTarget, error) {
+		canonOut, obErr := s.validateRouteOutboundAgainstLiveSB(cand.Outbound)
+		if obErr != nil {
+			return routeRuleTxTarget{}, httpx.BadRequest(obErr.Error())
+		}
+		cand.Outbound = canonOut
+		var uErr error
+		if savedRule, uErr = cfg.TrafficRouting.UpsertRule(cand); uErr != nil {
+			return routeRuleTxTarget{}, httpx.BadRequest(uErr.Error())
+		}
+		return routeRuleTxTarget{target: savedRule.Target, matchType: savedRule.MatchType, sourceIP: savedRule.SourceIP, changed: true}, nil
+	})
+	if txErr != nil {
+		return nil, txErr
+	}
+	report := singbox.BuildClientRoutingReport(cfg, liveJSON)
+	destLabel := savedRule.Outbound
+	if destLabel == config.TrafficOutboundDirect && report.DirectTag != "" {
+		destLabel = "直连 (" + report.DirectTag + ")"
+	}
+	suffix := "，已保存（将在下次生成配置时生效）"
+	if applied {
+		suffix = "，并已热重载生效"
+	}
+	return map[string]any{
+		"ok": true, "applied": applied, "closedConnections": closedCount, "rule": savedRule,
+		"rules": report.CustomRules, "report": report, "message": "已固定 " + savedRule.Target + " → " + destLabel + suffix,
+	}, nil
+}
+
+func (s *Server) handleAuditRouteRuleDelete(r *http.Request, req struct {
+	Target           string `json:"target"`
+	MatchType        string `json:"matchType,omitempty"`
+	SourceIP         string `json:"sourceIp,omitempty"`
+	CloseConnections *bool  `json:"closeConnections,omitempty"`
+}) (any, error) {
+	normCand, err := config.NormalizeTrafficCustomRule(config.TrafficCustomRule{
+		Target: req.Target, MatchType: req.MatchType, Outbound: config.TrafficOutboundDirect, SourceIP: req.SourceIP,
+	})
+	if err != nil {
+		return nil, httpx.BadRequest(err.Error())
+	}
+	cfg, res, applied, closedCount, liveJSON, txErr := s.finishRouteRuleTx(r.Context(), "删除自定义分流规则失败: ", true, "", req.CloseConnections,
+		func(cfg *config.Config) (routeRuleTxTarget, error) {
+			return routeRuleTxTarget{
+				target: normCand.Target, matchType: normCand.MatchType, sourceIP: normCand.SourceIP,
+				changed: cfg.TrafficRouting.RemoveRule(normCand.Target, normCand.MatchType, normCand.SourceIP),
+			}, nil
+		})
+	if txErr != nil {
+		return nil, txErr
+	}
+	report := singbox.BuildClientRoutingReport(cfg, liveJSON)
+	msg := "未找到匹配的自定义出口规则"
+	if res.changed {
+		msg = "已恢复 " + normCand.Target + " 默认分流"
+	}
+	return map[string]any{
+		"ok": true, "removed": res.changed, "applied": applied, "closedConnections": closedCount,
+		"rules": report.CustomRules, "report": report, "message": msg,
+	}, nil
 }

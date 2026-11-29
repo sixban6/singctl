@@ -11,15 +11,12 @@ import (
 	"strings"
 )
 
-// Runner 抽象带标准输入的防火墙命令执行契约，便于单测注入零宿主机污染替身。
 type Runner interface {
 	RunStdin(ctx context.Context, stdin, name string, args ...string) ([]byte, error)
 }
 
-// ExecRunner 是基于标准库 os/exec 的默认防火墙命令执行器。
 type ExecRunner struct{}
 
-// RunStdin 通过 stdin 向目标命令投喂批处理脚本并返回合并输出。
 func (ExecRunner) RunStdin(ctx context.Context, stdin, name string, args ...string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -44,8 +41,7 @@ func effectiveRunner(r Runner) Runner {
 }
 
 func validateFamilyAndTable(family, tableName string) error {
-	f := strings.TrimSpace(family)
-	if !slices.Contains(validNFTFamilies, f) {
+	if !slices.Contains(validNFTFamilies, strings.TrimSpace(family)) {
 		return fmt.Errorf("fwtx: unsupported nftables family %q", family)
 	}
 	if !validTableNameRe.MatchString(tableName) {
@@ -54,13 +50,6 @@ func validateFamilyAndTable(family, tableName string) error {
 	return nil
 }
 
-// WrapAtomicNFTTable 将声明式 `table <family> <name> { ... }` 脚本幂等包装为单批次无空窗事务：
-//
-//	add table <family> <name>
-//	flush table <family> <name>
-//	table <family> <name> { ... }
-//
-// 确保单次 `nft -f` 提交在同一内核 NFNL_MSG_BATCH 内完成建表、清旧与重载，切换空窗严格为 0ms。
 func WrapAtomicNFTTable(family, tableName, tableDecl string) (string, error) {
 	if err := validateFamilyAndTable(family, tableName); err != nil {
 		return "", err
@@ -73,33 +62,24 @@ func WrapAtomicNFTTable(family, tableName, tableDecl string) (string, error) {
 	if !strings.Contains(trimmed, tableToken) {
 		return "", fmt.Errorf("fwtx: declaration missing %q", tableToken)
 	}
-
-	addLine := "add " + tableToken
-	flushLine := "flush " + tableToken
-
-	var preservedShebang string
+	addLine, flushLine := "add "+tableToken, "flush "+tableToken
+	var shebang string
 	var bodyLines []string
 	for line := range strings.SplitSeq(strings.ReplaceAll(tableDecl, "\r\n", "\n"), "\n") {
 		trimLine := strings.TrimSpace(line)
-		if preservedShebang == "" && len(bodyLines) == 0 && strings.HasPrefix(trimLine, "#!") {
-			preservedShebang = trimLine
+		if shebang == "" && len(bodyLines) == 0 && strings.HasPrefix(trimLine, "#!") {
+			shebang = trimLine
 			continue
 		}
-		if trimLine == addLine || trimLine == flushLine {
-			continue
+		if trimLine != addLine && trimLine != flushLine {
+			bodyLines = append(bodyLines, line)
 		}
-		bodyLines = append(bodyLines, line)
 	}
-
 	var b strings.Builder
-	if preservedShebang != "" {
-		b.WriteString(preservedShebang)
-		b.WriteByte('\n')
+	if shebang != "" {
+		b.WriteString(shebang + "\n")
 	}
-	b.WriteString(addLine)
-	b.WriteByte('\n')
-	b.WriteString(flushLine)
-	b.WriteByte('\n')
+	b.WriteString(addLine + "\n" + flushLine + "\n")
 	body := strings.TrimLeft(strings.Join(bodyLines, "\n"), "\n")
 	b.WriteString(body)
 	if !strings.HasSuffix(body, "\n") {
@@ -108,7 +88,6 @@ func WrapAtomicNFTTable(family, tableName, tableDecl string) (string, error) {
 	return b.String(), nil
 }
 
-// ApplyAtomicNFT 通过标准输入向 `nft` 提交单流原子事务；checkFirst=true 时先执行 `nft -c -f -` 干跑校验。
 func ApplyAtomicNFT(ctx context.Context, runner Runner, script string, checkFirst bool) error {
 	if strings.TrimSpace(script) == "" {
 		return fmt.Errorf("fwtx: empty nftables batch script")
@@ -125,13 +104,11 @@ func ApplyAtomicNFT(ctx context.Context, runner Runner, script string, checkFirs
 	return nil
 }
 
-// DeleteNFTTableIdempotent 幂等删除指定 nftables 表（表不存在时静默返回 nil）。
 func DeleteNFTTableIdempotent(ctx context.Context, runner Runner, family, tableName string) error {
 	if err := validateFamilyAndTable(family, tableName); err != nil {
 		return err
 	}
-	r := effectiveRunner(runner)
-	out, err := r.RunStdin(ctx, "", "nft", "delete", "table", family, tableName)
+	out, err := effectiveRunner(runner).RunStdin(ctx, "", "nft", "delete", "table", family, tableName)
 	if err == nil {
 		return nil
 	}
@@ -142,7 +119,6 @@ func DeleteNFTTableIdempotent(ctx context.Context, runner Runner, family, tableN
 	return fmt.Errorf("nftables delete table %s %s failed: %w (%s)", family, tableName, err, strings.TrimSpace(string(out)))
 }
 
-// ApplyIPTablesRestoreNoFlush 通过 `iptables-restore --noflush` / `ip6tables-restore --noflush` 单次事务提交隔离链规则。
 func ApplyIPTablesRestoreNoFlush(ctx context.Context, runner Runner, ipv6 bool, batch string, testFirst bool) error {
 	if strings.TrimSpace(batch) == "" {
 		return fmt.Errorf("fwtx: empty iptables-restore batch")
@@ -157,7 +133,6 @@ func ApplyIPTablesRestoreNoFlush(ctx context.Context, runner Runner, ipv6 bool, 
 	if !hasCommit {
 		return fmt.Errorf("fwtx: iptables-restore batch missing COMMIT line")
 	}
-
 	bin := "iptables-restore"
 	if ipv6 {
 		bin = "ip6tables-restore"
@@ -168,7 +143,6 @@ func ApplyIPTablesRestoreNoFlush(ctx context.Context, runner Runner, ipv6 bool, 
 			return fmt.Errorf("%s syntax test failed: %w (%s)", bin, err, strings.TrimSpace(string(out)))
 		}
 	}
-
 	out, err := r.RunStdin(ctx, batch, bin, "--noflush", "-w", "5")
 	if err == nil {
 		return nil

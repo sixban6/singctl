@@ -3,7 +3,6 @@ package audit
 
 import (
 	"math"
-	"net"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -32,23 +31,32 @@ type AxisProjector interface {
 }
 
 type blockedRulesetRef struct {
-	srcCIDR string
-	tag     string
+	srcPrefix netip.Prefix
+	hasSrc    bool
+	tag       string
 }
 
 type blockedCIDRRef struct {
-	srcCIDR string
-	prefix  netip.Prefix
+	srcPrefix netip.Prefix
+	hasSrc    bool
+	prefix    netip.Prefix
 }
 
 // NonlinearEngine 实现多维特征交叉与非线性风险评估引擎。
 type NonlinearEngine struct {
 	detectors       []Detector
 	trustedDomains  map[string]struct{}
-	trustedCIDRs    []*net.IPNet
-	blockedKeys     map[string]struct{}
+	trustedCIDRs    []netip.Prefix
+	blockedGlobal   map[string]struct{}
+	blockedBySrcIP  map[netip.Addr]map[string]struct{}
+	blockedBySrcNet []blockedSrcTarget
 	blockedCIDRs    []blockedCIDRRef
 	blockedRulesets []blockedRulesetRef
+}
+
+type blockedSrcTarget struct {
+	srcPrefix netip.Prefix
+	target    string
 }
 
 var defaultTrustedDomains = []string{
@@ -130,14 +138,53 @@ var pcdnLabelExactTokens = map[string]struct{}{
 	"hcdn": {}, "tcdn": {}, "stun": {},
 }
 
+func hasDomainSuffix(d, suffix string) bool {
+	return len(d) > len(suffix) && d[len(d)-len(suffix)-1] == '.' && d[len(d)-len(suffix):] == suffix
+}
+
+func toLowerASCIIFast(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || c >= 0x80 {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
+func isSimpleNormalizedDomainOrIP(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'A' && c <= 'Z') || c <= ' ' || c == '/' || c == ':' || c == '[' || c == ']' || c == '*' || c == '^' || c == '|' || c >= 0x80 {
+			return false
+		}
+	}
+	return raw[0] != '.'
+}
+
+func normalizeTargetFast(raw string) (string, bool) {
+	if isSimpleNormalizedDomainOrIP(raw) {
+		if _, err := netip.ParseAddr(raw); err != nil {
+			return raw, false
+		}
+	}
+	return singbox.NormalizeBlockTarget(raw)
+}
+
 // matchPCDNDomain 精确识别商业 PCDN/MCDN 调度与节点域名，避免裸子串误伤常规合法域名。
 func matchPCDNDomain(target string) (bool, string) {
-	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(target)), ".")
-	if d == "" || net.ParseIP(strings.Trim(d, "[]")) != nil {
+	d := strings.TrimSuffix(toLowerASCIIFast(strings.TrimSpace(target)), ".")
+	if d == "" {
+		return false, ""
+	}
+	if _, err := netip.ParseAddr(strings.Trim(d, "[]")); err == nil {
 		return false, ""
 	}
 	for _, p := range nonPCDNPureCDNParents {
-		if d == p || strings.HasSuffix(d, "."+p) {
+		if d == p || hasDomainSuffix(d, p) {
 			return false, ""
 		}
 	}
@@ -179,8 +226,9 @@ var iotDeviceKeywords = []string{
 // NewNonlinearEngine 根据当前 singctl 配置初始化非线性风险评估引擎。
 func NewNonlinearEngine(cfg *config.Config) *NonlinearEngine {
 	eng := &NonlinearEngine{
-		trustedDomains: make(map[string]struct{}),
-		blockedKeys:    make(map[string]struct{}),
+		trustedDomains: make(map[string]struct{}, len(defaultTrustedDomains)+8),
+		blockedGlobal:  make(map[string]struct{}),
+		blockedBySrcIP: make(map[netip.Addr]map[string]struct{}),
 		detectors: []Detector{
 			&uploadAsymmetryDetector{},
 			&directIPUploadDetector{},
@@ -201,8 +249,8 @@ func seedTrustedBaseline(eng *NonlinearEngine, cfg *config.Config) {
 		eng.addTrustedEntry(d)
 	}
 	for _, cidr := range []string{"100.64.0.0/10", "127.0.0.0/8", "::1/128"} {
-		if _, ipNet, err := net.ParseCIDR(cidr); err == nil {
-			eng.trustedCIDRs = append(eng.trustedCIDRs, ipNet)
+		if p, err := netip.ParsePrefix(cidr); err == nil {
+			eng.trustedCIDRs = append(eng.trustedCIDRs, p.Masked())
 		}
 	}
 	if cfg == nil {
@@ -226,6 +274,24 @@ func seedTrustedBaseline(eng *NonlinearEngine, cfg *config.Config) {
 	}
 }
 
+func (e *NonlinearEngine) addBlockedKey(srcPrefix netip.Prefix, hasSrc bool, target string) {
+	if !hasSrc {
+		e.blockedGlobal[target] = struct{}{}
+		return
+	}
+	if srcPrefix.IsSingleIP() {
+		addr := srcPrefix.Addr().Unmap()
+		m := e.blockedBySrcIP[addr]
+		if m == nil {
+			m = make(map[string]struct{}, 4)
+			e.blockedBySrcIP[addr] = m
+		}
+		m[target] = struct{}{}
+		return
+	}
+	e.blockedBySrcNet = append(e.blockedBySrcNet, blockedSrcTarget{srcPrefix: srcPrefix, target: target})
+}
+
 func indexEffectiveBlockRules(eng *NonlinearEngine, cfg *config.Config) {
 	for _, b := range singbox.EffectiveBlockRules(cfg) {
 		target, isIPTarget := singbox.NormalizeBlockTarget(b.Target)
@@ -233,21 +299,23 @@ func indexEffectiveBlockRules(eng *NonlinearEngine, cfg *config.Config) {
 			continue
 		}
 		src := singbox.NormalizeSourceIPCIDR(b.SourceIP)
+		srcPrefix, hasSrc := parseAuditIPPrefix(src)
 		if strings.HasPrefix(target, "ruleset:") {
 			eng.blockedRulesets = append(eng.blockedRulesets, blockedRulesetRef{
-				srcCIDR: src,
-				tag:     strings.TrimPrefix(target, "ruleset:"),
+				srcPrefix: srcPrefix,
+				hasSrc:    hasSrc,
+				tag:       strings.TrimPrefix(target, "ruleset:"),
 			})
 			continue
 		}
 		if isIPTarget {
 			if prefix, ok := parseAuditIPPrefix(target); ok && !prefix.IsSingleIP() {
-				eng.blockedCIDRs = append(eng.blockedCIDRs, blockedCIDRRef{srcCIDR: src, prefix: prefix})
+				eng.blockedCIDRs = append(eng.blockedCIDRs, blockedCIDRRef{srcPrefix: srcPrefix, hasSrc: hasSrc, prefix: prefix})
 			}
 		}
-		eng.blockedKeys[src+"|"+target] = struct{}{}
+		eng.addBlockedKey(srcPrefix, hasSrc, target)
 		if plainIP := strings.TrimSuffix(strings.TrimSuffix(target, "/32"), "/128"); plainIP != target {
-			eng.blockedKeys[src+"|"+plainIP] = struct{}{}
+			eng.addBlockedKey(srcPrefix, hasSrc, plainIP)
 		}
 	}
 }
@@ -265,8 +333,8 @@ func (e *NonlinearEngine) addTrustedEntry(raw string) {
 		return
 	}
 	if isIP {
-		if _, ipNet, err := net.ParseCIDR(target); err == nil && ipNet != nil {
-			e.trustedCIDRs = append(e.trustedCIDRs, ipNet)
+		if p, err := netip.ParsePrefix(target); err == nil {
+			e.trustedCIDRs = append(e.trustedCIDRs, p.Masked())
 		}
 		return
 	}
@@ -275,7 +343,7 @@ func (e *NonlinearEngine) addTrustedEntry(raw string) {
 
 // IsTrusted 判断目标域名或 IP 是否命中可信白名单基线。
 func (e *NonlinearEngine) IsTrusted(target string) bool {
-	norm, isIP := singbox.NormalizeBlockTarget(target)
+	norm, isIP := normalizeTargetFast(target)
 	if norm == "" {
 		return false
 	}
@@ -298,33 +366,45 @@ func (e *NonlinearEngine) IsTrusted(target string) bool {
 }
 
 func (e *NonlinearEngine) isTrustedIP(ipStr string) bool {
-	ip := net.ParseIP(ipStr)
-	if ip == nil {
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
 		return false
 	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() {
 		return true
 	}
 	for _, cidr := range e.trustedCIDRs {
-		if cidr.Contains(ip) {
+		if cidr.Contains(addr) {
 			return true
 		}
 	}
 	return false
 }
 
-func (e *NonlinearEngine) matchesBlockedKey(srcCIDR, target string) bool {
-	if _, ok := e.blockedKeys["|"+target]; ok {
+func (e *NonlinearEngine) matchesBlockedKey(srcAddr netip.Addr, hasSrcAddr bool, target string) bool {
+	if _, ok := e.blockedGlobal[target]; ok {
 		return true
 	}
-	if srcCIDR == "" {
+	if !hasSrcAddr {
 		return false
 	}
-	_, ok := e.blockedKeys[srcCIDR+"|"+target]
-	return ok
+	if len(e.blockedBySrcIP) > 0 {
+		if m := e.blockedBySrcIP[srcAddr]; m != nil {
+			if _, ok := m[target]; ok {
+				return true
+			}
+		}
+	}
+	for _, entry := range e.blockedBySrcNet {
+		if entry.target == target && entry.srcPrefix.Contains(srcAddr) {
+			return true
+		}
+	}
+	return false
 }
 
-func (e *NonlinearEngine) matchesBlockedCIDR(srcCIDR, plain string) bool {
+func (e *NonlinearEngine) matchesBlockedCIDR(srcAddr netip.Addr, hasSrcAddr bool, plain string) bool {
 	if len(e.blockedCIDRs) == 0 {
 		return false
 	}
@@ -334,29 +414,29 @@ func (e *NonlinearEngine) matchesBlockedCIDR(srcCIDR, plain string) bool {
 	}
 	addr = addr.Unmap()
 	for _, bc := range e.blockedCIDRs {
-		if (bc.srcCIDR == "" || bc.srcCIDR == srcCIDR) && bc.prefix.Contains(addr) {
+		if (!bc.hasSrc || (hasSrcAddr && bc.srcPrefix.Contains(srcAddr))) && bc.prefix.Contains(addr) {
 			return true
 		}
 	}
 	return false
 }
 
-func (e *NonlinearEngine) matchesBlockedDomainSuffix(srcCIDR, plain string) bool {
+func (e *NonlinearEngine) matchesBlockedDomainSuffix(srcAddr netip.Addr, hasSrcAddr bool, plain string) bool {
 	for s := plain; ; {
 		idx := strings.IndexByte(s, '.')
 		if idx < 0 {
 			return false
 		}
 		s = s[idx+1:]
-		if e.matchesBlockedKey(srcCIDR, s) {
+		if e.matchesBlockedKey(srcAddr, hasSrcAddr, s) {
 			return true
 		}
 	}
 }
 
-func (e *NonlinearEngine) matchesBlockedRuleSet(srcCIDR, plain string) bool {
+func (e *NonlinearEngine) matchesBlockedRuleSet(srcAddr netip.Addr, hasSrcAddr bool, plain string) bool {
 	for _, br := range e.blockedRulesets {
-		if br.srcCIDR != "" && br.srcCIDR != srcCIDR {
+		if br.hasSrc && (!hasSrcAddr || !br.srcPrefix.Contains(srcAddr)) {
 			continue
 		}
 		if br.tag == singbox.BuiltinPCDNRuleSetTag {
@@ -372,24 +452,51 @@ func (e *NonlinearEngine) matchesBlockedRuleSet(srcCIDR, plain string) bool {
 	return false
 }
 
+func parseSourceAddrFast(deviceIP string) (netip.Addr, bool) {
+	if deviceIP == "" {
+		return netip.Addr{}, false
+	}
+	if addr, err := netip.ParseAddr(deviceIP); err == nil {
+		return addr.Unmap(), true
+	}
+	if strings.IndexByte(deviceIP, '/') >= 0 {
+		if p, err := netip.ParsePrefix(deviceIP); err == nil {
+			return p.Addr().Unmap(), true
+		}
+	}
+	if s := singbox.NormalizeSourceIPCIDR(deviceIP); s != "" {
+		if p, ok := parseAuditIPPrefix(s); ok {
+			return p.Addr().Unmap(), true
+		}
+	}
+	return netip.Addr{}, false
+}
+
 // IsBlocked 判断某条流是否已被纳入自定义拉黑规则。
 func (e *NonlinearEngine) IsBlocked(deviceIP, target string) bool {
-	if len(e.blockedKeys) == 0 && len(e.blockedCIDRs) == 0 && len(e.blockedRulesets) == 0 {
+	if len(e.blockedGlobal) == 0 && len(e.blockedBySrcIP) == 0 && len(e.blockedBySrcNet) == 0 && len(e.blockedCIDRs) == 0 && len(e.blockedRulesets) == 0 {
 		return false
 	}
-	norm, _ := singbox.NormalizeBlockTarget(target)
+	norm, isIP := normalizeTargetFast(target)
 	if norm == "" {
 		return false
 	}
-	plain := strings.TrimSuffix(strings.TrimSuffix(norm, "/32"), "/128")
-	srcCIDR := singbox.NormalizeSourceIPCIDR(deviceIP)
+	plain := norm
+	if isIP {
+		plain = strings.TrimSuffix(strings.TrimSuffix(norm, "/32"), "/128")
+	}
+	var srcAddr netip.Addr
+	var hasSrcAddr bool
+	if len(e.blockedBySrcIP) > 0 || len(e.blockedBySrcNet) > 0 || len(e.blockedCIDRs) > 0 || len(e.blockedRulesets) > 0 {
+		srcAddr, hasSrcAddr = parseSourceAddrFast(deviceIP)
+	}
 
-	if e.matchesBlockedKey(srcCIDR, norm) || (plain != norm && e.matchesBlockedKey(srcCIDR, plain)) {
+	if e.matchesBlockedKey(srcAddr, hasSrcAddr, norm) || (plain != norm && e.matchesBlockedKey(srcAddr, hasSrcAddr, plain)) {
 		return true
 	}
-	return e.matchesBlockedCIDR(srcCIDR, plain) ||
-		e.matchesBlockedDomainSuffix(srcCIDR, plain) ||
-		e.matchesBlockedRuleSet(srcCIDR, plain)
+	return e.matchesBlockedCIDR(srcAddr, hasSrcAddr, plain) ||
+		e.matchesBlockedDomainSuffix(srcAddr, hasSrcAddr, plain) ||
+		e.matchesBlockedRuleSet(srcAddr, hasSrcAddr, plain)
 }
 
 func projectDetectorAxes(det Detector, flow *FlowRecord) AxisWeights {
@@ -401,7 +508,7 @@ func projectDetectorAxes(det Detector, flow *FlowRecord) AxisWeights {
 
 func initFlowDerivedMetrics(flow *FlowRecord) {
 	if flow.NonlinearFactors == nil {
-		flow.NonlinearFactors = make(map[string]float64)
+		flow.NonlinearFactors = make(map[string]float64, 8)
 	}
 	if flow.PCDNSwarm != nil && flow.PCDNSwarm.Suspicious {
 		flow.PCDNKind = "swarm"
@@ -412,7 +519,7 @@ func initFlowDerivedMetrics(flow *FlowRecord) {
 	flow.UploadRatio = math.Round((float64(flow.UploadBytes)/denom)*100) / 100
 	flow.AvgUploadBps = math.Round(avgUploadBytesPerSec(flow)*10) / 10
 	if !flow.IsDirectIP && flow.Target != "" {
-		flow.DomainEntropy = math.Round(ShannonEntropy(extractPrimaryLabel(flow.Target))*100) / 100
+		flow.DomainEntropy = math.Round(shannonEntropyPrimaryLabel(flow.Target)*100) / 100
 	}
 	if flow.DeviceRole == "" {
 		flow.DeviceRole = InferDeviceRole(flow.DeviceName)
@@ -513,6 +620,8 @@ func computeTrustAndAIDamping(
 	return 0.25, false, true, []string{"AI 深度复核确认正常业务 (已自动降权)"}
 }
 
+var defaultNormalReasons = []string{"上下行比例与建连行为正常"}
+
 func finalizeAxisAndThreatState(
 	e *NonlinearEngine,
 	flow *FlowRecord,
@@ -568,7 +677,7 @@ func finalizeAxisAndThreatState(
 	}
 
 	if len(reasons) == 0 {
-		reasons = []string{"上下行比例与建连行为正常"}
+		reasons = defaultNormalReasons
 	}
 	flow.Reasons = reasons
 }

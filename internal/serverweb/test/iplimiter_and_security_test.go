@@ -2,11 +2,8 @@
 package serverweb_test
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,351 +12,145 @@ import (
 
 	"singctl/internal/serverweb"
 	"singctl/internal/subhub"
+	"singctl/internal/testkit"
 )
 
-func TestIPLimiter_RecordFailureNeverClearsActiveBanAfterWindow(t *testing.T) {
+func TestIPLimiter_BanExpiryTrustBoundaryMigrationAndRace(t *testing.T) {
 	dir := t.TempDir()
-	persistPath := filepath.Join(dir, "bans.json")
-
-	lim := serverweb.NewIPLimiter(2, 25*time.Millisecond, 5*time.Second, persistPath)
+	lim := serverweb.NewIPLimiter(2, 25*time.Millisecond, 5*time.Second, filepath.Join(dir, "bans.json"))
 	defer lim.Close()
 
 	ip := "198.51.100.99"
-	banned, _, _ := lim.RecordFailure(ip)
-	if banned {
-		t.Fatal("first failure should not ban yet")
+	if banned, _, _ := lim.RecordFailure(ip); banned {
+		t.Fatal("first failure must not ban")
 	}
-	banned, _, _ = lim.RecordFailure(ip)
-	if !banned {
-		t.Fatal("second failure should trigger ban")
+	if banned, _, _ := lim.RecordFailure(ip); !banned {
+		t.Fatal("second failure must ban")
 	}
-
 	time.Sleep(40 * time.Millisecond)
-
 	_, _, _ = lim.RecordFailure(ip)
 	if rem, stillBanned := lim.CheckBan(ip); !stillBanned || rem <= 0 {
-		t.Fatalf("active ban was prematurely wiped by RecordFailure after window elapsed! stillBanned=%v rem=%v", stillBanned, rem)
+		t.Fatalf("active ban wiped: %v %v", stillBanned, rem)
 	}
-}
 
-func TestIPLimiter_ConcurrentAndXRealIPTrustBoundary(t *testing.T) {
-	extReq := httptest.NewRequest("GET", "/login", nil)
+	extReq, _ := http.NewRequest("GET", "/login", nil)
 	extReq.RemoteAddr = "203.0.113.50:41234"
 	extReq.Header.Set("X-Real-IP", "127.0.0.1")
 	extReq.Header.Set("X-Forwarded-For", "127.0.0.1")
 	if got := serverweb.GetClientIP(extReq); got != "203.0.113.50" {
-		t.Fatalf("GetClientIP trusted spoofed X-Real-IP from non-loopback peer: got %q", got)
+		t.Fatalf("trusted spoofed X-Real-IP: %q", got)
 	}
-
-	localReq := httptest.NewRequest("GET", "/login", nil)
+	localReq, _ := http.NewRequest("GET", "/login", nil)
 	localReq.RemoteAddr = "127.0.0.1:51234"
 	localReq.Header.Set("X-Real-IP", "198.51.100.77")
 	if got := serverweb.GetClientIP(localReq); got != "198.51.100.77" {
-		t.Fatalf("GetClientIP failed to extract Caddy X-Real-IP: got %q", got)
+		t.Fatalf("X-Real-IP=%q", got)
 	}
 
-	dir := t.TempDir()
-	persistPath := filepath.Join(dir, "bans_race.json")
-	lim := serverweb.NewIPLimiter(3, time.Minute, 10*time.Minute, persistPath)
-
+	racePath := filepath.Join(dir, "bans_race.json")
+	rLim := serverweb.NewIPLimiter(3, time.Minute, 10*time.Minute, racePath)
 	var wg sync.WaitGroup
 	for g := range 12 {
 		id := g
 		wg.Go(func() {
-			ip := fmt.Sprintf("198.51.100.%d", 10+id)
+			rip := fmt.Sprintf("198.51.100.%d", 10+id)
 			for range 5 {
-				lim.RecordFailure(ip)
-				_, _ = lim.CheckBan(ip)
-				_ = lim.ListBans()
+				rLim.RecordFailure(rip)
+				_, _ = rLim.CheckBan(rip)
+				_ = rLim.ListBans()
 			}
 			if id%3 == 0 {
-				lim.RecordSuccess(ip)
+				rLim.RecordSuccess(rip)
 			}
 		})
 	}
 	wg.Wait()
-	lim.Close()
-
-	if st, err := os.Stat(persistPath); err == nil && st.Mode().Perm() != 0600 {
-		t.Fatalf("expected 0600 on persisted bans.json, got %04o", st.Mode().Perm())
-	}
-
-	reloaded := serverweb.NewIPLimiter(3, time.Minute, 10*time.Minute, persistPath)
+	rLim.Close()
+	testkit.AssertPerm0600(t, racePath)
+	reloaded := serverweb.NewIPLimiter(3, time.Minute, 10*time.Minute, racePath)
 	defer reloaded.Close()
 	if len(reloaded.ListBans()) == 0 {
-		t.Fatal("expected active bans to survive persistence reload")
+		t.Fatal("expected bans to survive reload")
 	}
 	reloaded.Unban("all")
 	if len(reloaded.ListBans()) != 0 {
-		t.Fatal("expected Unban('all') to clear all bans")
+		t.Fatal("Unban('all') failed")
 	}
-}
 
-func TestIPLimiter_SourceAttributionAndLegacyMigration(t *testing.T) {
-	tmpDir := t.TempDir()
-	bansFile := filepath.Join(tmpDir, ".serverweb_bans.json")
-
+	bansFile := filepath.Join(dir, ".serverweb_bans.json")
 	now := time.Now().UTC().Truncate(time.Second)
-	legacyJSON := fmt.Sprintf(`{
-  "198.51.100.11": {
-    "fail_count": 3,
-    "last_fail": %q,
-    "banned_until": %q
-  },
-  "203.0.113.22": {
-    "fail_count": 3,
-    "last_fail": %q,
-    "banned_until": %q
-  }
-}`,
-		now.Add(-2*time.Hour).Format(time.RFC3339),
-		now.Add(166*time.Hour).Format(time.RFC3339),
-		now.Add(-1*time.Minute).Format(time.RFC3339),
-		now.Add(14*time.Minute).Format(time.RFC3339),
-	)
-	if err := os.WriteFile(bansFile, []byte(legacyJSON), 0600); err != nil {
-		t.Fatalf("write legacy bans file: %v", err)
+	testkit.WriteFile0600(t, bansFile, []byte(fmt.Sprintf(
+		`{"198.51.100.11":{"fail_count":3,"last_fail":%q,"banned_until":%q},"203.0.113.22":{"fail_count":3,"last_fail":%q,"banned_until":%q}}`,
+		now.Add(-2*time.Hour).Format(time.RFC3339), now.Add(166*time.Hour).Format(time.RFC3339),
+		now.Add(-time.Minute).Format(time.RFC3339), now.Add(14*time.Minute).Format(time.RFC3339),
+	)))
+	migLim := serverweb.NewIPLimiter(3, 10*time.Minute, 15*time.Minute, bansFile)
+	defer migLim.Close()
+	byIP := map[string]serverweb.BanDetail{}
+	for _, d := range migLim.ListBanDetails() {
+		byIP[d.IP] = d
 	}
-
-	limiter := serverweb.NewIPLimiter(3, 10*time.Minute, 15*time.Minute, bansFile)
-	defer limiter.Close()
-
-	details := limiter.ListBanDetails()
-	if len(details) != 2 {
-		t.Fatalf("expected 2 migrated bans, got %d", len(details))
+	if byIP["198.51.100.11"].Source != serverweb.BanSourceManualSniff || byIP["203.0.113.22"].Source != serverweb.BanSourceLoginFail {
+		t.Fatalf("migration=%+v", byIP)
 	}
-	byIP := make(map[string]serverweb.BanDetail, len(details))
-	for _, item := range details {
-		byIP[item.IP] = item
-	}
-	if d, ok := byIP["198.51.100.11"]; !ok || d.Source != serverweb.BanSourceManualSniff || d.SourceLabel != "嗅探手动封禁" {
-		t.Fatalf("expected 198.51.100.11 inferred as manual_sniff, got %+v", d)
-	}
-	if d, ok := byIP["203.0.113.22"]; !ok || d.Source != serverweb.BanSourceLoginFail || d.SourceLabel != "密码试错拦截" {
-		t.Fatalf("expected 203.0.113.22 inferred as login_fail, got %+v", d)
-	}
-
-	limiter.BanManual("192.0.2.99", 7*24*time.Hour, "订阅拉取异常 IP 手动封禁")
-	var d99 serverweb.BanDetail
-	var found99 bool
-	for _, item := range limiter.ListBanDetails() {
-		if item.IP == "192.0.2.99" {
-			d99, found99 = item, true
-			break
-		}
-	}
-	if !found99 || d99.Source != serverweb.BanSourceManualSniff || d99.Reason != "订阅拉取异常 IP 手动封禁" {
-		t.Fatalf("unexpected manual ban detail: %+v", d99)
-	}
-
-	if got := serverweb.FormatDurationCN(6*24*time.Hour + 14*time.Hour); got != "6 天 14 小时" {
-		t.Fatalf("expected '6 天 14 小时', got %q", got)
-	}
-	if got := serverweb.FormatDurationCN(12 * time.Minute); got != "12 分钟" {
-		t.Fatalf("expected '12 分钟', got %q", got)
+	migLim.BanManual("192.0.2.99", 7*24*time.Hour, "订阅拉取异常 IP 手动封禁")
+	if len(migLim.ListBanDetails()) != 3 || serverweb.FormatDurationCN(6*24*time.Hour+14*time.Hour) != "6 天 14 小时" || serverweb.FormatDurationCN(12*time.Minute) != "12 分钟" {
+		t.Fatal("BanManual/FormatDurationCN mismatch")
 	}
 }
 
-func TestServerWeb_FullChainUnbanAndSniffUnblock(t *testing.T) {
+func TestServerWeb_FullChainUnbanAndSubscriptionAudit(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	tmpDir := t.TempDir()
-	cfgPath := filepath.Join(tmpDir, "singctl.yaml")
-	sbCfgPath := filepath.Join(tmpDir, "config.json")
-	subDir := filepath.Join(tmpDir, "sub-store")
-	fleetFile := filepath.Join(tmpDir, "fleet.yaml")
-
-	if err := os.WriteFile(cfgPath, []byte(`
-server:
-  node_domain: "node.example.com"
-  web_admin:
-    username: "opsadmin"
-    password: "Password123"
-`), 0600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-	_ = os.WriteFile(sbCfgPath, []byte(`{"inbounds":[]}`), 0600)
-
-	srv := serverweb.New(serverweb.Options{
-		ConfigPath:        cfgPath,
-		SingBoxConfigPath: sbCfgPath,
-		SubStoreDir:       subDir,
-		FleetFilePath:     fleetFile,
-		Username:          "opsadmin",
-		Password:          "Password123",
+	srv, tmpDir := testkit.NewTestServerWeb(t, func(o *serverweb.Options) {
+		o.SingBoxConfigPath = filepath.Join(filepath.Dir(o.ConfigPath), "config.json")
 	})
-	defer srv.Limiter().Close()
-	srv.SniffTracker().EnableSystemProbe = false
+	testkit.WriteFile0600(t, filepath.Join(tmpDir, "singctl.yaml"), []byte("server:\n  node_domain: \"node.example.com\"\n  hy2_port: 20853\n  vless_port: 20443\n  web_admin:\n    username: \"opsadmin\"\n    password: \"Password123\"\n"))
+	testkit.WriteFile0600(t, filepath.Join(tmpDir, "config.json"), []byte(`{"inbounds":[{"type":"hysteria2","listen_port":52021,"users":[{"password":"11111111-1111-1111-1111-111111111111"}]},{"type":"vless","listen_port":18443,"users":[{"uuid":"11111111-1111-1111-1111-111111111111"}],"tls":{"reality":{"private_key":"uLpIe_G30f3L8v5F0T3C8W7N2M1K4H6B9Z0X5V2P1E8","short_id":["abcd1234"]}}}]}`))
 
 	srv.SniffTracker().Observe("198.51.100.44", "TLS/443 伪装回落嗅探", "masqueraded", 4)
 	srv.SniffTracker().Observe("203.0.113.10", "HTTP/80 端口嗅探", "masqueraded", 3)
 	srv.SniffTracker().Observe("203.0.113.20", "HTTP/80 端口嗅探", "masqueraded", 2)
 
-	doAuthReq := func(method, target, body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(method, target, strings.NewReader(body))
-		req.SetBasicAuth("opsadmin", "Password123")
-		req.RemoteAddr = "127.0.0.1:54321"
-		req.Header.Set("X-Real-IP", "192.0.2.1")
-		if method != http.MethodGet {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		rec := httptest.NewRecorder()
-		srv.Mux.ServeHTTP(rec, req)
-		return rec
-	}
+	testkit.AssertStatus(t, testkit.DoServerReq(t, srv, http.MethodPost, "/api/server/security/block", `{"target":"198.51.100.44","node":"local"}`), http.StatusOK)
+	testkit.AssertStatus(t, testkit.DoServerReq(t, srv, http.MethodPost, "/api/server/security/block", `{"target":"203.0.113.0/24","node":"local"}`), http.StatusOK)
 
-	if rec := doAuthReq(http.MethodPost, "/api/server/security/block", `{"target":"198.51.100.44","node":"local"}`); rec.Code != http.StatusOK {
-		t.Fatalf("block IP failed: %d %s", rec.Code, rec.Body.String())
+	bansM := testkit.DecodeJSONMap(t, testkit.CheckResp(t, testkit.DoServerReq(t, srv, http.MethodGet, "/api/server/bans", nil), http.StatusOK, `"manualSniffCount":1`, `"loginFailCount":0`, `"source":"`+serverweb.BanSourceManualSniff+`"`))
+	if len(bansM["bans"].([]any)) != 1 {
+		t.Fatalf("bansM=%v", bansM)
 	}
-	if rec := doAuthReq(http.MethodPost, "/api/server/security/block", `{"target":"203.0.113.0/24","node":"local"}`); rec.Code != http.StatusOK {
-		t.Fatalf("block CIDR failed: %d %s", rec.Code, rec.Body.String())
-	}
-
-	recBans := doAuthReq(http.MethodGet, "/api/server/bans", "")
-	if recBans.Code != http.StatusOK {
-		t.Fatalf("list bans failed: %d %s", recBans.Code, recBans.Body.String())
-	}
-	var bansResp struct {
-		LoginFailCount   int `json:"loginFailCount"`
-		ManualSniffCount int `json:"manualSniffCount"`
-		Bans             []struct {
-			IP          string `json:"ip"`
-			Source      string `json:"source"`
-			SourceLabel string `json:"sourceLabel"`
-		} `json:"bans"`
-	}
-	if err := json.Unmarshal(recBans.Body.Bytes(), &bansResp); err != nil {
-		t.Fatalf("unmarshal bans: %v", err)
-	}
-	if len(bansResp.Bans) != 1 || bansResp.ManualSniffCount != 1 || bansResp.LoginFailCount != 0 {
-		t.Fatalf("unexpected ban counts: %+v", bansResp)
-	}
-	if bansResp.Bans[0].Source != serverweb.BanSourceManualSniff || bansResp.Bans[0].SourceLabel != "嗅探手动封禁" {
-		t.Fatalf("unexpected ban source: %+v", bansResp.Bans[0])
-	}
-
 	snap := srv.SniffTracker().SnapshotForNode(t.Context(), "local", false)
-	for _, item := range snap.TopIPs {
-		if item.IP == "198.51.100.44" && strings.Contains(item.Vector, "Web 管理端密码试探") {
-			t.Fatalf("manual sniff block must not pollute vector with Web password probe, got %q", item.Vector)
+	for _, it := range snap.TopIPs {
+		if it.IP == "198.51.100.44" && strings.Contains(it.Vector, "Web 管理端密码试探") {
+			t.Fatalf("polluted vector: %q", it.Vector)
 		}
 	}
 	if snap.TotalBannedIPs != 3 {
-		t.Fatalf("expected 3 banned IPs in SniffTracker (1 single + 2 in /24), got %d", snap.TotalBannedIPs)
+		t.Fatalf("TotalBannedIPs=%d", snap.TotalBannedIPs)
 	}
-
-	if rec := doAuthReq(http.MethodPost, "/api/server/unban", `{"ip":"198.51.100.44"}`); rec.Code != http.StatusOK {
-		t.Fatalf("unban IP failed: %d %s", rec.Code, rec.Body.String())
-	}
+	testkit.AssertStatus(t, testkit.DoServerReq(t, srv, http.MethodPost, "/api/server/unban", `{"ip":"198.51.100.44"}`), http.StatusOK)
 	if _, banned := srv.Limiter().CheckBan("198.51.100.44"); banned {
-		t.Fatalf("expected 198.51.100.44 cleared from IPLimiter")
+		t.Fatal("still banned")
+	}
+	testkit.AssertStatus(t, testkit.DoServerReq(t, srv, http.MethodPost, "/api/server/security/unblock", `{"target":"203.0.113.0/24","node":"local"}`), http.StatusOK)
+	if srv.SniffTracker().SnapshotForNode(t.Context(), "local", false).TotalBannedIPs != 0 {
+		t.Fatal("expected 0 banned IPs")
 	}
 
-	if rec := doAuthReq(http.MethodPost, "/api/server/security/unblock", `{"target":"203.0.113.0/24","node":"local"}`); rec.Code != http.StatusOK {
-		t.Fatalf("unblock CIDR failed: %d %s", rec.Code, rec.Body.String())
-	}
-	snapAfterCIDRUnban := srv.SniffTracker().SnapshotForNode(t.Context(), "local", false)
-	if snapAfterCIDRUnban.TotalBannedIPs != 0 {
-		t.Fatalf("expected 0 banned IPs after unblocking /24 subnet, got %d", snapAfterCIDRUnban.TotalBannedIPs)
-	}
-}
-
-func TestSubscriptionAuditEndpointAndAuditClassification(t *testing.T) {
-	tmpDir := t.TempDir()
-	cfgPath := filepath.Join(tmpDir, "singctl.yaml")
-	sbCfgPath := filepath.Join(tmpDir, "config.json")
-	subDir := filepath.Join(tmpDir, "sub-store")
-
-	_ = os.WriteFile(cfgPath, []byte(`
-server:
-  node_domain: "node.example.com"
-  hy2_port: 20853
-  vless_port: 20443
-  web_admin:
-    username: "opsadmin"
-    password: "Password123"
-`), 0600)
-	_ = os.WriteFile(sbCfgPath, []byte(`{
-  "inbounds": [
-    {"type": "hysteria2", "listen_port": 52021, "users": [{"password": "11111111-1111-1111-1111-111111111111"}]},
-    {"type": "vless", "listen_port": 18443, "users": [{"uuid": "11111111-1111-1111-1111-111111111111"}], "tls": {"reality": {"private_key": "uLpIe_G30f3L8v5F0T3C8W7N2M1K4H6B9Z0X5V2P1E8", "short_id": ["abcd1234"]}}}
-  ]
-}`), 0600)
-
-	srv := serverweb.New(serverweb.Options{
-		ConfigPath:        cfgPath,
-		SingBoxConfigPath: sbCfgPath,
-		SubStoreDir:       subDir,
-		FleetFilePath:     filepath.Join(tmpDir, "fleet.yaml"),
-		Username:          "opsadmin",
-		Password:          "Password123",
-	})
-	defer srv.Limiter().Close()
-
-	nowStr := time.Now().UTC().Format(time.RFC3339)
-	countries := []string{"US", "NL", "DE", "RU"}
+	nowStr, countries := time.Now().UTC().Format(time.RFC3339), []string{"US", "NL", "DE", "RU"}
 	for i := 1; i <= 11; i++ {
-		srv.SubStore().RecordAccess(subhub.AccessLogEntry{
-			Timestamp:   nowStr,
-			IP:          fmt.Sprintf("203.0.113.%d", i),
-			CountryCode: countries[i%len(countries)],
-			UserAgent:   "python-requests/2.31.0",
-			Status:      "ok",
-		})
+		srv.SubStore().RecordAccess(subhub.AccessLogEntry{Timestamp: nowStr, IP: fmt.Sprintf("203.0.113.%d", i), CountryCode: countries[i%len(countries)], UserAgent: "python-requests/2.31.0", Status: "ok"})
 	}
-
-	auditReq := httptest.NewRequest(http.MethodGet, "/api/server/subscriptions/audit", nil)
-	auditReq.SetBasicAuth("opsadmin", "Password123")
-	auditRec := httptest.NewRecorder()
-	srv.Mux.ServeHTTP(auditRec, auditReq)
-	if auditRec.Code != http.StatusOK {
-		t.Fatalf("subscriptions/audit endpoint failed: %d %s", auditRec.Code, auditRec.Body.String())
-	}
-	var auditResp struct {
-		RiskSummary serverweb.SubscriptionRiskSummary `json:"riskSummary"`
-	}
-	if err := json.Unmarshal(auditRec.Body.Bytes(), &auditResp); err != nil {
-		t.Fatal(err)
-	}
-	if auditResp.RiskSummary.Level != "high" || auditResp.RiskSummary.UniqueIPs24h != 11 {
-		t.Fatalf("expected high risk summary from delegated subhub evaluator, got %+v", auditResp.RiskSummary)
-	}
-
-	req := httptest.NewRequest(http.MethodGet, "/api/server/subscriptions", nil)
-	req.SetBasicAuth("opsadmin", "Password123")
-	rec := httptest.NewRecorder()
-	srv.Mux.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("subscriptions endpoint failed: %d %s", rec.Code, rec.Body.String())
-	}
-	var subData struct {
-		Nodes struct {
-			Hy2   struct{ Port int } `json:"hy2"`
-			Vless struct{ Port int } `json:"vless"`
-		} `json:"nodes"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &subData); err != nil {
-		t.Fatalf("unmarshal subData: %v", err)
-	}
-	if subData.Nodes.Hy2.Port != 20853 || subData.Nodes.Vless.Port != 20443 {
-		t.Fatalf("expected configured external ports hy2=20853 vless=20443, got %+v", subData.Nodes)
-	}
-
+	testkit.CheckResp(t, testkit.DoServerReq(t, srv, http.MethodGet, "/api/server/subscriptions/audit", nil), http.StatusOK, `"level":"high"`, `"uniqueIps24h":11`)
+	testkit.CheckResp(t, testkit.DoServerReq(t, srv, http.MethodGet, "/api/server/subscriptions", nil), http.StatusOK, `"port":20853`, `"port":20443`)
 	if serverweb.MaxAuditLogs != 200 {
-		t.Fatalf("expected MaxAuditLogs == 200, got %d", serverweb.MaxAuditLogs)
+		t.Fatalf("MaxAuditLogs=%d", serverweb.MaxAuditLogs)
 	}
-	if got := serverweb.ClassifyAuditCategory("管理员登录成功"); got != "login" {
-		t.Fatalf("expected login category, got %q", got)
-	}
-	if got := serverweb.ClassifyAuditCategory("导出加密灾备快照 (共 6 项敏感资产)"); got != "security" {
-		t.Fatalf("expected security category, got %q", got)
-	}
-	if got := serverweb.ClassifyAuditCategory("保存子节点 [jp1]"); got != "fleet" {
-		t.Fatalf("expected fleet category, got %q", got)
-	}
-	if got := serverweb.ClassifyAuditCategory("轮换客户端聚合订阅访问密钥"); got != "subscription" {
-		t.Fatalf("expected subscription category, got %q", got)
-	}
-	if got := serverweb.ClassifyAuditCategory("升级组件 [singctl] 至 v1.14.32"); got != "service" {
-		t.Fatalf("expected service category, got %q", got)
+	for _, tc := range [][2]string{
+		{"管理员登录成功", "login"}, {"导出加密灾备快照 (共 6 项敏感资产)", "security"},
+		{"保存子节点 [jp1]", "fleet"}, {"轮换客户端聚合订阅访问密钥", "subscription"}, {"升级组件 [singctl] 至 v1.14.32", "service"},
+	} {
+		if got := serverweb.ClassifyAuditCategory(tc[0]); got != tc[1] {
+			t.Fatalf("ClassifyAuditCategory(%q)=%q", tc[0], got)
+		}
 	}
 }

@@ -1,63 +1,37 @@
-// 文件职责：集中定义客户端侧全部配置模型与业务默认值方法（网关拓扑、设备审计、防火墙、自定义规则、订阅、Hy2、本地 DNS、Tailscale、Watchdog 故障切换）。
-//
-// 架构设计原则：
-//   - 领域内聚拆 file：按客户端路由/防护域与服务端 VPS 域分离配置模型，降低单一文件认知负荷，同时保持 config 包对外类型签名 100% 向后兼容。
-//   - 契约弹性（UnmarshalYAML）：通过 parseIntAny 宽容解析客户端配置中常见的数字/字符串混写，保证历史配置文件升级不中断。
+// 文件职责：集中定义客户端侧全部配置模型与业务默认值方法（网关拓扑、设备审计、防火墙、自定义规则、订阅、Hy2、Tailscale、Watchdog）。
 package config
 
 import (
-	"net/netip"
+	"gopkg.in/yaml.v3"
 	"slices"
 	"strings"
 	"time"
-
-	"gopkg.in/yaml.v3"
 )
 
 const (
-	GatewayIPv6Off    = "off"
-	GatewayIPv6CNOnly = "cn_only"
-	GatewayIPv6Full   = "full"
-
-	WorkModeAuto      = "auto"      // 自动：有订阅=代理模式，无订阅=审计模式
-	WorkModeAudit     = "audit"     // 审计模式（免订阅：设备行为审计 + PCDN 拦截 + 强劫持防绕过 DNS）
-	WorkModeProxy     = "proxy"     // 代理模式（需订阅：透明代理分流 + 完整审计 + 强劫持防绕过 DNS）
-	WorkModeDelegated = "delegated" // 旁路由托管（主路由专用：停用本机 sing-box 与全局 TProxy，按子网策略路由交由旁路由分流）
+	GatewayIPv6Off, GatewayIPv6CNOnly, GatewayIPv6Full            = "off", "cn_only", "full"
+	WorkModeAuto, WorkModeAudit, WorkModeProxy, WorkModeDelegated = "auto", "audit", "proxy", "delegated"
 )
 
-// NormalizeWorkMode 校验并归一化客户端运行工作模式（auto / audit / proxy / delegated）；
-// 历史配置中的 basic / dns_only / lite 自动平滑兼容归一化为 audit。
-func NormalizeWorkMode(raw string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", WorkModeAuto:
-		return WorkModeAuto, true
-	case WorkModeAudit, "basic", "dns_only", "dns-only", "lite", "direct_audit", "direct-audit", "direct":
-		return WorkModeAudit, true
-	case WorkModeProxy, "full":
-		return WorkModeProxy, true
-	case WorkModeDelegated, "side_delegated", "side-delegated", "passthrough":
-		return WorkModeDelegated, true
-	default:
-		return "", false
-	}
+func lookupAlias(raw string, aliases map[string]string) (string, bool) {
+	v, ok := aliases[strings.ToLower(strings.TrimSpace(raw))]
+	return v, ok
 }
 
-// NormalizeGatewayIPv6Mode 校验并归一化客户端 IPv6 双栈分流策略（off / cn_only / full）。
-// 空字符串视为默认值 off 并返回合法；其余未识别值返回 false。
-func NormalizeGatewayIPv6Mode(raw string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", GatewayIPv6Off:
-		return GatewayIPv6Off, true
-	case GatewayIPv6CNOnly, "cn", "cn-only":
-		return GatewayIPv6CNOnly, true
-	case GatewayIPv6Full, "all", "dual":
-		return GatewayIPv6Full, true
-	default:
-		return "", false
+var (
+	workModeAliases = map[string]string{
+		"": WorkModeAuto, WorkModeAuto: WorkModeAuto,
+		WorkModeAudit: WorkModeAudit, "basic": WorkModeAudit, "dns_only": WorkModeAudit, "dns-only": WorkModeAudit,
+		"lite": WorkModeAudit, "direct_audit": WorkModeAudit, "direct-audit": WorkModeAudit, "direct": WorkModeAudit,
+		WorkModeProxy: WorkModeProxy, "full": WorkModeProxy,
+		WorkModeDelegated: WorkModeDelegated, "side_delegated": WorkModeDelegated, "side-delegated": WorkModeDelegated, "passthrough": WorkModeDelegated,
 	}
-}
+	gatewayIPv6Aliases = map[string]string{"": GatewayIPv6Off, GatewayIPv6Off: GatewayIPv6Off, GatewayIPv6CNOnly: GatewayIPv6CNOnly, "cn": GatewayIPv6CNOnly, "cn-only": GatewayIPv6CNOnly, GatewayIPv6Full: GatewayIPv6Full, "all": GatewayIPv6Full, "dual": GatewayIPv6Full}
+)
 
-// GatewayConfig 定义客户端网关部署拓扑模式（默认主路由 main，可选单臂旁路由 side）、工作模式（audit/proxy/delegated）与 IPv6 双栈分流策略。
+func NormalizeWorkMode(raw string) (string, bool)        { return lookupAlias(raw, workModeAliases) }
+func NormalizeGatewayIPv6Mode(raw string) (string, bool) { return lookupAlias(raw, gatewayIPv6Aliases) }
+
 type GatewayConfig struct {
 	Mode               string `yaml:"mode,omitempty" json:"mode,omitempty"`
 	WorkMode           string `yaml:"work_mode,omitempty" json:"workMode,omitempty"`
@@ -70,107 +44,52 @@ type GatewayConfig struct {
 	IPv6Mode           string `yaml:"ipv6_mode,omitempty" json:"ipv6_mode,omitempty"`
 }
 
-// IsSingBoxEnabled 返回用户期望是否启用本机 sing-box 内核（默认 nil 时为 true；显式 sb stop 后置为 false）。
-func (g GatewayConfig) IsSingBoxEnabled() bool {
-	if g.SingBoxEnabled == nil {
-		return true
-	}
-	return *g.SingBoxEnabled
-}
-
-// SetSingBoxEnabled 设置本机 sing-box 内核的期望启用状态（true 时置 nil 回归默认省略态）。
+func (g GatewayConfig) IsSingBoxEnabled() bool { return boolPtrOrTrue(g.SingBoxEnabled) }
 func (g *GatewayConfig) SetSingBoxEnabled(enabled bool) {
-	if g == nil {
-		return
+	if g != nil {
+		setDefaultTrueBoolPtr(&g.SingBoxEnabled, enabled)
 	}
-	if enabled {
-		g.SingBoxEnabled = nil
-		return
-	}
-	v := false
-	g.SingBoxEnabled = &v
 }
-
-// IsSideRouterFailoverEnabled 返回旁路由离线时是否自动摘除策略路由回退主路由直连（默认 true）。
-func (g GatewayConfig) IsSideRouterFailoverEnabled() bool {
-	if g.SideRouterFailover == nil {
-		return true
-	}
-	return *g.SideRouterFailover
-}
-
-// SetSideRouterFailover 显式设置旁路由离线自动回退开关（true 时置 nil 回归默认值）。
+func (g GatewayConfig) IsSideRouterFailoverEnabled() bool { return boolPtrOrTrue(g.SideRouterFailover) }
 func (g *GatewayConfig) SetSideRouterFailover(enabled bool) {
-	if g == nil {
-		return
+	if g != nil {
+		setDefaultTrueBoolPtr(&g.SideRouterFailover, enabled)
 	}
-	if enabled {
-		g.SideRouterFailover = nil
-		return
-	}
-	v := false
-	g.SideRouterFailover = &v
 }
-
-// EffectiveMode 返回归一化后的生效模式：默认始终为 "main"，仅当显式配置为 "side" 时返回 "side"。
 func (g GatewayConfig) EffectiveMode() string {
 	if strings.EqualFold(strings.TrimSpace(g.Mode), "side") {
 		return "side"
 	}
 	return "main"
 }
-
-// ConfiguredWorkMode 返回归一化后的用户显式配置工作模式（auto / basic / audit / proxy）。
 func (g GatewayConfig) ConfiguredWorkMode() string {
 	if norm, ok := NormalizeWorkMode(g.WorkMode); ok {
 		return norm
 	}
 	return WorkModeAuto
 }
-
-// EffectiveIPv6Mode 返回归一化后的 IPv6 分流模式（off / cn_only / full），默认 "off"。
 func (g GatewayConfig) EffectiveIPv6Mode() string {
 	if norm, ok := NormalizeGatewayIPv6Mode(g.IPv6Mode); ok {
 		return norm
 	}
 	return GatewayIPv6Off
 }
-
-// IsSideRouter 判断当前配置是否显式启用了旁路由（单臂网关）模式。
-func (g GatewayConfig) IsSideRouter() bool {
-	return g.EffectiveMode() == "side"
-}
-
-// IsEmpty 判断是否未显式设置任何网关配置字段。
+func (g GatewayConfig) IsSideRouter() bool { return g.EffectiveMode() == "side" }
 func (g GatewayConfig) IsEmpty() bool {
-	return strings.TrimSpace(g.Mode) == "" &&
-		strings.TrimSpace(g.WorkMode) == "" &&
-		strings.TrimSpace(g.MainRouterIP) == "" &&
-		strings.TrimSpace(g.SideRouterIP) == "" &&
-		g.SideRouterFailover == nil &&
-		g.SingBoxEnabled == nil &&
-		strings.TrimSpace(g.ModemIP) == "" &&
-		strings.TrimSpace(g.LANIface) == "" &&
-		strings.TrimSpace(g.IPv6Mode) == ""
+	return allBlankStrings(g.Mode, g.WorkMode, g.MainRouterIP, g.SideRouterIP, g.ModemIP, g.LANIface, g.IPv6Mode) &&
+		g.SideRouterFailover == nil && g.SingBoxEnabled == nil
 }
-
-// ConfiguredWorkMode 返回当前配置显式选择的工作模式（auto / basic / audit / proxy / delegated）。
 func (c *Config) ConfiguredWorkMode() string {
 	if c == nil {
 		return WorkModeAuto
 	}
 	return c.Gateway.ConfiguredWorkMode()
 }
-
-// EffectiveWorkMode 解析当前实际生效的工作模式（audit / proxy / delegated）：
-//   - 主路由 (main) 只要绑定了 side_router_ip（或显式为 delegated），即自动进入旁路由托管直通模式；
-//   - 其余情况（未托管主路由 / 旁路由）完全按是否配置有效订阅自动推导：有订阅=proxy，无订阅=audit（不再被历史 work_mode 锁死）。
 func (c *Config) EffectiveWorkMode() string {
 	if c == nil {
 		return WorkModeAudit
 	}
-	if !c.Gateway.IsSideRouter() &&
-		(strings.TrimSpace(c.Gateway.SideRouterIP) != "" || c.Gateway.ConfiguredWorkMode() == WorkModeDelegated) {
+	if !c.Gateway.IsSideRouter() && (strings.TrimSpace(c.Gateway.SideRouterIP) != "" || c.Gateway.ConfiguredWorkMode() == WorkModeDelegated) {
 		return WorkModeDelegated
 	}
 	if c.HasRealSubs() {
@@ -178,35 +97,16 @@ func (c *Config) EffectiveWorkMode() string {
 	}
 	return WorkModeAudit
 }
-
-// IsDelegatedMode 判断当前主路由是否处于「旁路由托管（纯网关直通）」模式。
-func (c *Config) IsDelegatedMode() bool {
-	return c.EffectiveWorkMode() == WorkModeDelegated
-}
-
-// IsDirectAuditMode 判断当前是否处于「审计模式」（免订阅、纯直连零节点 sing-box 透明嗅探与 PCDN/黑名单拦截）。
-func (c *Config) IsDirectAuditMode() bool {
-	return c.EffectiveWorkMode() == WorkModeAudit
-}
-
-// NeedsSingBox 判断当前工作模式与期望开关是否需要运行 sing-box 内核（显式停用或旁路由托管为 false；审计模式为 true；代理模式需有效订阅）。
+func (c *Config) IsDelegatedMode() bool   { return c.EffectiveWorkMode() == WorkModeDelegated }
+func (c *Config) IsDirectAuditMode() bool { return c.EffectiveWorkMode() == WorkModeAudit }
 func (c *Config) NeedsSingBox() bool {
 	if c != nil && !c.Gateway.IsSingBoxEnabled() {
 		return false
 	}
-	switch c.EffectiveWorkMode() {
-	case WorkModeAudit:
-		return true
-	case WorkModeProxy:
-		return c != nil && c.HasRealSubs()
-	case WorkModeDelegated:
-		return false
-	default:
-		return true
-	}
+	mode := c.EffectiveWorkMode()
+	return mode != WorkModeDelegated && (mode != WorkModeProxy || (c != nil && c.HasRealSubs()))
 }
 
-// AuditThrottleRule 定义单目标"限速不拉黑"防护策略（通过 nftables limit 对特定域名/IP 上行速率封顶而不掐断连接）。
 type AuditThrottleRule struct {
 	Target    string `yaml:"target" json:"target"`
 	Port      int    `yaml:"port,omitempty" json:"port,omitempty"`
@@ -214,188 +114,112 @@ type AuditThrottleRule struct {
 	Comment   string `yaml:"comment,omitempty" json:"comment,omitempty"`
 	CreatedAt string `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
 }
-
-// AuditConfig 定义客户端设备行为审计与可选 AI 深度研判配置。
 type AuditConfig struct {
-	Whitelist     []string            `yaml:"whitelist,omitempty" json:"whitelist,omitempty"`           // 额外信任的域名后缀或 IP/CIDR 白名单
-	PCDNBlock     *bool               `yaml:"pcdn_block,omitempty" json:"pcdn_block,omitempty"`         // nil 或 true 默认开启内置防 PCDN 规则集拦截；显式 false 关闭
-	DirectDevices []string            `yaml:"direct_devices,omitempty" json:"direct_devices,omitempty"` // 禁止走海外代理的局域网设备 IP 列表（强制全部走 Direct 出站 + dns_local）
-	Throttles     []AuditThrottleRule `yaml:"throttles,omitempty" json:"throttles,omitempty"`           // 按目标上行限速防爆列表（不断网限速）
-	AI            AuditAIConfig       `yaml:"ai,omitempty" json:"ai,omitempty"`                         // 可选 L2 AI 语义研判配置 (OpenAI 兼容接口)
+	Whitelist     []string            `yaml:"whitelist,omitempty" json:"whitelist,omitempty"`
+	PCDNBlock     *bool               `yaml:"pcdn_block,omitempty" json:"pcdn_block,omitempty"`
+	DirectDevices []string            `yaml:"direct_devices,omitempty" json:"direct_devices,omitempty"`
+	Throttles     []AuditThrottleRule `yaml:"throttles,omitempty" json:"throttles,omitempty"`
+	AI            AuditAIConfig       `yaml:"ai,omitempty" json:"ai,omitempty"`
 }
 
 func normalizeAuditDirectDeviceIP(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	if p, err := netip.ParsePrefix(s); err == nil && p.IsSingleIP() {
+	if p, _, err := parseIPOrPrefix(strings.TrimSpace(raw)); err == nil && p.IsSingleIP() {
 		return p.Addr().Unmap().String()
-	}
-	if addr, err := netip.ParseAddr(s); err == nil {
-		return addr.Unmap().String()
 	}
 	return ""
 }
-
-// IsDeviceDirect 判断指定设备 IP 是否已被限制禁止走海外代理（全量 Direct 直出）。
 func (a AuditConfig) IsDeviceDirect(rawIP string) bool {
 	target := normalizeAuditDirectDeviceIP(rawIP)
-	if target == "" {
-		return false
-	}
-	for _, item := range a.DirectDevices {
-		if normalizeAuditDirectDeviceIP(item) == target {
-			return true
-		}
-	}
-	return false
+	return target != "" && slices.ContainsFunc(a.DirectDevices, func(item string) bool { return normalizeAuditDirectDeviceIP(item) == target })
 }
-
-// IsDeviceOverseasAllowed 判断指定设备是否允许访问海外外网（走 sing-box 代理分流规则）。
-func (a AuditConfig) IsDeviceOverseasAllowed(rawIP string) bool {
-	return !a.IsDeviceDirect(rawIP)
-}
-
-// SetDeviceOverseasAllowed 设置单设备是否允许走海外分流（false=加入 direct_devices 强制直连，true=移除并恢复分流）。
+func (a AuditConfig) IsDeviceOverseasAllowed(rawIP string) bool { return !a.IsDeviceDirect(rawIP) }
 func (a *AuditConfig) SetDeviceOverseasAllowed(rawIP string, allowOverseas bool) bool {
-	if a == nil {
-		return false
-	}
 	target := normalizeAuditDirectDeviceIP(rawIP)
-	if target == "" {
+	if a == nil || target == "" {
 		return false
 	}
-
-	cleaned := make([]string, 0, len(a.DirectDevices))
-	seen := make(map[string]struct{}, len(a.DirectDevices))
-	existed := false
+	cleaned, existed := make([]string, 0, len(a.DirectDevices)), false
 	for _, item := range a.DirectDevices {
-		norm := normalizeAuditDirectDeviceIP(item)
-		if norm == "" {
-			continue
-		}
-		if norm == target {
-			existed = true
-			if allowOverseas {
-				continue
+		if norm := normalizeAuditDirectDeviceIP(item); norm != "" {
+			if norm == target {
+				existed = true
+				if allowOverseas {
+					continue
+				}
+			}
+			if !slices.Contains(cleaned, norm) {
+				cleaned = append(cleaned, norm)
 			}
 		}
-		if _, dup := seen[norm]; dup {
-			continue
-		}
-		seen[norm] = struct{}{}
-		cleaned = append(cleaned, norm)
 	}
-
-	if allowOverseas {
-		if len(cleaned) == 0 {
-			a.DirectDevices = nil
-		} else {
+	if !allowOverseas {
+		if existed {
 			a.DirectDevices = cleaned
+			return false
 		}
-		return existed
+		a.DirectDevices = append(cleaned, target)
+		return true
 	}
-
-	if existed {
-		a.DirectDevices = cleaned
-		return false
+	a.DirectDevices = slices.Clip(cleaned)
+	if len(cleaned) == 0 {
+		a.DirectDevices = nil
 	}
-	a.DirectDevices = append(cleaned, target)
-	return true
+	return existed
 }
-
-// IsPCDNBlockEnabled 返回是否开启内置防 PCDN 规则集拦截（默认开启）。
-func (a AuditConfig) IsPCDNBlockEnabled() bool {
-	return a.PCDNBlock == nil || *a.PCDNBlock
-}
-
-// SetPCDNBlock 设置内置防 PCDN 规则集开关（开启时置为 nil 回归默认，显式关闭写入 false）。
-func (a *AuditConfig) SetPCDNBlock(enabled bool) {
-	if enabled {
-		a.PCDNBlock = nil
-		return
-	}
-	v := false
-	a.PCDNBlock = &v
-}
-
+func (a AuditConfig) IsPCDNBlockEnabled() bool   { return boolPtrOrTrue(a.PCDNBlock) }
+func (a *AuditConfig) SetPCDNBlock(enabled bool) { setDefaultTrueBoolPtr(&a.PCDNBlock, enabled) }
 func (a AuditConfig) IsEmpty() bool {
-	return len(a.Whitelist) == 0 &&
-		a.PCDNBlock == nil &&
-		len(a.DirectDevices) == 0 &&
-		len(a.Throttles) == 0 &&
-		!a.AI.Enabled &&
-		strings.TrimSpace(a.AI.Endpoint) == "" &&
-		strings.TrimSpace(a.AI.APIKey) == "" &&
-		strings.TrimSpace(a.AI.Model) == ""
+	return len(a.Whitelist) == 0 && a.PCDNBlock == nil && len(a.DirectDevices) == 0 && len(a.Throttles) == 0 &&
+		!a.AI.Enabled && allBlankStrings(a.AI.Endpoint, a.AI.APIKey, a.AI.Model)
 }
 
-// AuditAIConfig 定义用于二次确认可疑上传的 OpenAI 兼容大模型接口参数。
 type AuditAIConfig struct {
 	Enabled  bool   `yaml:"enabled,omitempty" json:"enabled,omitempty"`
-	Endpoint string `yaml:"endpoint,omitempty" json:"endpoint,omitempty"` // 如 https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1
+	Endpoint string `yaml:"endpoint,omitempty" json:"endpoint,omitempty"`
 	APIKey   string `yaml:"api_key,omitempty" json:"api_key,omitempty"`
-	Model    string `yaml:"model,omitempty" json:"model,omitempty"` // 如 deepseek-chat / gpt-4o-mini
+	Model    string `yaml:"model,omitempty" json:"model,omitempty"`
 }
-
-// FirewallConfig 定义 nftables inet security 防火墙加固的持久化策略（模式、黑/白名单、诱捕端口与周期）。
 type FirewallConfig struct {
-	Mode            string   `yaml:"mode,omitempty" json:"mode,omitempty"`                          // "standard" (默认) | "minimal"
-	BanTimeoutDays  int      `yaml:"ban_timeout_days,omitempty" json:"banTimeoutDays,omitempty"`    // 默认 7 (范围 1~30)
-	PingLimitPerSec int      `yaml:"ping_limit_per_sec,omitempty" json:"pingLimitPerSec,omitempty"` // 默认 10 (范围 1~100)
-	Whitelist       []string `yaml:"whitelist,omitempty" json:"whitelist,omitempty"`                // 用户自定义信任 IP/CIDR
-	ExtraForeverBan []string `yaml:"extra_forever_ban,omitempty" json:"extraForeverBan,omitempty"`  // 用户自定义永久封禁 IPv4/CIDR
-	ProtectedPorts  []int    `yaml:"protected_ports,omitempty" json:"protectedPorts,omitempty"`     // 自定义高危诱捕端口列表（空表示使用默认高危端口集）
+	Mode            string   `yaml:"mode,omitempty" json:"mode,omitempty"`
+	BanTimeoutDays  int      `yaml:"ban_timeout_days,omitempty" json:"banTimeoutDays,omitempty"`
+	PingLimitPerSec int      `yaml:"ping_limit_per_sec,omitempty" json:"pingLimitPerSec,omitempty"`
+	Whitelist       []string `yaml:"whitelist,omitempty" json:"whitelist,omitempty"`
+	ExtraForeverBan []string `yaml:"extra_forever_ban,omitempty" json:"extraForeverBan,omitempty"`
+	ProtectedPorts  []int    `yaml:"protected_ports,omitempty" json:"protectedPorts,omitempty"`
 }
 
-// EffectiveMode 返回归一化后的防火墙模式（"standard" | "minimal"）。
+func clampPositiveInt(v, minV, maxV, defV int) int {
+	if v <= 0 {
+		return defV
+	}
+	return min(maxV, max(minV, v))
+}
 func (f FirewallConfig) EffectiveMode() string {
 	if strings.EqualFold(strings.TrimSpace(f.Mode), "minimal") {
 		return "minimal"
 	}
 	return "standard"
 }
-
-// EffectiveBanTimeoutDays 返回动态黑名单封禁天数（默认 7，限定 1~30）。
 func (f FirewallConfig) EffectiveBanTimeoutDays() int {
-	if f.BanTimeoutDays <= 0 {
-		return 7
-	}
-	return min(30, max(1, f.BanTimeoutDays))
+	return clampPositiveInt(f.BanTimeoutDays, 1, 30, 7)
 }
-
-// EffectivePingLimitPerSec 返回每秒 ICMP Ping 放行上限（默认 10，限定 1~100）。
 func (f FirewallConfig) EffectivePingLimitPerSec() int {
-	if f.PingLimitPerSec <= 0 {
-		return 10
-	}
-	return min(100, max(1, f.PingLimitPerSec))
+	return clampPositiveInt(f.PingLimitPerSec, 1, 100, 10)
 }
-
-// IsEmpty 判断是否未显式设置任何防火墙自定义字段。
 func (f FirewallConfig) IsEmpty() bool {
-	return strings.TrimSpace(f.Mode) == "" &&
-		f.BanTimeoutDays == 0 &&
-		f.PingLimitPerSec == 0 &&
-		len(f.Whitelist) == 0 &&
-		len(f.ExtraForeverBan) == 0 &&
-		len(f.ProtectedPorts) == 0
+	return strings.TrimSpace(f.Mode) == "" && f.BanTimeoutDays == 0 && f.PingLimitPerSec == 0 &&
+		len(f.Whitelist) == 0 && len(f.ExtraForeverBan) == 0 && len(f.ProtectedPorts) == 0
 }
 
-// BlockRule 定义由设备审计或用户一键拉黑生成的阻断规则。
-// 同时作用于 sing-box 路由层 (action: reject)、sing-box DNS 层与自建 AdGuard Home 黑名单。
-// 当 Target 以 "ruleset:<tag>" 开头时，代表整包导入并封禁的 sing-box 规则集（单行聚合展示，不展开刷屏）。
 type BlockRule struct {
-	Target     string `yaml:"target" json:"target"`                               // 被拉黑的目标域名、IP/CIDR 或 "ruleset:<tag>"
-	SourceIP   string `yaml:"source_ip,omitempty" json:"source_ip,omitempty"`     // 可选：仅限制特定局域网设备 IP
-	Reason     string `yaml:"reason,omitempty" json:"reason,omitempty"`           // 拉黑原因备注
-	RuleSetURL string `yaml:"ruleset_url,omitempty" json:"ruleset_url,omitempty"` // 规则集原始导入 URL (支持一键刷新)
-	RuleCount  int    `yaml:"rule_count,omitempty" json:"rule_count,omitempty"`   // 规则集包含的规则总数摘要
-	Preview    string `yaml:"preview,omitempty" json:"preview,omitempty"`         // 规则集前几条域名预览摘要
+	Target     string `yaml:"target" json:"target"`
+	SourceIP   string `yaml:"source_ip,omitempty" json:"source_ip,omitempty"`
+	Reason     string `yaml:"reason,omitempty" json:"reason,omitempty"`
+	RuleSetURL string `yaml:"ruleset_url,omitempty" json:"ruleset_url,omitempty"`
+	RuleCount  int    `yaml:"rule_count,omitempty" json:"rule_count,omitempty"`
+	Preview    string `yaml:"preview,omitempty" json:"preview,omitempty"`
 	CreatedAt  string `yaml:"created_at,omitempty" json:"created_at,omitempty"`
 }
-
 type CustomRulesConfig struct {
 	Block     []BlockRule      `yaml:"block,omitempty" json:"block,omitempty"`
 	Outbounds []OutboundRule   `yaml:"outbounds,omitempty" json:"outbounds,omitempty"`
@@ -407,9 +231,6 @@ func (c CustomRulesConfig) IsEmpty() bool {
 	return len(c.Block) == 0 && len(c.Outbounds) == 0 && len(c.Route) == 0 && len(c.DNS) == 0
 }
 
-// OutboundRule 定义针对 sing-box 出站策略组 (urltest / selector) 的定制与节点过滤规则。
-// 可在 singctl.yaml 的 custom_rules.outbounds 中按 tag 覆写策略组测速参数并按正则过滤候选节点，
-// 从而在不修改通用 singgen 模板的前提下实现本地个性化策略注入。
 type OutboundRule struct {
 	Tag                       string   `yaml:"tag" json:"tag"`
 	Include                   string   `yaml:"include,omitempty" json:"include,omitempty"`
@@ -421,12 +242,10 @@ type OutboundRule struct {
 	Tolerance                 int      `yaml:"tolerance,omitempty" json:"tolerance,omitempty"`
 	InterruptExistConnections *bool    `yaml:"interrupt_exist_connections,omitempty" json:"interrupt_exist_connections,omitempty"`
 }
-
 type RenameRule struct {
 	Match   string `yaml:"match" json:"match"`
 	Replace string `yaml:"replace" json:"replace"`
 }
-
 type Subscription struct {
 	Name          string       `yaml:"name"`
 	URL           string       `yaml:"url"`
@@ -436,85 +255,45 @@ type Subscription struct {
 	Exclude       string       `yaml:"exclude,omitempty"`
 	Rename        []RenameRule `yaml:"rename,omitempty"`
 }
-
 type GitHubConfig struct {
 	MirrorURL string `yaml:"mirror_url"`
 }
-
 type Hy2Config struct {
 	Up   int `yaml:"up"`
 	Down int `yaml:"down"`
 }
 
 func (h *Hy2Config) UnmarshalYAML(node *yaml.Node) error {
-	var a struct {
-		Up   any `yaml:"up"`
-		Down any `yaml:"down"`
-	}
-	if err := node.Decode(&a); err != nil {
-		return err
-	}
-	if a.Up != nil {
-		if v, err := parseIntAny(a.Up); err == nil {
-			h.Up = v
-		}
-	}
-	if a.Down != nil {
-		if v, err := parseIntAny(a.Down); err == nil {
-			h.Down = v
-		}
-	}
-	return nil
+	type plain Hy2Config
+	return decodeYAMLWithLenientInts(node, (*plain)(h), "up", "down")
 }
 
 const (
 	TailscaleAccessOutboundOnly       = "outbound_only"
 	TailscaleAccessBidirectionalTimed = "bidirectional_timed"
 	TailscaleAccessBidirectional      = "bidirectional"
-
-	TailscaleScopeAll       = "all"
-	TailscaleScopeAllowlist = "allowlist"
-	TailscaleScopeDenylist  = "denylist"
+	TailscaleScopeAll                 = "all"
+	TailscaleScopeAllowlist           = "allowlist"
+	TailscaleScopeDenylist            = "denylist"
 )
 
-// NormalizeTailscaleSubnetScope 校验并归一化本地网段的设备参与模式（all / allowlist / denylist）。
+var (
+	tailscaleScopeAliases  = map[string]string{"": TailscaleScopeAll, TailscaleScopeAll: TailscaleScopeAll, TailscaleScopeAllowlist: TailscaleScopeAllowlist, TailscaleScopeDenylist: TailscaleScopeDenylist}
+	tailscaleAccessAliases = map[string]string{"": TailscaleAccessOutboundOnly, TailscaleAccessOutboundOnly: TailscaleAccessOutboundOnly, TailscaleAccessBidirectionalTimed: TailscaleAccessBidirectionalTimed, TailscaleAccessBidirectional: TailscaleAccessBidirectional}
+)
+
 func NormalizeTailscaleSubnetScope(raw string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", TailscaleScopeAll:
-		return TailscaleScopeAll, true
-	case TailscaleScopeAllowlist:
-		return TailscaleScopeAllowlist, true
-	case TailscaleScopeDenylist:
-		return TailscaleScopeDenylist, true
-	default:
-		return "", false
-	}
+	return lookupAlias(raw, tailscaleScopeAliases)
+}
+func NormalizeTailscaleAccessMode(raw string) (string, bool) {
+	return lookupAlias(raw, tailscaleAccessAliases)
 }
 
-// TailscaleLocalSubnetRule 定义单个本机/下级网段内部的具体设备级允许或排除策略。
 type TailscaleLocalSubnetRule struct {
 	CIDR    string   `yaml:"cidr" json:"cidr"`
 	Scope   string   `yaml:"scope,omitempty" json:"scope,omitempty"`
 	Devices []string `yaml:"devices,omitempty" json:"devices,omitempty"`
 }
-
-// NormalizeTailscaleAccessMode 校验并归一化 Tailscale 异地子网双向互访模式。
-// 空字符串视为默认值 outbound_only 并返回合法；其余未识别值返回 false。
-func NormalizeTailscaleAccessMode(raw string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", TailscaleAccessOutboundOnly:
-		return TailscaleAccessOutboundOnly, true
-	case TailscaleAccessBidirectionalTimed:
-		return TailscaleAccessBidirectionalTimed, true
-	case TailscaleAccessBidirectional:
-		return TailscaleAccessBidirectional, true
-	default:
-		return "", false
-	}
-}
-
-// TailscaleP2PPeerConfig 定义纳入 P2P 零常驻暴露与双向边界管控的远端设备策略。
-// 未列入此列表的管理员终端（笔记本、手机等）保持 24/7 全量放行不受限制。
 type TailscaleP2PPeerConfig struct {
 	ID                 string   `yaml:"id,omitempty" json:"id,omitempty"`
 	Name               string   `yaml:"name" json:"name"`
@@ -525,47 +304,30 @@ type TailscaleP2PPeerConfig struct {
 	AllowedLANTargets  []string `yaml:"allowed_lan_targets,omitempty" json:"allowed_lan_targets,omitempty"`
 }
 
-// RemainingBidirectional 返回限时双向探亲互访窗口在 now 时刻的剩余有效期；未启用或已过期返回 0。
 func (p TailscaleP2PPeerConfig) RemainingBidirectional(now time.Time) time.Duration {
-	norm, ok := NormalizeTailscaleAccessMode(p.AccessMode)
-	if !ok || norm != TailscaleAccessBidirectionalTimed {
+	if norm, ok := NormalizeTailscaleAccessMode(p.AccessMode); !ok || norm != TailscaleAccessBidirectionalTimed {
 		return 0
 	}
-	raw := strings.TrimSpace(p.BidirectionalUntil)
-	if raw == "" {
-		return 0
+	if raw := strings.TrimSpace(p.BidirectionalUntil); raw != "" {
+		if until, err := time.Parse(time.RFC3339, raw); err == nil {
+			if rem := until.Sub(now); rem > 0 {
+				return rem
+			}
+		}
 	}
-	until, err := time.Parse(time.RFC3339, raw)
-	if err != nil {
-		return 0
-	}
-	rem := until.Sub(now)
-	if rem <= 0 {
-		return 0
-	}
-	return rem
+	return 0
 }
-
-// EffectiveAccessMode 返回在 now 时刻真正生效的访问模式；限时过期或无效时间戳自动降级为 outbound_only。
 func (p TailscaleP2PPeerConfig) EffectiveAccessMode(now time.Time) string {
 	norm, ok := NormalizeTailscaleAccessMode(p.AccessMode)
 	if !ok {
 		return TailscaleAccessOutboundOnly
 	}
-	switch norm {
-	case TailscaleAccessBidirectional:
-		return TailscaleAccessBidirectional
-	case TailscaleAccessBidirectionalTimed:
-		if p.RemainingBidirectional(now) > 0 {
-			return TailscaleAccessBidirectionalTimed
-		}
-		return TailscaleAccessOutboundOnly
-	default:
-		return TailscaleAccessOutboundOnly
+	if norm == TailscaleAccessBidirectional || (norm == TailscaleAccessBidirectionalTimed && p.RemainingBidirectional(now) > 0) {
+		return norm
 	}
+	return TailscaleAccessOutboundOnly
 }
 
-// TailscaleP2PAssistConfig 控制 Tailscale WAN 口零常驻暴露的 JIT 瞬时打洞与入向最小权限防护。
 type TailscaleP2PAssistConfig struct {
 	Enabled          bool                       `yaml:"enabled" json:"enabled"`
 	RoleMode         string                     `yaml:"role_mode,omitempty" json:"role_mode,omitempty"`
@@ -580,52 +342,23 @@ type TailscaleP2PAssistConfig struct {
 }
 
 func (c TailscaleP2PAssistConfig) EffectiveDownstreamAssist() bool {
-	if c.DownstreamAssist == nil {
-		return true
-	}
-	return *c.DownstreamAssist
+	return boolPtrOrTrue(c.DownstreamAssist)
 }
-
 func (c TailscaleP2PAssistConfig) IsZero() bool {
-	return !c.Enabled &&
-		c.RoleMode == "" &&
-		c.JITWindowSec == 0 &&
-		c.CooldownSec == 0 &&
-		c.PayloadFilter == nil &&
-		c.DownstreamAssist == nil &&
-		!c.SandboxUjail &&
-		c.ListenPort == 0 &&
-		len(c.LocalRules) == 0 &&
-		len(c.Peers) == 0
+	return !c.Enabled && c.RoleMode == "" && c.JITWindowSec == 0 && c.CooldownSec == 0 &&
+		c.PayloadFilter == nil && c.DownstreamAssist == nil && !c.SandboxUjail && c.ListenPort == 0 &&
+		len(c.LocalRules) == 0 && len(c.Peers) == 0
 }
-
 func (c TailscaleP2PAssistConfig) EffectiveJITWindowSec() int {
-	if c.JITWindowSec <= 0 {
-		return 5
-	}
-	return min(max(3, c.JITWindowSec), 10)
+	return clampPositiveInt(c.JITWindowSec, 3, 10, 5)
 }
-
 func (c TailscaleP2PAssistConfig) EffectiveCooldownSec() int {
-	if c.CooldownSec <= 0 {
-		return 300
-	}
-	return min(max(30, c.CooldownSec), 3600)
+	return clampPositiveInt(c.CooldownSec, 30, 3600, 300)
 }
-
 func (c TailscaleP2PAssistConfig) EffectivePayloadFilter() bool {
-	if c.PayloadFilter == nil {
-		return true
-	}
-	return *c.PayloadFilter
+	return boolPtrOrTrue(c.PayloadFilter)
 }
-
-func (c TailscaleP2PAssistConfig) EffectiveListenPort() int {
-	if c.ListenPort <= 0 || c.ListenPort > 65535 {
-		return 41641
-	}
-	return c.ListenPort
-}
+func (c TailscaleP2PAssistConfig) EffectiveListenPort() int { return validPortOr(c.ListenPort, 41641) }
 
 type TailscaleConfig struct {
 	AuthKey   string                   `yaml:"auth_key"`
@@ -634,65 +367,48 @@ type TailscaleConfig struct {
 	P2PAssist TailscaleP2PAssistConfig `yaml:"p2p_assist,omitempty" json:"p2p_assist,omitzero"`
 }
 
-// DefaultWatchdogFailoverGroups 默认参与自动故障切换守护的核心 Selector 策略组列表（不含底层闲置单节点池 #Nodes，避免误报乱切）。
-var DefaultWatchdogFailoverGroups = []string{"Proxy", "AI", "#VPS"}
+var (
+	DefaultWatchdogFailoverGroups = []string{"Proxy", "AI", "#VPS"}
+	DefaultWatchdogProbeURLs      = []string{"https://www.gstatic.com/generate_204", "https://cp.cloudflare.com/generate_204"}
+)
 
-// DefaultWatchdogProbeURLs 默认策略组存活探测 URL 列表（前后端统一，采用轻量无反爬限流的 HTTPS 204 端点）。
-var DefaultWatchdogProbeURLs = []string{
-	"https://www.gstatic.com/generate_204",
-	"https://cp.cloudflare.com/generate_204",
-}
-
-// WatchdogFailoverConfig 策略组自动故障切换与恢复回切配置（默认开启）。
 type WatchdogFailoverConfig struct {
-	Enabled            *bool    `yaml:"enabled,omitempty" json:"enabled,omitempty"`                             // 是否启用策略组自动故障切换, 默认 true
-	Groups             []string `yaml:"groups,omitempty" json:"groups,omitempty"`                               // 守护的 Selector 策略组列表, 留空使用默认核心组
-	PatrolInterval     int      `yaml:"patrol_interval,omitempty" json:"patrol_interval,omitempty"`             // 巡检间隔(秒), 默认 300 (5分钟)
-	ProbeTimeoutMs     int      `yaml:"probe_timeout_ms,omitempty" json:"probe_timeout_ms,omitempty"`           // 单次测速超时(毫秒), 默认 5000
-	ConfirmRetries     int      `yaml:"confirm_retries,omitempty" json:"confirm_retries,omitempty"`             // 切备前复测确认次数, 默认 2 (设为 -1 表示不复测立即切)
-	FailbackCooldown   int      `yaml:"failback_cooldown,omitempty" json:"failback_cooldown,omitempty"`         // 切备后自动回切冷却期(秒), 默认 180 (设为 -1 关闭自动回切)
-	MaxFailbackDelayMs int      `yaml:"max_failback_delay_ms,omitempty" json:"max_failback_delay_ms,omitempty"` // 原主选恢复回切最高允许延迟(毫秒), 默认 600
-	ProbeURLs          []string `yaml:"probe_urls,omitempty" json:"probe_urls,omitempty"`                       // 自定义测速探测 URL, 留空使用默认列表
+	Enabled            *bool    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Groups             []string `yaml:"groups,omitempty" json:"groups,omitempty"`
+	PatrolInterval     int      `yaml:"patrol_interval,omitempty" json:"patrol_interval,omitempty"`
+	ProbeTimeoutMs     int      `yaml:"probe_timeout_ms,omitempty" json:"probe_timeout_ms,omitempty"`
+	ConfirmRetries     int      `yaml:"confirm_retries,omitempty" json:"confirm_retries,omitempty"`
+	FailbackCooldown   int      `yaml:"failback_cooldown,omitempty" json:"failback_cooldown,omitempty"`
+	MaxFailbackDelayMs int      `yaml:"max_failback_delay_ms,omitempty" json:"max_failback_delay_ms,omitempty"`
+	ProbeURLs          []string `yaml:"probe_urls,omitempty" json:"probe_urls,omitempty"`
 }
 
 func (f WatchdogFailoverConfig) IsEmpty() bool {
-	return f.Enabled == nil &&
-		len(f.Groups) == 0 &&
-		f.PatrolInterval == 0 &&
-		f.ProbeTimeoutMs == 0 &&
-		f.ConfirmRetries == 0 &&
-		f.FailbackCooldown == 0 &&
-		f.MaxFailbackDelayMs == 0 &&
-		len(f.ProbeURLs) == 0
+	return f.Enabled == nil && len(f.Groups) == 0 && f.PatrolInterval == 0 && f.ProbeTimeoutMs == 0 &&
+		f.ConfirmRetries == 0 && f.FailbackCooldown == 0 && f.MaxFailbackDelayMs == 0 && len(f.ProbeURLs) == 0
 }
-
-// IsEnabled 返回是否开启故障切换（默认开启）。
-func (f WatchdogFailoverConfig) IsEnabled() bool {
-	return f.Enabled == nil || *f.Enabled
-}
-
-func (f WatchdogFailoverConfig) EffectiveGroups() []string {
-	if cleaned := cleanStringSlice(f.Groups); len(cleaned) > 0 {
+func cleanOrDefault(items, def []string) []string {
+	if cleaned := cleanStringSlice(items); len(cleaned) > 0 {
 		return cleaned
 	}
-	return slices.Clone(DefaultWatchdogFailoverGroups)
+	return slices.Clone(def)
 }
-
+func (f WatchdogFailoverConfig) IsEnabled() bool { return boolPtrOrTrue(f.Enabled) }
+func (f WatchdogFailoverConfig) EffectiveGroups() []string {
+	return cleanOrDefault(f.Groups, DefaultWatchdogFailoverGroups)
+}
+func (f WatchdogFailoverConfig) EffectiveProbeURLs() []string {
+	return cleanOrDefault(f.ProbeURLs, DefaultWatchdogProbeURLs)
+}
 func (f WatchdogFailoverConfig) EffectivePatrolInterval() time.Duration {
 	if f.PatrolInterval <= 0 {
 		return 300 * time.Second
 	}
 	return time.Duration(max(10, f.PatrolInterval)) * time.Second
 }
-
 func (f WatchdogFailoverConfig) EffectiveProbeTimeout() time.Duration {
-	if f.ProbeTimeoutMs <= 0 {
-		return 5000 * time.Millisecond
-	}
-	ms := min(max(500, f.ProbeTimeoutMs), 15000)
-	return time.Duration(ms) * time.Millisecond
+	return time.Duration(clampPositiveInt(f.ProbeTimeoutMs, 500, 15000, 5000)) * time.Millisecond
 }
-
 func (f WatchdogFailoverConfig) EffectiveConfirmRetries() int {
 	if f.ConfirmRetries < 0 {
 		return 0
@@ -702,11 +418,7 @@ func (f WatchdogFailoverConfig) EffectiveConfirmRetries() int {
 	}
 	return min(f.ConfirmRetries, 5)
 }
-
-func (f WatchdogFailoverConfig) AutoFailbackEnabled() bool {
-	return f.FailbackCooldown >= 0
-}
-
+func (f WatchdogFailoverConfig) AutoFailbackEnabled() bool { return f.FailbackCooldown >= 0 }
 func (f WatchdogFailoverConfig) EffectiveFailbackCooldown() time.Duration {
 	if f.FailbackCooldown < 0 {
 		return -1
@@ -716,73 +428,20 @@ func (f WatchdogFailoverConfig) EffectiveFailbackCooldown() time.Duration {
 	}
 	return time.Duration(f.FailbackCooldown) * time.Second
 }
-
 func (f WatchdogFailoverConfig) EffectiveMaxFailbackDelayMs() int {
-	if f.MaxFailbackDelayMs <= 0 {
-		return 600
-	}
-	return min(max(100, f.MaxFailbackDelayMs), 5000)
+	return clampPositiveInt(f.MaxFailbackDelayMs, 100, 5000, 600)
 }
-
-func (f WatchdogFailoverConfig) EffectiveProbeURLs() []string {
-	if cleaned := cleanStringSlice(f.ProbeURLs); len(cleaned) > 0 {
-		return cleaned
-	}
-	return slices.Clone(DefaultWatchdogProbeURLs)
-}
-
 func (f *WatchdogFailoverConfig) UnmarshalYAML(node *yaml.Node) error {
-	var raw struct {
-		Enabled            *bool    `yaml:"enabled"`
-		Groups             []string `yaml:"groups"`
-		PatrolInterval     any      `yaml:"patrol_interval"`
-		ProbeTimeoutMs     any      `yaml:"probe_timeout_ms"`
-		ConfirmRetries     any      `yaml:"confirm_retries"`
-		FailbackCooldown   any      `yaml:"failback_cooldown"`
-		MaxFailbackDelayMs any      `yaml:"max_failback_delay_ms"`
-		ProbeURLs          []string `yaml:"probe_urls"`
-	}
-	if err := node.Decode(&raw); err != nil {
+	type plain WatchdogFailoverConfig
+	if err := decodeYAMLWithLenientInts(node, (*plain)(f), "patrol_interval", "probe_timeout_ms", "confirm_retries", "failback_cooldown", "max_failback_delay_ms"); err != nil {
 		return err
 	}
-	f.Enabled = raw.Enabled
-	f.Groups = cleanStringSlice(raw.Groups)
-	f.ProbeURLs = cleanStringSlice(raw.ProbeURLs)
-	if raw.PatrolInterval != nil {
-		if v, err := parseIntAny(raw.PatrolInterval); err == nil {
-			f.PatrolInterval = v
-		}
-	}
-	if raw.ProbeTimeoutMs != nil {
-		if v, err := parseIntAny(raw.ProbeTimeoutMs); err == nil {
-			f.ProbeTimeoutMs = v
-		}
-	}
-	if raw.ConfirmRetries != nil {
-		if v, err := parseIntAny(raw.ConfirmRetries); err == nil {
-			f.ConfirmRetries = v
-		}
-	}
-	if raw.FailbackCooldown != nil {
-		if v, err := parseIntAny(raw.FailbackCooldown); err == nil {
-			f.FailbackCooldown = v
-		}
-	}
-	if raw.MaxFailbackDelayMs != nil {
-		if v, err := parseIntAny(raw.MaxFailbackDelayMs); err == nil {
-			f.MaxFailbackDelayMs = v
-		}
-	}
+	f.Groups, f.ProbeURLs = cleanStringSlice(f.Groups), cleanStringSlice(f.ProbeURLs)
 	return nil
 }
 
-const (
-	DefaultAutoUpdateIntervalHours = 24
-	MinAutoUpdateIntervalHours     = 6
-	MaxAutoUpdateIntervalHours     = 168
-)
+const DefaultAutoUpdateIntervalHours, MinAutoUpdateIntervalHours, MaxAutoUpdateIntervalHours = 24, 6, 168
 
-// ComponentAutoUpdateConfig 定义客户端核心组件后台自动更新开关（默认全部关闭）。
 type ComponentAutoUpdateConfig struct {
 	SingCtl       bool `yaml:"singctl,omitempty" json:"singctl"`
 	SingBox       bool `yaml:"singbox,omitempty" json:"singbox"`
@@ -794,150 +453,49 @@ type ComponentAutoUpdateConfig struct {
 func (a ComponentAutoUpdateConfig) AnyEnabled() bool {
 	return a.SingCtl || a.SingBox || a.AdGuardHome || a.Tailscale
 }
-
-func (a ComponentAutoUpdateConfig) IsEmpty() bool {
-	return !a.AnyEnabled() && a.IntervalHours <= 0
-}
-
+func (a ComponentAutoUpdateConfig) IsEmpty() bool { return !a.AnyEnabled() && a.IntervalHours <= 0 }
 func (a ComponentAutoUpdateConfig) EffectiveIntervalHours() int {
-	if a.IntervalHours <= 0 {
-		return DefaultAutoUpdateIntervalHours
-	}
-	if a.IntervalHours < MinAutoUpdateIntervalHours {
-		return MinAutoUpdateIntervalHours
-	}
-	if a.IntervalHours > MaxAutoUpdateIntervalHours {
-		return MaxAutoUpdateIntervalHours
-	}
-	return a.IntervalHours
+	return clampPositiveInt(a.IntervalHours, MinAutoUpdateIntervalHours, MaxAutoUpdateIntervalHours, DefaultAutoUpdateIntervalHours)
 }
-
 func (a ComponentAutoUpdateConfig) EffectiveInterval() time.Duration {
 	return time.Duration(a.EffectiveIntervalHours()) * time.Hour
 }
-
 func (a ComponentAutoUpdateConfig) IsEnabled(componentID string) bool {
-	switch strings.ToLower(strings.TrimSpace(componentID)) {
-	case "singctl":
-		return a.SingCtl
-	case "singbox", "sing-box":
-		return a.SingBox
-	case "adguard_home", "adguard", "adguardhome":
-		return a.AdGuardHome
-	case "tailscale":
-		return a.Tailscale
-	default:
-		return false
-	}
+	return map[string]bool{
+		"singctl": a.SingCtl, "singbox": a.SingBox, "sing-box": a.SingBox,
+		"adguard_home": a.AdGuardHome, "adguard": a.AdGuardHome, "adguardhome": a.AdGuardHome, "tailscale": a.Tailscale,
+	}[strings.ToLower(strings.TrimSpace(componentID))]
 }
-
 func (a *ComponentAutoUpdateConfig) UnmarshalYAML(node *yaml.Node) error {
-	var raw struct {
-		SingCtl       bool `yaml:"singctl"`
-		SingBox       bool `yaml:"singbox"`
-		AdGuardHome   bool `yaml:"adguard_home"`
-		Tailscale     bool `yaml:"tailscale"`
-		IntervalHours any  `yaml:"interval_hours"`
-	}
-	if err := node.Decode(&raw); err != nil {
-		return err
-	}
-	a.SingCtl = raw.SingCtl
-	a.SingBox = raw.SingBox
-	a.AdGuardHome = raw.AdGuardHome
-	a.Tailscale = raw.Tailscale
-	if raw.IntervalHours != nil {
-		if v, err := parseIntAny(raw.IntervalHours); err == nil {
-			a.IntervalHours = v
-		}
-	}
-	return nil
+	type plain ComponentAutoUpdateConfig
+	return decodeYAMLWithLenientInts(node, (*plain)(a), "interval_hours")
 }
 
 type WatchdogConfig struct {
-	Interval             int                       `yaml:"interval"`                         // 检查间隔(秒), 默认 180
-	ConfirmWait          int                       `yaml:"confirm_wait"`                     // 二次确认等待(秒), 默认 30
-	MaxRestarts          int                       `yaml:"max_restarts"`                     // 每小时最大自动重启次数, 默认 3
-	SubSyncInterval      int                       `yaml:"sub_sync_interval,omitempty"`      // 订阅节点指纹自动热同步间隔(秒), 默认 600; 设为 -1 关闭
-	PreserveManualConfig *bool                     `yaml:"preserve_manual_config,omitempty"` // 刷新订阅或更新版本时是否自动保留 config.json 手动修改(默认 true)
-	AutoStart            *bool                     `yaml:"auto_start,omitempty"`             // 是否启用路由器开机自启动与掉电恢复（nil 默认 true）
-	AutoUpdate           ComponentAutoUpdateConfig `yaml:"auto_update,omitempty"`            // 核心组件定时自动更新开关（默认全关）
-	Failover             WatchdogFailoverConfig    `yaml:"failover,omitempty"`               // 策略组自动故障切换配置(默认开启)
-	Guards               WatchdogGuardsConfig      `yaml:"guards,omitempty" json:"guards,omitzero"` // 各细分守护项独立开关（默认全开）
+	Interval             int                       `yaml:"interval"`
+	ConfirmWait          int                       `yaml:"confirm_wait"`
+	MaxRestarts          int                       `yaml:"max_restarts"`
+	SubSyncInterval      int                       `yaml:"sub_sync_interval,omitempty"`
+	PreserveManualConfig *bool                     `yaml:"preserve_manual_config,omitempty"`
+	AutoStart            *bool                     `yaml:"auto_start,omitempty"`
+	AutoUpdate           ComponentAutoUpdateConfig `yaml:"auto_update,omitempty"`
+	Failover             WatchdogFailoverConfig    `yaml:"failover,omitempty"`
+	Guards               WatchdogGuardsConfig      `yaml:"guards,omitempty" json:"guards,omitzero"`
 }
 
 func (w WatchdogConfig) ShouldPreserveManualConfig() bool {
-	if w.PreserveManualConfig == nil {
-		return true
-	}
-	return *w.PreserveManualConfig
+	return boolPtrOrTrue(w.PreserveManualConfig)
 }
-
 func (w *WatchdogConfig) SetPreserveManualConfig(preserve bool) {
-	if preserve {
-		w.PreserveManualConfig = nil
-		return
-	}
-	v := false
-	w.PreserveManualConfig = &v
+	setDefaultTrueBoolPtr(&w.PreserveManualConfig, preserve)
 }
-
-// IsAutoStartEnabled 返回是否启用开机自启动与掉电恢复（未配置时默认开启）。
-func (w WatchdogConfig) IsAutoStartEnabled() bool {
-	if w.AutoStart == nil {
-		return true
-	}
-	return *w.AutoStart
-}
-
-// SetAutoStart 显式设置开机自启动开关值。
+func (w WatchdogConfig) IsAutoStartEnabled() bool { return boolPtrOrTrue(w.AutoStart) }
 func (w *WatchdogConfig) SetAutoStart(enabled bool) {
-	if w == nil {
-		return
+	if w != nil {
+		w.AutoStart = new(enabled)
 	}
-	v := enabled
-	w.AutoStart = &v
 }
-
 func (w *WatchdogConfig) UnmarshalYAML(node *yaml.Node) error {
-	var a struct {
-		Interval             any                       `yaml:"interval"`
-		ConfirmWait          any                       `yaml:"confirm_wait"`
-		MaxRestarts          any                       `yaml:"max_restarts"`
-		SubSyncInterval      any                       `yaml:"sub_sync_interval"`
-		PreserveManualConfig *bool                     `yaml:"preserve_manual_config"`
-		AutoStart            *bool                     `yaml:"auto_start"`
-		AutoUpdate           ComponentAutoUpdateConfig `yaml:"auto_update"`
-		Failover             WatchdogFailoverConfig    `yaml:"failover"`
-		Guards               WatchdogGuardsConfig      `yaml:"guards"`
-	}
-	if err := node.Decode(&a); err != nil {
-		return err
-	}
-	if a.Interval != nil {
-		if v, err := parseIntAny(a.Interval); err == nil {
-			w.Interval = v
-		}
-	}
-	if a.ConfirmWait != nil {
-		if v, err := parseIntAny(a.ConfirmWait); err == nil {
-			w.ConfirmWait = v
-		}
-	}
-	if a.MaxRestarts != nil {
-		if v, err := parseIntAny(a.MaxRestarts); err == nil {
-			w.MaxRestarts = v
-		}
-	}
-	if a.SubSyncInterval != nil {
-		if v, err := parseIntAny(a.SubSyncInterval); err == nil {
-			w.SubSyncInterval = v
-		}
-	}
-	w.PreserveManualConfig = a.PreserveManualConfig
-	w.AutoStart = a.AutoStart
-	w.AutoUpdate = a.AutoUpdate
-	w.Failover = a.Failover
-	w.Guards = a.Guards
-	return nil
+	type plain WatchdogConfig
+	return decodeYAMLWithLenientInts(node, (*plain)(w), "interval", "confirm_wait", "max_restarts", "sub_sync_interval")
 }

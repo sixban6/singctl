@@ -32,7 +32,6 @@ func buildLargeBenchConfigJSON(nodeCount, ruleCount int, withManualEdit bool) st
 			"type": "socks", "tag": "custom-socks", "server": "127.0.0.1", "server_port": 1080,
 		})
 	}
-
 	rules := make([]map[string]any, 0, ruleCount+2)
 	rules = append(rules, map[string]any{"action": "sniff"})
 	for i := range ruleCount {
@@ -47,7 +46,6 @@ func buildLargeBenchConfigJSON(nodeCount, ruleCount int, withManualEdit bool) st
 			"outbound":      "custom-socks",
 		})
 	}
-
 	doc := map[string]any{
 		"dns": map[string]any{
 			"servers": []map[string]any{{"tag": "dns-local", "address": "223.5.5.5"}},
@@ -69,7 +67,6 @@ func BenchmarkMergeManualConfig_100Nodes60Rules(b *testing.B) {
 	base := buildLargeBenchConfigJSON(100, 60, false)
 	cur := buildLargeBenchConfigJSON(100, 60, true)
 	fresh := buildLargeBenchConfigJSON(105, 60, false)
-
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {

@@ -11,7 +11,6 @@ import (
 
 var envKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-// ValidateEnvMap 校验服务环境变量键值合法性，拦截空键、换行符、控制字符与 Shell/Unit 指令注入载荷。
 func ValidateEnvMap(env map[string]string) error {
 	for k, v := range env {
 		if !envKeyRe.MatchString(k) {
@@ -21,8 +20,7 @@ func ValidateEnvMap(env map[string]string) error {
 			if r < 0x20 || r == 0x7f {
 				return fmt.Errorf("invalid control character in service environment %q", k)
 			}
-			switch r {
-			case '`', '$', ';', '&', '|', '<', '>', '\'', '"', '\\':
+			if strings.ContainsRune("`$;|&<>'\"\\", r) {
 				return fmt.Errorf("unsafe metacharacter %q in service environment %q", r, k)
 			}
 		}
@@ -30,7 +28,6 @@ func ValidateEnvMap(env map[string]string) error {
 	return nil
 }
 
-// RenderSystemdBody 将 UnitSpec.Env 按键名字母序安全注入 systemd [Service] 段（Environment="KEY=VAL"）。
 func RenderSystemdBody(spec UnitSpec) (string, error) {
 	if err := ValidateEnvMap(spec.Env); err != nil {
 		return "", err
@@ -38,44 +35,29 @@ func RenderSystemdBody(spec UnitSpec) (string, error) {
 	if len(spec.Env) == 0 {
 		return spec.SystemdBody, nil
 	}
-
-	keys := slices.Sorted(maps.Keys(spec.Env))
 	var envLines []string
-	for _, k := range keys {
-		line := fmt.Sprintf(`Environment="%s=%s"`, k, spec.Env[k])
-		if !strings.Contains(spec.SystemdBody, line) {
+	for _, k := range slices.Sorted(maps.Keys(spec.Env)) {
+		if line := fmt.Sprintf(`Environment="%s=%s"`, k, spec.Env[k]); !strings.Contains(spec.SystemdBody, line) {
 			envLines = append(envLines, line)
 		}
 	}
 	if len(envLines) == 0 {
 		return spec.SystemdBody, nil
 	}
-
 	lines := strings.Split(spec.SystemdBody, "\n")
 	for i, line := range lines {
 		if strings.TrimSpace(line) == "[Service]" {
-			out := make([]string, 0, len(lines)+len(envLines))
-			out = append(out, lines[:i+1]...)
-			out = append(out, envLines...)
-			out = append(out, lines[i+1:]...)
+			out := slices.Concat(lines[:i+1], envLines, lines[i+1:])
 			return strings.Join(out, "\n"), nil
 		}
 	}
-
-	var b strings.Builder
-	b.WriteString(spec.SystemdBody)
-	if !strings.HasSuffix(spec.SystemdBody, "\n") && spec.SystemdBody != "" {
-		b.WriteByte('\n')
+	sep := ""
+	if spec.SystemdBody != "" && !strings.HasSuffix(spec.SystemdBody, "\n") {
+		sep = "\n"
 	}
-	b.WriteString("[Service]\n")
-	for _, el := range envLines {
-		b.WriteString(el)
-		b.WriteByte('\n')
-	}
-	return b.String(), nil
+	return spec.SystemdBody + sep + "[Service]\n" + strings.Join(envLines, "\n") + "\n", nil
 }
 
-// RenderProcdBody 将 UnitSpec.Env 按键名字母序安全注入 OpenWrt procd start_service 实例（procd_set_param env ...）。
 func RenderProcdBody(spec UnitSpec) (string, error) {
 	if err := ValidateEnvMap(spec.Env); err != nil {
 		return "", err
@@ -83,10 +65,8 @@ func RenderProcdBody(spec UnitSpec) (string, error) {
 	if len(spec.Env) == 0 {
 		return spec.ProcdBody, nil
 	}
-
-	keys := slices.Sorted(maps.Keys(spec.Env))
-	tokens := make([]string, 0, len(keys))
-	for _, k := range keys {
+	tokens := make([]string, 0, len(spec.Env))
+	for _, k := range slices.Sorted(maps.Keys(spec.Env)) {
 		v := spec.Env[k]
 		if strings.ContainsAny(v, " \t") {
 			tokens = append(tokens, fmt.Sprintf(`"%s=%s"`, k, v))
@@ -98,42 +78,27 @@ func RenderProcdBody(spec UnitSpec) (string, error) {
 	if strings.Contains(spec.ProcdBody, directive) {
 		return spec.ProcdBody, nil
 	}
-
 	lines := strings.Split(spec.ProcdBody, "\n")
+	insertLine := func(idx int) string {
+		indent := lines[idx][:len(lines[idx])-len(strings.TrimLeft(lines[idx], " \t"))]
+		if indent == "" {
+			indent = "    "
+		}
+		return strings.Join(slices.Insert(slices.Clone(lines), idx, indent+directive), "\n")
+	}
 	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "procd_close_instance") {
-			indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
-			if indent == "" {
-				indent = "    "
-			}
-			out := make([]string, 0, len(lines)+1)
-			out = append(out, lines[:i]...)
-			out = append(out, indent+directive)
-			out = append(out, lines[i:]...)
-			return strings.Join(out, "\n"), nil
+		if strings.HasPrefix(strings.TrimSpace(line), "procd_close_instance") {
+			return insertLine(i), nil
 		}
 	}
 	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "procd_set_param command") {
-			indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
-			if indent == "" {
-				indent = "    "
-			}
-			out := make([]string, 0, len(lines)+1)
-			out = append(out, lines[:i+1]...)
-			out = append(out, indent+directive)
-			out = append(out, lines[i+1:]...)
-			return strings.Join(out, "\n"), nil
+		if strings.HasPrefix(strings.TrimSpace(line), "procd_set_param command") {
+			return insertLine(i + 1), nil
 		}
 	}
-
-	var b strings.Builder
-	b.WriteString(spec.ProcdBody)
-	if !strings.HasSuffix(spec.ProcdBody, "\n") && spec.ProcdBody != "" {
-		b.WriteByte('\n')
+	sep := ""
+	if spec.ProcdBody != "" && !strings.HasSuffix(spec.ProcdBody, "\n") {
+		sep = "\n"
 	}
-	b.WriteString("    " + directive + "\n")
-	return b.String(), nil
+	return spec.ProcdBody + sep + "    " + directive + "\n", nil
 }

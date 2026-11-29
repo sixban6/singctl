@@ -3,11 +3,9 @@ package serverweb_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io/fs"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +16,7 @@ import (
 
 	"singctl/internal/common/socktune"
 	"singctl/internal/serverweb"
+	"singctl/internal/testkit"
 )
 
 type fakeServerSockKernel struct {
@@ -32,26 +31,19 @@ func newFakeServerSockKernel(t *testing.T, memKB string) *fakeServerSockKernel {
 	return &fakeServerSockKernel{
 		baseDir: t.TempDir(),
 		files: map[string][]byte{
-			"/proc/meminfo":                                     []byte("MemTotal:       " + memKB + " kB\n"),
-			"/proc/sys/net/core/rmem_max":                       []byte("212992\n"),
-			"/proc/sys/net/core/wmem_max":                       []byte("212992\n"),
-			"/proc/sys/net/core/rmem_default":                   []byte("212992\n"),
-			"/proc/sys/net/core/wmem_default":                   []byte("212992\n"),
-			"/proc/sys/net/core/default_qdisc":                  []byte("fq_codel\n"),
-			"/proc/sys/net/ipv4/tcp_congestion_control":         []byte("cubic\n"),
-			"/proc/sys/net/ipv4/tcp_available_congestion_control": []byte("reno cubic bbr\n"),
+			"/proc/meminfo": []byte("MemTotal:       " + memKB + " kB\n"), "/proc/sys/net/core/rmem_max": []byte("212992\n"),
+			"/proc/sys/net/core/wmem_max": []byte("212992\n"), "/proc/sys/net/core/rmem_default": []byte("212992\n"),
+			"/proc/sys/net/core/wmem_default": []byte("212992\n"), "/proc/sys/net/core/default_qdisc": []byte("fq_codel\n"),
+			"/proc/sys/net/ipv4/tcp_congestion_control": []byte("cubic\n"), "/proc/sys/net/ipv4/tcp_available_congestion_control": []byte("reno cubic bbr\n"),
 			"/proc/net/snmp": []byte("Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors\nUdp: 90000 0 0 80000 3200 12\n"),
 		},
 	}
 }
 
 func (k *fakeServerSockKernel) env() *socktune.Env {
-	quicFile := filepath.Join(k.baseDir, "99-quic-buffer.conf")
-	conflictFile := filepath.Join(k.baseDir, "99-singctl-bbr.conf")
 	return &socktune.Env{
-		GOOS:                "linux",
-		QuicSysctlFile:      quicFile,
-		ConflictSysctlFiles: []string{conflictFile},
+		GOOS: "linux", QuicSysctlFile: filepath.Join(k.baseDir, "99-quic-buffer.conf"),
+		ConflictSysctlFiles: []string{filepath.Join(k.baseDir, "99-singctl-bbr.conf")},
 		ReadFile: func(path string) ([]byte, error) {
 			k.mu.Lock()
 			defer k.mu.Unlock()
@@ -60,9 +52,7 @@ func (k *fakeServerSockKernel) env() *socktune.Env {
 			}
 			return os.ReadFile(path)
 		},
-		WriteFile: func(path string, data []byte, perm os.FileMode) error {
-			return os.WriteFile(path, data, perm)
-		},
+		WriteFile: func(path string, data []byte, _ os.FileMode) error { return os.WriteFile(path, data, 0644) },
 		WriteProc: func(path string, data []byte) error {
 			k.mu.Lock()
 			defer k.mu.Unlock()
@@ -76,7 +66,7 @@ func (k *fakeServerSockKernel) env() *socktune.Env {
 			k.mu.Lock()
 			defer k.mu.Unlock()
 			if k.readOnlyProc {
-				return []byte("sysctl: setting key: Read-only file system"), errors.New("exit status 255")
+				return []byte("sysctl: Read-only file system"), errors.New("exit status 255")
 			}
 			if name == "sysctl" && len(args) >= 2 && args[0] == "-p" {
 				raw, err := os.ReadFile(args[1])
@@ -84,13 +74,9 @@ func (k *fakeServerSockKernel) env() *socktune.Env {
 					return nil, err
 				}
 				for line := range strings.SplitSeq(string(raw), "\n") {
-					tline := strings.TrimSpace(line)
-					if tline == "" || strings.HasPrefix(tline, "#") {
-						continue
-					}
-					if key, val, ok := strings.Cut(tline, "="); ok {
-						procPath := "/proc/sys/" + strings.ReplaceAll(strings.TrimSpace(key), ".", "/")
-						k.files[procPath] = []byte(strings.TrimSpace(val) + "\n")
+					if key, val, ok := strings.Cut(strings.TrimSpace(line), "="); ok && !strings.HasPrefix(strings.TrimSpace(line), "#") {
+						kfiles := "/proc/sys/" + strings.ReplaceAll(strings.TrimSpace(key), ".", "/")
+						k.files[kfiles] = []byte(strings.TrimSpace(val) + "\n")
 					}
 				}
 			}
@@ -102,130 +88,50 @@ func (k *fakeServerSockKernel) env() *socktune.Env {
 func TestServerWebSocketTune_GetApplyAsyncCaddyAndErrors(t *testing.T) {
 	kernel := newFakeServerSockKernel(t, "1048576")
 	caddyRestarted := make(chan struct{}, 4)
-
-	runner := &fakeServiceCmdRunner{
-		runErrFn: func(_ int, name string, args []string) error {
-			if name == "systemctl" && len(args) >= 2 && args[0] == "restart" && args[1] == "caddy" {
-				select {
-				case caddyRestarted <- struct{}{}:
-				default:
-				}
+	runner := &fakeServiceCmdRunner{runErrFn: func(_ int, name string, args []string) error {
+		if name == "systemctl" && len(args) >= 2 && args[0] == "restart" && args[1] == "caddy" {
+			select {
+			case caddyRestarted <- struct{}{}:
+			default:
 			}
-			return nil
-		},
-	}
+		}
+		return nil
+	}}
 
 	srv, _ := newTestServerWithRunner(t, runner, nil, "")
-	srv.SeedStatusCaches(
-		map[string]string{"caddy": "v2.9.0", "singbox": "v1.12.0", "subhub": "v1.14.0", "wireproxy": ""},
-		[]serverweb.CertHealth{},
-	)
+	srv.SeedStatusCaches(map[string]string{"caddy": "v2.9.0", "singbox": "v1.12.0", "subhub": "v1.14.0", "wireproxy": ""}, []serverweb.CertHealth{})
 	delay := 15 * time.Millisecond
 	srv.SetDeps(serverweb.Deps{
 		StatusProber: func() map[string]serverweb.ServiceProbeSnapshot {
-			return map[string]serverweb.ServiceProbeSnapshot{
-				"caddy":       {Running: true, PID: "100"},
-				"sing-box":    {Running: true, PID: "200"},
-				"singctl-sub": {Running: true, PID: "300"},
-			}
+			return map[string]serverweb.ServiceProbeSnapshot{"caddy": {Running: true, PID: "100"}, "sing-box": {Running: true, PID: "200"}, "singctl-sub": {Running: true, PID: "300"}}
 		},
-		SockTuneEnv:                  kernel.env(),
-		CaddyAsyncRestartDelayForTest: &delay,
+		SockTuneEnv: kernel.env(), CaddyAsyncRestartDelayForTest: &delay,
 	})
 
-	// 1. Unauthenticated access must fail 401.
-	unauthReq := httptest.NewRequest(http.MethodGet, "/api/server/socket-tune", nil)
-	unauthReq.RemoteAddr = "127.0.0.1:41000"
-	unauthRec := httptest.NewRecorder()
-	srv.Mux.ServeHTTP(unauthRec, unauthReq)
-	if unauthRec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for unauthenticated GET /api/server/socket-tune, got %d", unauthRec.Code)
+	testkit.AssertStatus(t, testkit.DoJSONReq(t, srv.Mux, http.MethodGet, "/api/server/socket-tune", nil, "RemoteAddr", "127.0.0.1:41000"), http.StatusUnauthorized)
+	if st := testkit.DecodeJSON[socktune.Status](t, testkit.CheckResp(t, testkit.DoServerReq(t, srv, http.MethodGet, "/api/server/socket-tune", nil, "opsadmin", "TestPassword123"), http.StatusOK)); !st.Supported || !st.DefaultBottleneck || st.RecommendedRmemDefault != 8388608 || st.UDPRcvbufErrors != 3200 {
+		t.Fatalf("socket-tune=%+v", st)
 	}
-
-	// 2. GET /api/server/socket-tune returns 200 and flags Caddy default bottleneck.
-	recGet := doAuthedServiceJSON(srv, http.MethodGet, "/api/server/socket-tune", "")
-	if recGet.Code != http.StatusOK {
-		t.Fatalf("GET /api/server/socket-tune status=%d body=%s", recGet.Code, recGet.Body.String())
-	}
-	var st socktune.Status
-	if err := json.Unmarshal(recGet.Body.Bytes(), &st); err != nil {
-		t.Fatalf("decode status: %v", err)
-	}
-	if !st.Supported || !st.DefaultBottleneck || st.RecommendedRmemDefault != 8388608 || st.UDPRcvbufErrors != 3200 {
-		t.Fatalf("unexpected server socket-tune status: %+v", st)
-	}
-
-	// 3. GET /api/server/status includes system.socketTune without running commands.
-	recOverview := doAuthedServiceJSON(srv, http.MethodGet, "/api/server/status", "")
-	if recOverview.Code != http.StatusOK {
-		t.Fatalf("GET /api/server/status status=%d body=%s", recOverview.Code, recOverview.Body.String())
-	}
-	var statusPayload struct {
-		System struct {
-			SocketTune *socktune.Status `json:"socketTune"`
-		} `json:"system"`
-	}
-	if err := json.Unmarshal(recOverview.Body.Bytes(), &statusPayload); err != nil {
-		t.Fatalf("decode server status: %v", err)
-	}
-	if statusPayload.System.SocketTune == nil || !statusPayload.System.SocketTune.DefaultBottleneck {
-		t.Fatalf("expected system.socketTune with DefaultBottleneck=true, got %+v", statusPayload.System.SocketTune)
-	}
-
-	// 4. POST /api/server/socket-tune with defaultPreset=8m and restartCaddy=true flushes 200 then restarts caddy asynchronously.
-	recApply := doAuthedServiceJSON(srv, http.MethodPost, "/api/server/socket-tune", `{"defaultPreset":"8m","restartCaddy":true}`)
-	if recApply.Code != http.StatusOK {
-		t.Fatalf("POST /api/server/socket-tune status=%d body=%s", recApply.Code, recApply.Body.String())
-	}
-	var applyResp struct {
-		OK                   bool            `json:"ok"`
-		AsyncCaddyRestart    bool            `json:"asyncCaddyRestart"`
-		DefaultBufferChanged bool            `json:"defaultBufferChanged"`
-		Status               socktune.Status `json:"status"`
-	}
-	if err := json.Unmarshal(recApply.Body.Bytes(), &applyResp); err != nil {
-		t.Fatalf("decode apply response: %v", err)
-	}
-	if !applyResp.OK || !applyResp.AsyncCaddyRestart || !applyResp.DefaultBufferChanged || applyResp.Status.RmemDefault != 8388608 || !applyResp.Status.Optimal {
-		t.Fatalf("unexpected apply response: %+v", applyResp)
-	}
+	testkit.CheckResp(t, testkit.DoServerReq(t, srv, http.MethodGet, "/api/server/status", nil, "opsadmin", "TestPassword123"), http.StatusOK, `"socketTune":`, `"defaultBottleneck":true`)
+	testkit.CheckResp(t, testkit.DoServerReq(t, srv, http.MethodPost, "/api/server/socket-tune", `{"defaultPreset":"8m","restartCaddy":true}`, "opsadmin", "TestPassword123"), http.StatusOK, `"ok":true`, `"asyncCaddyRestart":true`, `"defaultBufferChanged":true`, `"rmemDefault":8388608`, `"optimal":true`)
 	select {
 	case <-caddyRestarted:
-	case <-time.After(1 * time.Second):
-		t.Fatal("timed out waiting for async caddy restart")
+	case <-time.After(time.Second):
+		t.Fatal("async caddy restart timeout")
 	}
 
-	// 5. POST with restartCaddy=false switches to 4m without restarting Caddy.
 	beforeCalls := len(runner.snapshotCalls())
-	recNoRestart := doAuthedServiceJSON(srv, http.MethodPost, "/api/server/socket-tune", `{"defaultPreset":"4m","restartCaddy":false}`)
-	if recNoRestart.Code != http.StatusOK {
-		t.Fatalf("POST 4m no-restart status=%d body=%s", recNoRestart.Code, recNoRestart.Body.String())
-	}
-	var noRestartResp struct {
-		AsyncCaddyRestart bool            `json:"asyncCaddyRestart"`
-		Status            socktune.Status `json:"status"`
-	}
-	_ = json.Unmarshal(recNoRestart.Body.Bytes(), &noRestartResp)
-	if noRestartResp.AsyncCaddyRestart || noRestartResp.Status.RmemDefault != 4194304 {
-		t.Fatalf("unexpected no-restart response: %+v", noRestartResp)
+	nr := testkit.DecodeJSONMap(t, testkit.CheckResp(t, testkit.DoServerReq(t, srv, http.MethodPost, "/api/server/socket-tune", `{"defaultPreset":"4m","restartCaddy":false}`, "opsadmin", "TestPassword123"), http.StatusOK, `"rmemDefault":4194304`))
+	if nr["asyncCaddyRestart"] == true {
+		t.Fatalf("unexpected asyncCaddyRestart: %v", nr)
 	}
 	time.Sleep(40 * time.Millisecond)
 	if len(runner.snapshotCalls()) != beforeCalls {
-		t.Fatalf("expected 0 caddy restart calls when restartCaddy=false")
+		t.Fatal("expected 0 caddy restarts")
 	}
-
-	// 6. Invalid preset -> 400 Bad Request.
-	recBad := doAuthedServiceJSON(srv, http.MethodPost, "/api/server/socket-tune", `{"defaultPreset":"999m"}`)
-	if recBad.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for invalid preset, got %d: %s", recBad.Code, recBad.Body.String())
-	}
-
-	// 7. Container read-only /proc -> 400 Bad Request with descriptive hint.
+	testkit.AssertStatus(t, testkit.DoServerReq(t, srv, http.MethodPost, "/api/server/socket-tune", `{"defaultPreset":"999m"}`, "opsadmin", "TestPassword123"), http.StatusBadRequest)
 	kernel.mu.Lock()
 	kernel.readOnlyProc = true
 	kernel.mu.Unlock()
-	recRO := doAuthedServiceJSON(srv, http.MethodPost, "/api/server/socket-tune", `{"defaultPreset":"8m"}`)
-	if recRO.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for read-only container procfs, got %d: %s", recRO.Code, recRO.Body.String())
-	}
+	testkit.AssertStatus(t, testkit.DoServerReq(t, srv, http.MethodPost, "/api/server/socket-tune", `{"defaultPreset":"8m"}`, "opsadmin", "TestPassword123"), http.StatusBadRequest)
 }

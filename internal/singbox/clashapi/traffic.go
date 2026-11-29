@@ -2,15 +2,18 @@
 package clashapi
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
+
+	json "github.com/goccy/go-json"
 )
 
 // ConnectionsAt 获取指定 Clash 端点当前的完整活跃连接快照（GET /connections）。
@@ -97,72 +100,341 @@ func (c *Client) ConnectionsSummaryAt(ctx context.Context, baseURL, secret strin
 	return DecodeConnectionsSummary(io.LimitReader(resp.Body, 16<<20))
 }
 
-// DecodeConnectionsSummary 流式解码 /connections 响应中的累计流量与活跃连接条数，避免反序列化大数组产生堆分配。
+var summaryBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+type summaryScanner struct {
+	r   io.Reader
+	buf []byte
+	pos int
+	end int
+	eof bool
+}
+
+func (s *summaryScanner) refill() bool {
+	if s.eof {
+		return false
+	}
+	s.pos = 0
+	s.end = 0
+	for {
+		n, err := s.r.Read(s.buf)
+		if n > 0 {
+			s.end = n
+			if err == io.EOF {
+				s.eof = true
+			}
+			return true
+		}
+		if err != nil {
+			s.eof = true
+			return false
+		}
+	}
+}
+
+func (s *summaryScanner) readByte() (byte, bool) {
+	if s.pos >= s.end && !s.refill() {
+		return 0, false
+	}
+	b := s.buf[s.pos]
+	s.pos++
+	return b, true
+}
+
+func (s *summaryScanner) readNonWS() (byte, bool) {
+	for {
+		for s.pos < s.end {
+			b := s.buf[s.pos]
+			s.pos++
+			if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+				return b, true
+			}
+		}
+		if !s.refill() {
+			return 0, false
+		}
+	}
+}
+
+func (s *summaryScanner) skipString() bool {
+	for {
+		for s.pos < s.end {
+			b := s.buf[s.pos]
+			s.pos++
+			if b == '"' {
+				return true
+			}
+			if b == '\\' {
+				if s.pos < s.end {
+					s.pos++
+				} else if _, ok := s.readByte(); !ok {
+					return false
+				}
+			} else if b < 0x20 {
+				return false
+			}
+		}
+		if !s.refill() {
+			return false
+		}
+	}
+}
+
+func (s *summaryScanner) readKeyBytes(out []byte) ([]byte, bool) {
+	out = out[:0]
+	for {
+		b, ok := s.readByte()
+		if !ok {
+			return nil, false
+		}
+		if b == '"' {
+			return out, true
+		}
+		if b == '\\' {
+			esc, ok := s.readByte()
+			if !ok {
+				return nil, false
+			}
+			out = append(out, esc)
+			continue
+		}
+		if b < 0x20 {
+			return nil, false
+		}
+		out = append(out, b)
+	}
+}
+
+func (s *summaryScanner) readInt64() (int64, bool) {
+	b, ok := s.readNonWS()
+	if !ok {
+		return 0, false
+	}
+	neg := false
+	if b == '-' {
+		neg = true
+		b, ok = s.readByte()
+		if !ok {
+			return 0, false
+		}
+	}
+	if b < '0' || b > '9' {
+		return 0, false
+	}
+	val := int64(b - '0')
+	for {
+		for s.pos < s.end {
+			nb := s.buf[s.pos]
+			if nb < '0' || nb > '9' {
+				if neg {
+					return -val, true
+				}
+				return val, true
+			}
+			val = val*10 + int64(nb-'0')
+			s.pos++
+		}
+		if !s.refill() {
+			break
+		}
+	}
+	if neg {
+		val = -val
+	}
+	return val, true
+}
+
+func (s *summaryScanner) matchLiteral(expected string) bool {
+	for i := 0; i < len(expected); i++ {
+		b, ok := s.readByte()
+		if !ok || b != expected[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *summaryScanner) skipValue() bool {
+	b, ok := s.readNonWS()
+	if !ok {
+		return false
+	}
+	switch b {
+	case '"':
+		return s.skipString()
+	case '{', '[':
+		depth := 1
+		for depth > 0 {
+			for s.pos < s.end {
+				c := s.buf[s.pos]
+				s.pos++
+				switch c {
+				case '"':
+					if !s.skipString() {
+						return false
+					}
+				case '{', '[':
+					depth++
+				case '}', ']':
+					depth--
+					if depth == 0 {
+						return true
+					}
+				}
+			}
+			if !s.refill() {
+				return false
+			}
+		}
+		return true
+	case 't':
+		return s.matchLiteral("rue")
+	case 'f':
+		return s.matchLiteral("alse")
+	case 'n':
+		return s.matchLiteral("ull")
+	default:
+		if b != '-' && (b < '0' || b > '9') {
+			return false
+		}
+		for {
+			for s.pos < s.end {
+				c := s.buf[s.pos]
+				if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+					return true
+				}
+				s.pos++
+			}
+			if !s.refill() {
+				return true
+			}
+		}
+	}
+}
+
+// DecodeConnectionsSummary 零反射流式扫描 /connections 响应中的累计流量与活跃连接条数，消除大数组解码堆分配。
 func DecodeConnectionsSummary(r io.Reader) (upTotal, downTotal int64, count int, ok bool) {
-	dec := json.NewDecoder(r)
-	tok, err := dec.Token()
-	if err != nil || tok != json.Delim('{') {
+	if r == nil {
 		return 0, 0, 0, false
 	}
+	bufPtr := summaryBufPool.Get().(*[]byte)
+	defer summaryBufPool.Put(bufPtr)
 
-	var scratch json.RawMessage
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
+	s := summaryScanner{r: r, buf: *bufPtr}
+	first, okRead := s.readNonWS()
+	if !okRead || first != '{' {
+		return 0, 0, 0, false
+	}
+	next, okRead := s.readNonWS()
+	if !okRead {
+		return 0, 0, 0, false
+	}
+	if next == '}' {
+		if _, more := s.readNonWS(); more {
 			return 0, 0, 0, false
 		}
-		key, isStr := keyTok.(string)
-		if !isStr {
+		return 0, 0, 0, true
+	}
+	s.pos--
+
+	var keyBuf [64]byte
+	for {
+		q, okRead := s.readNonWS()
+		if !okRead || q != '"' {
 			return 0, 0, 0, false
 		}
-		switch key {
-		case "uploadTotal":
-			if err := dec.Decode(&upTotal); err != nil {
+		key, keyOK := s.readKeyBytes(keyBuf[:0])
+		if !keyOK {
+			return 0, 0, 0, false
+		}
+		colon, okRead := s.readNonWS()
+		if !okRead || colon != ':' {
+			return 0, 0, 0, false
+		}
+
+		switch {
+		case bytes.Equal(key, keyUploadTotal):
+			v, vOK := s.readInt64()
+			if !vOK {
 				return 0, 0, 0, false
 			}
-		case "downloadTotal":
-			if err := dec.Decode(&downTotal); err != nil {
+			upTotal = v
+		case bytes.Equal(key, keyDownloadTotal):
+			v, vOK := s.readInt64()
+			if !vOK {
 				return 0, 0, 0, false
 			}
-		case "connections":
-			arrTok, err := dec.Token()
-			if err != nil {
+			downTotal = v
+		case bytes.Equal(key, keyConnections):
+			b, okRead := s.readNonWS()
+			if !okRead {
 				return 0, 0, 0, false
 			}
-			if arrTok == nil {
-				continue
-			}
-			if arrTok != json.Delim('[') {
-				return 0, 0, 0, false
-			}
-			for dec.More() {
-				scratch = scratch[:0]
-				if err := dec.Decode(&scratch); err != nil {
+			if b == 'n' {
+				if !s.matchLiteral("ull") {
 					return 0, 0, 0, false
 				}
-				count++
-			}
-			endArr, err := dec.Token()
-			if err != nil || endArr != json.Delim(']') {
+			} else if b == '[' {
+				elemFirst, okRead := s.readNonWS()
+				if !okRead {
+					return 0, 0, 0, false
+				}
+				if elemFirst != ']' {
+					s.pos--
+					for {
+						if !s.skipValue() {
+							return 0, 0, 0, false
+						}
+						count++
+						sep, okRead := s.readNonWS()
+						if !okRead {
+							return 0, 0, 0, false
+						}
+						if sep == ']' {
+							break
+						}
+						if sep != ',' {
+							return 0, 0, 0, false
+						}
+					}
+				}
+			} else {
 				return 0, 0, 0, false
 			}
 		default:
-			scratch = scratch[:0]
-			if err := dec.Decode(&scratch); err != nil {
+			if !s.skipValue() {
 				return 0, 0, 0, false
 			}
 		}
+
+		sep, okRead := s.readNonWS()
+		if !okRead {
+			return 0, 0, 0, false
+		}
+		if sep == '}' {
+			break
+		}
+		if sep != ',' {
+			return 0, 0, 0, false
+		}
 	}
 
-	endObj, err := dec.Token()
-	if err != nil || endObj != json.Delim('}') {
-		return 0, 0, 0, false
-	}
-	if _, err := dec.Token(); err != io.EOF {
+	if _, more := s.readNonWS(); more {
 		return 0, 0, 0, false
 	}
 	return upTotal, downTotal, count, true
 }
+
+var (
+	keyUploadTotal   = []byte("uploadTotal")
+	keyDownloadTotal = []byte("downloadTotal")
+	keyConnections   = []byte("connections")
+)
 
 // ReadFirstStreamObjectAt 读取流式端点（如 /traffic 或 /memory）的首条 JSON 对象后立即关闭连接。
 func (c *Client) ReadFirstStreamObjectAt(ctx context.Context, baseURL, secret, path string, dst any) bool {

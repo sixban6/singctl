@@ -1,4 +1,4 @@
-// 文件职责：提供单机 WARP 状态模型、守护进程探针（WarpProber）、非交互 warp-ctl 控制引擎与快速分流计算纯函数。
+// 文件职责：提供单机 WARP 探针（WarpProber）、非交互 warp-ctl 控制引擎、快速分流计算与三阶段自愈看门狗。
 package deploy
 
 import (
@@ -7,25 +7,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
+	"singctl/internal/common/fsx"
+	"singctl/internal/config"
+	"singctl/internal/constant"
+	"singctl/internal/logger"
+	"singctl/internal/telemetry"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"singctl/internal/common/fsx"
-	"singctl/internal/config"
-	"singctl/internal/constant"
-	"singctl/internal/telemetry"
 )
 
-// ErrWarpQuickSwitchInBypass 标识目标节点当前处于紧急旁路模式。
 var ErrWarpQuickSwitchInBypass = errors.New("当前处于「紧急全直出旁路」模式，请先切换回「原生优先·按需分流」或「全局 WARP」后再调整单项目标")
 
-// WarpDaemonStatus 描述本地 Cloudflare WARP (wireproxy) 运行与隧道状态。
 type WarpDaemonStatus struct {
 	Installed        bool   `json:"installed"`
 	Running          bool   `json:"running"`
@@ -38,8 +35,6 @@ type WarpDaemonStatus struct {
 	AutoHealStatus   string `json:"autoHealStatus,omitempty"`
 	LastHealedAt     string `json:"lastHealedAt,omitempty"`
 }
-
-// WarpNodeSummary 描述集群中单台主机（主控本机或 Fleet 子节点）的 WARP 摘要状态。
 type WarpNodeSummary struct {
 	ID            string           `json:"id"`
 	Name          string           `json:"name"`
@@ -53,8 +48,6 @@ type WarpNodeSummary struct {
 	UpdatedAt     string           `json:"updatedAt,omitempty"`
 	Error         string           `json:"error,omitempty"`
 }
-
-// WarpRoutingStatusResponse 返回服务端 WARP 分流中心总览数据（支持单机与全集群多节点透视）。
 type WarpRoutingStatusResponse struct {
 	SelectedNode  string                   `json:"selectedNode,omitempty"`
 	Nodes         []WarpNodeSummary        `json:"nodes,omitempty"`
@@ -64,30 +57,20 @@ type WarpRoutingStatusResponse struct {
 	DCConnCount   int                      `json:"dcConnCount"`
 	WarpConnCount int                      `json:"warpConnCount"`
 }
-
-// WarpCLIStatusArgs 定义 `warp-ctl status` 请求参数。
 type WarpCLIStatusArgs struct {
 	Refresh bool `json:"refresh"`
 }
-
-// WarpCLIQuickSwitchArgs 定义 `warp-ctl quick-switch` 请求参数。
 type WarpCLIQuickSwitchArgs struct {
 	Target   string `json:"target"`
 	Outbound string `json:"outbound"`
 }
-
-// WarpCLIConnectionsArgs 定义 `warp-ctl connections` 请求参数。
 type WarpCLIConnectionsArgs struct {
 	Query    string `json:"q"`
 	Outbound string `json:"outbound"`
 }
-
-// WarpCLIActionArgs 定义 `warp-ctl action` 请求参数。
 type WarpCLIActionArgs struct {
 	Action string `json:"action"`
 }
-
-// WarpCLIApplyResult 定义 `warp-ctl apply` / `quick-switch` 响应载荷。
 type WarpCLIApplyResult struct {
 	Message            string                    `json:"message"`
 	EvictedConnections int                       `json:"evictedConnections"`
@@ -96,50 +79,35 @@ type WarpCLIApplyResult struct {
 	Outbound           string                    `json:"outbound,omitempty"`
 	Status             WarpRoutingStatusResponse `json:"status"`
 }
-
-// LocalWarpCLIOptions 允许在远程 CLI 子命令或单元测试中执行本机 WARP 原子控制操作。
 type LocalWarpCLIOptions struct {
-	ConfigPath        string
-	SingBoxConfigPath string
-	ApplyDeps         *LiveWarpApplyDeps
-	DaemonProbe       func(forceRefresh bool) WarpDaemonStatus
-	RotateWarpFn      func(prevIP string) (string, string, error)
-	EnsureWarpFn      func(cfg *config.Config) error
+	ConfigPath, SingBoxConfigPath string
+	ApplyDeps                     *LiveWarpApplyDeps
+	DaemonProbe                   func(forceRefresh bool) WarpDaemonStatus
+	RotateWarpFn                  func(prevIP string) (string, string, error)
+	EnsureWarpFn                  func(cfg *config.Config) error
 }
 
-const warpExitCacheTTL = 5 * time.Minute
+const warpExitCacheTTL, DefaultWarpWatchdogInterval = 5 * time.Minute, 45 * time.Second
 
-// WarpProber 封装单机 WARP 守护进程状态探测与出口 IP SWR 缓存。
 type WarpProber struct {
-	DaemonProbe func(forceRefresh bool) WarpDaemonStatus
-	PortChecker func() bool
-	ExitFetcher func(timeout time.Duration) (ip, loc, traceRaw string, ok bool)
-
-	mu         sync.Mutex
-	cachedIP   string
-	cachedLoc  string
-	cachedAt   time.Time
-	refreshing atomic.Bool
+	DaemonProbe         func(forceRefresh bool) WarpDaemonStatus
+	PortChecker         func() bool
+	ExitFetcher         func(timeout time.Duration) (ip, loc, traceRaw string, ok bool)
+	mu                  sync.Mutex
+	cachedIP, cachedLoc string
+	cachedAt            time.Time
+	refreshing          atomic.Bool
 }
 
-// NewWarpProber 创建单机 WARP 状态探针实例。
-func NewWarpProber() *WarpProber {
-	return &WarpProber{}
-}
-
-// SetCachedExit 更新探针缓存的 WARP 出口 IP 与地区标识。
+func NewWarpProber() *WarpProber { return &WarpProber{} }
 func (p *WarpProber) SetCachedExit(ip, loc string, at time.Time) {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
-	p.cachedIP = ip
-	p.cachedLoc = loc
-	p.cachedAt = at
+	p.cachedIP, p.cachedLoc, p.cachedAt = ip, loc, at
 	p.mu.Unlock()
 }
-
-// CachedExitIP 返回当前内存缓存的 WARP 出口 IP。
 func (p *WarpProber) CachedExitIP() string {
 	if p == nil {
 		return ""
@@ -148,45 +116,26 @@ func (p *WarpProber) CachedExitIP() string {
 	defer p.mu.Unlock()
 	return p.cachedIP
 }
-
-// ClearCache 清空缓存的出口 IP 信息。
-func (p *WarpProber) ClearCache() {
-	if p == nil {
-		return
-	}
-	p.SetCachedExit("", "", time.Time{})
-}
-
-// Probe 执行本地 wireproxy 状态探测与 SWR 出口 IP 查询。
+func (p *WarpProber) ClearCache() { p.SetCachedExit("", "", time.Time{}) }
 func (p *WarpProber) Probe(forceRefresh bool) WarpDaemonStatus {
 	if p != nil && p.DaemonProbe != nil {
 		return p.DaemonProbe(forceRefresh)
 	}
-
 	_, errBin := exec.LookPath("wireproxy")
 	_, _, hasConf := ResolveWireproxyConfigPaths()
 	installed := errBin == nil || hasConf || IsWindtfWireproxyBinary(DefaultWireproxyBin)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 	running := serviceMgr().IsActive(ctx, "wireproxy")
 	cancel()
-
 	portCheck := CheckWarpSocksPort
 	if p != nil && p.PortChecker != nil {
 		portCheck = p.PortChecker
 	}
 	portOpen := portCheck()
 	if portOpen {
-		running = true
-		installed = true
+		running, installed = true, true
 	}
-
-	status := WarpDaemonStatus{
-		Installed:     installed,
-		Running:       running,
-		TunnelHealthy: portOpen,
-		SocksPort:     40000,
-	}
+	status := WarpDaemonStatus{Installed: installed, Running: running, TunnelHealthy: portOpen, SocksPort: 40000}
 	if !portOpen {
 		switch {
 		case !installed:
@@ -198,27 +147,20 @@ func (p *WarpProber) Probe(forceRefresh bool) WarpDaemonStatus {
 		}
 		return status
 	}
-
 	if p == nil {
 		if ip, loc, _, ok := FetchWarpExitInfo(2500 * time.Millisecond); ok && ip != "" {
-			status.WarpIP = ip
-			status.WarpLoc = loc
+			status.WarpIP, status.WarpLoc = ip, loc
 		}
 		return status
 	}
-
 	p.mu.Lock()
-	cachedIP := p.cachedIP
-	cachedLoc := p.cachedLoc
+	cachedIP, cachedLoc := p.cachedIP, p.cachedLoc
 	cacheFresh := !forceRefresh && cachedIP != "" && time.Since(p.cachedAt) < warpExitCacheTTL
 	p.mu.Unlock()
-
 	if cacheFresh {
-		status.WarpIP = cachedIP
-		status.WarpLoc = cachedLoc
+		status.WarpIP, status.WarpLoc = cachedIP, cachedLoc
 		return status
 	}
-
 	refreshWarpExit := func() (string, string, bool) {
 		exitFetch := p.ExitFetcher
 		if exitFetch == nil {
@@ -230,27 +172,18 @@ func (p *WarpProber) Probe(forceRefresh bool) WarpDaemonStatus {
 		}
 		return ip, loc, ok && ip != ""
 	}
-
 	if !forceRefresh && cachedIP != "" {
-		status.WarpIP = cachedIP
-		status.WarpLoc = cachedLoc
-		fsx.TrySingleFlight(&p.refreshing, 4*time.Second, func(context.Context) {
-			refreshWarpExit()
-		})
+		status.WarpIP, status.WarpLoc = cachedIP, cachedLoc
+		fsx.TrySingleFlight(&p.refreshing, 4*time.Second, func(context.Context) { refreshWarpExit() })
 		return status
 	}
-
 	if ip, loc, ok := refreshWarpExit(); ok {
-		status.WarpIP = ip
-		status.WarpLoc = loc
+		status.WarpIP, status.WarpLoc = ip, loc
 	} else if cachedIP != "" {
-		status.WarpIP = cachedIP
-		status.WarpLoc = cachedLoc
+		status.WarpIP, status.WarpLoc = cachedIP, cachedLoc
 	}
 	return status
 }
-
-// DiagnoseWARP 通过本地 wireproxy SOCKS5 通道探测 Cloudflare trace 出口详情与往返延迟。
 func DiagnoseWARP(traceURLOverride ...string) map[string]any {
 	traceURL := "https://cloudflare.com/cdn-cgi/trace"
 	if len(traceURLOverride) > 0 && strings.TrimSpace(traceURLOverride[0]) != "" {
@@ -261,84 +194,45 @@ func DiagnoseWARP(traceURLOverride ...string) map[string]any {
 		return map[string]any{"connected": false, "error": err.Error()}
 	}
 	defer client.CloseIdleConnections()
-
-	start := time.Now()
-	resp, err := client.Get(traceURL)
-	latency := time.Since(start).Milliseconds()
+	ip, loc, warpState, latency, _, err := fetchCloudflareTraceRaw(context.Background(), client, traceURL)
 	if err != nil {
 		return map[string]any{"connected": false, "error": err.Error()}
 	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	res := map[string]any{
-		"connected": true,
-		"latencyMs": latency,
-		"warp":      "off",
+	res := map[string]any{"connected": true, "latencyMs": latency, "warp": cmp.Or(warpState, "off")}
+	if ip != "" {
+		res["ip"] = ip
 	}
-	for line := range strings.SplitSeq(string(body), "\n") {
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
-		switch k {
-		case "ip", "loc", "warp":
-			res[k] = v
-		}
+	if loc != "" {
+		res["loc"] = loc
 	}
 	return res
 }
 
 type warpController struct {
-	cfgPath string
-	sbPath  string
-	col     *telemetry.Collector
-	prober  *WarpProber
-	opts    LocalWarpCLIOptions
+	cfgPath, sbPath string
+	col             *telemetry.Collector
+	prober          *WarpProber
+	opts            LocalWarpCLIOptions
 }
 
 func newWarpController(opts LocalWarpCLIOptions) *warpController {
-	cfgPath := cmp.Or(strings.TrimSpace(opts.ConfigPath), "/etc/singctl/singctl.yaml")
 	sbPath := cmp.Or(strings.TrimSpace(opts.SingBoxConfigPath), constant.SingBoxConfigFile)
 	prober := NewWarpProber()
 	prober.DaemonProbe = opts.DaemonProbe
-	return &warpController{
-		cfgPath: cfgPath,
-		sbPath:  sbPath,
-		col:     telemetry.NewCollector(sbPath),
-		prober:  prober,
-		opts:    opts,
-	}
+	return &warpController{cfgPath: cmp.Or(strings.TrimSpace(opts.ConfigPath), "/etc/singctl/singctl.yaml"), sbPath: sbPath, col: telemetry.NewCollector(sbPath), prober: prober, opts: opts}
 }
-
 func (c *warpController) buildStatus(ctx context.Context, cfg *config.Config, forceRefresh bool) WarpRoutingStatusResponse {
-	var wr config.WarpRoutingConfig
+	wr := config.WarpRoutingConfig{Mode: config.WarpModeSplit, WarpDomains: []string{}, WarpCIDRs: []string{}, DirectDomains: []string{}, DirectCIDRs: []string{}}
 	if cfg != nil {
 		if norm, err := config.NormalizeWarpRouting(cfg.Server.WarpRouting); err == nil {
 			wr = norm
 		} else {
 			wr = cfg.Server.WarpRouting
 		}
-	} else {
-		wr = config.WarpRoutingConfig{
-			Mode:          config.WarpModeSplit,
-			WarpDomains:   []string{},
-			WarpCIDRs:     []string{},
-			DirectDomains: []string{},
-			DirectCIDRs:   []string{},
-		}
 	}
 	snap := c.col.Collect(ctx)
-	return WarpRoutingStatusResponse{
-		Daemon:        c.prober.Probe(forceRefresh),
-		Routing:       wr,
-		Presets:       BuildPresetStateList(wr),
-		DCConnCount:   snap.Outbounds.DirectConnections,
-		WarpConnCount: snap.Outbounds.WarpConnections,
-	}
+	return WarpRoutingStatusResponse{Daemon: c.prober.Probe(forceRefresh), Routing: wr, Presets: BuildPresetStateList(wr), DCConnCount: snap.Outbounds.DirectConnections, WarpConnCount: snap.Outbounds.WarpConnections}
 }
-
 func (c *warpController) liveDeps(cfg *config.Config) *LiveWarpApplyDeps {
 	var deps LiveWarpApplyDeps
 	if c.opts.ApplyDeps != nil {
@@ -353,7 +247,6 @@ func (c *warpController) liveDeps(cfg *config.Config) *LiveWarpApplyDeps {
 	deps.ProtectedDomains = protected
 	return &deps
 }
-
 func (c *warpController) applyRouting(ctx context.Context, targetWR config.WarpRoutingConfig) (WarpRoutingStatusResponse, int, error) {
 	normalized, err := config.NormalizeWarpRouting(targetWR)
 	if err != nil {
@@ -376,51 +269,35 @@ func (c *warpController) applyRouting(ctx context.Context, targetWR config.WarpR
 	})
 	return c.buildStatus(ctx, cfg, false), evicted, nil
 }
-
 func (c *warpController) execAction(ctx context.Context, payload []byte) ([]byte, error) {
 	var args WarpCLIActionArgs
 	if err := json.Unmarshal(payload, &args); err != nil {
 		return nil, fmt.Errorf("解析 action 参数失败: %w", err)
 	}
-	act := strings.ToLower(strings.TrimSpace(args.Action))
-	switch act {
+	evictWarp := func() int {
+		n, _ := c.col.EvictMismatchedConnections(ctx, func(_, _, _, out string) bool { return out == "WARP" })
+		return n
+	}
+	switch act := strings.ToLower(strings.TrimSpace(args.Action)); act {
 	case "rekey":
-		prevIP := ""
-		if c.opts.RotateWarpFn == nil {
+		prevIP, rotateFn := "", c.opts.RotateWarpFn
+		if rotateFn == nil {
 			if ip, _, _, ok := FetchWarpExitInfo(1200 * time.Millisecond); ok && ip != "" {
 				prevIP = strings.TrimSpace(ip)
 			}
-		}
-		rotateFn := c.opts.RotateWarpFn
-		if rotateFn == nil {
 			rotateFn = RotateWarpIdentityFrom
 		}
 		newIP, newLoc, err := rotateFn(prevIP)
 		if err != nil {
 			return nil, err
 		}
-		evicted, _ := c.col.EvictMismatchedConnections(ctx, func(_, _, _, currentOutbound string) bool {
-			return currentOutbound == "WARP"
-		})
-		daemon := c.prober.Probe(false)
-		if newIP != "" {
-			daemon.WarpIP = newIP
-		}
-		if newLoc != "" {
-			daemon.WarpLoc = newLoc
-		}
+		evicted, daemon := evictWarp(), c.prober.Probe(false)
+		daemon.WarpIP, daemon.WarpLoc = cmp.Or(newIP, daemon.WarpIP), cmp.Or(newLoc, daemon.WarpLoc)
 		msg := fmt.Sprintf("已更换全新 WARP 出口 IP：%s (%s)", newIP, cmp.Or(newLoc, "Anycast"))
 		if prevIP != "" && prevIP != newIP {
 			msg = fmt.Sprintf("已更换全新 WARP 出口 IP：%s → %s (%s)", prevIP, newIP, cmp.Or(newLoc, "Anycast"))
 		}
-		return json.Marshal(map[string]any{
-			"message":            msg,
-			"warpIp":             newIP,
-			"warpLoc":            newLoc,
-			"evictedConnections": evicted,
-			"daemon":             daemon,
-		})
-
+		return json.Marshal(map[string]any{"message": msg, "warpIp": newIP, "warpLoc": newLoc, "evictedConnections": evicted, "daemon": daemon})
 	case "ensure":
 		cfg, _ := config.Load(c.cfgPath)
 		ensureFn := c.opts.EnsureWarpFn
@@ -430,38 +307,23 @@ func (c *warpController) execAction(ctx context.Context, payload []byte) ([]byte
 		if err := ensureFn(cfg); err != nil {
 			return nil, fmt.Errorf("一键部署/修复 WARP 失败: %w", err)
 		}
-		evicted, _ := c.col.EvictMismatchedConnections(ctx, func(_, _, _, currentOutbound string) bool {
-			return currentOutbound == "WARP"
-		})
-		return json.Marshal(map[string]any{
-			"message":            "WARP (纯 Go wireproxy) 隧道已就绪，现可自由切换分流规则",
-			"evictedConnections": evicted,
-			"daemon":             c.prober.Probe(true),
-		})
-
+		return json.Marshal(map[string]any{"message": "WARP (纯 Go wireproxy) 隧道已就绪，现可自由切换分流规则", "evictedConnections": evictWarp(), "daemon": c.prober.Probe(true)})
 	case "enable_telemetry":
 		changed, _, _, err := telemetry.EnsureConfigTelemetry(c.sbPath)
 		if err != nil {
 			return nil, fmt.Errorf("启用实时流量遥测失败: %w", err)
 		}
 		if changed {
-			if runErr := serviceMgr().Restart(ctx, "sing-box"); runErr != nil {
-				return nil, fmt.Errorf("已写入遥测配置，但重启 sing-box 失败: %w", runErr)
+			if err := serviceMgr().Restart(ctx, "sing-box"); err != nil {
+				return nil, fmt.Errorf("已写入遥测配置，但重启 sing-box 失败: %w", err)
 			}
 			time.Sleep(350 * time.Millisecond)
 		}
-		return json.Marshal(map[string]any{
-			"message": "实时流量与分流遥测已无损开启",
-			"changed": changed,
-			"daemon":  c.prober.Probe(false),
-		})
-
+		return json.Marshal(map[string]any{"message": "实时流量与分流遥测已无损开启", "changed": changed, "daemon": c.prober.Probe(false)})
 	default:
 		return nil, fmt.Errorf("不支持的操作: %s", act)
 	}
 }
-
-// ExecuteLocalWarpCLI 在本机执行 WARP 控制动作并返回标准 JSON（供 `singctl sr warp-ctl` 与单测直接调用）。
 func ExecuteLocalWarpCLI(ctx context.Context, subcommand string, payload []byte, opts LocalWarpCLIOptions) ([]byte, error) {
 	ctrl := newWarpController(opts)
 	switch subcommand {
@@ -472,7 +334,6 @@ func ExecuteLocalWarpCLI(ctx context.Context, subcommand string, payload []byte,
 		}
 		cfg, _ := config.Load(ctrl.cfgPath)
 		return json.Marshal(ctrl.buildStatus(ctx, cfg, args.Refresh))
-
 	case "apply":
 		var targetWR config.WarpRoutingConfig
 		if err := json.Unmarshal(payload, &targetWR); err != nil {
@@ -487,7 +348,6 @@ func ExecuteLocalWarpCLI(ctx context.Context, subcommand string, payload []byte,
 			msg = fmt.Sprintf("已热更新分流路由并平滑切换 %d 条存量连接", evicted)
 		}
 		return json.Marshal(WarpCLIApplyResult{Message: msg, EvictedConnections: evicted, Status: st})
-
 	case "quick-switch":
 		var args WarpCLIQuickSwitchArgs
 		if err := json.Unmarshal(payload, &args); err != nil {
@@ -516,15 +376,7 @@ func ExecuteLocalWarpCLI(ctx context.Context, subcommand string, payload []byte,
 		if evicted > 0 {
 			msg += fmt.Sprintf("，并立即切换 %d 条活跃连接", evicted)
 		}
-		return json.Marshal(WarpCLIApplyResult{
-			Message:            msg,
-			EvictedConnections: evicted,
-			MatchedPreset:      matchedPreset,
-			Target:             cleanTarget,
-			Outbound:           targetOut,
-			Status:             st,
-		})
-
+		return json.Marshal(WarpCLIApplyResult{Message: msg, EvictedConnections: evicted, MatchedPreset: matchedPreset, Target: cleanTarget, Outbound: targetOut, Status: st})
 	case "connections":
 		var args WarpCLIConnectionsArgs
 		if len(payload) > 0 {
@@ -532,24 +384,15 @@ func ExecuteLocalWarpCLI(ctx context.Context, subcommand string, payload []byte,
 		}
 		items, err := ctrl.col.GetActiveDestinations(ctx, args.Query, args.Outbound)
 		if err != nil {
-			return json.Marshal(map[string]any{
-				"enabled":      false,
-				"destinations": []telemetry.ActiveDestinationGroup{},
-				"total":        0,
-				"message":      err.Error(),
-			})
+			return json.Marshal(map[string]any{"enabled": false, "destinations": []telemetry.ActiveDestinationGroup{}, "total": 0, "message": err.Error()})
 		}
 		return json.Marshal(map[string]any{"enabled": true, "destinations": items, "total": len(items)})
-
 	case "action":
 		return ctrl.execAction(ctx, payload)
-
 	default:
 		return nil, fmt.Errorf("未知的 warp-ctl 子命令: %s", subcommand)
 	}
 }
-
-// ComputeQuickSwitchRouting 基于当前分流配置纯函数计算单项目标（域名/预设/CIDR）切换后的新配置。
 func ComputeQuickSwitchRouting(current config.WarpRoutingConfig, rawTarget, rawOutbound string) (config.WarpRoutingConfig, string, string, string, error) {
 	targetOut := strings.ToUpper(strings.TrimSpace(rawOutbound))
 	switch targetOut {
@@ -559,24 +402,17 @@ func ComputeQuickSwitchRouting(current config.WarpRoutingConfig, rawTarget, rawO
 	default:
 		return config.WarpRoutingConfig{}, "", "", "", errors.New("outbound 必须为 WARP 或 DC")
 	}
-
 	trimmed := strings.TrimSpace(rawTarget)
 	if trimmed == "" {
 		return config.WarpRoutingConfig{}, "", "", "", errors.New("请提供要切换的目标域名或 IP/CIDR")
 	}
 	isCIDR := false
-	cleanTarget := ""
-	if cidr, err := config.CleanWarpCIDRRule(trimmed); err == nil {
+	cleanTarget, err := config.CleanWarpCIDRRule(trimmed)
+	if err == nil {
 		isCIDR = true
-		cleanTarget = cidr
-	} else {
-		domainRule, dErr := config.CleanWarpDomainRule(trimmed)
-		if dErr != nil {
-			return config.WarpRoutingConfig{}, "", "", "", dErr
-		}
-		cleanTarget = domainRule
+	} else if cleanTarget, err = config.CleanWarpDomainRule(trimmed); err != nil {
+		return config.WarpRoutingConfig{}, "", "", "", err
 	}
-
 	nextWR, err := config.NormalizeWarpRouting(current.Clone())
 	if err != nil {
 		return config.WarpRoutingConfig{}, "", "", "", err
@@ -584,63 +420,397 @@ func ComputeQuickSwitchRouting(current config.WarpRoutingConfig, rawTarget, rawO
 	if nextWR.NormalizedMode() == config.WarpModeBypass {
 		return config.WarpRoutingConfig{}, "", "", "", ErrWarpQuickSwitchInBypass
 	}
-
-	matchedPresetName := ""
+	appendUnique := func(list []string, val string) []string {
+		if !slices.Contains(list, val) {
+			return append(list, val)
+		}
+		return list
+	}
+	isGlobal := nextWR.NormalizedMode() == config.WarpModeGlobalWarp
 	if isCIDR {
 		if targetOut == "WARP" {
 			nextWR.DirectCIDRs = removeStringFold(nextWR.DirectCIDRs, cleanTarget)
-			if nextWR.NormalizedMode() != config.WarpModeGlobalWarp && !slices.Contains(nextWR.WarpCIDRs, cleanTarget) {
-				nextWR.WarpCIDRs = append(nextWR.WarpCIDRs, cleanTarget)
+			if !isGlobal {
+				nextWR.WarpCIDRs = appendUnique(nextWR.WarpCIDRs, cleanTarget)
 			}
 		} else {
 			nextWR.WarpCIDRs = removeStringFold(nextWR.WarpCIDRs, cleanTarget)
-			if nextWR.NormalizedMode() == config.WarpModeGlobalWarp && !slices.Contains(nextWR.DirectCIDRs, cleanTarget) {
-				nextWR.DirectCIDRs = append(nextWR.DirectCIDRs, cleanTarget)
+			if isGlobal {
+				nextWR.DirectCIDRs = appendUnique(nextWR.DirectCIDRs, cleanTarget)
 			}
 		}
 		return nextWR, cleanTarget, targetOut, "", nil
 	}
-
 	bareHost := strings.TrimPrefix(strings.TrimPrefix(cleanTarget, "full:"), "keyword:")
-	isModifierRule := strings.HasPrefix(cleanTarget, "full:") || strings.HasPrefix(cleanTarget, "keyword:")
+	isModifier := strings.HasPrefix(cleanTarget, "full:") || strings.HasPrefix(cleanTarget, "keyword:")
 	presetDef, hasPreset := FindPresetByHost(bareHost)
-
+	matchedPreset := ""
+	setPreset := func(val bool) {
+		if nextWR.Presets == nil {
+			nextWR.Presets = make(map[string]bool)
+		}
+		nextWR.Presets[presetDef.ID], matchedPreset = val, presetDef.Name
+	}
 	if targetOut == "WARP" {
 		nextWR.DirectDomains = removeStringFold(nextWR.DirectDomains, cleanTarget)
-		if !isModifierRule && hasPreset && !nextWR.IsPresetEnabled(presetDef.ID, presetDef.DefaultEnabled) {
-			if nextWR.Presets == nil {
-				nextWR.Presets = make(map[string]bool)
-			}
-			nextWR.Presets[presetDef.ID] = true
-			matchedPresetName = presetDef.Name
-		} else if nextWR.NormalizedMode() != config.WarpModeGlobalWarp && !slices.Contains(nextWR.WarpDomains, cleanTarget) {
-			if !hasPreset || isModifierRule {
-				nextWR.WarpDomains = append(nextWR.WarpDomains, cleanTarget)
-			}
+		if !isModifier && hasPreset && !nextWR.IsPresetEnabled(presetDef.ID, presetDef.DefaultEnabled) {
+			setPreset(true)
+		} else if !isGlobal && (!hasPreset || isModifier) {
+			nextWR.WarpDomains = appendUnique(nextWR.WarpDomains, cleanTarget)
 		}
-	} else {
-		nextWR.WarpDomains = removeStringFold(nextWR.WarpDomains, cleanTarget)
-		if !isModifierRule && hasPreset && nextWR.IsPresetEnabled(presetDef.ID, presetDef.DefaultEnabled) {
-			if nextWR.Presets == nil {
-				nextWR.Presets = make(map[string]bool)
-			}
-			nextWR.Presets[presetDef.ID] = false
-			matchedPresetName = presetDef.Name
-		}
-		if nextWR.NormalizedMode() == config.WarpModeGlobalWarp && !slices.Contains(nextWR.DirectDomains, cleanTarget) {
-			nextWR.DirectDomains = append(nextWR.DirectDomains, cleanTarget)
-		}
+		return nextWR, cleanTarget, targetOut, matchedPreset, nil
 	}
-
-	return nextWR, cleanTarget, targetOut, matchedPresetName, nil
+	nextWR.WarpDomains = removeStringFold(nextWR.WarpDomains, cleanTarget)
+	if !isModifier && hasPreset && nextWR.IsPresetEnabled(presetDef.ID, presetDef.DefaultEnabled) {
+		setPreset(false)
+	}
+	if isGlobal {
+		nextWR.DirectDomains = appendUnique(nextWR.DirectDomains, cleanTarget)
+	}
+	return nextWR, cleanTarget, targetOut, matchedPreset, nil
+}
+func removeStringFold(items []string, target string) []string {
+	t := strings.TrimSpace(target)
+	return slices.DeleteFunc(slices.Clone(items), func(item string) bool { return strings.EqualFold(strings.TrimSpace(item), t) })
 }
 
-func removeStringFold(items []string, target string) []string {
-	out := make([]string, 0, len(items))
-	for _, item := range items {
-		if !strings.EqualFold(strings.TrimSpace(item), strings.TrimSpace(target)) {
-			out = append(out, item)
+// --- WarpWatchdog ---
+type WarpWatchdogDeps struct {
+	HasLegacyFscarmen func() bool
+	PurgeAndDeploy    func(cfg *config.Config) error
+	ProbeRealTargets  func(timeout time.Duration) (ip, loc string, err error)
+	SwitchEndpoint    func() (endpoint, ip, loc string, err error)
+	RotateIdentity    func() (ip, loc string, err error)
+}
+type WarpWatchdogRuntime struct {
+	ActionMu              *sync.Mutex
+	SingBoxConfigPath     string
+	LoadConfig            func(maxWait time.Duration) (*config.Config, error)
+	LiveDepsForConfig     func(cfg *config.Config) *LiveWarpApplyDeps
+	EvictAllWarpConns     func(ctx context.Context) int
+	EvictMismatchedConns  func(ctx context.Context, cfg *config.Config)
+	OnAudit               func(action string)
+	OnExitIPUpdated       func(ip, loc string)
+	OnWireproxyNormalized func()
+}
+type WarpWatchdog struct {
+	rt                           WarpWatchdogRuntime
+	privateMu, mu                sync.Mutex
+	deps                         *WarpWatchdogDeps
+	legacyChecked, bootSynced    bool
+	degraded                     bool
+	failStreak                   int
+	autoHealStatus, lastHealedAt string
+}
+
+func NewWarpWatchdog(rt WarpWatchdogRuntime) *WarpWatchdog {
+	w := &WarpWatchdog{rt: rt}
+	if w.rt.ActionMu == nil {
+		w.rt.ActionMu = &w.privateMu
+	}
+	return w
+}
+func (w *WarpWatchdog) withLock(fn func()) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	fn()
+}
+func (w *WarpWatchdog) SetDeps(deps *WarpWatchdogDeps) {
+	if w != nil {
+		w.withLock(func() { w.deps = deps })
+	}
+}
+func (w *WarpWatchdog) resolveDeps() (WarpWatchdogDeps, bool) {
+	d := WarpWatchdogDeps{HasLegacyFscarmen: HasLegacyFscarmenWarp, PurgeAndDeploy: DeployWarpWithConfig, ProbeRealTargets: ProbeWarpRealTargets, SwitchEndpoint: SwitchWarpEndpoint, RotateIdentity: RotateWarpIdentity}
+	var c *WarpWatchdogDeps
+	w.withLock(func() { c = w.deps })
+	if c == nil {
+		return d, false
+	}
+	if c.HasLegacyFscarmen != nil {
+		d.HasLegacyFscarmen = c.HasLegacyFscarmen
+	}
+	if c.PurgeAndDeploy != nil {
+		d.PurgeAndDeploy = c.PurgeAndDeploy
+	}
+	if c.ProbeRealTargets != nil {
+		d.ProbeRealTargets = c.ProbeRealTargets
+	}
+	if c.SwitchEndpoint != nil {
+		d.SwitchEndpoint = c.SwitchEndpoint
+	}
+	if c.RotateIdentity != nil {
+		d.RotateIdentity = c.RotateIdentity
+	}
+	return d, true
+}
+func (w *WarpWatchdog) sbConfigPath() string {
+	return cmp.Or(strings.TrimSpace(w.rt.SingBoxConfigPath), constant.SingBoxConfigFile)
+}
+func (w *WarpWatchdog) liveDeps(cfg *config.Config) *LiveWarpApplyDeps {
+	if w.rt.LiveDepsForConfig != nil {
+		if d := w.rt.LiveDepsForConfig(cfg); d != nil {
+			return d
 		}
 	}
-	return out
+	return &LiveWarpApplyDeps{ProtectedDomains: CollectServerProtectedDomains(cfg)}
+}
+func (w *WarpWatchdog) applyLive(cfg *config.Config, targetWR config.WarpRoutingConfig) error {
+	_, err := ApplyLiveWarpRouting(w.sbConfigPath(), targetWR, w.liveDeps(cfg))
+	return err
+}
+func (w *WarpWatchdog) evictAll(ctx context.Context) int {
+	if w.rt.EvictAllWarpConns != nil {
+		return w.rt.EvictAllWarpConns(ctx)
+	}
+	return 0
+}
+func (w *WarpWatchdog) recordAudit(action string) {
+	if w.rt.OnAudit != nil {
+		w.rt.OnAudit(action)
+	}
+}
+func (w *WarpWatchdog) Start(ctx context.Context, interval time.Duration) {
+	if w == nil {
+		return
+	}
+	interval = cmp.Or(interval, DefaultWarpWatchdogInterval)
+	go func() {
+		bootTimer := time.NewTimer(6 * time.Second)
+		defer bootTimer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-bootTimer.C:
+			w.RunTick(ctx)
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				w.RunTick(ctx)
+			}
+		}
+	}()
+}
+func (w *WarpWatchdog) RunTick(ctx context.Context) {
+	if w == nil || w.rt.LoadConfig == nil {
+		return
+	}
+	cfg, err := w.rt.LoadConfig(200 * time.Millisecond)
+	if err != nil || cfg == nil {
+		return
+	}
+	d, hasCustomDeps := w.resolveDeps()
+	w.syncBootAndPurgeLegacy(ctx, cfg, d, hasCustomDeps)
+	var isDegraded, skip bool
+	w.withLock(func() {
+		isDegraded = w.degraded
+		if !NeedsWarpTunnel(cfg.Server.WarpRouting) && !isDegraded {
+			w.failStreak, skip = 0, true
+		}
+	})
+	if skip {
+		return
+	}
+	if ip, loc, probeErr := d.ProbeRealTargets(4 * time.Second); probeErr == nil {
+		w.handleHealthyTick(ctx, cfg, ip, loc)
+		return
+	}
+	w.handleUnhealthyTick(ctx, cfg, d, isDegraded)
+}
+func (w *WarpWatchdog) syncBootAndPurgeLegacy(ctx context.Context, cfg *config.Config, d WarpWatchdogDeps, hasCustomDeps bool) {
+	var legacyChecked, alreadySynced bool
+	w.withLock(func() { legacyChecked, alreadySynced = w.legacyChecked, w.bootSynced || w.degraded })
+	if !legacyChecked {
+		if d.HasLegacyFscarmen() {
+			w.rt.ActionMu.Lock()
+			deployErr := d.PurgeAndDeploy(cfg)
+			w.rt.ActionMu.Unlock()
+			if deployErr == nil {
+				_ = w.evictAll(ctx)
+				w.recordAudit("检测到旧版 fscarmen WARP 残留，已自动清理并迁移至内置纯 Go wireproxy 引擎 (MTU=1280)")
+				logger.Success("已自动清理旧版 fscarmen WARP 并迁移至纯 Go wireproxy")
+			} else {
+				logger.Warn("WARP Watchdog 迁移旧版 fscarmen 失败: %v", deployErr)
+			}
+		}
+		if !hasCustomDeps {
+			w.rt.ActionMu.Lock()
+			normalized := false
+			if raw, rErr := os.ReadFile(DefaultWireproxyConf); rErr == nil {
+				if norm, changed := NormalizeWireproxyConfigContent(string(raw)); changed && fsx.WriteAtomic0600(DefaultWireproxyConf, []byte(norm)) == nil {
+					_ = restartWireproxyUnit()
+					normalized = true
+				}
+			}
+			w.rt.ActionMu.Unlock()
+			if normalized && w.rt.OnWireproxyNormalized != nil {
+				w.rt.OnWireproxyNormalized()
+			}
+		}
+		w.withLock(func() { w.legacyChecked, alreadySynced = true, w.bootSynced || w.degraded })
+	}
+	if alreadySynced {
+		return
+	}
+	if _, err := os.Stat(w.sbConfigPath()); err != nil {
+		return
+	}
+	w.rt.ActionMu.Lock()
+	liveDeps := w.liveDeps(cfg)
+	checkPort := CheckWarpSocksPort
+	if liveDeps.CheckWarpPort != nil {
+		checkPort = liveDeps.CheckWarpPort
+	}
+	if NeedsWarpTunnel(cfg.Server.WarpRouting) && !checkPort() {
+		w.rt.ActionMu.Unlock()
+		return
+	}
+	_, applyErr := ApplyLiveWarpRouting(w.sbConfigPath(), cfg.Server.WarpRouting, liveDeps)
+	w.rt.ActionMu.Unlock()
+	if applyErr == nil {
+		w.withLock(func() { w.bootSynced = true })
+	}
+}
+func (w *WarpWatchdog) handleHealthyTick(ctx context.Context, cfg *config.Config, ip, loc string) {
+	if ip != "" && w.rt.OnExitIPUpdated != nil {
+		w.rt.OnExitIPUpdated(ip, loc)
+	}
+	var wasDegraded, needBootSync bool
+	w.withLock(func() { wasDegraded, needBootSync, w.failStreak = w.degraded, !w.bootSynced, 0 })
+	if !wasDegraded && !needBootSync {
+		return
+	}
+	w.rt.ActionMu.Lock()
+	applyErr := w.applyLive(cfg, cfg.Server.WarpRouting)
+	w.rt.ActionMu.Unlock()
+	if applyErr != nil && !errors.Is(applyErr, os.ErrNotExist) {
+		return
+	}
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+	w.withLock(func() {
+		w.bootSynced = true
+		if wasDegraded {
+			w.degraded, w.lastHealedAt = false, nowStr
+			w.autoHealStatus = fmt.Sprintf("WARP 隧道已恢复健康 (%s)，已自动切回原有分流策略", cmp.Or(ip, "Connected"))
+		}
+	})
+	if wasDegraded {
+		if w.rt.EvictMismatchedConns != nil {
+			w.rt.EvictMismatchedConns(ctx, cfg)
+		}
+		w.recordAudit(fmt.Sprintf("WARP 巡检确认隧道已恢复健康 [%s (%s)]，自动解除直出降级并恢复原有分流策略", cmp.Or(ip, "OK"), cmp.Or(loc, "Anycast")))
+		logger.Success("WARP 隧道已恢复健康 (%s)，已自动恢复分流策略", ip)
+	}
+}
+func (w *WarpWatchdog) handleUnhealthyTick(ctx context.Context, cfg *config.Config, d WarpWatchdogDeps, isDegraded bool) {
+	var streak int
+	w.withLock(func() { w.failStreak++; streak = w.failStreak })
+	if isDegraded {
+		if streak%4 == 0 {
+			w.rt.ActionMu.Lock()
+			if _, _, _, swErr := d.SwitchEndpoint(); swErr != nil {
+				_, _, _ = d.RotateIdentity()
+			}
+			w.rt.ActionMu.Unlock()
+		}
+		return
+	}
+	if streak < 2 {
+		return
+	}
+	w.rt.ActionMu.Lock()
+	defer w.rt.ActionMu.Unlock()
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+	finishHeal := func(ip, loc, statusMsg, auditFmt string, args ...any) {
+		w.markHealed(ip, loc, statusMsg, nowStr)
+		w.ensureHardExemptionsAfterHeal(cfg)
+		w.recordAudit(fmt.Sprintf(auditFmt, append(args, w.evictAll(ctx))...))
+	}
+	if ep, epIP, epLoc, swErr := d.SwitchEndpoint(); swErr == nil {
+		finishHeal(epIP, epLoc, fmt.Sprintf("自动自愈成功：已切换优选节点 %s 恢复连通", ep), "WARP 巡检自愈 [阶段1]：自动切换优选 Endpoint [%s] 恢复连通 (踢断旧流:%d)", ep)
+		logger.Success("WARP 巡检自愈阶段 1 成功：Endpoint=%s", ep)
+		return
+	}
+	if rotIP, rotLoc, rotErr := d.RotateIdentity(); rotErr == nil {
+		if probeIP, probeLoc, pErr := d.ProbeRealTargets(4 * time.Second); pErr == nil {
+			finalIP, finalLoc := cmp.Or(probeIP, rotIP), cmp.Or(probeLoc, rotLoc, "Anycast")
+			finishHeal(finalIP, finalLoc, fmt.Sprintf("自动自愈成功：已更换 WARP IP %s (%s)", finalIP, finalLoc), "WARP 巡检自愈 [阶段2]：自动更换全新 WARP 出口 IP [%s (%s)] 恢复连通 (踢断旧流:%d)", finalIP, finalLoc)
+			logger.Success("WARP 巡检自愈阶段 2 成功：IP=%s (%s)", finalIP, finalLoc)
+			return
+		}
+	}
+	if applyErr := w.applyLive(cfg, config.WarpRoutingConfig{Mode: config.WarpModeBypass}); applyErr != nil && !errors.Is(applyErr, os.ErrNotExist) {
+		logger.Warn("WARP Watchdog 阶段 3 熔断降级写入失败: %v", applyErr)
+		return
+	}
+	w.withLock(func() {
+		w.degraded, w.bootSynced, w.failStreak, w.lastHealedAt = true, true, 0, nowStr
+		w.autoHealStatus = "WARP 出口异常，已自动熔断降级至原生直出 (DC) 保障不断网，后台正持续探测自动回切"
+	})
+	w.recordAudit(fmt.Sprintf("WARP 巡检自愈 [阶段3·熔断保护]：切换节点与换 IP 均未恢复，已临时降级至原生直出 (DC) 保障不断网，待恢复后自动回切 (踢断旧流:%d)", w.evictAll(ctx)))
+	logger.Warn("WARP 多次自愈未恢复，已触发阶段 3 熔断降级至 DC 直出 (singctl.yaml 已完整保留)")
+}
+func (w *WarpWatchdog) markHealed(ip, loc, statusMsg, nowStr string) {
+	if ip != "" && w.rt.OnExitIPUpdated != nil {
+		w.rt.OnExitIPUpdated(ip, loc)
+	}
+	w.withLock(func() { w.degraded, w.failStreak, w.autoHealStatus, w.lastHealedAt = false, 0, statusMsg, nowStr })
+}
+func (w *WarpWatchdog) ensureHardExemptionsAfterHeal(cfg *config.Config) {
+	var synced bool
+	w.withLock(func() { synced = w.bootSynced })
+	if synced {
+		return
+	}
+	if w.applyLive(cfg, cfg.Server.WarpRouting) == nil {
+		w.withLock(func() { w.bootSynced = true })
+	}
+}
+func (w *WarpWatchdog) ResetOnManualApply() {
+	if w != nil {
+		w.withLock(func() { w.degraded, w.failStreak, w.bootSynced = false, 0, true })
+	}
+}
+func (w *WarpWatchdog) ClearHealBadgeIfHealthy() {
+	if w != nil {
+		w.withLock(func() {
+			if !w.degraded {
+				w.autoHealStatus, w.lastHealedAt = "", ""
+			}
+		})
+	}
+}
+func (w *WarpWatchdog) RestoreSavedRoutingIfDegraded(cfg *config.Config) bool {
+	if w == nil {
+		return false
+	}
+	var degraded bool
+	w.withLock(func() { degraded, w.failStreak = w.degraded, 0 })
+	if !degraded || cfg == nil {
+		return false
+	}
+	if applyErr := w.applyLive(cfg, cfg.Server.WarpRouting); applyErr != nil && !errors.Is(applyErr, os.ErrNotExist) {
+		return false
+	}
+	w.withLock(func() {
+		w.degraded, w.lastHealedAt = false, time.Now().Format("2006-01-02 15:04:05")
+		w.autoHealStatus = "已手动恢复 WARP 隧道并切回原有分流策略"
+	})
+	return true
+}
+func (w *WarpWatchdog) DecorateDaemonStatus(status *WarpDaemonStatus) {
+	if w == nil || status == nil {
+		return
+	}
+	var degraded bool
+	var healMsg, healedAt string
+	w.withLock(func() { degraded, healMsg, healedAt = w.degraded, w.autoHealStatus, w.lastHealedAt })
+	status.DegradedFallback = status.DegradedFallback || degraded
+	status.AutoHealStatus = cmp.Or(status.AutoHealStatus, healMsg)
+	status.LastHealedAt = cmp.Or(status.LastHealedAt, healedAt)
 }

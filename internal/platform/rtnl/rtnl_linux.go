@@ -18,109 +18,82 @@ import (
 
 type linuxClient struct{}
 
-func newDefaultClient() Client {
-	return &linuxClient{}
-}
+func newDefaultClient() Client { return &linuxClient{} }
 
 var nlSeqCounter atomic.Uint32
 
-func openNetlinkSocket() (int, error) {
+func doNetlink(msgType, flags uint16, body []byte, isDump bool) ([]byte, error) {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.NETLINK_ROUTE)
-	if err != nil {
-		return -1, err
-	}
-	tv := unix.Timeval{Sec: 2, Usec: 0}
-	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv)
-	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &tv)
-	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
-		_ = unix.Close(fd)
-		return -1, err
-	}
-	return fd, nil
-}
-
-func appendNLAttr(buf []byte, typ uint16, data []byte) []byte {
-	attrLen := 4 + len(data)
-	padded := align4(attrLen)
-	start := len(buf)
-	buf = append(buf, make([]byte, padded)...)
-	binary.NativeEndian.PutUint16(buf[start:start+2], uint16(attrLen))
-	binary.NativeEndian.PutUint16(buf[start+2:start+4], typ)
-	copy(buf[start+4:], data)
-	return buf
-}
-
-func u32AttrBytes(v uint32) []byte {
-	var b [4]byte
-	binary.NativeEndian.PutUint32(b[:], v)
-	return b[:]
-}
-
-func buildRequestPacket(typ, flags uint16, seq uint32, body []byte) []byte {
-	total := align4(16 + len(body))
-	pkt := make([]byte, total)
-	binary.NativeEndian.PutUint32(pkt[0:4], uint32(total))
-	binary.NativeEndian.PutUint16(pkt[4:6], typ)
-	binary.NativeEndian.PutUint16(pkt[6:8], flags)
-	binary.NativeEndian.PutUint32(pkt[8:12], seq)
-	copy(pkt[16:], body)
-	return pkt
-}
-
-func queryNetlinkDump(msgType uint16, body []byte) ([]byte, error) {
-	fd, err := openNetlinkSocket()
 	if err != nil {
 		return nil, err
 	}
 	defer unix.Close(fd)
-
-	seq := nlSeqCounter.Add(1)
-	req := buildRequestPacket(msgType, unix.NLM_F_REQUEST|unix.NLM_F_DUMP, seq, body)
-	if err := unix.Sendto(fd, req, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+	tv := unix.Timeval{Sec: 2}
+	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv)
+	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &tv)
+	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		return nil, err
+	}
+	seq, total := nlSeqCounter.Add(1), align4(16+len(body))
+	pkt := make([]byte, total)
+	binary.NativeEndian.PutUint32(pkt[0:4], uint32(total))
+	binary.NativeEndian.PutUint16(pkt[4:6], msgType)
+	binary.NativeEndian.PutUint16(pkt[6:8], flags)
+	binary.NativeEndian.PutUint32(pkt[8:12], seq)
+	copy(pkt[16:], body)
+	if err := unix.Sendto(fd, pkt, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
 		return nil, err
 	}
 
 	var out []byte
-	recvBuf := make([]byte, 32768)
+	bufSize := 8192
+	if isDump {
+		bufSize = 32768
+	}
+	recvBuf := make([]byte, bufSize)
 	for {
 		n, _, rErr := unix.Recvfrom(fd, recvBuf, 0)
+		if errors.Is(rErr, unix.EINTR) {
+			continue
+		}
 		if rErr != nil {
-			if errors.Is(rErr, unix.EINTR) {
-				continue
-			}
 			return nil, rErr
 		}
 		if n < 16 {
+			if !isDump {
+				return nil, fmt.Errorf("short netlink ack (%d bytes)", n)
+			}
 			break
 		}
 		chunk := recvBuf[:n]
-		out = append(out, chunk...)
-
+		if isDump {
+			out = append(out, chunk...)
+		}
 		done := false
-		off := 0
-		for off+16 <= len(chunk) {
+		for off := 0; off+16 <= len(chunk); {
 			msgLen := int(binary.NativeEndian.Uint32(chunk[off : off+4]))
 			if msgLen < 16 || off+msgLen > len(chunk) {
-				done = true
+				done = isDump
 				break
 			}
 			typ := binary.NativeEndian.Uint16(chunk[off+4 : off+6])
-			flags := binary.NativeEndian.Uint16(chunk[off+6 : off+8])
-			msgSeq := binary.NativeEndian.Uint32(chunk[off+8 : off+12])
-			if msgSeq == seq {
-				if typ == unix.NLMSG_DONE {
+			mFlags := binary.NativeEndian.Uint16(chunk[off+6 : off+8])
+			if binary.NativeEndian.Uint32(chunk[off+8:off+12]) == seq {
+				if isDump && typ == unix.NLMSG_DONE {
 					done = true
 					break
 				}
 				if typ == unix.NLMSG_ERROR && msgLen >= 20 {
-					errno := int32(binary.NativeEndian.Uint32(chunk[off+16 : off+20]))
-					if errno != 0 {
+					if errno := int32(binary.NativeEndian.Uint32(chunk[off+16 : off+20])); errno != 0 {
 						return nil, unix.Errno(-errno)
+					}
+					if !isDump {
+						return nil, nil
 					}
 					done = true
 					break
 				}
-				if flags&unix.NLM_F_MULTI == 0 {
+				if isDump && mFlags&unix.NLM_F_MULTI == 0 {
 					done = true
 				}
 			}
@@ -133,67 +106,55 @@ func queryNetlinkDump(msgType uint16, body []byte) ([]byte, error) {
 	return out, nil
 }
 
+func queryNetlinkDump(msgType uint16, body []byte) ([]byte, error) {
+	return doNetlink(msgType, unix.NLM_F_REQUEST|unix.NLM_F_DUMP, body, true)
+}
+
 func execNetlinkAck(msgType, flags uint16, body []byte) error {
-	fd, err := openNetlinkSocket()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(fd)
+	_, err := doNetlink(msgType, flags|unix.NLM_F_REQUEST|unix.NLM_F_ACK, body, false)
+	return err
+}
 
-	seq := nlSeqCounter.Add(1)
-	req := buildRequestPacket(msgType, flags|unix.NLM_F_REQUEST|unix.NLM_F_ACK, seq, body)
-	if err := unix.Sendto(fd, req, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
-		return err
-	}
+func appendNLAttr(buf []byte, typ uint16, data []byte) []byte {
+	attrLen := 4 + len(data)
+	start := len(buf)
+	buf = append(buf, make([]byte, align4(attrLen))...)
+	binary.NativeEndian.PutUint16(buf[start:start+2], uint16(attrLen))
+	binary.NativeEndian.PutUint16(buf[start+2:start+4], typ)
+	copy(buf[start+4:], data)
+	return buf
+}
 
-	recvBuf := make([]byte, 8192)
-	for {
-		n, _, rErr := unix.Recvfrom(fd, recvBuf, 0)
-		if rErr != nil {
-			if errors.Is(rErr, unix.EINTR) {
-				continue
-			}
-			return rErr
-		}
-		if n < 16 {
-			return fmt.Errorf("short netlink ack (%d bytes)", n)
-		}
-		chunk := recvBuf[:n]
-		off := 0
-		for off+16 <= len(chunk) {
-			msgLen := int(binary.NativeEndian.Uint32(chunk[off : off+4]))
-			if msgLen < 16 || off+msgLen > len(chunk) {
-				break
-			}
-			typ := binary.NativeEndian.Uint16(chunk[off+4 : off+6])
-			msgSeq := binary.NativeEndian.Uint32(chunk[off+8 : off+12])
-			if msgSeq == seq && typ == unix.NLMSG_ERROR && msgLen >= 20 {
-				errno := int32(binary.NativeEndian.Uint32(chunk[off+16 : off+20]))
-				if errno != 0 {
-					return unix.Errno(-errno)
-				}
-				return nil
-			}
-			off += align4(msgLen)
-		}
-	}
+func u32AttrBytes(v uint32) []byte {
+	var b [4]byte
+	binary.NativeEndian.PutUint32(b[:], v)
+	return b[:]
 }
 
 func toUnixAF(family int) uint8 {
-	switch family {
-	case 4:
+	if family == 4 {
 		return unix.AF_INET
-	case 6:
-		return unix.AF_INET6
-	default:
-		return unix.AF_UNSPEC
 	}
+	if family == 6 {
+		return unix.AF_INET6
+	}
+	return unix.AF_UNSPEC
+}
+
+func makeRtBody(af, dstLen, table, prot, scope, rtType uint8) []byte {
+	b := make([]byte, unix.SizeofRtMsg)
+	b[0], b[1], b[4], b[5], b[6], b[7] = af, dstLen, table, prot, scope, rtType
+	return b
+}
+
+func dumpFamily(msgType uint16, af uint8, sz int) ([]byte, error) {
+	b := make([]byte, sz)
+	b[0] = af
+	return queryNetlinkDump(msgType, b)
 }
 
 func (c *linuxClient) dumpLinks() (map[int]LinkInfo, error) {
-	body := make([]byte, unix.SizeofIfInfomsg)
-	body[0] = unix.AF_UNSPEC
-	raw, err := queryNetlinkDump(unix.RTM_GETLINK, body)
+	raw, err := dumpFamily(unix.RTM_GETLINK, unix.AF_UNSPEC, unix.SizeofIfInfomsg)
 	if err != nil {
 		return nil, err
 	}
@@ -205,9 +166,7 @@ func (c *linuxClient) ListAddresses() ([]InterfaceAddr, error) {
 	if err != nil {
 		return nil, err
 	}
-	body := make([]byte, unix.SizeofIfAddrmsg)
-	body[0] = unix.AF_UNSPEC
-	raw, err := queryNetlinkDump(unix.RTM_GETADDR, body)
+	raw, err := dumpFamily(unix.RTM_GETADDR, unix.AF_UNSPEC, unix.SizeofIfAddrmsg)
 	if err != nil {
 		return nil, err
 	}
@@ -215,9 +174,7 @@ func (c *linuxClient) ListAddresses() ([]InterfaceAddr, error) {
 }
 
 func (c *linuxClient) ListNeighbors(family int) ([]NeighborEntry, error) {
-	body := make([]byte, unix.SizeofNdMsg)
-	body[0] = toUnixAF(family)
-	raw, err := queryNetlinkDump(unix.RTM_GETNEIGH, body)
+	raw, err := dumpFamily(unix.RTM_GETNEIGH, toUnixAF(family), unix.SizeofNdMsg)
 	if err != nil {
 		return nil, err
 	}
@@ -229,35 +186,23 @@ func (c *linuxClient) GetDefaultRoute(family int) (DefaultRoute, bool, error) {
 	if err != nil {
 		return DefaultRoute{}, false, err
 	}
-	body := make([]byte, unix.SizeofRtMsg)
-	body[0] = toUnixAF(family)
-	raw, err := queryNetlinkDump(unix.RTM_GETROUTE, body)
+	raw, err := dumpFamily(unix.RTM_GETROUTE, toUnixAF(family), unix.SizeofRtMsg)
 	if err != nil {
 		return DefaultRoute{}, false, err
 	}
 	return SelectDefaultRouteFromMessages(raw, family, links)
 }
 
-func (c *linuxClient) ReplaceDefaultRoute(family int, gw netip.Addr, ifName string) error {
+func (c *linuxClient) ReplaceDefaultRoute(_ int, gw netip.Addr, ifName string) error {
 	gw = gw.Unmap()
 	if !gw.IsValid() {
 		return fmt.Errorf("invalid gateway IP")
 	}
-	af := toUnixAF(family)
-	if gw.Is4() {
-		af = unix.AF_INET
-	} else if gw.Is6() {
+	af := uint8(unix.AF_INET)
+	if gw.Is6() {
 		af = unix.AF_INET6
 	}
-
-	body := make([]byte, unix.SizeofRtMsg)
-	body[0] = af
-	body[4] = unix.RT_TABLE_MAIN
-	body[5] = unix.RTPROT_BOOT
-	body[6] = unix.RT_SCOPE_UNIVERSE
-	body[7] = unix.RTN_UNICAST
-
-	body = appendNLAttr(body, unix.RTA_GATEWAY, gw.AsSlice())
+	body := appendNLAttr(makeRtBody(af, 0, unix.RT_TABLE_MAIN, unix.RTPROT_BOOT, unix.RT_SCOPE_UNIVERSE, unix.RTN_UNICAST), unix.RTA_GATEWAY, gw.AsSlice())
 	if ifName != "" {
 		ifi, err := net.InterfaceByName(ifName)
 		if err != nil {
@@ -275,37 +220,24 @@ func buildUnicastRouteBody(spec UnicastRouteSpec, forDelete bool) ([]byte, error
 	if !spec.Gateway.IsValid() {
 		return nil, fmt.Errorf("invalid gateway address %v", spec.Gateway)
 	}
-	dst := spec.Dst.Masked()
+	dst, gwAddr := spec.Dst.Masked(), spec.Gateway.Unmap()
 	dstAddr := dst.Addr().Unmap()
-	gwAddr := spec.Gateway.Unmap()
 	if dstAddr.Is4() != gwAddr.Is4() {
 		return nil, fmt.Errorf("address family mismatch between dst %s and gateway %s", dst, gwAddr)
 	}
-
-	af := uint8(unix.AF_INET)
+	af, tbl, tblByte := uint8(unix.AF_INET), cmp.Or(spec.Table, int(unix.RT_TABLE_MAIN)), uint8(unix.RT_TABLE_UNSPEC)
 	if dstAddr.Is6() {
 		af = unix.AF_INET6
 	}
-	tbl := cmp.Or(spec.Table, int(unix.RT_TABLE_MAIN))
-
-	body := make([]byte, unix.SizeofRtMsg)
-	body[0] = af
-	body[1] = uint8(dst.Bits())
 	if tbl > 0 && tbl < 256 {
-		body[4] = uint8(tbl)
-	} else {
-		body[4] = unix.RT_TABLE_UNSPEC
+		tblByte = uint8(tbl)
 	}
+	var body []byte
 	if forDelete {
-		body[5] = unix.RTPROT_UNSPEC
-		body[6] = unix.RT_SCOPE_NOWHERE
-		body[7] = unix.RTN_UNSPEC
+		body = makeRtBody(af, uint8(dst.Bits()), tblByte, unix.RTPROT_UNSPEC, unix.RT_SCOPE_NOWHERE, unix.RTN_UNSPEC)
 	} else {
-		body[5] = unix.RTPROT_BOOT
-		body[6] = unix.RT_SCOPE_UNIVERSE
-		body[7] = unix.RTN_UNICAST
+		body = makeRtBody(af, uint8(dst.Bits()), tblByte, unix.RTPROT_BOOT, unix.RT_SCOPE_UNIVERSE, unix.RTN_UNICAST)
 	}
-
 	if dst.Bits() > 0 {
 		body = appendNLAttr(body, unix.RTA_DST, dstAddr.AsSlice())
 	}
@@ -339,56 +271,38 @@ func (c *linuxClient) DeleteUnicastRoute(spec UnicastRouteSpec) error {
 	if err != nil {
 		return err
 	}
-	err = execNetlinkAck(unix.RTM_DELROUTE, 0, body)
-	if errors.Is(err, unix.ESRCH) || errors.Is(err, unix.ENOENT) {
+	if err = execNetlinkAck(unix.RTM_DELROUTE, 0, body); errors.Is(err, unix.ESRCH) || errors.Is(err, unix.ENOENT) {
 		return nil
 	}
 	return err
 }
 
-func (c *linuxClient) HasRouteTableLocal(family int, table int) (bool, error) {
-	body := make([]byte, unix.SizeofRtMsg)
-	body[0] = toUnixAF(family)
-	raw, err := queryNetlinkDump(unix.RTM_GETROUTE, body)
+func (c *linuxClient) HasRouteTableLocal(family, table int) (bool, error) {
+	raw, err := dumpFamily(unix.RTM_GETROUTE, toUnixAF(family), unix.SizeofRtMsg)
 	if err != nil {
 		return false, err
 	}
 	return HasTableLocalRouteInMessages(raw, family, table), nil
 }
 
-func addLocalLoopbackRoute(af uint8, loIndex int, table int) error {
-	body := make([]byte, unix.SizeofRtMsg)
-	body[0] = af
-	body[4] = unix.RT_TABLE_UNSPEC
-	body[5] = unix.RTPROT_BOOT
-	body[6] = unix.RT_SCOPE_HOST
-	body[7] = unix.RTN_LOCAL
-	body = appendNLAttr(body, unix.RTA_OIF, u32AttrBytes(uint32(loIndex)))
-	body = appendNLAttr(body, unix.RTA_TABLE, u32AttrBytes(uint32(table)))
-	return execNetlinkAck(unix.RTM_NEWROUTE, unix.NLM_F_CREATE|unix.NLM_F_REPLACE, body)
+func addLocalLoopbackRoute(af uint8, loIndex, table int) error {
+	body := appendNLAttr(makeRtBody(af, 0, unix.RT_TABLE_UNSPEC, unix.RTPROT_BOOT, unix.RT_SCOPE_HOST, unix.RTN_LOCAL), unix.RTA_OIF, u32AttrBytes(uint32(loIndex)))
+	return execNetlinkAck(unix.RTM_NEWROUTE, unix.NLM_F_CREATE|unix.NLM_F_REPLACE, appendNLAttr(body, unix.RTA_TABLE, u32AttrBytes(uint32(table))))
 }
 
 func addThrowPrefixRoute(pfx netip.Prefix, table int) error {
 	if !pfx.IsValid() {
 		return nil
 	}
-	addr := pfx.Masked().Addr().Unmap()
-	af := uint8(unix.AF_INET)
+	addr, af := pfx.Masked().Addr().Unmap(), uint8(unix.AF_INET)
 	if addr.Is6() {
 		af = unix.AF_INET6
 	}
-	body := make([]byte, unix.SizeofRtMsg)
-	body[0] = af
-	body[1] = uint8(pfx.Bits())
-	body[4] = unix.RT_TABLE_UNSPEC
-	body[5] = unix.RTPROT_BOOT
-	body[6] = unix.RT_SCOPE_UNIVERSE
-	body[7] = unix.RTN_THROW
+	body := makeRtBody(af, uint8(pfx.Bits()), unix.RT_TABLE_UNSPEC, unix.RTPROT_BOOT, unix.RT_SCOPE_UNIVERSE, unix.RTN_THROW)
 	if pfx.Bits() > 0 {
 		body = appendNLAttr(body, unix.RTA_DST, addr.AsSlice())
 	}
-	body = appendNLAttr(body, unix.RTA_TABLE, u32AttrBytes(uint32(table)))
-	return execNetlinkAck(unix.RTM_NEWROUTE, unix.NLM_F_CREATE|unix.NLM_F_REPLACE, body)
+	return execNetlinkAck(unix.RTM_NEWROUTE, unix.NLM_F_CREATE|unix.NLM_F_REPLACE, appendNLAttr(body, unix.RTA_TABLE, u32AttrBytes(uint32(table))))
 }
 
 func ensureMarkRule(af uint8, mark uint32, table int) error {
@@ -396,10 +310,7 @@ func ensureMarkRule(af uint8, mark uint32, table int) error {
 	if af == unix.AF_INET6 {
 		famInt = 6
 	}
-	ruleBody := make([]byte, unix.SizeofRtMsg)
-	ruleBody[0] = af
-	raw, err := queryNetlinkDump(unix.RTM_GETRULE, ruleBody)
-	if err == nil {
+	if raw, err := dumpFamily(unix.RTM_GETRULE, af, unix.SizeofRtMsg); err == nil {
 		if existing, pErr := ParseRuleMessages(raw, famInt); pErr == nil {
 			for _, r := range existing {
 				if r.Mark == mark && r.Table == table {
@@ -408,22 +319,17 @@ func ensureMarkRule(af uint8, mark uint32, table int) error {
 			}
 		}
 	}
-
-	req := make([]byte, unix.SizeofRtMsg)
-	req[0] = af
-	req[4] = unix.RT_TABLE_UNSPEC
-	req[7] = unix.FR_ACT_TO_TBL
+	req := makeRtBody(af, 0, unix.RT_TABLE_UNSPEC, 0, 0, unix.FR_ACT_TO_TBL)
 	req = appendNLAttr(req, unix.FRA_FWMARK, u32AttrBytes(mark))
 	req = appendNLAttr(req, unix.FRA_FWMASK, u32AttrBytes(0xffffffff))
 	req = appendNLAttr(req, unix.FRA_TABLE, u32AttrBytes(uint32(table)))
-	err = execNetlinkAck(unix.RTM_NEWRULE, unix.NLM_F_CREATE|unix.NLM_F_EXCL, req)
-	if errors.Is(err, unix.EEXIST) {
-		return nil
+	if err := execNetlinkAck(unix.RTM_NEWRULE, unix.NLM_F_CREATE|unix.NLM_F_EXCL, req); !errors.Is(err, unix.EEXIST) {
+		return err
 	}
-	return err
+	return nil
 }
 
-func (c *linuxClient) EnsureThrowRoutes(family int, table int, prefixes []netip.Prefix) error {
+func (c *linuxClient) EnsureThrowRoutes(family, table int, prefixes []netip.Prefix) error {
 	for _, pfx := range prefixes {
 		addr := pfx.Addr().Unmap()
 		if (family == 4 && !addr.Is4()) || (family == 6 && !addr.Is6()) {
@@ -441,54 +347,63 @@ func (c *linuxClient) ReconcileTProxyRoutes(spec TProxyRouteSpec) error {
 	if err != nil {
 		return fmt.Errorf("lookup lo interface: %w", err)
 	}
-	fwdMark := cmp.Or(spec.ForwardFwMark, uint32(0x1))
-	fwdTable := cmp.Or(spec.ForwardTable, 100)
-	localMark := cmp.Or(spec.LocalFwMark, uint32(0x2))
-	localTable := cmp.Or(spec.LocalTable, 101)
-
-	v4Throws := spec.ThrowV4Prefixes
+	fwdMark, fwdTable := cmp.Or(spec.ForwardFwMark, uint32(0x1)), cmp.Or(spec.ForwardTable, 100)
+	localMark, localTable := cmp.Or(spec.LocalFwMark, uint32(0x2)), cmp.Or(spec.LocalTable, 101)
+	v4Throws, v6Throws := spec.ThrowV4Prefixes, spec.ThrowV6Prefixes
 	if len(v4Throws) == 0 {
 		v4Throws = DefaultThrowV4Prefixes()
 	}
-
-	// IPv4 forward (table 100) + local (table 101)
-	if err := ensureMarkRule(unix.AF_INET, fwdMark, fwdTable); err != nil {
-		return err
-	}
-	if err := addLocalLoopbackRoute(unix.AF_INET, lo.Index, fwdTable); err != nil {
-		return err
-	}
-	if err := c.EnsureThrowRoutes(4, fwdTable, v4Throws); err != nil {
-		return err
-	}
-	if err := ensureMarkRule(unix.AF_INET, localMark, localTable); err != nil {
-		return err
-	}
-	if err := addLocalLoopbackRoute(unix.AF_INET, lo.Index, localTable); err != nil {
-		return err
-	}
-
-	if !spec.EnableIPv6 {
-		return nil
-	}
-
-	v6Throws := spec.ThrowV6Prefixes
 	if len(v6Throws) == 0 {
 		v6Throws = DefaultThrowV6Prefixes()
 	}
-	if err := ensureMarkRule(unix.AF_INET6, fwdMark, fwdTable); err != nil {
-		return err
+	type stack struct {
+		fam    int
+		af     uint8
+		throws []netip.Prefix
 	}
-	if err := addLocalLoopbackRoute(unix.AF_INET6, lo.Index, fwdTable); err != nil {
-		return err
+	stacks := []stack{{4, unix.AF_INET, v4Throws}}
+	if spec.EnableIPv6 {
+		stacks = append(stacks, stack{6, unix.AF_INET6, v6Throws})
 	}
-	if err := c.EnsureThrowRoutes(6, fwdTable, v6Throws); err != nil {
-		return err
+	for _, st := range stacks {
+		for _, err := range []error{
+			ensureMarkRule(st.af, fwdMark, fwdTable), addLocalLoopbackRoute(st.af, lo.Index, fwdTable),
+			c.EnsureThrowRoutes(st.fam, fwdTable, st.throws), ensureMarkRule(st.af, localMark, localTable),
+			addLocalLoopbackRoute(st.af, lo.Index, localTable),
+		} {
+			if err != nil {
+				return err
+			}
+		}
 	}
-	if err := ensureMarkRule(unix.AF_INET6, localMark, localTable); err != nil {
-		return err
+	return nil
+}
+
+func deleteByTable(af uint8, getMsg, newType, delMsg, tblAttr uint16, tables []int) error {
+	raw, err := dumpFamily(getMsg, af, unix.SizeofRtMsg)
+	if err != nil {
+		return nil
 	}
-	return addLocalLoopbackRoute(unix.AF_INET6, lo.Index, localTable)
+	var firstErr error
+	_ = iterNLMsgs(raw, newType, unix.SizeofRtMsg, func(b []byte) {
+		if firstErr != nil {
+			return
+		}
+		tbl := int(b[4])
+		for _, a := range parseAttrs(b[unix.SizeofRtMsg:]) {
+			if a.Type == tblAttr {
+				if v, ok := attrU32(a.Data); ok {
+					tbl = int(v)
+				}
+			}
+		}
+		if slices.Contains(tables, tbl) {
+			if delErr := execNetlinkAck(delMsg, 0, b); delErr != nil && !errors.Is(delErr, unix.ESRCH) && !errors.Is(delErr, unix.ENOENT) {
+				firstErr = delErr
+			}
+		}
+	})
+	return firstErr
 }
 
 func (c *linuxClient) CleanupTProxyRoutes(tables ...int) error {
@@ -496,54 +411,11 @@ func (c *linuxClient) CleanupTProxyRoutes(tables ...int) error {
 		return nil
 	}
 	for _, af := range []uint8{unix.AF_INET, unix.AF_INET6} {
-		// 1. 删除匹配目标路由表号的 FIB Rules
-		ruleReq := make([]byte, unix.SizeofRtMsg)
-		ruleReq[0] = af
-		if rawRules, err := queryNetlinkDump(unix.RTM_GETRULE, ruleReq); err == nil {
-			if msgs, mErr := splitNLMsgs(rawRules); mErr == nil {
-				for _, m := range msgs {
-					if m.Type != unix.RTM_NEWRULE || len(m.Body) < unix.SizeofRtMsg {
-						continue
-					}
-					tbl := int(m.Body[4])
-					for _, a := range parseAttrs(m.Body[unix.SizeofRtMsg:]) {
-						if a.Type == unix.FRA_TABLE && len(a.Data) >= 4 {
-							tbl = int(binary.NativeEndian.Uint32(a.Data[:4]))
-						}
-					}
-					if slices.Contains(tables, tbl) {
-						delErr := execNetlinkAck(unix.RTM_DELRULE, 0, m.Body)
-						if delErr != nil && !errors.Is(delErr, unix.ENOENT) && !errors.Is(delErr, unix.ESRCH) {
-							return delErr
-						}
-					}
-				}
-			}
+		if err := deleteByTable(af, unix.RTM_GETRULE, unix.RTM_NEWRULE, unix.RTM_DELRULE, unix.FRA_TABLE, tables); err != nil {
+			return err
 		}
-
-		// 2. 清空目标路由表中的全部路由项
-		routeReq := make([]byte, unix.SizeofRtMsg)
-		routeReq[0] = af
-		if rawRoutes, err := queryNetlinkDump(unix.RTM_GETROUTE, routeReq); err == nil {
-			if msgs, mErr := splitNLMsgs(rawRoutes); mErr == nil {
-				for _, m := range msgs {
-					if m.Type != unix.RTM_NEWROUTE || len(m.Body) < unix.SizeofRtMsg {
-						continue
-					}
-					tbl := int(m.Body[4])
-					for _, a := range parseAttrs(m.Body[unix.SizeofRtMsg:]) {
-						if a.Type == unix.RTA_TABLE && len(a.Data) >= 4 {
-							tbl = int(binary.NativeEndian.Uint32(a.Data[:4]))
-						}
-					}
-					if slices.Contains(tables, tbl) {
-						delErr := execNetlinkAck(unix.RTM_DELROUTE, 0, m.Body)
-						if delErr != nil && !errors.Is(delErr, unix.ESRCH) && !errors.Is(delErr, unix.ENOENT) {
-							return delErr
-						}
-					}
-				}
-			}
+		if err := deleteByTable(af, unix.RTM_GETROUTE, unix.RTM_NEWROUTE, unix.RTM_DELROUTE, unix.RTA_TABLE, tables); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -15,3 +15,4 @@ export {
   type ClientInvalidateScope,
   type UseCachedQueryOptions,
 } from './useCachedQuery';
+export { useAsyncAction, errorMessage, type AsyncActionOptions } from './useAsyncAction';

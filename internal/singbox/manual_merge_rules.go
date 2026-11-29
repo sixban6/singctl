@@ -2,11 +2,15 @@
 package singbox
 
 import (
-	"encoding/json"
+	"bytes"
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+
+	json "github.com/goccy/go-json"
 )
 
 func mergeOrderedRules3Way(baseRules, curRules, freshRules []any, isValid func(map[string]any) bool) ([]any, int) {
@@ -318,16 +322,148 @@ func collectMapKeys(a, b map[string]any) []string {
 	return keys
 }
 
-func canonicalKey(v any) string {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return fmt.Sprintf("%v", v)
+var canonicalBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 512))
+	},
+}
+
+func writeCanonicalValue(buf *bytes.Buffer, v any) {
+	switch x := v.(type) {
+	case nil:
+		buf.WriteString("null")
+	case string:
+		b, _ := json.Marshal(x)
+		buf.Write(b)
+	case bool:
+		if x {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+	case float64:
+		buf.WriteString(strconv.FormatFloat(x, 'g', -1, 64))
+	case int:
+		buf.WriteString(strconv.Itoa(x))
+	case int64:
+		buf.WriteString(strconv.FormatInt(x, 10))
+	case []any:
+		buf.WriteByte('[')
+		for i, item := range x {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			writeCanonicalValue(buf, item)
+		}
+		buf.WriteByte(']')
+	case []string:
+		buf.WriteByte('[')
+		for i, s := range x {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			b, _ := json.Marshal(s)
+			buf.Write(b)
+		}
+		buf.WriteByte(']')
+	case map[string]any:
+		buf.WriteByte('{')
+		if len(x) > 0 {
+			keys := make([]string, 0, len(x))
+			for k := range x {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for i, k := range keys {
+				if i > 0 {
+					buf.WriteByte(',')
+				}
+				kb, _ := json.Marshal(k)
+				buf.Write(kb)
+				buf.WriteByte(':')
+				writeCanonicalValue(buf, x[k])
+			}
+		}
+		buf.WriteByte('}')
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			fmt.Fprintf(buf, "%v", v)
+			return
+		}
+		buf.Write(b)
 	}
-	return string(b)
+}
+
+func canonicalKey(v any) string {
+	buf := canonicalBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	writeCanonicalValue(buf, v)
+	s := buf.String()
+	canonicalBufPool.Put(buf)
+	return s
 }
 
 func canonicalEqual(a, b any) bool {
-	return canonicalKey(a) == canonicalKey(b)
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	switch va := a.(type) {
+	case string:
+		vb, ok := b.(string)
+		return ok && va == vb
+	case bool:
+		vb, ok := b.(bool)
+		return ok && va == vb
+	case float64:
+		vb, ok := b.(float64)
+		return ok && va == vb
+	case int:
+		vb, ok := b.(int)
+		return ok && va == vb
+	case int64:
+		vb, ok := b.(int64)
+		return ok && va == vb
+	case map[string]any:
+		vb, ok := b.(map[string]any)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for k, valA := range va {
+			valB, exists := vb[k]
+			if !exists || !canonicalEqual(valA, valB) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		vb, ok := b.([]any)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for i := range va {
+			if !canonicalEqual(va[i], vb[i]) {
+				return false
+			}
+		}
+		return true
+	case []string:
+		vb, ok := b.([]string)
+		return ok && slices.Equal(va, vb)
+	case map[string]string:
+		vb, ok := b.(map[string]string)
+		return ok && maps.Equal(va, vb)
+	default:
+		return canonicalKey(a) == canonicalKey(b)
+	}
+}
+
+func marshalPrettyJSON(v any) (string, error) {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("marshal pretty JSON: %w", err)
+	}
+	return string(b), nil
 }
 
 func deepCopyAny(v any) any {
@@ -361,14 +497,6 @@ func deepCopyAny(v any) any {
 		}
 		return out
 	}
-}
-
-func mustMarshalJSON(v any) string {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return "{}"
-	}
-	return string(b)
 }
 
 func mergeRoute3Way(bRoute, cRoute, fRoute map[string]any, validOutbounds map[string]bool) int {

@@ -1,4 +1,4 @@
-// 文件职责：覆盖 dohprobe 领域检测器的两阶段流量差分、双栈同机关联、Anycast 防误报、ClashAPI 接入与并发竞态测试。
+// 文件职责：覆盖 dohprobe 两阶段流量差分、双栈关联、Anycast 防误报、ClashAPI 接入与并发竞态测试。
 package dohprobe_test
 
 import (
@@ -15,97 +15,70 @@ import (
 	"singctl/internal/singbox/clashapi"
 )
 
-func TestNormalizeHelpers_And_ResolveClientIP(t *testing.T) {
-	if got := dohprobe.NormalizeIPString("[fd00:1::50%eth0]"); got != "fd00:1::50" {
-		t.Fatalf("NormalizeIPString = %q, want fd00:1::50", got)
-	}
-	if dohprobe.NormalizeIPString("invalid-ip") != "" {
-		t.Fatal("expected empty string for invalid IP")
+func TestHelpers_And_SkipGuards(t *testing.T) {
+	if dohprobe.NormalizeIPString("[fd00:1::50%eth0]") != "fd00:1::50" || dohprobe.NormalizeIPString("bad") != "" {
+		t.Fatal("NormalizeIPString failed")
 	}
 	if !dohprobe.IsPrivateLANAddr("192.168.1.50") || !dohprobe.IsPrivateLANAddr("fd00:1::50") {
-		t.Fatal("expected private LAN addresses to be recognized")
+		t.Fatal("expected LAN addrs recognized")
 	}
-	for _, nonLAN := range []string{"", "127.0.0.1", "::1", "100.64.0.10", "fd7a:115c:a1e0::1", "198.51.100.20"} {
-		if dohprobe.IsPrivateLANAddr(nonLAN) {
-			t.Fatalf("expected %q to NOT be private LAN", nonLAN)
+	for _, s := range []string{"", "127.0.0.1", "::1", "100.64.0.10", "fd7a:115c:a1e0::1", "198.51.100.20"} {
+		if dohprobe.IsPrivateLANAddr(s) {
+			t.Fatalf("%q must not be private LAN", s)
 		}
 	}
 	if dohprobe.NormalizeDNSOrgFamily("Google Public DNS", "203.0.113.8") != "google" ||
 		dohprobe.NormalizeDNSOrgFamily("", "1.1.1.1") != "cloudflare" ||
 		dohprobe.NormalizeDNSOrgFamily("Alibaba Cloud", "223.5.5.5") != "alibaba" {
-		t.Fatal("unexpected DNS org family normalization")
+		t.Fatal("NormalizeDNSOrgFamily mismatch")
 	}
 
-	p := dohprobe.NewProber(dohprobe.Deps{})
-	req := httptest.NewRequest(http.MethodPost, "/api/dns/browser-doh", nil)
-	req.RemoteAddr = "127.0.0.1:54321"
-	req.Header.Set("X-Forwarded-For", "192.168.1.88, 127.0.0.1")
-	if got := p.ResolveClientIP(req); got != "192.168.1.88" {
-		t.Fatalf("ResolveClientIP(loopback XFF) = %q, want 192.168.1.88", got)
-	}
-
-	// Non-loopback remote addr must NOT spoof X-Forwarded-For
-	reqDirect := httptest.NewRequest(http.MethodPost, "/api/dns/browser-doh", nil)
-	reqDirect.RemoteAddr = "192.168.1.77:51000"
-	reqDirect.Header.Set("X-Forwarded-For", "192.168.1.1")
-	if got := p.ResolveClientIP(reqDirect); got != "192.168.1.77" {
-		t.Fatalf("ResolveClientIP(LAN spoofed XFF) = %q, want 192.168.1.77", got)
-	}
-}
-
-func TestProber_SkipGuards_And_Unavailable(t *testing.T) {
 	p := dohprobe.NewProber(dohprobe.Deps{
-		ClashConnections: func(context.Context) ([]dohprobe.ClashConn, error) {
-			return nil, errors.New("clash offline")
-		},
-		GatewayEDNSProber: func(context.Context) (*netdiag.DNSResolverProfile, error) {
-			return nil, errors.New("edns offline")
-		},
+		ClashConnections:  func(context.Context) ([]dohprobe.ClashConn, error) { return nil, errors.New("offline") },
+		GatewayEDNSProber: func(context.Context) (*netdiag.DNSResolverProfile, error) { return nil, errors.New("offline") },
 	})
-	ctx := t.Context()
-
-	tsResp := p.Check(ctx, "100.64.0.10", true, dohprobe.CheckRequest{})
-	if tsResp.Status != "skipped_remote" || !tsResp.ViaTailscale || tsResp.IsLANClient {
-		t.Fatalf("expected skipped_remote via tailscale, got %+v", tsResp)
+	for _, tc := range []struct{ remote, xff, want string }{
+		{"127.0.0.1:54321", "192.168.1.88, 127.0.0.1", "192.168.1.88"},
+		{"192.168.1.77:51000", "192.168.1.1", "192.168.1.77"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/dns/browser-doh", nil)
+		req.RemoteAddr = tc.remote
+		req.Header.Set("X-Forwarded-For", tc.xff)
+		if got := p.ResolveClientIP(req); got != tc.want {
+			t.Fatalf("ResolveClientIP(%s)=%q want %q", tc.remote, got, tc.want)
+		}
 	}
 
-	loopResp := p.Check(ctx, "127.0.0.1", false, dohprobe.CheckRequest{})
-	if loopResp.Status != "skipped_remote" || loopResp.ViaTailscale || loopResp.IsLANClient {
-		t.Fatalf("expected skipped_remote for loopback, got %+v", loopResp)
+	if r := p.Check(t.Context(), "100.64.0.10", true, dohprobe.CheckRequest{}); r.Status != "skipped_remote" || !r.ViaTailscale || r.IsLANClient {
+		t.Fatalf("tailscale skip: %+v", r)
 	}
-
-	unavail := p.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{})
-	if unavail.Status != "unavailable" || unavail.Confidence != "none" {
-		t.Fatalf("expected unavailable when clash & edns both fail, got %+v", unavail)
+	if r := p.Check(t.Context(), "127.0.0.1", false, dohprobe.CheckRequest{}); r.Status != "skipped_remote" || r.ViaTailscale || r.IsLANClient {
+		t.Fatalf("loopback skip: %+v", r)
+	}
+	if r := p.Check(t.Context(), "192.168.1.50", false, dohprobe.CheckRequest{}); r.Status != "unavailable" || r.Confidence != "none" {
+		t.Fatalf("unavailable guard: %+v", r)
 	}
 }
 
-func TestProber_CleanSameOrg_DirectDetect_And_DualStackSibling(t *testing.T) {
+func TestProber_DetectionCases(t *testing.T) {
 	ctx := t.Context()
-
-	// 1. Same Google org family without public DoH connection => clean
-	pClean := dohprobe.NewProber(dohprobe.Deps{
+	cleanProber := dohprobe.NewProber(dohprobe.Deps{
 		ClashConnections: func(context.Context) ([]dohprobe.ClashConn, error) {
-			return []dohprobe.ClashConn{
-				{SourceIP: "192.168.1.50", DestIP: "198.51.100.20", DestPort: "443", Host: "api.example.com", Network: "tcp", Rule: "Match"},
-			}, nil
+			return []dohprobe.ClashConn{{SourceIP: "192.168.1.50", DestIP: "198.51.100.20", DestPort: "443", Host: "api.example.com", Network: "tcp", Rule: "Match"}}, nil
 		},
 		GatewayEDNSProber: func(context.Context) (*netdiag.DNSResolverProfile, error) {
 			return &netdiag.DNSResolverProfile{IP: "198.51.100.1", CountryCode: "US", ISP: "Google LLC"}, nil
 		},
 	})
-	r1 := pClean.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{
-		BrowserSamples:        []dohprobe.EDNSSample{{DNSIP: "203.0.113.8", CountryCode: "US", ISP: "Google Public DNS"}},
-		BrowserProbeAttempted: 2,
-	})
-	if r1.Status != "clean" {
-		t.Fatalf("expected clean for same Google org family, got %+v", r1)
+	if r := cleanProber.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{
+		BrowserSamples: []dohprobe.EDNSSample{{DNSIP: "203.0.113.8", CountryCode: "US", ISP: "Google Public DNS"}}, BrowserProbeAttempted: 2,
+	}); r.Status != "clean" {
+		t.Fatalf("same Google org expected clean, got %+v", r)
 	}
 
-	// 2. Sibling IPv6 via MAC lookup + device isolation + REJECT rule signal
-	pSibling := dohprobe.NewProber(dohprobe.Deps{
-		PeerIPsForMAC: func(_ context.Context, clientIP string) []string {
-			if clientIP == "192.168.1.50" {
+	siblingProber := dohprobe.NewProber(dohprobe.Deps{
+		PeerIPsForMAC: func(_ context.Context, ip string) []string {
+			if ip == "192.168.1.50" {
 				return []string{"fd00:1::50"}
 			}
 			return nil
@@ -120,60 +93,38 @@ func TestProber_CleanSameOrg_DirectDetect_And_DualStackSibling(t *testing.T) {
 			return &netdiag.DNSResolverProfile{IP: "198.51.100.2", CountryCode: "SG", ISP: "Cloudflare, Inc."}, nil
 		},
 	})
-	r2 := pSibling.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{BrowserProbeAttempted: 2})
-	if r2.Status != "detected" || r2.Confidence != "high" || r2.DetectedProvider != "Cloudflare DoH" {
-		t.Fatalf("expected Cloudflare DoH via sibling IPv6, got %+v", r2)
+	if r := siblingProber.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{BrowserProbeAttempted: 2}); r.Status != "detected" || r.Confidence != "high" || r.DetectedProvider != "Cloudflare DoH" || len(r.MatchedEndpoints) != 1 || r.MatchedEndpoints[0].SourceIP != "fd00:1::50" {
+		t.Fatalf("sibling IPv6 DoH: %+v", r)
 	}
-	if len(r2.MatchedEndpoints) != 1 || r2.MatchedEndpoints[0].SourceIP != "fd00:1::50" {
-		t.Fatalf("expected isolated sibling endpoint, got %+v", r2.MatchedEndpoints)
+	if r := siblingProber.Check(ctx, "192.168.1.55", false, dohprobe.CheckRequest{BrowserProbeAttempted: 2}); r.Status != "clean" {
+		t.Fatalf("isolated device: %+v", r)
 	}
-	// Device 192.168.1.55 has no DoH connections -> must be clean
-	rIsolated := pSibling.Check(ctx, "192.168.1.55", false, dohprobe.CheckRequest{BrowserProbeAttempted: 2})
-	if rIsolated.Status != "clean" {
-		t.Fatalf("expected clean for isolated device, got %+v", rIsolated)
-	}
-}
 
-func TestProber_StrictConflict_CNLeak_And_CustomMismatch(t *testing.T) {
-	ctx := t.Context()
-	p := dohprobe.NewProber(dohprobe.Deps{
+	ednsOnly := dohprobe.NewProber(dohprobe.Deps{
 		ClashConnections: func(context.Context) ([]dohprobe.ClashConn, error) { return nil, nil },
 		GatewayEDNSProber: func(context.Context) (*netdiag.DNSResolverProfile, error) {
 			return &netdiag.DNSResolverProfile{IP: "198.51.100.1", CountryCode: "JP", ISP: "Google LLC"}, nil
 		},
 	})
-
-	conflict := p.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{
-		BrowserProbeAttempted: 2,
-		BrowserProbeFailed:    2,
-	})
-	if conflict.Status != "detected" || conflict.Confidence != "medium" {
-		t.Fatalf("expected strict conflict detected, got %+v", conflict)
-	}
-
-	cnLeak := p.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{
-		BrowserSamples:        []dohprobe.EDNSSample{{DNSIP: "203.0.113.114", CountryCode: "CN", ISP: "AliDNS"}},
-		BrowserProbeAttempted: 2,
-	})
-	if cnLeak.Status != "suspected" || cnLeak.DetectedProvider != "AliDNS" {
-		t.Fatalf("expected CN leak suspected, got %+v", cnLeak)
-	}
-
-	mismatch := p.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{
-		BrowserSamples:        []dohprobe.EDNSSample{{DNSIP: "203.0.113.9", CountryCode: "CH", ISP: "Quad9"}},
-		BrowserProbeAttempted: 2,
-	})
-	if mismatch.Status != "suspected" || mismatch.Confidence != "medium" {
-		t.Fatalf("expected org mismatch suspected, got %+v", mismatch)
+	for _, tc := range []struct {
+		name, status, conf, provider string
+		req                          dohprobe.CheckRequest
+	}{
+		{"conflict", "detected", "medium", "", dohprobe.CheckRequest{BrowserProbeAttempted: 2, BrowserProbeFailed: 2}},
+		{"cn_leak", "suspected", "", "AliDNS", dohprobe.CheckRequest{BrowserSamples: []dohprobe.EDNSSample{{DNSIP: "203.0.113.114", CountryCode: "CN", ISP: "AliDNS"}}, BrowserProbeAttempted: 2}},
+		{"mismatch", "suspected", "medium", "", dohprobe.CheckRequest{BrowserSamples: []dohprobe.EDNSSample{{DNSIP: "203.0.113.9", CountryCode: "CH", ISP: "Quad9"}}, BrowserProbeAttempted: 2}},
+	} {
+		r := ednsOnly.Check(ctx, "192.168.1.50", false, tc.req)
+		if r.Status != tc.status || (tc.conf != "" && r.Confidence != tc.conf) || (tc.provider != "" && r.DetectedProvider != tc.provider) {
+			t.Fatalf("%s: got %+v", tc.name, r)
+		}
 	}
 }
 
-func TestProber_TwoPhaseDelta_ClashClientWiring_And_ConcurrentRace(t *testing.T) {
+func TestProber_TwoPhaseDelta_And_Race(t *testing.T) {
 	var mu sync.Mutex
-	upBytes := int64(2000)
-	downBytes := int64(3000)
-
-	clashSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upBytes, downBytes := int64(2000), int64(3000)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/version":
@@ -182,33 +133,16 @@ func TestProber_TwoPhaseDelta_ClashClientWiring_And_ConcurrentRace(t *testing.T)
 			mu.Lock()
 			u, d := upBytes, downBytes
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"connections": []map[string]any{
-					{
-						"id":       "keepalive-1",
-						"upload":   u,
-						"download": d,
-						"rule":     "RuleSet",
-						"metadata": map[string]any{
-							"network":         "tcp",
-							"sourceIP":        "192.168.1.50",
-							"destinationIP":   "8.8.4.4",
-							"destinationPort": "443",
-							"host":            "dns.google",
-						},
-					},
-				},
-			})
+			_ = json.NewEncoder(w).Encode(map[string]any{"connections": []map[string]any{{"id": "k1", "upload": u, "download": d, "rule": "RuleSet", "metadata": map[string]any{"network": "tcp", "sourceIP": "192.168.1.50", "destinationIP": "8.8.4.4", "destinationPort": "443", "host": "dns.google"}}}})
 		default:
 			http.NotFound(w, r)
 		}
 	}))
-	defer clashSrv.Close()
+	defer srv.Close()
 
-	cli := clashapi.NewClient(clashapi.Options{Endpoints: []string{clashSrv.URL}})
 	p := dohprobe.NewProber(dohprobe.Deps{
 		SingBoxRunning: func() bool { return true },
-		ClashClient:    cli,
+		ClashClient:    clashapi.NewClient(clashapi.Options{Endpoints: []string{srv.URL}}),
 		PeerIPsForMAC:  func(context.Context, string) []string { return nil },
 		GatewayEDNSProber: func(context.Context) (*netdiag.DNSResolverProfile, error) {
 			return &netdiag.DNSResolverProfile{IP: "198.51.100.1", CountryCode: "US", ISP: "Google LLC"}, nil
@@ -216,48 +150,30 @@ func TestProber_TwoPhaseDelta_ClashClientWiring_And_ConcurrentRace(t *testing.T)
 	})
 	ctx := t.Context()
 
-	// 1. Idle keep-alive (tiny 24-byte PING growth) -> ignored cleanly
-	begin1 := p.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{Phase: "begin"})
-	if begin1.Status != "pending" || begin1.ProbeID == "" {
-		t.Fatalf("expected pending begin, got %+v", begin1)
-	}
+	b1 := p.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{Phase: "begin"})
 	mu.Lock()
 	upBytes += 12
 	downBytes += 12
 	mu.Unlock()
-	fin1 := p.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{
-		Phase:                 "finish",
-		ProbeID:               begin1.ProbeID,
-		BrowserSamples:        []dohprobe.EDNSSample{{DNSIP: "203.0.113.8", CountryCode: "US", ISP: "Google LLC"}},
-		BrowserProbeAttempted: 3,
-	})
-	if fin1.Status != "clean" || fin1.IdleLeftoverCount != 1 {
-		t.Fatalf("expected clean + idleLeftoverCount=1, got %+v", fin1)
+	if f1 := p.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{Phase: "finish", ProbeID: b1.ProbeID, BrowserSamples: []dohprobe.EDNSSample{{DNSIP: "203.0.113.8", CountryCode: "US", ISP: "Google LLC"}}, BrowserProbeAttempted: 3}); b1.Status != "pending" || b1.ProbeID == "" || f1.Status != "clean" || f1.IdleLeftoverCount != 1 {
+		t.Fatalf("idle delta failed: b1=%+v f1=%+v", b1, f1)
 	}
 
-	// 2. Active DoH query traffic growth -> detected
-	begin2 := p.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{Phase: "begin"})
+	b2 := p.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{Phase: "begin"})
 	mu.Lock()
 	upBytes += 480
 	downBytes += 720
 	mu.Unlock()
-	fin2 := p.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{
-		Phase:                 "finish",
-		ProbeID:               begin2.ProbeID,
-		BrowserSamples:        []dohprobe.EDNSSample{{DNSIP: "203.0.113.8", CountryCode: "US", ISP: "Google LLC"}},
-		BrowserProbeAttempted: 3,
-	})
-	if fin2.Status != "detected" || fin2.DetectedProvider != "Google Public DoH" {
-		t.Fatalf("expected detected on active socket growth, got %+v", fin2)
+	if f2 := p.Check(ctx, "192.168.1.50", false, dohprobe.CheckRequest{Phase: "finish", ProbeID: b2.ProbeID, BrowserSamples: []dohprobe.EDNSSample{{DNSIP: "203.0.113.8", CountryCode: "US", ISP: "Google LLC"}}, BrowserProbeAttempted: 3}); f2.Status != "detected" || f2.DetectedProvider != "Google Public DoH" {
+		t.Fatalf("active growth failed: %+v", f2)
 	}
 
-	// 3. Concurrent begin/finish race stress across multiple LAN clients
 	var wg sync.WaitGroup
 	for i := range 8 {
-		clientAddr := "192.168.1." + string(rune('2'+i)) + "0"
+		addr := "192.168.1." + string(rune('2'+i)) + "0"
 		wg.Go(func() {
-			b := p.Check(ctx, clientAddr, false, dohprobe.CheckRequest{Phase: "begin"})
-			_ = p.Check(ctx, clientAddr, false, dohprobe.CheckRequest{Phase: "finish", ProbeID: b.ProbeID})
+			b := p.Check(ctx, addr, false, dohprobe.CheckRequest{Phase: "begin"})
+			_ = p.Check(ctx, addr, false, dohprobe.CheckRequest{Phase: "finish", ProbeID: b.ProbeID})
 		})
 	}
 	wg.Wait()

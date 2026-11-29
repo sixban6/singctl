@@ -8,12 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"syscall"
-	"time"
-
+	"runtime"
 	"singctl/internal/audit"
 	"singctl/internal/common/netx"
 	"singctl/internal/common/sysinfo"
@@ -26,10 +21,14 @@ import (
 	"singctl/internal/safecommit"
 	"singctl/internal/smartdns"
 	"singctl/internal/tailscale"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
 )
 
 const (
-	// EnvDaemonized 标记当前进程已进入后台守护进程前台主循环，禁止泄漏给重启/热更新等子进程。
 	EnvDaemonized                         = "SINGCTL_DAEMONIZED"
 	readyFd                               = 3
 	ruleSetRetryCooldown                  = 30 * time.Minute
@@ -44,26 +43,17 @@ type P2PEventGate struct {
 	lastSent map[string]time.Time
 }
 
-// NewP2PEventGate 创建 P2P 事件节流门控实例。
 func NewP2PEventGate() *P2PEventGate {
 	return &P2PEventGate{lastSent: make(map[string]time.Time)}
 }
-
-func extractP2PPeerLabel(summary string) string {
-	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(summary), "节点"))
-	fields := strings.Fields(trimmed)
-	if len(fields) > 0 {
-		return fields[0]
-	}
-	return "default"
-}
-
-// ShouldAppendRuntimeEvent 判断该 P2P 事件是否应追加至状态快照时间线。
 func (g *P2PEventGate) ShouldAppendRuntimeEvent(action, summary string, now time.Time) bool {
 	if action != "TS_P2P_DIRECT_OK" {
 		return true
 	}
-	peerKey := extractP2PPeerLabel(summary)
+	peerKey := "default"
+	if fields := strings.Fields(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(summary), "节点"))); len(fields) > 0 {
+		peerKey = fields[0]
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.lastSent == nil {
@@ -76,106 +66,68 @@ func (g *P2PEventGate) ShouldAppendRuntimeEvent(action, summary string, now time
 	return true
 }
 
-// DaemonOptions 显式配置守护进程的运行参数与测试注入替身（无需篡改包级全局变量）。
+// DaemonOptions 显式配置守护进程的运行参数与测试注入替身。
 type DaemonOptions struct {
-	ConfigPath          string
-	Version             string
-	Paths               Paths
-	SkipSignalSetup     bool
-	PidWriter           func() error
-	PidRemover          func() error
-	SubSyncCheckTimeout time.Duration
-	SubSyncBinOverride  string
-	EmbeddedService     func(ctx context.Context, cfgStore *config.Store) error
-	WebEmbeddedListen   string
-	LowMemoryMode       *bool
-	P2PController       *tailscale.P2PAssistController
-	DNSDeps             *localdns.EngineDeps
-	NotifyDispatcher    *notify.Dispatcher
-	NotifyDeps          notify.DispatcherDeps
-	TelemetryDeps       *sysinfo.TelemetryDeps
-	OOMProcRoot         string
-	ProtectOOMFunc      func(procRoot string) (safecommit.OOMShieldStatus, error)
-	AutoUpdater         *ComponentAutoUpdater
-	WebUIGuardDeps      *WebUIGuardDeps
+	ConfigPath, Version, SubSyncBinOverride, WebEmbeddedListen, OOMProcRoot string
+	Paths                                                                   Paths
+	SkipSignalSetup                                                         bool
+	PidWriter, PidRemover                                                   func() error
+	SubSyncCheckTimeout                                                     time.Duration
+	EmbeddedService                                                         func(ctx context.Context, cfgStore *config.Store) error
+	LowMemoryMode                                                           *bool
+	P2PController                                                           *tailscale.P2PAssistController
+	DNSDeps                                                                 *localdns.EngineDeps
+	NotifyDispatcher                                                        *notify.Dispatcher
+	NotifyDeps                                                              notify.DispatcherDeps
+	TelemetryDeps                                                           *sysinfo.TelemetryDeps
+	ProtectOOMFunc                                                          func(procRoot string) (safecommit.OOMShieldStatus, error)
+	AutoUpdater                                                             *ComponentAutoUpdater
+	WebUIGuardDeps                                                          *WebUIGuardDeps
 }
 
 // Daemon 守护进程。
 type Daemon struct {
-	cfgStore            *config.Store
-	configPath          string
-	version             string
-	limiter             *RestartLimiter
-	ctx                 context.Context
-	cancel              context.CancelFunc
-	logMu               sync.Mutex
-	logFile             *os.File
-	lifecycleMu         sync.Mutex
-	reloading           atomic.Bool
-	reloadCh            chan struct{}
-	ruleSetRefreshing   atomic.Bool
-	ruleSetMu           sync.Mutex
-	lastRuleSetFailedAt time.Time
-	subSyncRunning      atomic.Bool
-	subSyncFailed       atomic.Bool
-	subSyncMu           sync.Mutex
-	lastSubSyncCheckAt  time.Time
-	subSyncCheckTimeout time.Duration
-	subSyncBinOverride  string
-	failoverRunning     atomic.Bool
-	failover            *GroupFailoverState
-	sideRouterGuard     *SideRouterFailoverGuard
-	sideGuardRunning    atomic.Bool
-	auditCollector      *audit.Collector
-	auditSampling       atomic.Bool
-	throttleReconciling atomic.Bool
-	p2pCtrl             *tailscale.P2PAssistController
-	p2pReconciling      atomic.Bool
-	p2pLastActive       atomic.Bool
-	p2pSnapMu             sync.Mutex
-	p2pLastSnapSummary    string
-	homeDomainWorker      *HomeDomainWorker
-	homeDomainReconciling atomic.Bool
-
-	logPathOverride     string
-	webLogOverride      string
-	webEmbeddedFile     string
-	webEmbeddedMu       sync.Mutex
-	webEmbeddedListen   string
-	embeddedService     func(ctx context.Context, cfgStore *config.Store) error
-	lowMemory           bool
-	stateStore          *StateStore
-	skipSignalSetup     bool
-	pidWriter           func() error
-	pidRemover          func() error
-	dnsDeps             *localdns.EngineDeps
-	dnsSmartStats       *localdns.StatsRing
-	smartDNSTailer      *smartdns.AuditLogTailer
-	dnsTickRunning      atomic.Bool
-	notifier            *notify.Dispatcher
-	ownsNotifier        bool
-	cpuSampler          *sysinfo.CPUSampler
-	telemetryDeps       *sysinfo.TelemetryDeps
-	resourceGuard       *resourceGuardState
-	auditGuard          *auditNotifyGuard
-	watchdogUnhealthy   atomic.Bool
-	oomProcRoot           string
-	protectOOMFn          func(procRoot string) (safecommit.OOMShieldStatus, error)
-	oomGuardMu            sync.Mutex
-	lastOOMProtectedPID   int
-	autoUpdater           *ComponentAutoUpdater
-	webuiGuardDeps        *WebUIGuardDeps
-	webuiLimiter          *webuiHourlyLimiter
-	webuiUnhealthy        atomic.Bool
-	webuiRecoveredPending atomic.Bool
+	cfgStore                                                                                                 *config.Store
+	configPath, version, subSyncBinOverride, p2pLastSnapSummary, logPathOverride, webLogOverride             string
+	webEmbeddedFile, webEmbeddedListen, oomProcRoot                                                          string
+	limiter                                                                                                  *RestartLimiter
+	ctx                                                                                                      context.Context
+	cancel                                                                                                   context.CancelFunc
+	logMu, lifecycleMu, ruleSetMu, subSyncMu, p2pSnapMu, webEmbeddedMu, oomGuardMu                           sync.Mutex
+	logFile                                                                                                  *os.File
+	reloading, ruleSetRefreshing, subSyncRunning, subSyncFailed, failoverRunning, sideGuardRunning           atomic.Bool
+	auditSampling, throttleReconciling, p2pReconciling, p2pLastActive, homeDomainReconciling, dnsTickRunning atomic.Bool
+	watchdogUnhealthy, webuiUnhealthy, webuiRecoveredPending                                                 atomic.Bool
+	reloadCh                                                                                                 chan struct{}
+	lastRuleSetFailedAt, lastSubSyncCheckAt                                                                  time.Time
+	subSyncCheckTimeout                                                                                      time.Duration
+	failover                                                                                                 *GroupFailoverState
+	sideRouterGuard                                                                                          *SideRouterFailoverGuard
+	auditCollector                                                                                           *audit.Collector
+	p2pCtrl                                                                                                  *tailscale.P2PAssistController
+	homeDomainWorker                                                                                         *HomeDomainWorker
+	embeddedService                                                                                          func(ctx context.Context, cfgStore *config.Store) error
+	lowMemory, skipSignalSetup, ownsNotifier                                                                 bool
+	stateStore                                                                                               *StateStore
+	pidWriter, pidRemover                                                                                    func() error
+	dnsDeps                                                                                                  *localdns.EngineDeps
+	dnsSmartStats                                                                                            *localdns.StatsRing
+	smartDNSTailer                                                                                           *smartdns.AuditLogTailer
+	notifier                                                                                                 *notify.Dispatcher
+	cpuSampler                                                                                               *sysinfo.CPUSampler
+	telemetryDeps                                                                                            *sysinfo.TelemetryDeps
+	resourceGuard                                                                                            *resourceGuardState
+	auditGuard                                                                                               *auditNotifyGuard
+	protectOOMFn                                                                                             func(procRoot string) (safecommit.OOMShieldStatus, error)
+	lastOOMProtectedPID                                                                                      int
+	autoUpdater                                                                                              *ComponentAutoUpdater
+	webuiGuardDeps                                                                                           *WebUIGuardDeps
+	webuiLimiter                                                                                             *webuiHourlyLimiter
 }
 
 // NewDaemonWithMeta 创建带配置文件路径（支持热重载）与版本号标识的守护进程。
 func NewDaemonWithMeta(cfg *config.Config, configPath, version string) *Daemon {
-	return NewDaemonWithOptions(cfg, DaemonOptions{
-		ConfigPath: configPath,
-		Version:    version,
-	})
+	return NewDaemonWithOptions(cfg, DaemonOptions{ConfigPath: configPath, Version: version})
 }
 
 // NewDaemonWithOptions 使用显式选项创建守护进程实例。
@@ -184,80 +136,55 @@ func NewDaemonWithOptions(cfg *config.Config, opts DaemonOptions) *Daemon {
 		cfg = &config.Config{}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-
-	var stateStore *StateStore
+	stateStore := defaultStateStore
 	if strings.TrimSpace(opts.Paths.StateFile) != "" || strings.TrimSpace(opts.Paths.LogFile) != "" || strings.TrimSpace(opts.Paths.PidFile) != "" {
 		stateStore = NewStateStore(opts.Paths)
-	} else {
-		stateStore = defaultStateStore
 	}
-
 	lowMem := IsLowMemoryDevice() || opts.EmbeddedService != nil
 	if opts.LowMemoryMode != nil {
 		lowMem = *opts.LowMemoryMode
 	}
-
-	limiter := NewRestartLimiterFromState(cfg.Watchdog.MaxRestarts)
 	failover := NewGroupFailoverState()
-	failover.SingBoxConfigPath = constant.SingBoxConfigFile
-	failover.EnableWANGate = true
+	failover.SingBoxConfigPath, failover.EnableWANGate = constant.SingBoxConfigFile, true
 	failover.ApplyConfig(cfg.EffectiveFailoverConfig())
 	failover.RestoreSnapshot(stateStore.Load().ActiveFailovers)
-
-	cfgStore := config.NewStore(
-		opts.ConfigPath,
-		config.WithInitialConfig(cfg),
-		config.WithLoader(func(p string) (*config.Config, error) {
-			loaded, err := config.Load(p)
-			if err != nil {
-				logger.Warn("[Watchdog] Hot-reload config failed (keeping active config): %v", err)
-			}
-			return loaded, err
-		}),
-	)
-
-	ver := cmp.Or(strings.TrimSpace(opts.Version), "dev")
+	cfgStore := config.NewStore(opts.ConfigPath, config.WithInitialConfig(cfg), config.WithLoader(func(p string) (*config.Config, error) {
+		loaded, err := config.Load(p)
+		if err != nil {
+			logger.Warn("[Watchdog] Hot-reload config failed (keeping active config): %v", err)
+		}
+		return loaded, err
+	}))
 	p2pCtrl := opts.P2PController
 	if p2pCtrl == nil {
 		eventGate := NewP2PEventGate()
 		p2pCtrl = &tailscale.P2PAssistController{
 			BaseCtx: ctx,
 			DefaultLANCIDR: func() string {
-				if cfg := cfgStore.Get(); cfg != nil {
-					rm := strings.ToLower(strings.TrimSpace(cfg.Tailscale.P2PAssist.RoleMode))
-					if rm == "client" || rm == "exit" {
+				if c := cfgStore.Get(); c != nil {
+					if rm := strings.ToLower(strings.TrimSpace(c.Tailscale.P2PAssist.RoleMode)); rm == "client" || rm == "exit" {
 						return ""
 					}
-					if strings.TrimSpace(cfg.Tailscale.Subnets) != "" {
-						return strings.TrimSpace(cfg.Tailscale.Subnets)
+					if s := strings.TrimSpace(c.Tailscale.Subnets); s != "" {
+						return s
 					}
 				}
-				s, err := netx.GetLANSubnet()
-				if err != nil {
-					return ""
-				}
+				s, _ := netx.GetLANSubnet()
 				return s
 			},
 			OnEvent: func(action string, healthy bool, summary string) {
 				logger.Info("[Tailscale-P2P] %s: %s", action, summary)
-				if !eventGate.ShouldAppendRuntimeEvent(action, summary, time.Now()) {
-					return
+				if eventGate.ShouldAppendRuntimeEvent(action, summary, time.Now()) {
+					stateStore.AppendEvent(WatchdogEventRecord{Action: action, Healthy: healthy, Summary: summary})
 				}
-				stateStore.AppendEvent(WatchdogEventRecord{
-					Action:  action,
-					Healthy: healthy,
-					Summary: summary,
-				})
 			},
 		}
 	}
-
 	auditLogPath := constant.SmartDNSAuditLogPath
 	if opts.DNSDeps != nil && strings.TrimSpace(opts.DNSDeps.SmartDNSAuditLogPath) != "" {
 		auditLogPath = strings.TrimSpace(opts.DNSDeps.SmartDNSAuditLogPath)
 	}
-	sdStats := localdns.NewStatsRing(lowMem)
-	sdTailer := smartdns.NewAuditLogTailer(auditLogPath)
+	sdStats, sdTailer := localdns.NewStatsRing(lowMem), smartdns.NewAuditLogTailer(auditLogPath)
 	if opts.DNSDeps != nil {
 		if opts.DNSDeps.SmartDNSStats != nil {
 			sdStats = opts.DNSDeps.SmartDNSStats
@@ -266,93 +193,76 @@ func NewDaemonWithOptions(cfg *config.Config, opts DaemonOptions) *Daemon {
 			sdTailer = opts.DNSDeps.SmartDNSTailer
 		}
 	}
-
-	notifier := opts.NotifyDispatcher
-	ownsNotifier := false
+	notifier, ownsNotifier := opts.NotifyDispatcher, false
 	if notifier == nil {
-		notifier = notify.NewDispatcher(notify.OptionsFromConfig(cfg.Notify), opts.NotifyDeps)
-		ownsNotifier = true
+		notifier, ownsNotifier = notify.NewDispatcher(notify.OptionsFromConfig(cfg.Notify), opts.NotifyDeps), true
 	}
 	cpuSampler := sysinfo.NewCPUSampler()
 	cpuSampler.Prime()
-
-	sideGuard := NewSideRouterFailoverGuard(SideRouterGuardDeps{
-		OnEvent: func(action string, healthy bool, summary string) {
-			stateStore.AppendEvent(WatchdogEventRecord{
-				Action:  action,
-				Healthy: healthy,
-				Summary: summary,
-			})
-		},
-	})
-
+	pidWriter, pidRemover := opts.PidWriter, opts.PidRemover
+	if pidPath := strings.TrimSpace(opts.Paths.PidFile); pidPath != "" {
+		if pidWriter == nil {
+			pidWriter = func() error { return WritePidFileAt(pidPath) }
+		}
+		if pidRemover == nil {
+			pidRemover = func() error { return RemovePidFileAt(pidPath) }
+		}
+	}
 	d := &Daemon{
-		cfgStore:            cfgStore,
-		configPath:          opts.ConfigPath,
-		version:             ver,
-		limiter:             limiter,
-		ctx:                 ctx,
-		cancel:              cancel,
-		reloadCh:            make(chan struct{}, 1),
-		lastSubSyncCheckAt:  time.Now(),
-		subSyncCheckTimeout: opts.SubSyncCheckTimeout,
-		subSyncBinOverride:  opts.SubSyncBinOverride,
-		failover:            failover,
-		sideRouterGuard:     sideGuard,
-		auditCollector:      audit.NewCollectorWithOptions(cfg, audit.CollectorOptions{LowMemory: &lowMem}),
-		p2pCtrl:             p2pCtrl,
-		logPathOverride:     strings.TrimSpace(opts.Paths.LogFile),
-		webLogOverride:      strings.TrimSpace(opts.Paths.WebLogFile),
-		webEmbeddedFile:     strings.TrimSpace(opts.Paths.WebEmbeddedFile),
-		webEmbeddedListen:   strings.TrimSpace(opts.WebEmbeddedListen),
-		embeddedService:     opts.EmbeddedService,
-		lowMemory:           lowMem,
-		stateStore:          stateStore,
-		skipSignalSetup:     opts.SkipSignalSetup,
-		pidWriter:           opts.PidWriter,
-		pidRemover:          opts.PidRemover,
-		dnsDeps:             opts.DNSDeps,
-		dnsSmartStats:       sdStats,
-		smartDNSTailer:      sdTailer,
-		notifier:            notifier,
-		ownsNotifier:        ownsNotifier,
-		cpuSampler:          cpuSampler,
-		telemetryDeps:       opts.TelemetryDeps,
-		resourceGuard:       &resourceGuardState{},
-		auditGuard:          newAuditNotifyGuard(),
-		oomProcRoot:         strings.TrimSpace(opts.OOMProcRoot),
-		protectOOMFn:        opts.ProtectOOMFunc,
-		webuiGuardDeps:      opts.WebUIGuardDeps,
-		webuiLimiter:        newWebUIHourlyLimiter(cfg.Watchdog.MaxRestarts),
+		cfgStore: cfgStore, configPath: opts.ConfigPath, version: cmp.Or(strings.TrimSpace(opts.Version), "dev"),
+		limiter: NewRestartLimiterFromState(cfg.Watchdog.MaxRestarts), ctx: ctx, cancel: cancel,
+		reloadCh: make(chan struct{}, 1), lastSubSyncCheckAt: time.Now(),
+		subSyncCheckTimeout: opts.SubSyncCheckTimeout, subSyncBinOverride: opts.SubSyncBinOverride, failover: failover,
+		sideRouterGuard: NewSideRouterFailoverGuard(SideRouterGuardDeps{
+			OnEvent: func(action string, healthy bool, summary string) {
+				stateStore.AppendEvent(WatchdogEventRecord{Action: action, Healthy: healthy, Summary: summary})
+			},
+		}),
+		auditCollector:    audit.NewCollectorWithOptions(cfg, audit.CollectorOptions{LowMemory: &lowMem}),
+		p2pCtrl:           p2pCtrl,
+		logPathOverride:   strings.TrimSpace(opts.Paths.LogFile),
+		webLogOverride:    strings.TrimSpace(opts.Paths.WebLogFile),
+		webEmbeddedFile:   strings.TrimSpace(opts.Paths.WebEmbeddedFile),
+		webEmbeddedListen: strings.TrimSpace(opts.WebEmbeddedListen),
+		embeddedService:   opts.EmbeddedService, lowMemory: lowMem, stateStore: stateStore,
+		skipSignalSetup: opts.SkipSignalSetup, pidWriter: pidWriter, pidRemover: pidRemover,
+		dnsDeps: opts.DNSDeps, dnsSmartStats: sdStats, smartDNSTailer: sdTailer,
+		notifier: notifier, ownsNotifier: ownsNotifier, cpuSampler: cpuSampler,
+		telemetryDeps: opts.TelemetryDeps, resourceGuard: &resourceGuardState{}, auditGuard: &auditNotifyGuard{knownMACs: make(map[string]struct{})},
+		oomProcRoot: strings.TrimSpace(opts.OOMProcRoot), protectOOMFn: opts.ProtectOOMFunc,
+		webuiGuardDeps: opts.WebUIGuardDeps, webuiLimiter: newWebUIHourlyLimiter(cfg.Watchdog.MaxRestarts),
 	}
 	failover.OnNotify = d.emitNotify
 	d.autoUpdater = opts.AutoUpdater
 	if d.autoUpdater == nil {
-		d.autoUpdater = NewComponentAutoUpdater(AutoUpdaterOptions{
-			Targets:    DefaultAutoUpdateTargets(d),
-			StateStore: stateStore,
-		})
+		d.autoUpdater = NewComponentAutoUpdater(AutoUpdaterOptions{Targets: DefaultAutoUpdateTargets(d), StateStore: stateStore})
 	}
 	return d
 }
-
-// SmartDNSStatsRing 返回守护进程持有的 SmartDNS 24h 审计统计环（供单进程合体 WebUI 共享）。
 func (d *Daemon) SmartDNSStatsRing() *localdns.StatsRing {
 	if d == nil {
 		return nil
 	}
 	return d.dnsSmartStats
 }
-
-// SmartDNSTailer 返回守护进程持有的 SmartDNS 审计日志增量追踪器（供单进程合体 WebUI 共享）。
 func (d *Daemon) SmartDNSTailer() *smartdns.AuditLogTailer {
 	if d == nil {
 		return nil
 	}
 	return d.smartDNSTailer
 }
-
-// HasOpenLogFile 返回当前守护实例是否持有已打开的日志文件句柄。
+func (d *Daemon) ConfigStore() *config.Store {
+	if d == nil {
+		return nil
+	}
+	return d.cfgStore
+}
+func (d *Daemon) AuditCollector() *audit.Collector {
+	if d == nil {
+		return nil
+	}
+	return d.auditCollector
+}
 func (d *Daemon) HasOpenLogFile() bool {
 	if d == nil {
 		return false
@@ -361,30 +271,12 @@ func (d *Daemon) HasOpenLogFile() bool {
 	defer d.logMu.Unlock()
 	return d.logFile != nil
 }
-
-// ConfigStore 返回守护进程持有的只读不可变配置快照仓库。
-func (d *Daemon) ConfigStore() *config.Store {
-	if d == nil {
-		return nil
-	}
-	return d.cfgStore
-}
-
-// AuditCollector 返回守护进程持有的设备行为审计采集器实例。
-func (d *Daemon) AuditCollector() *audit.Collector {
-	if d == nil {
-		return nil
-	}
-	return d.auditCollector
-}
-
 func (d *Daemon) effectiveStateStore() *StateStore {
 	if d != nil && d.stateStore != nil {
 		return d.stateStore
 	}
 	return defaultStateStore
 }
-
 func (d *Daemon) effectiveWebEmbeddedPath() string {
 	if d == nil {
 		return GetWebEmbeddedPath()
@@ -394,48 +286,22 @@ func (d *Daemon) effectiveWebEmbeddedPath() string {
 
 // RecordWebEmbeddedListen 记录并广播内嵌 WebUI 实际绑定的监听地址到状态快照与标记文件。
 func (d *Daemon) RecordWebEmbeddedListen(listen string) {
-	if d == nil {
-		return
-	}
 	clean := strings.TrimSpace(listen)
-	if clean == "" {
+	if d == nil || clean == "" {
 		return
 	}
 	d.webEmbeddedMu.Lock()
 	d.webEmbeddedListen = clean
-	embPath := d.effectiveWebEmbeddedPath()
-	cfgPath := d.configPath
+	embPath, cfgPath := d.effectiveWebEmbeddedPath(), d.configPath
 	d.webEmbeddedMu.Unlock()
-
-	_ = WriteWebEmbeddedStateAt(embPath, WebEmbeddedState{
-		Pid:        os.Getpid(),
-		Listen:     clean,
-		ConfigPath: cfgPath,
-		StartedAt:  time.Now().Format(time.DateTime),
-	})
-	d.effectiveStateStore().Update(func(snap *DaemonRuntimeSnapshot) {
-		snap.WebEmbedded = true
-		snap.WebEmbeddedListen = clean
-	})
+	_ = WriteWebEmbeddedStateAt(embPath, WebEmbeddedState{Pid: os.Getpid(), Listen: clean, ConfigPath: cfgPath, StartedAt: time.Now().Format(time.DateTime)})
+	d.effectiveStateStore().Update(func(snap *DaemonRuntimeSnapshot) { snap.WebEmbedded, snap.WebEmbeddedListen = true, clean })
 	if d.webuiRecoveredPending.Swap(false) {
 		msg := fmt.Sprintf("内嵌 WebUI (%s) 已自动重启恢复在线", clean)
 		logger.Success("[WebUI-Guard] %s", msg)
-		d.effectiveStateStore().AppendEvent(WatchdogEventRecord{
-			Action:  "WEBUI_RECOVERED",
-			Healthy: true,
-			Summary: msg,
-		})
-		d.emitNotify(notify.Event{
-			Type:     notify.EventWatchdogHeal,
-			Severity: notify.SeverityInfo,
-			DedupKey: "webui:health",
-			Title:    "内嵌 WebUI 已自动恢复在线",
-			Body:     msg,
-			Resolved: true,
-		})
+		d.recordWebHealthEvent("WEBUI_RECOVERED", true, notify.SeverityInfo, "内嵌 WebUI 已自动恢复在线", msg, true)
 	}
 }
-
 func (d *Daemon) clearWebEmbeddedState() {
 	if d == nil {
 		return
@@ -443,27 +309,18 @@ func (d *Daemon) clearWebEmbeddedState() {
 	d.webEmbeddedMu.Lock()
 	embPath := d.effectiveWebEmbeddedPath()
 	d.webEmbeddedMu.Unlock()
-
 	_ = RemoveWebEmbeddedFileAt(embPath)
-	d.effectiveStateStore().Update(func(snap *DaemonRuntimeSnapshot) {
-		snap.WebEmbedded = false
-		snap.WebEmbeddedListen = ""
-	})
+	d.effectiveStateStore().Update(func(snap *DaemonRuntimeSnapshot) { snap.WebEmbedded, snap.WebEmbeddedListen = false, "" })
 }
-
-// RotateLogsNow 立即执行一次守护日志与关联日志截断维护（供巡检与单测驱动）。
 func (d *Daemon) RotateLogsNow() {
-	if d == nil {
-		return
+	if d != nil {
+		d.maybeRotateLogFile()
 	}
-	d.maybeRotateLogFile()
 }
-
 func (d *Daemon) currentConfig() *config.Config {
 	_, cfg := d.reloadConfigIfChanged(false)
 	return cfg
 }
-
 func (d *Daemon) reloadConfigIfChanged(force bool) (bool, *config.Config) {
 	if d.cfgStore == nil {
 		return false, &config.Config{}
@@ -484,14 +341,25 @@ func (d *Daemon) reloadConfigIfChanged(force bool) (bool, *config.Config) {
 	if d.p2pCtrl != nil {
 		d.p2pCtrl.ResetNFTUnavailableBackoff()
 	}
-	d.syncNotifierConfig(freshCfg)
+	if d.notifier != nil {
+		d.notifier.UpdateOptions(notify.OptionsFromConfig(freshCfg.Notify))
+	}
 	return true, freshCfg
 }
 
 // Start 启动守护进程。
 func (d *Daemon) Start() error {
 	if os.Getenv(EnvDaemonized) == "1" {
-		return d.runForeground()
+		_ = os.Unsetenv(EnvDaemonized)
+		lc := d.BuildForegroundLifecycle()
+		if err := lc.Start(d.ctx); err != nil {
+			notifyParentReady(false)
+			logger.Error("failed to start daemon foreground lifecycle: %v", err)
+			return err
+		}
+		defer func() { _ = lc.Close() }()
+		notifyParentReady(true)
+		return d.monitorLoop()
 	}
 	if err := AcquirePidLock(); err != nil {
 		if errors.Is(err, ErrDaemonAlreadyRunning) {
@@ -504,60 +372,56 @@ func (d *Daemon) Start() error {
 
 // BuildForegroundLifecycle 构建守护进程前台运行时的三阶段确定性生命周期编排组。
 func (d *Daemon) BuildForegroundLifecycle() *lifecycle.Group {
-	pidWrite := d.pidWriter
+	pidWrite, pidRemove := d.pidWriter, d.pidRemover
 	if pidWrite == nil {
 		pidWrite = WritePidFile
 	}
-	pidRemove := d.pidRemover
 	if pidRemove == nil {
 		pidRemove = RemovePidFile
 	}
-
 	g := lifecycle.NewGroup()
 	g.Add(
 		lifecycle.FuncService{
 			ServiceName: "daemon-log",
-			OnInit: func(context.Context) error {
-				return d.setupLogFile()
-			},
+			OnInit:      func(context.Context) error { return d.setupLogFile() },
 			OnClose: func() error {
 				if d.logPathOverride == "" {
 					logger.Info("Daemon stopped")
 				}
-				d.closeLogFile()
+				d.logMu.Lock()
+				if d.logFile != nil {
+					_ = d.logFile.Close()
+					d.logFile = nil
+				}
+				d.logMu.Unlock()
 				return nil
 			},
 		},
 		lifecycle.FuncService{
 			ServiceName: "pid-file",
-			OnInit: func(context.Context) error {
-				return pidWrite()
-			},
-			OnClose: func() error {
-				return pidRemove()
-			},
+			OnInit:      func(context.Context) error { return pidWrite() },
+			OnClose:     func() error { return pidRemove() },
 		},
 		lifecycle.FuncService{
-			ServiceName: "runtime-signals",
-			OnStart: func(context.Context) error {
+			ServiceName: "runtime-signals", OnStart: func(context.Context) error {
 				if d.skipSignalSetup {
 					return nil
 				}
-				d.setupSignalHandler()
+				sigChan := make(chan os.Signal, 1)
+				signal.Notify(sigChan, syscall.SIGTERM, syscall.SIGINT)
+				go func() {
+					sig := <-sigChan
+					logger.Info("Received signal %v, shutting down daemon...", sig)
+					d.cancel()
+				}()
 				installReloadSignal(func() {
 					select {
 					case d.reloadCh <- struct{}{}:
 					default:
 					}
 				})
-
-				cfg := d.currentConfig()
-				startedAt := time.Now().Format(time.DateTime)
-				ver := d.version
-				d.effectiveStateStore().Update(func(snap *DaemonRuntimeSnapshot) {
-					snap.DaemonVersion = ver
-					snap.StartedAt = startedAt
-				})
+				cfg, startedAt, ver := d.currentConfig(), time.Now().Format(time.DateTime), d.version
+				d.effectiveStateStore().Update(func(snap *DaemonRuntimeSnapshot) { snap.DaemonVersion, snap.StartedAt = ver, startedAt })
 				logger.Success("Daemon started successfully (version=%s, pid=%d, check every %ds)", ver, os.Getpid(), cfg.Watchdog.Interval)
 				return nil
 			},
@@ -584,7 +448,6 @@ func (d *Daemon) BuildForegroundLifecycle() *lifecycle.Group {
 			},
 		},
 	)
-
 	if d.embeddedService != nil {
 		var (
 			embCancel    context.CancelFunc
@@ -606,8 +469,7 @@ func (d *Daemon) BuildForegroundLifecycle() *lifecycle.Group {
 				if initListen != "" {
 					d.RecordWebEmbeddedListen(initListen)
 				}
-				svcFn := d.embeddedService
-				store := d.cfgStore
+				svcFn, store := d.embeddedService, d.cfgStore
 				go func() {
 					defer close(embDone)
 					d.runEmbeddedWebSupervisor(svcCtx, svcFn, store)
@@ -632,74 +494,57 @@ func (d *Daemon) BuildForegroundLifecycle() *lifecycle.Group {
 			},
 		})
 	}
-
+	runAfterDelay := func(ctx context.Context, delay time.Duration, fn func(context.Context)) {
+		if d.skipSignalSetup {
+			return
+		}
+		go func() {
+			select {
+			case <-d.ctx.Done():
+				return
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			tCtx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
+			defer cancel()
+			fn(tCtx)
+		}()
+	}
 	g.Add(
 		lifecycle.FuncService{
-			ServiceName: "pcdn-default-sync",
+			ServiceName: "post-start-init",
 			OnPostStart: func(ctx context.Context) error {
-				if d.skipSignalSetup {
-					return nil
-				}
-				go func() {
-					select {
-					case <-d.ctx.Done():
-						return
-					case <-ctx.Done():
-						return
-					case <-time.After(1 * time.Second):
-					}
-					syncCtx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
-					defer cancel()
-					if applied, syncErr := audit.NewEnforcer(d.currentConfig(), d.configPath).EnsureDefaultPCDNBlock(syncCtx); syncErr != nil {
-						logger.Warn("[Audit] 自动同步内置防 PCDN 规则集失败: %v", syncErr)
+				runAfterDelay(ctx, time.Second, func(sCtx context.Context) {
+					if applied, err := audit.NewEnforcer(d.currentConfig(), d.configPath).EnsureDefaultPCDNBlock(sCtx); err != nil {
+						logger.Warn("[Audit] 自动同步内置防 PCDN 规则集失败: %v", err)
 					} else if applied {
 						logger.Info("[Audit] 已自动启用内置默认防 PCDN 规则集并热重载 sing-box")
 					}
-				}()
+				})
+				runAfterDelay(ctx, 3*time.Second, func(tCtx context.Context) {
+					ReconcileLowMemHostDefault(tCtx, d.embeddedService != nil)
+					EnsureAutoStartFromConfig(tCtx, d.currentConfig(), d.configPath)
+					reconcileMainRouterVLANState(tCtx, d.currentConfig())
+				})
 				return nil
 			},
 		},
 		lifecycle.FuncService{
-			ServiceName: "lowmem-host-tune",
-			OnPostStart: func(ctx context.Context) error {
-				if d.skipSignalSetup {
-					return nil
-				}
-				go func() {
-					select {
-					case <-d.ctx.Done():
-						return
-					case <-ctx.Done():
-						return
-					case <-time.After(3 * time.Second):
-					}
-					tuneCtx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
-					defer cancel()
-					ReconcileLowMemHostDefault(tuneCtx, d.embeddedService != nil)
-					EnsureAutoStartFromConfig(tuneCtx, d.currentConfig(), d.configPath)
-					reconcileMainRouterVLANState(tuneCtx, d.currentConfig())
-				}()
-				return nil
-			},
-		},
-		lifecycle.FuncService{
-			ServiceName: "home-domain-dns",
-			OnStart: func(startCtx context.Context) error {
+			ServiceName: "home-domain-dns", OnStart: func(context.Context) error {
 				if d.skipSignalSetup {
 					return nil
 				}
 				worker := d.ensureHomeDomainWorker()
 				go func() {
-					// 首次延迟 1 秒启动，待 Tailscale/dnsmasq 稳定后立即拉起 Split-DNS 应答器并每 60 秒巡检 DHCP 变更与网卡重绑
 					select {
 					case <-d.ctx.Done():
 						return
-					case <-time.After(1 * time.Second):
+					case <-time.After(time.Second):
 					}
 					rCtx, cancel := context.WithTimeout(d.ctx, 12*time.Second)
 					_ = worker.Reconcile(rCtx, d.currentConfig())
 					cancel()
-
 					ticker := time.NewTicker(60 * time.Second)
 					defer ticker.Stop()
 					for {
@@ -726,37 +571,8 @@ func (d *Daemon) BuildForegroundLifecycle() *lifecycle.Group {
 	)
 	return g
 }
-
-func (d *Daemon) runForeground() error {
-	_ = os.Unsetenv(EnvDaemonized)
-	lc := d.BuildForegroundLifecycle()
-	if err := lc.Start(d.ctx); err != nil {
-		notifyParentReady(false)
-		logger.Error("failed to start daemon foreground lifecycle: %v", err)
-		return err
-	}
-	defer func() {
-		_ = lc.Close()
-	}()
-
-	notifyParentReady(true)
-	return d.monitorLoop()
-}
-
-func (d *Daemon) setupSignalHandler() {
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGTERM, syscall.SIGINT)
-
-	go func() {
-		sig := <-sigChan
-		logger.Info("Received signal %v, shutting down daemon...", sig)
-		d.cancel()
-	}()
-}
-
 func calcIntervals(cfg *config.Config) (time.Duration, time.Duration) {
-	wdInt := 3 * time.Minute
-	foInt := defaultGroupFailoverInterval
+	wdInt, foInt := 3*time.Minute, defaultGroupFailoverInterval
 	if cfg != nil {
 		if cfg.Watchdog.Interval > 0 {
 			wdInt = time.Duration(max(15, cfg.Watchdog.Interval)) * time.Second
@@ -766,114 +582,62 @@ func calcIntervals(cfg *config.Config) (time.Duration, time.Duration) {
 	return wdInt, foInt
 }
 
-func shouldRunP2PAssistTicker(cfg *config.Config, p2pLastActive bool) bool {
-	return p2pLastActive || (cfg != nil && cfg.Tailscale.P2PAssist.Enabled)
+type managedTicker struct {
+	ticker   *time.Ticker
+	running  bool
+	interval time.Duration
+	syncFn   func(cfg *config.Config, foInterval time.Duration, p2pLastActive bool) (bool, time.Duration)
 }
 
-func shouldRunThrottleTicker(cfg *config.Config) bool {
-	return cfg != nil && len(cfg.Audit.Throttles) > 0
-}
-
-func shouldRunAutoUpdateTicker(cfg *config.Config) bool {
-	return cfg != nil && cfg.Watchdog.AutoUpdate.AnyEnabled()
-}
-
-type optionalTickerState struct {
-	failoverTicker    *time.Ticker
-	failoverInterval  time.Duration
-	p2pTicker         *time.Ticker
-	throttleTicker    *time.Ticker
-	autoUpdateTicker  *time.Ticker
-	failoverRunning   bool
-	p2pRunning        bool
-	throtRunning      bool
-	autoUpdateRunning bool
-}
-
-func (ts *optionalTickerState) sync(cfg *config.Config, foInterval time.Duration, p2pLastActive bool) {
-	wantFailover := cfg == nil || cfg.Watchdog.Failover.IsEnabled()
-	if wantFailover && (!ts.failoverRunning || ts.failoverInterval != foInterval) {
-		ts.failoverTicker.Reset(foInterval)
-		ts.failoverInterval = foInterval
-		ts.failoverRunning = true
-	} else if !wantFailover && ts.failoverRunning {
-		ts.failoverTicker.Stop()
-		ts.failoverRunning = false
-	}
-
-	wantP2P := shouldRunP2PAssistTicker(cfg, p2pLastActive)
-	if wantP2P && !ts.p2pRunning {
-		ts.p2pTicker.Reset(3 * time.Second)
-		ts.p2pRunning = true
-	} else if !wantP2P && ts.p2pRunning {
-		ts.p2pTicker.Stop()
-		ts.p2pRunning = false
-	}
-
-	wantThrottle := shouldRunThrottleTicker(cfg)
-	if wantThrottle && !ts.throtRunning {
-		ts.throttleTicker.Reset(defaultAuditThrottleReconcileInterval)
-		ts.throtRunning = true
-	} else if !wantThrottle && ts.throtRunning {
-		ts.throttleTicker.Stop()
-		ts.throtRunning = false
-	}
-
-	wantAutoUpdate := shouldRunAutoUpdateTicker(cfg)
-	if wantAutoUpdate && !ts.autoUpdateRunning {
-		ts.autoUpdateTicker.Reset(autoUpdateTickerInterval)
-		ts.autoUpdateRunning = true
-	} else if !wantAutoUpdate && ts.autoUpdateRunning {
-		ts.autoUpdateTicker.Stop()
-		ts.autoUpdateRunning = false
+func (m *managedTicker) sync(cfg *config.Config, foInterval time.Duration, p2pLastActive bool) {
+	want, period := m.syncFn(cfg, foInterval, p2pLastActive)
+	if want && (!m.running || m.interval != period) {
+		m.ticker.Reset(period)
+		m.interval, m.running = period, true
+	} else if !want && m.running {
+		m.ticker.Stop()
+		m.running = false
 	}
 }
-
 func (d *Daemon) monitorLoop() error {
 	cfg := d.currentConfig()
 	curWDInterval, curFOInterval := calcIntervals(cfg)
-
-	watchdogTicker := time.NewTicker(curWDInterval)
-	failoverTicker := time.NewTicker(curFOInterval)
-	p2pAssistTicker := time.NewTicker(3 * time.Second)
-	auditSampleTicker := time.NewTicker(defaultAuditSampleInterval)
-	throttleReconcileTicker := time.NewTicker(defaultAuditThrottleReconcileInterval)
-	autoUpdateTicker := time.NewTicker(autoUpdateTickerInterval)
-	initHealthTimer := time.NewTimer(2 * time.Second)
-	initFailoverTimer := time.NewTimer(8 * time.Second)
-	initRefreshTimer := time.NewTimer(30 * time.Second)
-
-	optTickers := &optionalTickerState{
-		failoverTicker:    failoverTicker,
-		failoverInterval:  curFOInterval,
-		p2pTicker:         p2pAssistTicker,
-		throttleTicker:    throttleReconcileTicker,
-		autoUpdateTicker:  autoUpdateTicker,
-		failoverRunning:   true,
-		p2pRunning:        true,
-		throtRunning:      true,
-		autoUpdateRunning: true,
+	watchdogTicker, failoverTicker, p2pAssistTicker := time.NewTicker(curWDInterval), time.NewTicker(curFOInterval), time.NewTicker(3*time.Second)
+	auditSampleTicker, throttleReconcileTicker, autoUpdateTicker := time.NewTicker(defaultAuditSampleInterval), time.NewTicker(defaultAuditThrottleReconcileInterval), time.NewTicker(autoUpdateTickerInterval)
+	initHealthTimer, initFailoverTimer, initRefreshTimer := time.NewTimer(2*time.Second), time.NewTimer(8*time.Second), time.NewTimer(30*time.Second)
+	managed := []*managedTicker{
+		{failoverTicker, true, curFOInterval, func(c *config.Config, fo time.Duration, _ bool) (bool, time.Duration) {
+			return c == nil || c.Watchdog.Failover.IsEnabled(), fo
+		}},
+		{p2pAssistTicker, true, 3 * time.Second, func(c *config.Config, _ time.Duration, active bool) (bool, time.Duration) {
+			return active || (c != nil && c.Tailscale.P2PAssist.Enabled), 3 * time.Second
+		}},
+		{throttleReconcileTicker, true, defaultAuditThrottleReconcileInterval, func(c *config.Config, _ time.Duration, _ bool) (bool, time.Duration) {
+			return c != nil && len(c.Audit.Throttles) > 0, defaultAuditThrottleReconcileInterval
+		}},
+		{autoUpdateTicker, true, autoUpdateTickerInterval, func(c *config.Config, _ time.Duration, _ bool) (bool, time.Duration) {
+			return c != nil && c.Watchdog.AutoUpdate.AnyEnabled(), autoUpdateTickerInterval
+		}},
 	}
-	optTickers.sync(cfg, curFOInterval, d.p2pLastActive.Load())
-
+	syncOptTickers := func(c *config.Config) {
+		active := d.p2pLastActive.Load()
+		for _, m := range managed {
+			m.sync(c, curFOInterval, active)
+		}
+	}
+	syncOptTickers(cfg)
 	defer func() {
 		if d.auditCollector != nil {
 			d.auditCollector.FlushProfileHistory()
 		}
-		watchdogTicker.Stop()
-		failoverTicker.Stop()
-		p2pAssistTicker.Stop()
-		auditSampleTicker.Stop()
-		throttleReconcileTicker.Stop()
-		autoUpdateTicker.Stop()
-		initHealthTimer.Stop()
-		initFailoverTimer.Stop()
-		initRefreshTimer.Stop()
+		for _, t := range []*time.Ticker{watchdogTicker, failoverTicker, p2pAssistTicker, auditSampleTicker, throttleReconcileTicker, autoUpdateTicker} {
+			t.Stop()
+		}
+		for _, tm := range []*time.Timer{initHealthTimer, initFailoverTimer, initRefreshTimer} {
+			tm.Stop()
+		}
 	}()
-
-	logger.Info("Daemon watchdog started (check interval: %s, group failover: %v / %s)",
-		curWDInterval, cfg.Watchdog.Failover.IsEnabled(), curFOInterval)
-
+	logger.Info("Daemon watchdog started (check interval: %s, group failover: %v / %s)", curWDInterval, cfg.Watchdog.Failover.IsEnabled(), curFOInterval)
 	applyHotReload := func(force bool) {
 		reloaded, latest := d.reloadConfigIfChanged(force)
 		if !reloaded || latest == nil {
@@ -884,20 +648,15 @@ func (d *Daemon) monitorLoop() error {
 			curWDInterval = newWD
 			watchdogTicker.Reset(curWDInterval)
 		}
-		if newFO != curFOInterval {
-			curFOInterval = newFO
-		}
+		curFOInterval = newFO
 		if !latest.Watchdog.Failover.IsEnabled() {
-			UpdateRuntimeState(func(snap *DaemonRuntimeSnapshot) {
-				snap.ActiveFailovers = nil
-			})
+			UpdateRuntimeState(func(snap *DaemonRuntimeSnapshot) { snap.ActiveFailovers = nil })
 		}
-		optTickers.sync(latest, curFOInterval, d.p2pLastActive.Load())
+		syncOptTickers(latest)
 		enGuards, totGuards, _ := latest.WatchdogGuardCounts()
 		logger.Info("[Watchdog] Config hot-reloaded (interval=%s, failover=%v/%s, sub_sync=%v/%ds, guards=%d/%d)",
 			curWDInterval, latest.Watchdog.Failover.IsEnabled(), curFOInterval, latest.Watchdog.IsSubSyncEnabled(), latest.Watchdog.SubSyncInterval, enGuards, totGuards)
 	}
-
 	for {
 		select {
 		case <-d.ctx.Done():
@@ -910,20 +669,25 @@ func (d *Daemon) monitorLoop() error {
 			d.maybePatrolGroupFailoverAsync()
 			d.maybeReconcileTailscaleP2PAsync(true)
 			d.maybeReconcileAuditThrottlesAsync(true)
-			d.reconcileHomeDomainAsync()
+			if !d.skipSignalSetup && d.homeDomainWorker != nil {
+				d.runAsyncBounded(&d.homeDomainReconciling, 12*time.Second, func(ctx context.Context) { _ = d.homeDomainWorker.Reconcile(ctx, d.currentConfig()) })
+			}
 		case <-initHealthTimer.C:
 			d.GuardTailscaleOOMOnce()
-			res := NewMonitor(d.currentConfig()).CheckHealth()
-			d.recordHealthResult(res)
+			d.recordHealthResult(NewMonitor(d.currentConfig()).CheckHealth())
 			d.maybeReconcileTailscaleP2PAsync(true)
 			d.maybeReconcileAuditThrottlesAsync(true)
 		case <-p2pAssistTicker.C:
 			d.maybeReconcileTailscaleP2PAsync(false)
-			optTickers.sync(d.currentConfig(), curFOInterval, d.p2pLastActive.Load())
+			syncOptTickers(d.currentConfig())
 		case <-auditSampleTicker.C:
 			d.maybeSampleDeviceAuditAsync()
 			d.maybeTickLocalDNSAuditAndExpiryAsync()
-			d.maybePatrolSideRouterFailoverAsync()
+			if runtime.GOOS == "linux" && d.sideRouterGuard != nil {
+				if cfg := d.currentConfig(); cfg != nil && !cfg.Gateway.IsSideRouter() && strings.TrimSpace(cfg.Gateway.SideRouterIP) != "" {
+					d.runAsyncBounded(&d.sideGuardRunning, 3*time.Second, func(ctx context.Context) { d.sideRouterGuard.EvaluateOnce(ctx, cfg) })
+				}
+			}
 		case <-throttleReconcileTicker.C:
 			d.maybeReconcileAuditThrottlesAsync(false)
 		case <-autoUpdateTicker.C:
@@ -935,10 +699,8 @@ func (d *Daemon) monitorLoop() error {
 			applyHotReload(false)
 			d.maybePatrolGroupFailoverAsync()
 		case <-initRefreshTimer.C:
-			if curCfg := d.currentConfig(); d.ShouldRunRuleSetRefresh(curCfg) && (curCfg == nil || curCfg.NeedsSingBox()) {
-				if IsSingBoxRunning() {
-					d.maybeRefreshRuleSetsAsync()
-				}
+			if curCfg := d.currentConfig(); d.ShouldRunRuleSetRefresh(curCfg) && (curCfg == nil || curCfg.NeedsSingBox()) && IsSingBoxRunning() {
+				d.maybeRefreshRuleSetsAsync()
 			}
 		case <-watchdogTicker.C:
 			applyHotReload(false)

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"singctl/internal/common/fsx"
@@ -17,10 +18,12 @@ import (
 
 // SSHKeySummary 描述宿主机已授权的一条 OpenSSH 公钥摘要。
 type SSHKeySummary struct {
-	FilePath string
-	KeyType  string
-	Preview  string
-	Comment  string
+	FilePath, KeyType, Preview, Comment string
+}
+
+var supportedSSHKeyTypes = []string{
+	"ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384",
+	"ecdsa-sha2-nistp521", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
 }
 
 // ValidateSSHPublicKeyLine 校验单行 OpenSSH 公钥格式，拦截多行/控制字符与非法前缀。
@@ -36,9 +39,7 @@ func ValidateSSHPublicKeyLine(line string) error {
 	if len(fields) < 2 {
 		return fmt.Errorf("SSH 公钥格式不完整（示例: ssh-ed25519 AAAA... user@host）")
 	}
-	switch fields[0] {
-	case "ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com":
-	default:
+	if !slices.Contains(supportedSSHKeyTypes, fields[0]) {
 		return fmt.Errorf("不支持的 SSH 公钥类型 %q（常见前缀为 ssh-ed25519 或 ssh-rsa）", fields[0])
 	}
 	if len(fields[1]) < 16 {
@@ -62,20 +63,16 @@ func AppendAuthorizedKey0600(path, pubKey string) error {
 	existingBytes, _ := os.ReadFile(path)
 	existing := string(existingBytes)
 	fields := strings.Fields(trimmed)
-	keyBody := fields[0] + " " + fields[1]
-	if strings.Contains(existing, keyBody) {
+	if strings.Contains(existing, fields[0]+" "+fields[1]) {
 		_ = os.Chmod(path, 0600)
 		return nil
 	}
-
 	var b strings.Builder
 	b.WriteString(existing)
 	if existing != "" && !strings.HasSuffix(existing, "\n") {
 		b.WriteByte('\n')
 	}
-	b.WriteString(trimmed)
-	b.WriteByte('\n')
-
+	b.WriteString(trimmed + "\n")
 	if err := fsx.WriteAtomic0600(path, []byte(b.String())); err != nil {
 		return fmt.Errorf("写入 authorized_keys 失败: %w", err)
 	}
@@ -87,10 +84,8 @@ func AppendAuthorizedKey0600(path, pubKey string) error {
 
 func defaultAuthKeysPaths() []string {
 	var paths []string
-	seen := make(map[string]bool)
 	add := func(p string) {
-		if p != "" && !seen[p] {
-			seen[p] = true
+		if p != "" && !slices.Contains(paths, p) {
 			paths = append(paths, p)
 		}
 	}
@@ -127,21 +122,12 @@ func ListAuthorizedKeys(paths []string) ([]SSHKeySummary, string) {
 				continue
 			}
 			fields := strings.Fields(t)
-			if len(fields) < 2 {
+			typeIdx := slices.IndexFunc(fields, func(f string) bool {
+				return strings.HasPrefix(f, "ssh-") || strings.HasPrefix(f, "ecdsa-") || strings.HasPrefix(f, "sk-")
+			})
+			if typeIdx < 0 || typeIdx+1 >= len(fields) {
 				continue
 			}
-			// 处理带 options 前缀（如 command="..."）的情况，定位 ssh-/ecdsa-/sk- 密钥类型字段
-			typeIdx := 0
-			for i, f := range fields {
-				if strings.HasPrefix(f, "ssh-") || strings.HasPrefix(f, "ecdsa-") || strings.HasPrefix(f, "sk-") {
-					typeIdx = i
-					break
-				}
-			}
-			if typeIdx+1 >= len(fields) {
-				continue
-			}
-			keyType := fields[typeIdx]
 			blob := fields[typeIdx+1]
 			preview := blob
 			if len(blob) > 16 {
@@ -151,12 +137,7 @@ func ListAuthorizedKeys(paths []string) ([]SSHKeySummary, string) {
 			if typeIdx+2 < len(fields) {
 				comment = strings.Join(fields[typeIdx+2:], " ")
 			}
-			summaries = append(summaries, SSHKeySummary{
-				FilePath: p,
-				KeyType:  keyType,
-				Preview:  preview,
-				Comment:  comment,
-			})
+			summaries = append(summaries, SSHKeySummary{FilePath: p, KeyType: fields[typeIdx], Preview: preview, Comment: comment})
 			if len(summaries) == 1 {
 				primaryTarget = p
 			}
@@ -173,55 +154,43 @@ func confirmSSHPublicKeys(ui *tui.UI, paths []string, autoYes bool) (int, string
 	if autoYes {
 		return len(keys), targetPath, nil
 	}
-
-	if len(keys) > 0 {
-		for {
-			var lines []string
-			lines = append(lines, ui.Danger("后续部署将禁用 SSH 密码登录并修改 SSH 端口，请务必核对："))
-			for i, k := range keys {
-				label := fmt.Sprintf("[%d] %s %s", i+1, ui.Highlight(k.KeyType), k.Preview)
-				if k.Comment != "" {
-					label += " (" + k.Comment + ")"
-				}
-				label += " — " + k.FilePath
-				lines = append(lines, label)
+	for len(keys) > 0 {
+		lines := []string{ui.Danger("后续部署将禁用 SSH 密码登录并修改 SSH 端口，请务必核对：")}
+		for i, k := range keys {
+			label := fmt.Sprintf("[%d] %s %s", i+1, ui.Highlight(k.KeyType), k.Preview)
+			if k.Comment != "" {
+				label += " (" + k.Comment + ")"
 			}
-			ui.WarnCallout("SSH 公钥防锁死核对", lines...)
-			ui.NoticeStep("请人工确认 SSH 公钥授权后继续")
-
-			choice, ok := ui.PromptSelect("SSH 公钥防锁死确认", []tui.SelectOption{
-				{
-					Label: "确认以上公钥包含我当前电脑，继续部署",
-					Hint:  "保留现有授权公钥",
-				},
-				{
-					Label: "追加粘贴我当前电脑的新 SSH 公钥",
-					Hint:  fmt.Sprintf("安全写入 %s (0600)", targetPath),
-				},
-			}, 0)
-			if !ok {
-				return len(keys), targetPath, fmt.Errorf("未完成 SSH 公钥确认，已中止以防锁死服务器")
-			}
-			if choice == 0 {
-				ui.Done(fmt.Sprintf("SSH 公钥已人工确认 (%d 把)", len(keys)), targetPath)
-				return len(keys), targetPath, nil
-			}
-			pubIn, pOK := ui.PromptLine("请粘贴要追加的 SSH 公钥 (ssh-ed25519 / ssh-rsa ...)", "")
-			if !pOK {
-				return len(keys), targetPath, fmt.Errorf("未完成 SSH 公钥追加，已中止")
-			}
-			if pubIn == "" {
-				ui.Error("公钥不能为空，请粘贴完整 SSH 公钥或返回选择确认")
-				continue
-			}
-			if err := AppendAuthorizedKey0600(targetPath, pubIn); err != nil {
-				ui.Error(err.Error())
-				continue
-			}
-			keys, targetPath = ListAuthorizedKeys(paths)
-			ui.Done("已安全追加 SSH 公钥并确认授权", fmt.Sprintf("%s (当前共 %d 把, 0600)", targetPath, len(keys)))
+			lines = append(lines, label+" — "+k.FilePath)
+		}
+		ui.WarnCallout("SSH 公钥防锁死核对", lines...)
+		ui.NoticeStep("请人工确认 SSH 公钥授权后继续")
+		choice, ok := ui.PromptSelect("SSH 公钥防锁死确认", []tui.SelectOption{
+			{Label: "确认以上公钥包含我当前电脑，继续部署", Hint: "保留现有授权公钥"},
+			{Label: "追加粘贴我当前电脑的新 SSH 公钥", Hint: fmt.Sprintf("安全写入 %s (0600)", targetPath)},
+		}, 0)
+		if !ok {
+			return len(keys), targetPath, fmt.Errorf("未完成 SSH 公钥确认，已中止以防锁死服务器")
+		}
+		if choice == 0 {
+			ui.Done(fmt.Sprintf("SSH 公钥已人工确认 (%d 把)", len(keys)), targetPath)
 			return len(keys), targetPath, nil
 		}
+		pubIn, pOK := ui.PromptLine("请粘贴要追加的 SSH 公钥 (ssh-ed25519 / ssh-rsa ...)", "")
+		if !pOK {
+			return len(keys), targetPath, fmt.Errorf("未完成 SSH 公钥追加，已中止")
+		}
+		if pubIn == "" {
+			ui.Error("公钥不能为空，请粘贴完整 SSH 公钥或返回选择确认")
+			continue
+		}
+		if err := AppendAuthorizedKey0600(targetPath, pubIn); err != nil {
+			ui.Error(err.Error())
+			continue
+		}
+		keys, targetPath = ListAuthorizedKeys(paths)
+		ui.Done("已安全追加 SSH 公钥并确认授权", fmt.Sprintf("%s (当前共 %d 把, 0600)", targetPath, len(keys)))
+		return len(keys), targetPath, nil
 	}
 
 	ui.Warn("当前未检测到任何 SSH 公钥！")

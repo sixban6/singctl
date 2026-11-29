@@ -1,8 +1,9 @@
-// 文件职责：负责局域网 DHCP/ARP/IPv6 邻居表设备目录解析、本机多网口 IP 识别与 OpenWrt POSIX 时区对齐。
+// 文件职责：负责局域网 DHCP/ARP/IPv6 邻居表设备目录解析、旁路由反向 PTR 解析、本机网口 IP 识别与 POSIX 时区对齐。
 package audit
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"maps"
 	"net"
@@ -10,16 +11,29 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
-	"slices"
-	"strings"
-	"time"
-
 	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/platform/rtnl"
+	"slices"
+	"strings"
+	"sync"
+	"time"
 )
 
-// FormatFriendlyDeviceName 优先将 cfg.HomeDomain 中用户配置的设备昵称与 .home 域名叠加到审计设备展示名上（MAC 优先、IP 兜底）。
+const (
+	ptrPositiveTTL      = 10 * time.Minute
+	ptrNegativeTTL      = 2 * time.Minute
+	ptrLookupBudgetWait = 150 * time.Millisecond
+	ptrMaxLookupsPerRun = 8
+	ptrMaxCacheEntries  = 512
+)
+
+type ptrCacheEntry struct {
+	name      string
+	expiresAt time.Time
+}
+type lanDeviceInfo struct{ Name, MAC string }
+
 func FormatFriendlyDeviceName(cfg *config.Config, ipStr, macStr, fallback string) string {
 	if cfg == nil {
 		return fallback
@@ -37,12 +51,6 @@ func FormatFriendlyDeviceName(cfg *config.Config, ipStr, macStr, fallback string
 	}
 	return display + " (" + fqdn + ")"
 }
-
-type lanDeviceInfo struct {
-	Name string
-	MAC  string
-}
-
 func auditFileFingerprint(path string) string {
 	if strings.TrimSpace(path) == "" {
 		return ""
@@ -53,8 +61,6 @@ func auditFileFingerprint(path string) string {
 	}
 	return fmt.Sprintf("%s|%d|%d", path, info.ModTime().UnixNano(), info.Size())
 }
-
-// ParseIPv6Neighbors 解析 `ip -6 neigh show` 输出，提取规范化 IPv6 地址到小写 MAC 的映射。
 func ParseIPv6Neighbors(raw string) map[string]string {
 	out := make(map[string]string)
 	for line := range strings.SplitSeq(raw, "\n") {
@@ -62,154 +68,102 @@ func ParseIPv6Neighbors(raw string) map[string]string {
 		if len(fields) < 4 {
 			continue
 		}
-		addr, err := netip.ParseAddr(fields[0])
-		if err != nil {
-			continue
+		if addr, err := netip.ParseAddr(fields[0]); err == nil && addr.Unmap().Is6() {
+			if llIdx := slices.Index(fields, "lladdr"); llIdx >= 0 && llIdx+1 < len(fields) {
+				if mac := strings.ToLower(strings.TrimSpace(fields[llIdx+1])); mac != "" && mac != "00:00:00:00:00:00" && strings.Contains(mac, ":") {
+					out[addr.Unmap().String()] = mac
+				}
+			}
 		}
-		addr = addr.Unmap()
-		if !addr.Is6() {
-			continue
-		}
-		llIdx := slices.Index(fields, "lladdr")
-		if llIdx < 0 || llIdx+1 >= len(fields) {
-			continue
-		}
-		mac := strings.ToLower(strings.TrimSpace(fields[llIdx+1]))
-		if mac == "" || mac == "00:00:00:00:00:00" || !strings.Contains(mac, ":") {
-			continue
-		}
-		out[addr.String()] = mac
 	}
 	return out
 }
-
-// resolveLANDevicesLocked 从 OpenWrt / Linux DHCP 租约、odhcpd 主机表、ARP/IPv6 邻居表与 /etc/hosts 解析内网 IP 对应的设备主机名与 MAC。
-// 对磁盘租约与 hosts 文件采用 mtime+size 指纹校验：未变更时 0 磁盘读取，变更瞬间立即失效重读。
-func (c *Collector) resolveLANDevicesLocked() map[string]lanDeviceInfo {
-	now := c.currentTimeLocked()
-	if c.deviceRefreshInterval > 0 && c.cachedMergedLANDevs != nil && !c.lanDevsFetchedAt.IsZero() {
-		if elapsed := now.Sub(c.lanDevsFetchedAt); elapsed >= 0 && elapsed < c.deviceRefreshInterval {
-			return c.cachedMergedLANDevs
+func scanFieldsFile(path string, fn func(f []string)) {
+	raw, err := os.ReadFile(strings.TrimSpace(path))
+	if err != nil {
+		return
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if line = strings.TrimSpace(line); line != "" && !strings.HasPrefix(line, "#") {
+			fn(strings.Fields(line))
 		}
 	}
-
+}
+func (c *Collector) resolveLANDevicesLocked() map[string]lanDeviceInfo {
+	now := c.currentTimeLocked()
+	if c.deviceRefreshInterval > 0 && c.cachedMergedLANDevs != nil && !c.lanDevsFetchedAt.IsZero() &&
+		now.Sub(c.lanDevsFetchedAt) >= 0 && now.Sub(c.lanDevsFetchedAt) < c.deviceRefreshInterval {
+		return c.cachedMergedLANDevs
+	}
 	var fpBuilder strings.Builder
-	fpBuilder.WriteString(auditFileFingerprint(c.hostsFile))
-	fpBuilder.WriteByte(';')
-	fpBuilder.WriteString(auditFileFingerprint(c.odhcpdHostsFile))
-	for _, path := range c.leaseFiles {
-		fpBuilder.WriteByte(';')
-		fpBuilder.WriteString(auditFileFingerprint(path))
+	for _, p := range append([]string{
+		c.hostsFile, c.odhcpdHostsFile}, c.leaseFiles...) {
+		fpBuilder.WriteString(";" + auditFileFingerprint(p))
 	}
 	leaseFp := fpBuilder.String()
-
 	var base map[string]lanDeviceInfo
 	if c.cachedLeaseDevs != nil && c.cachedLeaseFp == leaseFp {
 		base = maps.Clone(c.cachedLeaseDevs)
 	} else {
 		base = make(map[string]lanDeviceInfo)
-		// 1. 解析 /etc/hosts 与 /tmp/hosts/odhcpd
-		for _, hostPath := range []string{c.hostsFile, c.odhcpdHostsFile} {
-			if strings.TrimSpace(hostPath) == "" {
-				continue
-			}
-			raw, err := os.ReadFile(hostPath)
-			if err != nil {
-				continue
-			}
-			for line := range strings.SplitSeq(string(raw), "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" || strings.HasPrefix(line, "#") {
-					continue
-				}
-				fields := strings.Fields(line)
-				if len(fields) >= 2 {
-					if addr, parseErr := netip.ParseAddr(fields[0]); parseErr == nil {
-						canonIP := addr.Unmap().String()
-						host := fields[1]
-						if host != "localhost" && !strings.HasPrefix(host, "ip6-") {
-							prev := base[canonIP]
-							prev.Name = cmp.Or(host, prev.Name)
-							base[canonIP] = prev
-						}
+		for _, hostPath := range []string{
+			c.hostsFile, c.odhcpdHostsFile} {
+			scanFieldsFile(hostPath, func(f []string) {
+				if len(f) >= 2 && f[1] != "localhost" && !strings.HasPrefix(f[1], "ip6-") {
+					if addr, err := netip.ParseAddr(f[0]); err == nil {
+						prev := base[addr.Unmap().String()]
+						prev.Name = cmp.Or(f[1], prev.Name)
+						base[addr.Unmap().String()] = prev
 					}
 				}
-			}
+			})
 		}
-
-		// 2. 解析 dnsmasq / OpenWrt /tmp/dhcp.leases (<expiry> <mac> <ip> <hostname> <client-id>)
 		for _, path := range c.leaseFiles {
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				continue
-			}
-			for line := range strings.SplitSeq(string(raw), "\n") {
-				fields := strings.Fields(strings.TrimSpace(line))
-				if len(fields) < 4 {
-					continue
+			scanFieldsFile(path, func(f []string) {
+				if len(f) >= 4 && net.ParseIP(f[2]) != nil {
+					host := f[3]
+					if host == "*" {
+						host = ""
+					}
+					prev := base[f[2]]
+					base[f[2]] = lanDeviceInfo{Name: cmp.Or(host, prev.Name), MAC: cmp.Or(strings.ToLower(strings.TrimSpace(f[1])), prev.MAC)}
 				}
-				mac, ip, host := strings.ToLower(strings.TrimSpace(fields[1])), fields[2], fields[3]
-				if net.ParseIP(ip) == nil {
-					continue
-				}
-				if host == "*" {
-					host = ""
-				}
-				prev := base[ip]
-				base[ip] = lanDeviceInfo{
-					Name: cmp.Or(host, prev.Name),
-					MAC:  cmp.Or(mac, prev.MAC),
-				}
+			})
+		}
+		c.cachedLeaseDevs, c.cachedLeaseFp = maps.Clone(base), leaseFp
+	}
+	scanFieldsFile(c.arpFile, func(f []string) {
+		if len(f) >= 4 && net.ParseIP(f[0]) != nil && strings.Contains(f[3], ":") {
+			if mac := strings.ToLower(strings.TrimSpace(f[3])); mac != "00:00:00:00:00:00" {
+				prev := base[f[0]]
+				prev.MAC = cmp.Or(prev.MAC, mac)
+				base[f[0]] = prev
 			}
 		}
-		c.cachedLeaseDevs = maps.Clone(base)
-		c.cachedLeaseFp = leaseFp
-	}
-
-	// 3. 实时补充 /proc/net/arp 中的动态 MAC 地址（内核虚拟内存文件，零磁盘开销）
-	if raw, err := os.ReadFile(c.arpFile); err == nil {
-		for line := range strings.SplitSeq(string(raw), "\n") {
-			fields := strings.Fields(strings.TrimSpace(line))
-			if len(fields) >= 4 && net.ParseIP(fields[0]) != nil && strings.Contains(fields[3], ":") {
-				ip, mac := fields[0], strings.ToLower(strings.TrimSpace(fields[3]))
-				if mac != "00:00:00:00:00:00" {
-					prev := base[ip]
-					prev.MAC = cmp.Or(prev.MAC, mac)
-					base[ip] = prev
-				}
-			}
-		}
-	}
-
-	// 4. 缓存刷新 IPv6 邻居表（常规 15s TTL，低内存模式放宽至 3m TTL），优先直读纯 Go AF_NETLINK（零子进程），将同一物理设备的 IPv6 地址按 MAC 归并至其 IPv4 主机名
+	})
 	ipv6TTL := cmp.Or(c.ipv6RefreshInterval, 15*time.Second)
-	if c.ipv6NeighCmdFunc != nil || c.rtnlClient != nil || (!c.customEndpoints && runtime.GOOS == "linux") {
-		needRefresh := c.ipv6NeighCache == nil || c.ipv6NeighFetchedAt.IsZero() || now.Sub(c.ipv6NeighFetchedAt) < 0 || now.Sub(c.ipv6NeighFetchedAt) >= ipv6TTL
-		if needRefresh {
-			if c.ipv6NeighCmdFunc != nil {
-				if out, err := c.ipv6NeighCmdFunc(); err == nil {
-					c.ipv6NeighCache = ParseIPv6Neighbors(string(out))
-					c.ipv6NeighFetchedAt = now
-				}
-			} else {
-				nlClient := c.rtnlClient
-				if nlClient == nil {
-					nlClient = rtnl.Default()
-				}
-				if entries, err := nlClient.ListNeighbors(6); err == nil {
-					next := make(map[string]string, len(entries))
-					for _, e := range entries {
-						if e.IP.Is6() && e.MAC != "" {
-							next[e.IP.String()] = strings.ToLower(e.MAC)
-						}
+	if (c.ipv6NeighCmdFunc != nil || c.rtnlClient != nil || (!c.customEndpoints && runtime.GOOS == "linux")) &&
+		(c.ipv6NeighCache == nil || c.ipv6NeighFetchedAt.IsZero() || now.Sub(c.ipv6NeighFetchedAt) < 0 || now.Sub(c.ipv6NeighFetchedAt) >= ipv6TTL) {
+		if c.ipv6NeighCmdFunc != nil {
+			if out, err := c.ipv6NeighCmdFunc(); err == nil {
+				c.ipv6NeighCache, c.ipv6NeighFetchedAt = ParseIPv6Neighbors(string(out)), now
+			}
+		} else {
+			nlClient := c.rtnlClient
+			if nlClient == nil {
+				nlClient = rtnl.Default()
+			}
+			if entries, err := nlClient.ListNeighbors(6); err == nil {
+				next := make(map[string]string, len(entries))
+				for _, e := range entries {
+					if e.IP.Is6() && e.MAC != "" {
+						next[e.IP.String()] = strings.ToLower(e.MAC)
 					}
-					c.ipv6NeighCache = next
-					c.ipv6NeighFetchedAt = now
-				} else if ipBin, lpErr := exec.LookPath("ip"); lpErr == nil {
-					if out, cmdErr := exec.Command(ipBin, "-6", "neigh", "show").Output(); cmdErr == nil {
-						c.ipv6NeighCache = ParseIPv6Neighbors(string(out))
-						c.ipv6NeighFetchedAt = now
-					}
+				}
+				c.ipv6NeighCache, c.ipv6NeighFetchedAt = next, now
+			} else if ipBin, lpErr := exec.LookPath("ip"); lpErr == nil {
+				if out, cmdErr := exec.Command(ipBin, "-6", "neigh", "show").Output(); cmdErr == nil {
+					c.ipv6NeighCache, c.ipv6NeighFetchedAt = ParseIPv6Neighbors(string(out)), now
 				}
 			}
 		}
@@ -219,118 +173,198 @@ func (c *Collector) resolveLANDevicesLocked() map[string]lanDeviceInfo {
 		prev.MAC = cmp.Or(prev.MAC, mac)
 		base[ip6] = prev
 	}
-
-	// 按小写 MAC 回填主机名（优先使用 IPv4 记录的友好名称，使 IPv6 临时隐私地址直接识别为对应设备名）
 	if len(base) > 0 {
 		macNames := make(map[string]string, len(base))
 		for ip, info := range base {
-			mac := strings.ToLower(strings.TrimSpace(info.MAC))
-			if mac == "" || info.Name == "" || info.Name == ip {
-				continue
-			}
-			isV4 := net.ParseIP(ip) != nil && net.ParseIP(ip).To4() != nil
-			if existing, exists := macNames[mac]; !exists || (isV4 && existing != info.Name) {
-				macNames[mac] = info.Name
-			}
-		}
-		for ip, info := range base {
-			mac := strings.ToLower(strings.TrimSpace(info.MAC))
-			if mac != "" && info.Name == "" {
-				if name := macNames[mac]; name != "" {
-					info.Name = name
-					base[ip] = info
+			if mac := strings.ToLower(strings.TrimSpace(info.MAC)); mac != "" && info.Name != "" && info.Name != ip {
+				if existing, exists := macNames[mac]; !exists || (isIPv4Literal(ip) && existing != info.Name) {
+					macNames[mac] = info.Name
 				}
 			}
 		}
+		for ip, info := range base {
+			if mac := strings.ToLower(strings.TrimSpace(info.MAC)); mac != "" && info.Name == "" && macNames[mac] != "" {
+				info.Name = macNames[mac]
+				base[ip] = info
+			}
+		}
 	}
-
-	c.cachedMergedLANDevs = base
-	c.lanDevsFetchedAt = now
+	c.cachedMergedLANDevs, c.lanDevsFetchedAt = base, now
 	return base
 }
-
-// collectLocalInterfaceIPs 枚举当前软路由/主机所有网卡绑定的本机 IP（含 pppoe-wan 公网 IP、br-lan 网关 IP 等）。
 func collectLocalInterfaceIPs() map[string]bool {
-	out := map[string]bool{
-		"127.0.0.1": true,
-		"::1":       true,
-	}
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return out
-	}
-	for _, a := range addrs {
-		switch v := a.(type) {
-		case *net.IPNet:
-			if v.IP != nil {
-				out[v.IP.String()] = true
-			}
-		case *net.IPAddr:
-			if v.IP != nil {
-				out[v.IP.String()] = true
+	out := map[string]bool{"127.0.0.1": true, "::1": true}
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			switch v := a.(type) {
+			case *net.IPNet:
+				if v.IP != nil {
+					out[v.IP.String()] = true
+				}
+			case *net.IPAddr:
+				if v.IP != nil {
+					out[v.IP.String()] = true
+				}
 			}
 		}
 	}
 	return out
 }
-
-// normalizeSourceDeviceIP 将软路由本机发出的连接（源 IP 为本机 WAN 公网 IP 或网关自身接口 IP）统一归并为 127.0.0.1 (本机网关)。
-// 若公网 IPv6 源地址命中局域网邻居表或 odhcpd 租约表，则判定为内网双栈设备并保留真实源 IP。
 func normalizeSourceDeviceIP(rawIP string, selfIPs map[string]bool, devDir map[string]lanDeviceInfo) string {
 	ipStr := strings.TrimSpace(rawIP)
 	if ipStr == "" || selfIPs[ipStr] {
 		return "127.0.0.1"
 	}
 	ip := net.ParseIP(ipStr)
-	if ip == nil {
+	if ip == nil || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
 		return ipStr
 	}
 	if ip.IsLoopback() {
 		return "127.0.0.1"
 	}
-	// 局域网私有网段 (10/8, 172.16/12, 192.168/16, fc00::/7) 与 Tailscale CGNAT (100.64/10) 保留真实内网设备 IP
-	if ip.IsPrivate() || ip.IsLinkLocalUnicast() {
-		return ipStr
+	if ip4 := ip.To4(); ip4 != nil {
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return ipStr
+		}
+		return "127.0.0.1"
 	}
-	if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
-		return ipStr
-	}
-	if ip.To4() == nil {
-		if addr, err := netip.ParseAddr(ipStr); err == nil {
-			canon := addr.Unmap().String()
-			if selfIPs[canon] {
-				return "127.0.0.1"
-			}
-			if _, knownLAN := devDir[canon]; knownLAN {
-				return canon
-			}
+	if addr, err := netip.ParseAddr(ipStr); err == nil {
+		canon := addr.Unmap().String()
+		if _, knownLAN := devDir[canon]; !selfIPs[canon] && knownLAN {
+			return canon
 		}
 	}
-	// 其余非私网公网源 IP 均来自软路由 pppoe-wan 本机 output 链透明劫持，统一归入本机网关
 	return "127.0.0.1"
 }
-func (c *Collector) resolveLocalLocation() *time.Location {
-	// 当测试注入了自定义 tzFile / uciSystemFile，或运行在缺少 /usr/share/zoneinfo 导致 time.Local 回退为 UTC 的 OpenWrt 固件上时，主动解析 /etc/TZ 与 /etc/config/system
-	if (c.tzFile != "" && c.tzFile != "/etc/TZ") || (c.uciSystemFile != "" && c.uciSystemFile != "/etc/config/system") {
-		return ResolveLocalLocationFromFiles(c.tzFile, c.uciSystemFile)
-	}
-	if time.Local != nil && time.Local.String() != "UTC" {
-		return time.Local
-	}
-	return ResolveLocalLocationFromFiles(c.tzFile, c.uciSystemFile)
+func InitProcessLocalTimezone() { sysinfo.InitLocalTimezone() }
+func ResolveLocalLocationFromFiles(tzFile, uciFile string) *time.Location {
+	return sysinfo.ResolveLocalLocationFromFiles(tzFile, uciFile)
 }
-
-// InitProcessLocalTimezone 委托 common/sysinfo.InitLocalTimezone 保持历史测试与调用兼容。
-func InitProcessLocalTimezone() {
-	sysinfo.InitLocalTimezone()
-}
-
-// ResolveLocalLocationFromFiles 委托 common/sysinfo.ResolveLocalLocationFromFiles。
-func ResolveLocalLocationFromFiles(tzFile, uciSystemFile string) *time.Location {
-	return sysinfo.ResolveLocalLocationFromFiles(tzFile, uciSystemFile)
-}
-
-// ParsePOSIXTZLocation 委托 common/sysinfo.ParsePOSIXTZLocation。
 func ParsePOSIXTZLocation(spec string) *time.Location {
 	return sysinfo.ParsePOSIXTZLocation(spec)
+}
+func NormalizePTRHostname(raw string) string {
+	s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+	if s == "" || s == "*" || strings.ContainsAny(s, " \t\r\n;|&$`\"'<>\\/") {
+		return ""
+	}
+	for _, suffix := range []string{".lan", ".home", ".local", ".arpa"} {
+		if len(s) > len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix) {
+			s = strings.TrimSpace(s[:len(s)-len(suffix)])
+			break
+		}
+	}
+	if s == "" || s == "*" || strings.EqualFold(s, "localhost") {
+		return ""
+	}
+	if _, err := netip.ParseAddr(s); err == nil {
+		return ""
+	}
+	return s
+}
+func (c *Collector) enrichSideRouterPTRDevicesLocked(ctx context.Context, devDir map[string]lanDeviceInfo, selfIPs map[string]bool, candidateIPs []string) {
+	if c.cfg == nil || !c.cfg.Gateway.IsSideRouter() || len(candidateIPs) == 0 {
+		return
+	}
+	mainIP := strings.TrimSpace(c.cfg.Gateway.MainRouterIP)
+	addr, err := netip.ParseAddr(mainIP)
+	if mainIP == "" || err != nil || !addr.Is4() || (c.ptrLookupFunc == nil && c.customEndpoints) {
+		return
+	}
+	mainIP = addr.String()
+	ctx, now := cmp.Or(ctx, context.Background()), c.currentTimeLocked()
+	if c.ptrCache == nil {
+		c.ptrCache = make(map[string]ptrCacheEntry)
+	}
+	var needLookup []string
+	seen := make(map[string]struct{}, len(candidateIPs))
+	for _, rawIP := range candidateIPs {
+		ipStr := normalizeSourceDeviceIP(rawIP, selfIPs, devDir)
+		if ipStr == "" || ipStr == "127.0.0.1" || ipStr == "::1" || selfIPs[ipStr] {
+			continue
+		}
+		if _, dup := seen[ipStr]; dup {
+			continue
+		}
+		seen[ipStr] = struct{}{}
+		addr, err := netip.ParseAddr(ipStr)
+		if err != nil {
+			continue
+		}
+		if addr = addr.Unmap(); !addr.IsPrivate() && !addr.IsLinkLocalUnicast() {
+			continue
+		}
+		canonIP := addr.String()
+		if localInfo, inLease := c.cachedLeaseDevs[canonIP]; inLease && localInfo.Name != "" && localInfo.Name != canonIP {
+			continue
+		}
+		if cached, ok := c.ptrCache[canonIP]; ok && now.Before(cached.expiresAt) {
+			if cached.name != "" {
+				info := devDir[canonIP]
+				if info.Name == "" || info.Name == canonIP {
+					info.Name = cached.name
+					devDir[canonIP] = info
+				}
+			}
+			continue
+		}
+		if len(needLookup) < ptrMaxLookupsPerRun {
+			needLookup = append(needLookup, canonIP)
+		}
+	}
+	if len(needLookup) == 0 {
+		c.cachedMergedLANDevs = maps.Clone(devDir)
+		return
+	}
+	lookupFn := c.ptrLookupFunc
+	if lookupFn == nil {
+		targetDNS := net.JoinHostPort(mainIP, "53")
+		dialer := &net.Dialer{
+			Timeout: ptrLookupBudgetWait, Control: ptrBypassDialControl}
+		resolver := &net.Resolver{
+			PreferGo: true, Dial: func(dctx context.Context, network, _ string) (net.Conn, error) {
+				return dialer.DialContext(dctx, network, targetDNS)
+			}}
+		lookupFn = func(lctx context.Context, ip string) (string, error) {
+			names, err := resolver.LookupAddr(lctx, ip)
+			if err != nil || len(names) == 0 {
+				return "", err
+			}
+			return names[0], nil
+		}
+	}
+	lctx, cancel := context.WithTimeout(ctx, ptrLookupBudgetWait)
+	defer cancel()
+	type ptrResult struct{ ip, name string }
+	results := make([]ptrResult, len(needLookup))
+	var wg sync.WaitGroup
+	for i, ip := range needLookup {
+		wg.Go(func() {
+			if rawName, err := lookupFn(lctx, ip); err == nil {
+				results[i] = ptrResult{ip, NormalizePTRHostname(rawName)}
+			} else {
+				results[i] = ptrResult{ip: ip}
+			}
+		})
+	}
+	wg.Wait()
+	if len(c.ptrCache)+len(results) > ptrMaxCacheEntries {
+		maps.DeleteFunc(c.ptrCache, func(_ string, e ptrCacheEntry) bool {
+			return !now.Before(e.expiresAt)
+		})
+		if len(c.ptrCache)+len(results) > ptrMaxCacheEntries {
+			clear(c.ptrCache)
+		}
+	}
+	for _, res := range results {
+		ttl := ptrNegativeTTL
+		if res.name != "" {
+			ttl = ptrPositiveTTL
+			info := devDir[res.ip]
+			info.Name = cmp.Or(res.name, info.Name)
+			devDir[res.ip] = info
+		}
+		c.ptrCache[res.ip] = ptrCacheEntry{name: res.name, expiresAt: now.Add(ttl)}
+	}
+	c.cachedMergedLANDevs = maps.Clone(devDir)
 }

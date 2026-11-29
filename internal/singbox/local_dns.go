@@ -1,4 +1,4 @@
-// 文件职责：负责客户端本地 DNS（AdGuard Home/SmartDNS vs 安全公网运营商 UDP 兜底）热切换、状态巡检与 RFC 6303 私网 PTR NXDOMAIN 防环注入。
+// 文件职责：负责客户端本地 DNS（AdGuard/SmartDNS vs 安全公网 UDP 兜底）热切换、HomeDomain 内网直连规则置顶、防注入校验及 RFC 6303 私网 PTR NXDOMAIN 防环注入。
 package singbox
 
 import (
@@ -6,36 +6,36 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
+	"net/url"
 	"os"
-	"slices"
-	"strings"
-
 	"singctl/internal/common/netx"
+	"singctl/internal/config"
 	"singctl/internal/constant"
 	log "singctl/internal/logger"
 	"singctl/internal/singbox/sboption"
+	"slices"
+	"strings"
 )
 
-const (
-	DefaultFallbackPlainUDPDNS = "114.114.114.114"
-	// DNSSDBrowseKeyword 是 Bonjour / mDNS 服务发现反查特征串，用于在 sing-box 侧就地返回 NXDOMAIN 防回环。
-	DNSSDBrowseKeyword = "_dns-sd._udp."
+const DefaultFallbackPlainUDPDNS, DNSSDBrowseKeyword = "114.114.114.114", "_dns-sd._udp."
+
+var (
+	defaultResolvPaths        = []string{"/tmp/resolv.conf.d/resolv.conf.auto", "/tmp/resolv.conf.auto", "/etc/resolv.conf"}
+	privateReverseDNSSuffixes = []string{
+		"0.in-addr.arpa", "10.in-addr.arpa", "127.in-addr.arpa", "168.192.in-addr.arpa", "254.169.in-addr.arpa",
+		"16.172.in-addr.arpa", "17.172.in-addr.arpa", "18.172.in-addr.arpa", "19.172.in-addr.arpa",
+		"20.172.in-addr.arpa", "21.172.in-addr.arpa", "22.172.in-addr.arpa", "23.172.in-addr.arpa",
+		"24.172.in-addr.arpa", "25.172.in-addr.arpa", "26.172.in-addr.arpa", "27.172.in-addr.arpa",
+		"28.172.in-addr.arpa", "29.172.in-addr.arpa", "30.172.in-addr.arpa", "31.172.in-addr.arpa",
+		"c.f.ip6.arpa", "d.f.ip6.arpa", "8.e.f.ip6.arpa", "9.e.f.ip6.arpa", "a.e.f.ip6.arpa", "b.e.f.ip6.arpa",
+	}
 )
 
-var defaultResolvPaths = []string{
-	"/tmp/resolv.conf.d/resolv.conf.auto",
-	"/tmp/resolv.conf.auto",
-	"/etc/resolv.conf",
-}
-
-// IsPublicISPUnicastIPv4 委托给 netx.IsPublicISPUnicastIPv4，校验合法公网单播 IPv4 DNS 地址（排除私网/回环/CGNAT/FakeIP/本机 IP）。
 func IsPublicISPUnicastIPv4(ip net.IP, localIPSet map[string]struct{}) bool {
 	return netx.IsPublicISPUnicastIPv4(ip, localIPSet)
 }
-
-// ProbeSafeWANFallbackDNS 按优先级扫描宿主机 WAN 口/运营商 resolv 文件中的公网 DNS IPv4（严格过滤全部局域网/回环/CGNAT/FakeIP/本机 IP 防止停用防劫持 DNS 后陷入 53 自环）；
-// 未探测到任何安全公网 ISP DNS 时回退至 DefaultFallbackPlainUDPDNS ("114.114.114.114")。
-func ProbeSafeWANFallbackDNS(resolvPaths []string, localIPs []string) string {
+func ProbeSafeWANFallbackDNS(resolvPaths, localIPs []string) string {
 	if len(resolvPaths) == 0 {
 		resolvPaths = defaultResolvPaths
 	}
@@ -55,7 +55,6 @@ func ProbeSafeWANFallbackDNS(resolvPaths []string, localIPs []string) string {
 			}
 		}
 	}
-
 	for _, p := range resolvPaths {
 		raw, err := os.ReadFile(p)
 		if err != nil {
@@ -70,7 +69,7 @@ func ProbeSafeWANFallbackDNS(resolvPaths []string, localIPs []string) string {
 				continue
 			}
 			cand := strings.TrimSpace(fields[1])
-			if host, _, splitErr := net.SplitHostPort(cand); splitErr == nil {
+			if host, _, err := net.SplitHostPort(cand); err == nil {
 				cand = host
 			}
 			if ip := net.ParseIP(cand); IsPublicISPUnicastIPv4(ip, localIPSet) {
@@ -80,144 +79,50 @@ func ProbeSafeWANFallbackDNS(resolvPaths []string, localIPs []string) string {
 	}
 	return DefaultFallbackPlainUDPDNS
 }
-
-// privateReverseDNSSuffixes 覆盖 RFC 6303 标准私网/链路本地反查域，配合 _dns-sd._udp. 在 sing-box 侧就地返回 NXDOMAIN，
-// 既防止与 AdGuard/dnsmasq 形成回环放大，也杜绝内网 IP 段拓扑外泄到公网 DoH 或运营商 DNS。
-var privateReverseDNSSuffixes = []string{
-	"0.in-addr.arpa",
-	"10.in-addr.arpa",
-	"127.in-addr.arpa",
-	"168.192.in-addr.arpa",
-	"254.169.in-addr.arpa",
-	"16.172.in-addr.arpa",
-	"17.172.in-addr.arpa",
-	"18.172.in-addr.arpa",
-	"19.172.in-addr.arpa",
-	"20.172.in-addr.arpa",
-	"21.172.in-addr.arpa",
-	"22.172.in-addr.arpa",
-	"23.172.in-addr.arpa",
-	"24.172.in-addr.arpa",
-	"25.172.in-addr.arpa",
-	"26.172.in-addr.arpa",
-	"27.172.in-addr.arpa",
-	"28.172.in-addr.arpa",
-	"29.172.in-addr.arpa",
-	"30.172.in-addr.arpa",
-	"31.172.in-addr.arpa",
-	"c.f.ip6.arpa",
-	"d.f.ip6.arpa",
-	"8.e.f.ip6.arpa",
-	"9.e.f.ip6.arpa",
-	"a.e.f.ip6.arpa",
-	"b.e.f.ip6.arpa",
-}
-
-// PrivateReverseDNSSuffixes 返回 RFC 6303 私网与链路本地反查域名后缀副本。
-func PrivateReverseDNSSuffixes() []string { return slices.Clone(privateReverseDNSSuffixes) }
-
-// PatchDNSLocalJSON 在现有 sing-box 配置 JSON 上无损切换 dns_local 解析器：
-//   - useAdGuard=true : 指向本地外部防劫持 DNS (udp://127.0.0.1:<dnsPort>) 并强制关闭 sing-box 缓存与乐观解析；
-//   - useAdGuard=false: 统一切回安全公网运营商 DNS / 114.114.114.114 (udp://<ip>:53)，
-//     同样强制 disable_cache=true、optimistic=false、store_dns=false，杜绝双层缓存、私网乒乓环路与陈旧乐观记录。
 func PatchDNSLocalJSON(rawJSON string, useAdGuard bool, dnsPort int) (string, bool, error) {
 	return PatchDNSLocalJSONWithFallback(rawJSON, useAdGuard, dnsPort, "")
 }
-
-// PatchDNSLocalJSONWithFallback 在 PatchDNSLocalJSON 基础上支持显式传入备选公网单播 DNS IPv4；
-// 若传入为空、私网或回环地址，则自动忽略并回退至 ProbeSafeWANFallbackDNS，杜绝旁路由死循环。
 func PatchDNSLocalJSONWithFallback(rawJSON string, useAdGuard bool, dnsPort int, fallbackPublicIP string) (string, bool, error) {
-	if strings.TrimSpace(rawJSON) == "" {
-		return rawJSON, false, nil
-	}
 	if dnsPort <= 0 || dnsPort > 65535 {
 		dnsPort = 5353
 	}
-
-	doc, err := sboption.ParseDocument([]byte(rawJSON))
-	if err != nil {
-		return "", false, err
-	}
-	if !patchDNSLocalInDoc(doc, useAdGuard, dnsPort, fallbackPublicIP) {
-		return rawJSON, false, nil
-	}
-
-	formatted, err := doc.MarshalPretty()
-	if err != nil {
-		return "", false, err
-	}
-	return formatted + "\n", true, nil
+	return patchDocumentJSON(rawJSON, marshalPrettyNL, true, "", func(doc *sboption.Document) (bool, error) {
+		return patchDNSLocalInDoc(doc, useAdGuard, dnsPort, fallbackPublicIP), nil
+	})
 }
-
 func resolveSafeFallbackPublicIP(fallbackPublicIP string) string {
-	trimmed := strings.TrimSpace(fallbackPublicIP)
-	if ip := net.ParseIP(trimmed); IsPublicISPUnicastIPv4(ip, nil) {
+	if ip := net.ParseIP(strings.TrimSpace(fallbackPublicIP)); IsPublicISPUnicastIPv4(ip, nil) {
 		return ip.To4().String()
 	}
 	return ProbeSafeWANFallbackDNS(nil, nil)
 }
-
 func patchDNSLocalInDoc(doc *sboption.Document, useExternal bool, dnsPort int, fallbackPublicIP string) bool {
 	if doc == nil || doc.DNS == nil || len(doc.DNS.Servers) == 0 {
 		return false
 	}
-
-	targetIdx := -1
-	for i := range doc.DNS.Servers {
-		if doc.DNS.Servers[i].Tag == "dns_local" {
-			targetIdx = i
-			break
-		}
-	}
+	targetIdx := slices.IndexFunc(doc.DNS.Servers, func(s sboption.DNSServer) bool { return s.Tag == "dns_local" })
 	if targetIdx < 0 {
 		return false
 	}
-
-	var desiredSrv sboption.DNSServer
+	desiredSrv := sboption.DNSServer{Tag: "dns_local", Type: "udp", Server: resolveSafeFallbackPublicIP(fallbackPublicIP), ServerPort: 53}
 	if useExternal {
-		desiredSrv = sboption.DNSServer{
-			Tag:        "dns_local",
-			Type:       "udp",
-			Server:     "127.0.0.1",
-			ServerPort: dnsPort,
-		}
-	} else {
-		fbIP := resolveSafeFallbackPublicIP(fallbackPublicIP)
-		desiredSrv = sboption.DNSServer{
-			Tag:        "dns_local",
-			Type:       "udp",
-			Server:     fbIP,
-			ServerPort: 53,
-		}
+		desiredSrv.Server, desiredSrv.ServerPort = "127.0.0.1", dnsPort
 	}
-
-	existingSrv := doc.DNS.Servers[targetIdx]
-	alreadyMatch := dnsServerStructEqual(existingSrv, desiredSrv)
-
-	curDisableCache := doc.DNS.DisableCache != nil && *doc.DNS.DisableCache
-	curOptimistic := doc.DNS.Optimistic != nil && *doc.DNS.Optimistic
-	cacheMatch := doc.DNS.DisableCache != nil && doc.DNS.Optimistic != nil &&
-		curDisableCache && !curOptimistic
+	alreadyMatch := dnsServerStructEqual(doc.DNS.Servers[targetIdx], desiredSrv)
+	cacheMatch := doc.DNS.DisableCache != nil && *doc.DNS.DisableCache && doc.DNS.Optimistic != nil && !*doc.DNS.Optimistic
 	if doc.Experimental != nil && doc.Experimental.CacheFile != nil {
 		cf := doc.Experimental.CacheFile
-		if cf.StoreDNS == nil || *cf.StoreDNS {
-			cacheMatch = false
-		}
-		if useExternal && (cf.StoreFakeIP == nil || *cf.StoreFakeIP) {
+		if cf.StoreDNS == nil || *cf.StoreDNS || (useExternal && (cf.StoreFakeIP == nil || *cf.StoreFakeIP)) {
 			cacheMatch = false
 		}
 	}
-
 	ptrChanged := ensurePrivatePTRBlockRulesInDoc(doc)
 	if alreadyMatch && cacheMatch && !ptrChanged {
 		return false
 	}
-
 	if !alreadyMatch || !cacheMatch {
 		doc.DNS.Servers[targetIdx] = desiredSrv
-		doc.DNS.DisableCache = new(true)
-		doc.DNS.Optimistic = new(false)
-
+		doc.DNS.DisableCache, doc.DNS.Optimistic = new(true), new(false)
 		if doc.Experimental != nil && doc.Experimental.CacheFile != nil {
 			doc.Experimental.CacheFile.StoreDNS = new(false)
 			if useExternal {
@@ -227,151 +132,85 @@ func patchDNSLocalInDoc(doc *sboption.Document, useExternal bool, dnsPort int, f
 	}
 	return true
 }
-
-// InjectPrivatePTRBlockRules 在非 iOS 客户端 sing-box 配置中幂等前置 RFC 6303 私网反查与 DNS-SD 浏览域的本地 NXDOMAIN 规则。
 func InjectPrivatePTRBlockRules(rawJSON string) (string, error) {
-	if strings.TrimSpace(rawJSON) == "" {
-		return rawJSON, nil
-	}
-	doc, err := sboption.ParseDocument([]byte(rawJSON))
-	if err != nil {
-		return "", err
-	}
-	if !ensurePrivatePTRBlockRulesInDoc(doc) {
-		return rawJSON, nil
-	}
-	return doc.MarshalCompact()
+	out, _, err := patchDocumentJSON(rawJSON, marshalCompact, true, "", func(doc *sboption.Document) (bool, error) { return ensurePrivatePTRBlockRulesInDoc(doc), nil })
+	return out, err
 }
-
 func ensurePrivatePTRBlockRulesInDoc(doc *sboption.Document) bool {
 	if doc == nil || doc.DNS == nil {
 		return false
 	}
-	hasSuffixRule := false
-	hasKeywordRule := false
+	var hasSuffix, hasKeyword bool
 	for _, r := range doc.DNS.Rules {
-		isSfx, isKw := sboption.IsManagedPrivatePTRDNSRule(r, privateReverseDNSSuffixes, DNSSDBrowseKeyword)
-		if isSfx {
-			hasSuffixRule = true
-		}
-		if isKw {
-			hasKeywordRule = true
-		}
+		s, k := sboption.IsManagedPrivatePTRDNSRule(r, privateReverseDNSSuffixes, DNSSDBrowseKeyword)
+		hasSuffix, hasKeyword = hasSuffix || s, hasKeyword || k
 	}
-	if hasSuffixRule && hasKeywordRule {
+	if hasSuffix && hasKeyword {
 		return false
 	}
-
-	prepend := make([]sboption.DNSRule, 0, 2)
-	if !hasSuffixRule {
-		prepend = append(prepend, sboption.DNSRule{
-			Action:       "predefined",
-			DomainSuffix: sboption.ListOf(privateReverseDNSSuffixes...),
-			Rcode:        "NXDOMAIN",
-		})
+	var prepend []sboption.DNSRule
+	if !hasSuffix {
+		prepend = append(prepend, sboption.DNSRule{Action: "predefined", DomainSuffix: sboption.ListOf(privateReverseDNSSuffixes...), Rcode: "NXDOMAIN"})
 	}
-	if !hasKeywordRule {
-		prepend = append(prepend, sboption.DNSRule{
-			Action:        "predefined",
-			DomainKeyword: sboption.ListOf(DNSSDBrowseKeyword),
-			Rcode:         "NXDOMAIN",
-		})
+	if !hasKeyword {
+		prepend = append(prepend, sboption.DNSRule{Action: "predefined", DomainKeyword: sboption.ListOf(DNSSDBrowseKeyword), Rcode: "NXDOMAIN"})
 	}
-	merged := make([]sboption.DNSRule, 0, len(prepend)+len(doc.DNS.Rules))
-	merged = append(merged, prepend...)
-	merged = append(merged, doc.DNS.Rules...)
-	doc.DNS.Rules = merged
+	doc.DNS.Rules = append(prepend, doc.DNS.Rules...)
 	return true
 }
-
 func dnsServerStructEqual(a, b sboption.DNSServer) bool {
-	return len(a.Extra) == 0 && len(b.Extra) == 0 &&
-		a.Tag == b.Tag &&
-		a.Type == b.Type &&
-		a.Server == b.Server &&
-		a.ServerPort == b.ServerPort &&
-		a.Path == b.Path &&
-		a.Address == b.Address &&
-		a.Detour == b.Detour
+	return len(a.Extra) == 0 && len(b.Extra) == 0 && a.Tag == b.Tag && a.Type == b.Type &&
+		a.Server == b.Server && a.ServerPort == b.ServerPort && a.Path == b.Path && a.Address == b.Address && a.Detour == b.Detour
 }
-
-// InspectSingBoxDNSLocal 检查磁盘上的 sing-box config.json 当前是否已将 dns_local 指向本地 127.0.0.1:<port>。
-func InspectSingBoxDNSLocal(sbConfigPath string) (linked bool, port int) {
+func readDNSLocalServer(sbConfigPath string) (sboption.DNSServer, bool) {
 	path := cmp.Or(strings.TrimSpace(sbConfigPath), constant.SingBoxConfigFile)
 	if path == "" {
-		return false, 0
+		return sboption.DNSServer{}, false
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return false, 0
+		return sboption.DNSServer{}, false
 	}
 	doc, err := sboption.ParseDocument(raw)
 	if err != nil || doc.DNS == nil {
-		return false, 0
+		return sboption.DNSServer{}, false
 	}
 	for _, s := range doc.DNS.Servers {
 		if s.Tag == "dns_local" {
-			if strings.TrimSpace(s.Server) == "127.0.0.1" {
-				p := s.ServerPort
-				if p <= 0 {
-					p = 53
-				}
-				return true, p
-			}
-			return false, 0
+			return s, true
 		}
 	}
-	return false, 0
+	return sboption.DNSServer{}, false
 }
-
-// InspectSingBoxDNSLocalTarget 返回磁盘上 sing-box dns_local 的可读目标地址（如 "udp://127.0.0.1:5353"、"udp://114.114.114.114:53"）。
+func InspectSingBoxDNSLocal(sbConfigPath string) (bool, int) {
+	s, ok := readDNSLocalServer(sbConfigPath)
+	if !ok || strings.TrimSpace(s.Server) != "127.0.0.1" {
+		return false, 0
+	}
+	return true, cmp.Or(s.ServerPort, 53)
+}
 func InspectSingBoxDNSLocalTarget(sbConfigPath string) string {
-	path := cmp.Or(strings.TrimSpace(sbConfigPath), constant.SingBoxConfigFile)
-	if path == "" {
+	s, ok := readDNSLocalServer(sbConfigPath)
+	if !ok {
 		return ""
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	doc, err := sboption.ParseDocument(raw)
-	if err != nil || doc.DNS == nil {
-		return ""
-	}
-	for _, s := range doc.DNS.Servers {
-		if s.Tag != "dns_local" {
-			continue
-		}
-		typ := strings.ToLower(strings.TrimSpace(s.Type))
-		host := strings.TrimSpace(s.Server)
-		if typ != "" {
-			if typ == "udp" {
-				p := s.ServerPort
-				if p <= 0 {
-					p = 53
-				}
-				return fmt.Sprintf("udp://%s:%d", host, p)
-			}
-			if s.ServerPort > 0 {
-				return fmt.Sprintf("%s://%s:%d%s", typ, host, s.ServerPort, s.Path)
-			}
-			return fmt.Sprintf("%s://%s%s", typ, host, s.Path)
-		}
+	typ, host := strings.ToLower(strings.TrimSpace(s.Type)), strings.TrimSpace(s.Server)
+	if typ == "" {
 		return strings.TrimSpace(s.Address)
 	}
-	return ""
+	if typ == "udp" {
+		return fmt.Sprintf("udp://%s:%d", host, cmp.Or(s.ServerPort, 53))
+	}
+	if s.ServerPort > 0 {
+		return fmt.Sprintf("%s://%s:%d%s", typ, host, s.ServerPort, s.Path)
+	}
+	return fmt.Sprintf("%s://%s%s", typ, host, s.Path)
 }
-
-// SyncLiveSingBoxDNSLocal 遵循规则 02 两阶段原子切换准则，离线修改现有 sing-box 配置中的 dns_local，
-// 通过 `sing-box check` 语法校验后原子覆盖并发送 SIGHUP 无感热重载。
 func SyncLiveSingBoxDNSLocal(ctx context.Context, sbConfigPath, sbWorkConfigPath string, useAdGuard bool, dnsPort int) (bool, error) {
 	return SyncLiveSingBoxDNSLocalWithFallback(ctx, sbConfigPath, sbWorkConfigPath, useAdGuard, dnsPort, "")
 }
-
-// SyncLiveSingBoxDNSLocalWithFallback 在 SyncLiveSingBoxDNSLocal 基础上支持显式传入备选公网单播 DNS IPv4（无效/私网地址自动回退 ProbeSafeWANFallbackDNS）。
 func SyncLiveSingBoxDNSLocalWithFallback(ctx context.Context, sbConfigPath, sbWorkConfigPath string, useAdGuard bool, dnsPort int, fallbackPublicIP string) (bool, error) {
-	cfgPath := cmp.Or(strings.TrimSpace(sbConfigPath), constant.SingBoxConfigFile)
-	workPath := cmp.Or(strings.TrimSpace(sbWorkConfigPath), constant.SingBoxWorkConfigFile)
+	cfgPath, workPath := cmp.Or(strings.TrimSpace(sbConfigPath), constant.SingBoxConfigFile), cmp.Or(strings.TrimSpace(sbWorkConfigPath), constant.SingBoxWorkConfigFile)
 	if cfgPath == "" {
 		return false, nil
 	}
@@ -382,19 +221,14 @@ func SyncLiveSingBoxDNSLocalWithFallback(ctx context.Context, sbConfigPath, sbWo
 		}
 		return false, err
 	}
-
 	resolvedFB := ""
 	if !useAdGuard {
 		resolvedFB = resolveSafeFallbackPublicIP(fallbackPublicIP)
 	}
 	updatedJSON, changed, err := PatchDNSLocalJSONWithFallback(string(rawBytes), useAdGuard, dnsPort, resolvedFB)
-	if err != nil {
+	if err != nil || !changed {
 		return false, err
 	}
-	if !changed {
-		return false, nil
-	}
-
 	if err := ApplyLiveSingBoxConfig(ctx, cfgPath, workPath, updatedJSON, "dnslocal"); err != nil {
 		return false, err
 	}
@@ -404,4 +238,163 @@ func SyncLiveSingBoxDNSLocalWithFallback(ctx context.Context, sbConfigPath, sbWo
 		log.Success("已平滑热重载 sing-box：dns_local -> 运营商/基础公网 DNS (udp://%s:53)", resolvedFB)
 	}
 	return true, nil
+}
+func isManagedHomeDomainDNSRule(r sboption.DNSRule, suffix string) bool {
+	return r.Server == "dns_local" && r.Action == "" && (r.Invert == nil || !*r.Invert) && r.DomainSuffix.Len() == 1 &&
+		r.Domain.IsEmpty() && r.DomainKeyword.IsEmpty() && r.RuleSet.IsEmpty() && r.QueryType.IsEmpty() &&
+		strings.EqualFold(strings.Trim(strings.TrimSpace(r.DomainSuffix.Items[0]), "."), suffix)
+}
+func resolveDirectOutboundTag(doc *sboption.Document) string {
+	if doc != nil {
+		for _, ob := range doc.Outbounds {
+			if strings.EqualFold(strings.TrimSpace(ob.Type), "direct") && strings.TrimSpace(ob.Tag) != "" {
+				return strings.TrimSpace(ob.Tag)
+			}
+		}
+	}
+	return "direct"
+}
+func isManagedHomeDomainRouteRule(r sboption.RouteRule, suffix, directTag string) bool {
+	out := strings.TrimSpace(r.Outbound)
+	return (out == directTag || out == "direct") && (r.Invert == nil || !*r.Invert) && r.DomainSuffix.Len() == 1 &&
+		(r.Action == "" || r.Action == "route") && r.Domain.IsEmpty() && r.DomainKeyword.IsEmpty() &&
+		r.RuleSet.IsEmpty() && r.IPCIDR.IsEmpty() && r.Protocol.IsEmpty() &&
+		strings.EqualFold(strings.Trim(strings.TrimSpace(r.DomainSuffix.Items[0]), "."), suffix)
+}
+func ensureHomeDomainRulesInDoc(doc *sboption.Document, suffix, prevSuffix string) bool {
+	if doc == nil {
+		return false
+	}
+	normSfx := ""
+	if strings.TrimSpace(suffix) != "" {
+		if n, err := config.NormalizeHomeDomainSuffix(suffix); err == nil {
+			normSfx = n
+		}
+	}
+	normPrev, changed := strings.ToLower(strings.Trim(strings.TrimSpace(prevSuffix), ".")), false
+	if doc.DNS != nil && slices.ContainsFunc(doc.DNS.Servers, func(s sboption.DNSServer) bool { return s.Tag == "dns_local" }) {
+		rules, dnsChanged := doc.DNS.Rules, false
+		if normPrev != "" && normPrev != normSfx {
+			if filtered := slices.DeleteFunc(slices.Clone(rules), func(r sboption.DNSRule) bool { return isManagedHomeDomainDNSRule(r, normPrev) }); len(filtered) != len(rules) {
+				rules, dnsChanged = filtered, true
+			}
+		}
+		if normSfx != "" && !slices.ContainsFunc(rules, func(r sboption.DNSRule) bool { return isManagedHomeDomainDNSRule(r, normSfx) }) {
+			insertAt := 0
+			for i, r := range rules {
+				if isSfx, isKw := sboption.IsManagedPrivatePTRDNSRule(r, privateReverseDNSSuffixes, DNSSDBrowseKeyword); isSfx || isKw {
+					insertAt = i + 1
+				} else {
+					break
+				}
+			}
+			rules, dnsChanged = slices.Insert(slices.Clone(rules), insertAt, sboption.DNSRule{DomainSuffix: sboption.ListOf(normSfx), Server: "dns_local"}), true
+		}
+		if dnsChanged {
+			doc.DNS.Rules, changed = rules, true
+		}
+	}
+	if doc.Route != nil {
+		directTag := resolveDirectOutboundTag(doc)
+		rules, routeChanged := doc.Route.Rules, false
+		if normPrev != "" && normPrev != normSfx {
+			if filtered := slices.DeleteFunc(slices.Clone(rules), func(r sboption.RouteRule) bool { return isManagedHomeDomainRouteRule(r, normPrev, directTag) }); len(filtered) != len(rules) {
+				rules, routeChanged = filtered, true
+			}
+		}
+		if normSfx != "" {
+			if healed := slices.DeleteFunc(slices.Clone(rules), func(r sboption.RouteRule) bool {
+				return isManagedHomeDomainRouteRule(r, normSfx, directTag) && strings.TrimSpace(r.Outbound) != directTag
+			}); len(healed) != len(rules) {
+				rules, routeChanged = healed, true
+			}
+			if !slices.ContainsFunc(rules, func(r sboption.RouteRule) bool {
+				return isManagedHomeDomainRouteRule(r, normSfx, directTag) && strings.TrimSpace(r.Outbound) == directTag
+			}) {
+				insertAt := 0
+				for i, r := range rules {
+					if r.Action == "sniff" || r.Action == "hijack-dns" || slices.Contains(r.Protocol.Slice(), "dns") {
+						insertAt = i + 1
+					} else {
+						break
+					}
+				}
+				rules, routeChanged = slices.Insert(slices.Clone(rules), insertAt, sboption.RouteRule{DomainSuffix: sboption.ListOf(normSfx), Outbound: directTag}), true
+			}
+		}
+		if routeChanged {
+			doc.Route.Rules, changed = rules, true
+		}
+	}
+	return changed
+}
+func PatchHomeDomainDNSJSON(rawJSON, suffix, prevSuffix string) (string, bool, error) {
+	return patchDocumentJSON(rawJSON, marshalPrettyNL, true, "", func(doc *sboption.Document) (bool, error) {
+		return ensureHomeDomainRulesInDoc(doc, suffix, prevSuffix), nil
+	})
+}
+func hasControlOrWhitespace(s string) bool {
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+func isValidHostname(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := range len(label) {
+			if c := label[i]; !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ValidateDNSRewriteRule 严格校验内网自定义 DNS 重写规则（防换行/RR/命令注入）。
+func ValidateDNSRewriteRule(rule config.DNSRewriteRule) error {
+	rawDomain, rawAnswer := strings.TrimSpace(rule.Domain), strings.TrimSpace(rule.Answer)
+	if rawDomain == "" || rawAnswer == "" {
+		return fmt.Errorf("DNS 重写规则域名与应答 IP 均不能为空")
+	}
+	if hasControlOrWhitespace(rawDomain) || hasControlOrWhitespace(rawAnswer) {
+		return fmt.Errorf("DNS 重写规则包含非法空白或控制字符")
+	}
+	d, _ := strings.CutPrefix(strings.ToLower(strings.TrimSuffix(rawDomain, ".")), "*.")
+	if strings.Contains(d, "*") || !isValidHostname(d) {
+		return fmt.Errorf("DNS 重写域名 %q 非法", rule.Domain)
+	}
+	if addr, err := netip.ParseAddr(rawAnswer); err != nil || addr.Zone() != "" {
+		return fmt.Errorf("DNS 重写目标 %q 不是合法 IPv4/IPv6 地址", rule.Answer)
+	}
+	return nil
+}
+
+// ExtractSubscriptionDomains 从客户端订阅列表中提取去重后的合法域名集合（用于防广告/PCDN 误杀）。
+func ExtractSubscriptionDomains(cfg *config.Config) []string {
+	if cfg == nil || len(cfg.Subs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(cfg.Subs))
+	for _, sub := range cfg.Subs {
+		if rawURL := strings.TrimSpace(sub.URL); rawURL != "" {
+			if u, err := url.Parse(rawURL); err == nil {
+				host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+				if host != "" && host != "localhost" && isValidHostname(host) && !slices.Contains(out, host) {
+					out = append(out, host)
+				}
+			}
+		}
+	}
+	return out
 }

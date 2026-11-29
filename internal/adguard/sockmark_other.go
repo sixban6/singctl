@@ -5,6 +5,4 @@ package adguard
 
 import "syscall"
 
-func controlSocketWithBypassMark(_, _ string, _ syscall.RawConn) error {
-	return nil
-}
+func controlSocketWithBypassMark(_, _ string, _ syscall.RawConn) error { return nil }

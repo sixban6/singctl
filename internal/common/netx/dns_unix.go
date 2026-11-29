@@ -20,76 +20,79 @@ import (
 )
 
 func systemDNS() ([]string, error) {
-	methods := []func() ([]string, error){
-		getDNSFromOpenWrtUbus,
-		getDNSFromOpenWrtUCI,
-		getDNSFromRouterDHCP,
-		getDNSFromSystemdResolved,
-		getDNSFromNetworkManager,
-		getDNSFromMacOSScutil,
-		getDNSFromResolvConf,
-	}
-
 	var privateFallback []string
-	for _, method := range methods {
-		servers, err := method()
-		if err != nil || len(servers) == 0 {
+	for _, method := range []func() []string{
+		getDNSFromOpenWrtUbus, getDNSFromOpenWrtUCI, getDNSFromRouterDHCP,
+		getDNSFromSystemdResolved, getDNSFromNetworkManager, getDNSFromMacOSScutil,
+		func() []string { return firstNonEmptyResolv("/etc/resolv.conf") },
+	} {
+		servers := method()
+		if len(servers) == 0 {
 			continue
 		}
-		var publicServers []string
+		var pub []string
 		for _, s := range servers {
 			if !IsPrivateIP(s) {
-				publicServers = append(publicServers, s)
+				pub = append(pub, s)
 			} else {
 				privateFallback = append(privateFallback, s)
 			}
 		}
-		if len(publicServers) > 0 {
-			return deduplicateStrings(publicServers), nil
+		if len(pub) > 0 {
+			return deduplicateStrings(pub), nil
 		}
 	}
-
 	if !sysinfo.IsOpenWrt() && len(privateFallback) > 0 {
 		lanV4, _, _ := localIPs()
-		var usablePrivate []string
+		var usable []string
 		for _, s := range deduplicateStrings(privateFallback) {
 			if s != lanV4 {
-				usablePrivate = append(usablePrivate, s)
+				usable = append(usable, s)
 			}
 		}
-		if len(usablePrivate) > 0 {
-			return usablePrivate, nil
+		if len(usable) > 0 {
+			return usable, nil
 		}
 	}
 	return []string{"223.5.5.5", "119.29.29.29"}, nil
 }
 
-type ubusInterfaceDump struct {
-	Interface []struct {
-		Interface string   `json:"interface"`
-		Up        bool     `json:"up"`
-		DNSServer []string `json:"dns-server"`
-	} `json:"interface"`
-}
-
-func getDNSFromOpenWrtUbus() ([]string, error) {
-	if _, err := exec.LookPath("ubus"); err != nil {
+func runLookPathOutput(timeout time.Duration, name string, args ...string) ([]byte, error) {
+	if _, err := exec.LookPath(name); err != nil {
 		return nil, err
 	}
-	out, err := execx.Output(context.Background(), 2*time.Second, "ubus", "call", "network.interface", "dump")
+	return execx.Output(context.Background(), timeout, name, args...)
+}
+
+func firstNonEmptyResolv(paths ...string) []string {
+	for _, p := range paths {
+		if s := filterLocalAddresses(parseResolvConf(p)); len(s) > 0 {
+			return s
+		}
+	}
+	return nil
+}
+
+func getDNSFromOpenWrtUbus() []string {
+	out, err := runLookPathOutput(2*time.Second, "ubus", "call", "network.interface", "dump")
 	if err != nil || len(out) == 0 {
-		return nil, err
-	}
-	return ParseUbusInterfaceDNS(out), nil
-}
-
-// ParseUbusInterfaceDNS 从 OpenWrt netifd `ubus call network.interface dump` 输出中提取公网/上游 IPv4 DNS。
-func ParseUbusInterfaceDNS(raw []byte) []string {
-	var dump ubusInterfaceDump
-	if err := json.Unmarshal(raw, &dump); err != nil {
 		return nil
 	}
-	var wanServers, otherServers []string
+	return ParseUbusInterfaceDNS(out)
+}
+
+func ParseUbusInterfaceDNS(raw []byte) []string {
+	var dump struct {
+		Interface []struct {
+			Interface string   `json:"interface"`
+			Up        bool     `json:"up"`
+			DNSServer []string `json:"dns-server"`
+		} `json:"interface"`
+	}
+	if json.Unmarshal(raw, &dump) != nil {
+		return nil
+	}
+	var wan, other []string
 	for _, iface := range dump.Interface {
 		if !iface.Up || len(iface.DNSServer) == 0 {
 			continue
@@ -99,43 +102,29 @@ func ParseUbusInterfaceDNS(raw []byte) []string {
 			continue
 		}
 		if strings.HasPrefix(name, "wan") || strings.Contains(name, "pppoe") || strings.Contains(name, "modem") {
-			wanServers = append(wanServers, iface.DNSServer...)
+			wan = append(wan, iface.DNSServer...)
 		} else {
-			otherServers = append(otherServers, iface.DNSServer...)
+			other = append(other, iface.DNSServer...)
 		}
 	}
-	return filterLocalAddresses(append(wanServers, otherServers...))
+	return filterLocalAddresses(append(wan, other...))
 }
 
-func getDNSFromOpenWrtUCI() ([]string, error) {
-	if _, err := exec.LookPath("uci"); err != nil {
-		return nil, err
-	}
-	out, err := execx.Output(context.Background(), 1500*time.Millisecond, "uci", "-q", "get", "dhcp.@dnsmasq[0].resolvfile")
+func getDNSFromOpenWrtUCI() []string {
+	out, err := runLookPathOutput(1500*time.Millisecond, "uci", "-q", "get", "dhcp.@dnsmasq[0].resolvfile")
 	if err != nil {
-		return nil, err
+		return nil
 	}
-	path := strings.TrimSpace(string(out))
-	if path == "" {
-		return nil, nil
+	if path := strings.TrimSpace(string(out)); path != "" {
+		return filterLocalAddresses(parseResolvConf(path))
 	}
-	servers, err := parseResolvConf(path)
-	if err != nil {
-		return nil, err
-	}
-	return filterLocalAddresses(servers), nil
+	return nil
 }
 
-func getDNSFromRouterDHCP() ([]string, error) {
-	paths := []string{
-		"/tmp/resolv.conf.d/resolv.conf.auto",
-		"/var/resolv.conf.d/resolv.conf.auto",
-		"/tmp/resolv.conf.auto",
-		"/var/resolv.conf.auto",
-		"/tmp/resolv.conf.d/base",
-	}
-	for _, pattern := range []string{"/tmp/resolv.conf.d/*", "/var/resolv.conf.d/*", "/tmp/resolv.conf*"} {
-		if matches, err := filepath.Glob(pattern); err == nil {
+func getDNSFromRouterDHCP() []string {
+	paths := []string{"/tmp/resolv.conf.d/resolv.conf.auto", "/var/resolv.conf.d/resolv.conf.auto", "/tmp/resolv.conf.auto", "/var/resolv.conf.auto", "/tmp/resolv.conf.d/base"}
+	for _, pat := range []string{"/tmp/resolv.conf.d/*", "/var/resolv.conf.d/*", "/tmp/resolv.conf*"} {
+		if matches, err := filepath.Glob(pat); err == nil {
 			for _, m := range matches {
 				if filepath.Base(m) != "resolv.conf" {
 					paths = append(paths, m)
@@ -144,87 +133,71 @@ func getDNSFromRouterDHCP() ([]string, error) {
 		}
 	}
 	var collected []string
-	for _, path := range deduplicateStrings(paths) {
-		if info, err := os.Stat(path); err == nil && !info.IsDir() {
-			if servers, err := parseResolvConf(path); err == nil {
-				collected = append(collected, filterLocalAddresses(servers)...)
-			}
+	for _, p := range deduplicateStrings(paths) {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			collected = append(collected, filterLocalAddresses(parseResolvConf(p))...)
 		}
 	}
-	return deduplicateStrings(collected), nil
+	return deduplicateStrings(collected)
 }
 
-func parseResolvConf(path string) ([]string, error) {
+func parseResolvConf(path string) []string {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil
 	}
 	defer f.Close()
-
 	var servers []string
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(line, "nameserver") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 && net.ParseIP(fields[1]) != nil {
+	for sc := bufio.NewScanner(f); sc.Scan(); {
+		if line := strings.TrimSpace(sc.Text()); strings.HasPrefix(line, "nameserver") {
+			if fields := strings.Fields(line); len(fields) >= 2 && net.ParseIP(fields[1]) != nil {
 				servers = append(servers, fields[1])
 			}
 		}
 	}
-	return servers, nil
+	return servers
 }
 
-func getDNSFromResolvConf() ([]string, error) {
-	servers, err := parseResolvConf("/etc/resolv.conf")
-	if err != nil {
-		return nil, err
-	}
-	return filterLocalAddresses(servers), nil
-}
-
-func getDNSFromSystemdResolved() ([]string, error) {
-	if servers, err := parseResolvConf("/run/systemd/resolve/resolv.conf"); err == nil {
-		if filtered := filterLocalAddresses(servers); len(filtered) > 0 {
-			return filtered, nil
+func parseColonIPs(raw []byte, prefix string) []string {
+	var servers []string
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if prefix != "" && !strings.HasPrefix(strings.TrimSpace(line), prefix) {
+			continue
 		}
+		if _, rhs, ok := strings.Cut(line, ":"); ok {
+			for field := range strings.FieldsSeq(rhs) {
+				if net.ParseIP(field) != nil {
+					servers = append(servers, field)
+				}
+			}
+		}
+	}
+	return filterLocalAddresses(servers)
+}
+
+func getDNSFromSystemdResolved() []string {
+	if s := firstNonEmptyResolv("/run/systemd/resolve/resolv.conf"); len(s) > 0 {
+		return s
 	}
 	if servers, err := ParseSystemdResolvedConf("/etc/systemd/resolved.conf"); err == nil {
 		if filtered := filterLocalAddresses(servers); len(filtered) > 0 {
-			return filtered, nil
+			return filtered
 		}
 	}
-	if _, err := exec.LookPath("resolvectl"); err == nil {
-		if out, err := execx.Output(context.Background(), 1500*time.Millisecond, "resolvectl", "dns"); err == nil && len(out) > 0 {
-			var servers []string
-			for line := range strings.SplitSeq(string(out), "\n") {
-				if _, rhs, ok := strings.Cut(line, ":"); ok {
-					for field := range strings.FieldsSeq(rhs) {
-						if net.ParseIP(field) != nil {
-							servers = append(servers, field)
-						}
-					}
-				}
-			}
-			if filtered := filterLocalAddresses(servers); len(filtered) > 0 {
-				return filtered, nil
-			}
-		}
+	if out, err := runLookPathOutput(1500*time.Millisecond, "resolvectl", "dns"); err == nil && len(out) > 0 {
+		return parseColonIPs(out, "")
 	}
-	return nil, nil
+	return nil
 }
 
-// ParseSystemdResolvedConf 解析 /etc/systemd/resolved.conf 中的 DNS= / FallbackDNS= 条目。
 func ParseSystemdResolvedConf(path string) ([]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-
 	var servers []string
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
+	for sc := bufio.NewScanner(f); sc.Scan(); {
 		line := strings.TrimSpace(sc.Text())
 		if strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue
@@ -233,8 +206,7 @@ func ParseSystemdResolvedConf(path string) ([]string, error) {
 		if !ok {
 			continue
 		}
-		key = strings.TrimSpace(key)
-		if key != "DNS" && key != "FallbackDNS" {
+		if key = strings.TrimSpace(key); key != "DNS" && key != "FallbackDNS" {
 			continue
 		}
 		for token := range strings.FieldsSeq(rhs) {
@@ -249,76 +221,34 @@ func ParseSystemdResolvedConf(path string) ([]string, error) {
 	return servers, nil
 }
 
-func getDNSFromNetworkManager() ([]string, error) {
-	for _, path := range []string{
-		"/run/NetworkManager/no-stub-resolv.conf",
-		"/run/NetworkManager/resolv.conf",
-		"/var/run/NetworkManager/no-stub-resolv.conf",
-		"/var/run/NetworkManager/resolv.conf",
-	} {
-		if servers, err := parseResolvConf(path); err == nil {
-			if filtered := filterLocalAddresses(servers); len(filtered) > 0 {
-				return filtered, nil
-			}
-		}
+func getDNSFromNetworkManager() []string {
+	if s := firstNonEmptyResolv("/run/NetworkManager/no-stub-resolv.conf", "/run/NetworkManager/resolv.conf", "/var/run/NetworkManager/no-stub-resolv.conf", "/var/run/NetworkManager/resolv.conf"); len(s) > 0 {
+		return s
 	}
-	if _, err := exec.LookPath("nmcli"); err == nil {
-		if out, err := execx.Output(context.Background(), 1500*time.Millisecond, "nmcli", "-t", "-f", "IP4.DNS", "dev", "show"); err == nil && len(out) > 0 {
-			var servers []string
-			for line := range strings.SplitSeq(string(out), "\n") {
-				if _, rhs, ok := strings.Cut(line, ":"); ok {
-					cand := strings.TrimSpace(rhs)
-					if net.ParseIP(cand) != nil {
-						servers = append(servers, cand)
-					}
-				}
-			}
-			if filtered := filterLocalAddresses(servers); len(filtered) > 0 {
-				return filtered, nil
-			}
-		}
+	if out, err := runLookPathOutput(1500*time.Millisecond, "nmcli", "-t", "-f", "IP4.DNS", "dev", "show"); err == nil && len(out) > 0 {
+		return parseColonIPs(out, "")
 	}
-	return nil, nil
+	return nil
 }
 
-func getDNSFromMacOSScutil() ([]string, error) {
+func getDNSFromMacOSScutil() []string {
 	if runtime.GOOS != "darwin" {
-		return nil, nil
+		return nil
 	}
-	if _, err := exec.LookPath("scutil"); err != nil {
-		return nil, err
+	if out, err := runLookPathOutput(1500*time.Millisecond, "scutil", "--dns"); err == nil && len(out) > 0 {
+		return parseColonIPs(out, "nameserver[")
 	}
-	out, err := execx.Output(context.Background(), 1500*time.Millisecond, "scutil", "--dns")
-	if err != nil || len(out) == 0 {
-		return nil, err
-	}
-	var servers []string
-	for line := range strings.SplitSeq(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "nameserver[") {
-			if _, rhs, ok := strings.Cut(line, ":"); ok {
-				cand := strings.TrimSpace(rhs)
-				if net.ParseIP(cand) != nil {
-					servers = append(servers, cand)
-				}
-			}
-		}
-	}
-	return filterLocalAddresses(servers), nil
+	return nil
 }
 
 func filterLocalAddresses(servers []string) []string {
 	var realServers []string
-	for _, server := range servers {
-		ip := net.ParseIP(strings.TrimSpace(server))
-		if ip == nil {
-			continue
+	for _, s := range servers {
+		if ip := net.ParseIP(strings.TrimSpace(s)); ip != nil {
+			if ip4 := ip.To4(); ip4 != nil && !ip4.IsLoopback() && !ip4.IsUnspecified() && !ip4.IsMulticast() && !isReservedLocalIPv4(ip4) {
+				realServers = append(realServers, ip4.String())
+			}
 		}
-		ip4 := ip.To4()
-		if ip4 == nil || ip4.IsLoopback() || ip4.IsUnspecified() || ip4.IsMulticast() || isReservedLocalIPv4(ip4) {
-			continue
-		}
-		realServers = append(realServers, ip4.String())
 	}
 	return deduplicateStrings(realServers)
 }
@@ -327,8 +257,7 @@ func deduplicateStrings(in []string) []string {
 	if len(in) == 0 {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(in))
-	out := make([]string, 0, len(in))
+	seen, out := make(map[string]struct{}, len(in)), make([]string, 0, len(in))
 	for _, s := range in {
 		if _, ok := seen[s]; !ok {
 			seen[s] = struct{}{}

@@ -5,10 +5,6 @@ package daemon
 
 import "os/exec"
 
-func detachExecCmd(*exec.Cmd) {}
-
+func detachExecCmd(*exec.Cmd)    {}
 func installReloadSignal(func()) {}
-
-func notifyPidReload(int) bool {
-	return false
-}
+func notifyPidReload(int) bool   { return false }

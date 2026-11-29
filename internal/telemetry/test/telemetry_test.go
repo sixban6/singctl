@@ -1,4 +1,4 @@
-// 文件职责：覆盖 telemetry 遥测采集器的 clashapi 接入、目标站点脱敏聚合、连接精准踢断、配置缓存与原子注入测试。
+// 文件职责：覆盖 telemetry 遥测采集器的 clashapi 接入、目标站点脱敏聚合、连接精准踢断、配置缓存、原子注入与 300 连接基准测试。
 package telemetry_test
 
 import (
@@ -14,32 +14,23 @@ import (
 	"time"
 
 	"singctl/internal/telemetry"
+	"singctl/internal/testkit"
 )
 
-func TestEnsureConfigTelemetry_AtomicAndIdempotent(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "config.json")
-	if err := os.WriteFile(cfgPath, []byte(`{"inbounds":[]}`), 0600); err != nil {
-		t.Fatal(err)
+func TestTelemetry_InjectDestinationsEvictAndCache(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	testkit.WriteFile0600(t, cfgPath, []byte(`{"inbounds":[]}`))
+	ch, addr, sec, err := telemetry.EnsureConfigTelemetry(cfgPath)
+	if err != nil || !ch || addr != telemetry.DefaultControllerAddr || len(sec) < 16 {
+		t.Fatalf("EnsureConfigTelemetry: ch=%v addr=%q sec=%q err=%v", ch, addr, sec, err)
 	}
-	changed, addr, sec, err := telemetry.EnsureConfigTelemetry(cfgPath)
-	if err != nil || !changed || addr != telemetry.DefaultControllerAddr || len(sec) < 16 {
-		t.Fatalf("EnsureConfigTelemetry = (%v, %q, %q, %v)", changed, addr, sec, err)
+	testkit.AssertPerm0600(t, cfgPath)
+	if ch2, addr2, sec2, err := telemetry.EnsureConfigTelemetry(cfgPath); err != nil || ch2 || addr2 != addr || sec2 != sec {
+		t.Fatalf("idempotent EnsureConfigTelemetry failed: ch2=%v err=%v", ch2, err)
 	}
-	st, err := os.Stat(cfgPath)
-	if err != nil || st.Mode().Perm() != 0600 {
-		t.Fatalf("expected 0600 perm on updated config.json, got %v %v", st, err)
-	}
-	changed2, addr2, sec2, err := telemetry.EnsureConfigTelemetry(cfgPath)
-	if err != nil || changed2 || addr2 != addr || sec2 != sec {
-		t.Fatalf("expected idempotent 2nd EnsureConfigTelemetry, got (%v, %q, %q, %v)", changed2, addr2, sec2, err)
-	}
-}
 
-func TestGetActiveDestinationsAndEvictMismatchedConnections(t *testing.T) {
 	var mu sync.Mutex
 	var deletedIDs []string
-
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test-secret-123456" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -47,56 +38,18 @@ func TestGetActiveDestinationsAndEvictMismatchedConnections(t *testing.T) {
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/connections" {
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"downloadTotal": 12000,
-				"uploadTotal":   3000,
+				"downloadTotal": 12000, "uploadTotal": 3000,
 				"connections": []map[string]any{
-					{
-						"id":       "c1",
-						"upload":   100,
-						"download": 900,
-						"chains":   []string{"DC"},
-						"rule":     "final",
-						"metadata": map[string]any{
-							"type":          "hysteria2",
-							"sourceIP":      "192.0.2.50",
-							"host":          "cdn.example.com",
-							"destinationIP": "198.51.100.10",
-						},
-					},
-					{
-						"id":       "c2",
-						"upload":   200,
-						"download": 1800,
-						"chains":   []string{"DC"},
-						"rule":     "final",
-						"metadata": map[string]any{
-							"type":          "hysteria2",
-							"sourceIP":      "192.0.2.50",
-							"host":          "cdn.example.com",
-							"destinationIP": "198.51.100.10",
-						},
-					},
-					{
-						"id":       "c3",
-						"upload":   50,
-						"download": 500,
-						"chains":   []string{"WARP"},
-						"rule":     "rule_set=rule-reddit",
-						"metadata": map[string]any{
-							"type":          "vless",
-							"sourceIP":      "192.0.2.51",
-							"host":          "www.reddit.com",
-							"destinationIP": "198.51.100.20",
-						},
-					},
+					{"id": "c1", "upload": 100, "download": 900, "chains": []string{"DC"}, "rule": "final", "metadata": map[string]any{"type": "hysteria2", "sourceIP": "192.0.2.50", "host": "cdn.example.com", "destinationIP": "198.51.100.10"}},
+					{"id": "c2", "upload": 200, "download": 1800, "chains": []string{"DC"}, "rule": "final", "metadata": map[string]any{"type": "hysteria2", "sourceIP": "192.0.2.50", "host": "cdn.example.com", "destinationIP": "198.51.100.10"}},
+					{"id": "c3", "upload": 50, "download": 500, "chains": []string{"WARP"}, "rule": "rule_set=rule-reddit", "metadata": map[string]any{"type": "vless", "sourceIP": "192.0.2.51", "host": "www.reddit.com", "destinationIP": "198.51.100.20"}},
 				},
 			})
 			return
 		}
 		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/connections/") {
-			id := strings.TrimPrefix(r.URL.Path, "/connections/")
 			mu.Lock()
-			deletedIDs = append(deletedIDs, id)
+			deletedIDs = append(deletedIDs, strings.TrimPrefix(r.URL.Path, "/connections/"))
 			mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -105,113 +58,60 @@ func TestGetActiveDestinationsAndEvictMismatchedConnections(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ctrlAddr := strings.TrimPrefix(srv.URL, "http://")
-	cfgPath := filepath.Join(t.TempDir(), "config.json")
-	rawCfg, _ := json.Marshal(map[string]any{
-		"experimental": map[string]any{
-			"clash_api": map[string]any{
-				"external_controller": ctrlAddr,
-				"secret":              "test-secret-123456",
-			},
-		},
-	})
-	if err := os.WriteFile(cfgPath, rawCfg, 0600); err != nil {
-		t.Fatal(err)
-	}
+	cPath := filepath.Join(t.TempDir(), "config.json")
+	rawCfg, _ := json.Marshal(map[string]any{"experimental": map[string]any{"clash_api": map[string]any{"external_controller": strings.TrimPrefix(srv.URL, "http://"), "secret": "test-secret-123456"}}})
+	testkit.WriteFile0600(t, cPath, rawCfg)
 
-	collector := telemetry.NewCollector(cfgPath)
+	col := telemetry.NewCollector(cPath)
 	ctx := t.Context()
-
-	groups, err := collector.GetActiveDestinations(ctx, "", "all")
-	if err != nil {
-		t.Fatalf("GetActiveDestinations failed: %v", err)
+	groups, err := col.GetActiveDestinations(ctx, "", "all")
+	if err != nil || len(groups) != 2 || groups[0].Target != "cdn.example.com" || groups[0].RootDomain != "example.com" || groups[0].Connections != 2 || groups[0].TotalBytes != 3000 {
+		t.Fatalf("GetActiveDestinations: %+v err=%v", groups, err)
 	}
-	if len(groups) != 2 {
-		t.Fatalf("expected 2 destination groups, got %d", len(groups))
+	ser, _ := json.Marshal(groups)
+	if strings.Contains(string(ser), "192.0.2.50") || strings.Contains(string(ser), "192.0.2.51") {
+		t.Fatal("client source IP leaked")
 	}
-	if groups[0].Target != "cdn.example.com" || groups[0].RootDomain != "example.com" || groups[0].Connections != 2 || groups[0].TotalBytes != 3000 {
-		t.Fatalf("unexpected top destination group: %+v", groups[0])
+	if warpOnly, err := col.GetActiveDestinations(ctx, "", "WARP"); err != nil || len(warpOnly) != 1 || warpOnly[0].Target != "www.reddit.com" {
+		t.Fatalf("WARP filter: %+v err=%v", warpOnly, err)
 	}
-	serialized, _ := json.Marshal(groups)
-	if strings.Contains(string(serialized), "192.0.2.50") || strings.Contains(string(serialized), "192.0.2.51") {
-		t.Fatal("client source IP must NEVER be exposed in destination group response")
-	}
-
-	warpOnly, err := collector.GetActiveDestinations(ctx, "", "WARP")
-	if err != nil || len(warpOnly) != 1 || warpOnly[0].Target != "www.reddit.com" {
-		t.Fatalf("expected only www.reddit.com for WARP filter, got %+v (err=%v)", warpOnly, err)
+	if evicted, err := col.EvictMismatchedConnections(ctx, func(host, _, _, out string) bool { return strings.HasSuffix(host, "example.com") && out == "Direct" }); err != nil || evicted != 2 || len(deletedIDs) != 2 {
+		t.Fatalf("EvictMismatched: evicted=%d deleted=%v err=%v", evicted, deletedIDs, err)
 	}
 
-	evicted, err := collector.EvictMismatchedConnections(ctx, func(host, dstIP, rule, currentOutbound string) bool {
-		return strings.HasSuffix(host, "example.com") && currentOutbound == "Direct"
-	})
-	if err != nil {
-		t.Fatalf("EvictMismatchedConnections failed: %v", err)
-	}
-	if evicted != 2 || len(deletedIDs) != 2 {
-		t.Fatalf("expected 2 evicted connections (c1, c2), got evicted=%d deletedIDs=%v", evicted, deletedIDs)
-	}
-}
-
-func TestCollector_CachesResolvedConfigAndReloadsOnModify(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sec := r.Header.Get("Authorization")
-		if sec != "Bearer secret-one-123456" && sec != "Bearer secret-two-654321" {
+	// Config cache & modification reload.
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sec := r.Header.Get("Authorization"); sec != "Bearer secret-one-123456" && sec != "Bearer secret-two-654321" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
 		_, _ = w.Write([]byte(`{"uploadTotal":100,"downloadTotal":200,"connections":[]}`))
 	}))
-	defer srv.Close()
-
-	ctrlAddr := strings.TrimPrefix(srv.URL, "http://")
-	cfgPath := filepath.Join(t.TempDir(), "config.json")
-	writeCfg := func(sec string, enabled bool) {
-		t.Helper()
-		payload := map[string]any{"experimental": map[string]any{}}
-		if enabled {
-			payload["experimental"] = map[string]any{
-				"clash_api": map[string]any{
-					"external_controller": ctrlAddr,
-					"secret":              sec,
-				},
-			}
-		}
-		raw, _ := json.Marshal(payload)
-		if err := os.WriteFile(cfgPath, raw, 0600); err != nil {
-			t.Fatal(err)
-		}
+	defer srv2.Close()
+	cPath2 := filepath.Join(t.TempDir(), "config.json")
+	writeCfg := func(s string) {
+		b, _ := json.Marshal(map[string]any{"experimental": map[string]any{"clash_api": map[string]any{"external_controller": strings.TrimPrefix(srv2.URL, "http://"), "secret": s}}})
+		testkit.WriteFile0600(t, cPath2, b)
 	}
-
-	writeCfg("secret-one-123456", true)
-	c := telemetry.NewCollector(cfgPath)
-
+	writeCfg("secret-one-123456")
+	col2 := telemetry.NewCollector(cPath2)
 	for range 20 {
-		snap := c.Collect(t.Context())
-		if !snap.Enabled || !snap.Reachable {
-			t.Fatalf("expected reachable telemetry snapshot, got %+v", snap)
+		if s := col2.Collect(ctx); !s.Enabled || !s.Reachable {
+			t.Fatalf("Collect failed: %+v", s)
 		}
 	}
-	if reads := c.ConfigDiskReads(); reads != 1 {
-		t.Fatalf("expected unchanged config to read/parse disk exactly 1 time across 20 Collect calls, got %d", reads)
+	if col2.ConfigDiskReads() != 1 {
+		t.Fatalf("ConfigDiskReads=%d want 1", col2.ConfigDiskReads())
 	}
-
-	writeCfg("secret-two-654321", true)
-	nowFuture := time.Now().Add(2 * time.Second)
-	_ = os.Chtimes(cfgPath, nowFuture, nowFuture)
-
-	snap2 := c.Collect(t.Context())
-	if !snap2.Enabled || !snap2.Reachable {
-		t.Fatalf("expected reloaded config snapshot to succeed, got %+v", snap2)
+	writeCfg("secret-two-654321")
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(cPath2, future, future)
+	if s := col2.Collect(ctx); !s.Enabled || !s.Reachable || col2.ConfigDiskReads() != 2 {
+		t.Fatalf("reload failed: %+v reads=%d", s, col2.ConfigDiskReads())
 	}
-	if reads := c.ConfigDiskReads(); reads != 2 {
-		t.Fatalf("expected 2 disk reads after config modification, got %d", reads)
-	}
-
-	_ = os.Remove(cfgPath)
-	snap3 := c.Collect(t.Context())
-	if snap3.Enabled {
-		t.Fatalf("expected removed config to report Enabled=false immediately, got %+v", snap3)
+	_ = os.Remove(cPath2)
+	if col2.Collect(ctx).Enabled {
+		t.Fatal("removed config should report Enabled=false")
 	}
 }
 

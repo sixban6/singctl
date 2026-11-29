@@ -1,147 +1,28 @@
 import {
-  AuditAIConfig,
-  AuditAIModelsResponse,
-  AuditAIReview,
-  AuditBlockBatchItem,
-  AuditBlockBatchResult,
-  AuditDeviceAccessResult,
-  AuditDeviceProfile,
-  AuditDeviceProfileAISummary,
-  AuditDeviceProfileRange,
-  AuditFlowRecord,
-  AuditReport,
-  AuditRouteRuleDeleteRequest,
-  AuditRouteRuleResponse,
-  AuditRouteRuleUpsertRequest,
+  AuditAIConfig, AuditAIModelsResponse, AuditAIReview, AuditBlockBatchItem, AuditBlockBatchResult,
+  AuditDeviceAccessResult, AuditDeviceProfile, AuditDeviceProfileAISummary, AuditDeviceProfileRange,
+  AuditFlowRecord, AuditReport, AuditRouteRuleDeleteRequest, AuditRouteRuleResponse, AuditRouteRuleUpsertRequest,
 } from '../types';
-import { clientHttp, request } from './session';
+import { clientHttp, request, sendJson } from './session';
 
 export const auditApi = {
-  getAudit: (qs: URLSearchParams, signal?: AbortSignal) =>
-    request<AuditReport>(`/api/audit?${qs.toString()}`, { timeoutMs: 12000, ...(signal ? { signal } : {}) }),
-
-  downloadAuditCSV: (qs: URLSearchParams, signal?: AbortSignal): Promise<string> =>
-    clientHttp.requestText(`/api/audit?${qs.toString()}`, signal ? { signal } : {}),
-
+  getAudit: (qs: URLSearchParams, signal?: AbortSignal) => request<AuditReport>(`/api/audit?${qs.toString()}`, { timeoutMs: 12000, ...(signal ? { signal } : {}) }),
+  downloadAuditCSV: (qs: URLSearchParams, signal?: AbortSignal): Promise<string> => clientHttp.requestText(`/api/audit?${qs.toString()}`, signal ? { signal } : {}),
   getAuditAIConfig: () => request<AuditAIConfig>('/api/audit/ai-config'),
-
-  saveAuditAIConfig: (payload: { baseUrl: string; apiKey: string; model: string }) =>
-    request<{ ok: boolean; message: string; model: string }>('/api/audit/ai-config', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  fetchAuditAIModels: (payload: { baseUrl: string; apiKey: string }) =>
-    request<AuditAIModelsResponse>('/api/audit/ai-models', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  reviewAuditBatch: (flows: AuditFlowRecord[], force = false) =>
-    request<{ ok: boolean; usedRemote: boolean; results: Record<string, AuditAIReview> }>('/api/audit/ai-review', {
-      method: 'POST',
-      body: JSON.stringify({ flows, force }),
-    }),
-
-  blockAuditTarget: (target: string, sourceIp: string, reason: string) =>
-    request<{ message?: string }>('/api/audit/block', {
-      method: 'POST',
-      body: JSON.stringify({ target, sourceIp, reason }),
-    }),
-
-  blockAuditBatch: (items: AuditBlockBatchItem[]) =>
-    request<AuditBlockBatchResult>('/api/audit/block-batch', {
-      method: 'POST',
-      body: JSON.stringify({ items }),
-    }),
-
-  unblockAuditTarget: (target: string, sourceIp: string) =>
-    request<{ message?: string }>('/api/audit/unblock', {
-      method: 'POST',
-      body: JSON.stringify({ target, sourceIp }),
-    }),
-
-  togglePCDNBlock: (enabled: boolean) =>
-    request<{
-      ok?: boolean;
-      pcdnBlockEnabled?: boolean;
-      target?: string;
-      configSaved?: boolean;
-      singboxSynced?: boolean;
-      killedConnections?: number;
-      message?: string;
-    }>('/api/audit/pcdn-block', {
-      method: 'POST',
-      body: JSON.stringify({ enabled }),
-    }),
-
-  setAuditThrottle: (payload: { target: string; port?: number; rateKbps: number; comment?: string }) =>
-    request<{
-      ok: boolean;
-      action: 'throttled' | 'removed' | string;
-      target: string;
-      port?: number;
-      rateKbps: number;
-      message?: string;
-    }>('/api/audit/throttle', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  whitelistAuditTarget: (action: 'add' | 'remove', target: string) =>
-    request<{ ok: boolean; target: string; whitelist: string[]; message: string }>('/api/audit/whitelist', {
-      method: 'POST',
-      body: JSON.stringify({ action, target }),
-    }),
-
-  closeAuditConnections: (payload: {
-    all?: boolean;
-    connIds?: string[];
-    deviceIp?: string;
-    target?: string;
-    matchSuffix?: boolean;
-    network?: string;
-  }) =>
-    request<{ ok: boolean; closed: number; all: boolean; message: string }>('/api/audit/close-connections', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  setAuditDeviceAccess: (deviceIp: string, allowOverseas: boolean) =>
-    request<AuditDeviceAccessResult>('/api/audit/device-access', {
-      method: 'POST',
-      body: JSON.stringify({ deviceIp, allowOverseas }),
-    }),
-
-  upsertAuditRouteRule: (payload: AuditRouteRuleUpsertRequest) =>
-    request<AuditRouteRuleResponse>('/api/audit/route-rule', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  deleteAuditRouteRule: (payload: AuditRouteRuleDeleteRequest) =>
-    request<AuditRouteRuleResponse>('/api/audit/route-rule', {
-      method: 'DELETE',
-      body: JSON.stringify(payload),
-    }),
-
-  getAuditDeviceProfile: (
-    deviceIp: string,
-    range: AuditDeviceProfileRange = '24h',
-    signal?: AbortSignal,
-  ) =>
-    request<AuditDeviceProfile>(
-      `/api/audit/device-profile?ip=${encodeURIComponent(deviceIp)}&range=${encodeURIComponent(range)}`,
-      { timeoutMs: 8000, ...(signal ? { signal } : {}) },
-    ),
-
-  summarizeAuditDeviceProfile: (
-    deviceIp: string,
-    range: AuditDeviceProfileRange = '24h',
-  ) =>
-    request<AuditDeviceProfileAISummary>('/api/audit/device-profile/ai', {
-      method: 'POST',
-      timeoutMs: 28000,
-      body: JSON.stringify({ deviceIp, range }),
-    }),
+  saveAuditAIConfig: (payload: { baseUrl: string; apiKey: string; model: string }) => sendJson<{ ok: boolean; message: string; model: string }>('POST', '/api/audit/ai-config', payload),
+  fetchAuditAIModels: (payload: { baseUrl: string; apiKey: string }) => sendJson<AuditAIModelsResponse>('POST', '/api/audit/ai-models', payload),
+  reviewAuditBatch: (flows: AuditFlowRecord[], force = false) => sendJson<{ ok: boolean; usedRemote: boolean; results: Record<string, AuditAIReview> }>('POST', '/api/audit/ai-review', { flows, force }),
+  blockAuditTarget: (target: string, sourceIp: string, reason: string) => sendJson<{ message?: string }>('POST', '/api/audit/block', { target, sourceIp, reason }),
+  blockAuditBatch: (items: AuditBlockBatchItem[]) => sendJson<AuditBlockBatchResult>('POST', '/api/audit/block-batch', { items }),
+  unblockAuditTarget: (target: string, sourceIp: string) => sendJson<{ message?: string }>('POST', '/api/audit/unblock', { target, sourceIp }),
+  togglePCDNBlock: (enabled: boolean) => sendJson<{ ok?: boolean; pcdnBlockEnabled?: boolean; target?: string; configSaved?: boolean; singboxSynced?: boolean; killedConnections?: number; message?: string }>('POST', '/api/audit/pcdn-block', { enabled }),
+  setAuditThrottle: (payload: { target: string; port?: number; rateKbps: number; comment?: string }) => sendJson<{ ok: boolean; action: 'throttled' | 'removed' | string; target: string; port?: number; rateKbps: number; message?: string }>('POST', '/api/audit/throttle', payload),
+  whitelistAuditTarget: (action: 'add' | 'remove', target: string) => sendJson<{ ok: boolean; target: string; whitelist: string[]; message: string }>('POST', '/api/audit/whitelist', { action, target }),
+  closeAuditConnections: (payload: { all?: boolean; connIds?: string[]; deviceIp?: string; target?: string; matchSuffix?: boolean; network?: string }) => sendJson<{ ok: boolean; closed: number; all: boolean; message: string }>('POST', '/api/audit/close-connections', payload),
+  setAuditDeviceAccess: (deviceIp: string, allowOverseas: boolean) => sendJson<AuditDeviceAccessResult>('POST', '/api/audit/device-access', { deviceIp, allowOverseas }),
+  upsertAuditRouteRule: (payload: AuditRouteRuleUpsertRequest) => sendJson<AuditRouteRuleResponse>('POST', '/api/audit/route-rule', payload),
+  deleteAuditRouteRule: (payload: AuditRouteRuleDeleteRequest) => sendJson<AuditRouteRuleResponse>('DELETE', '/api/audit/route-rule', payload),
+  getAuditDeviceProfile: (deviceIp: string, range: AuditDeviceProfileRange = '24h', signal?: AbortSignal) =>
+    request<AuditDeviceProfile>(`/api/audit/device-profile?ip=${encodeURIComponent(deviceIp)}&range=${encodeURIComponent(range)}`, { timeoutMs: 8000, ...(signal ? { signal } : {}) }),
+  summarizeAuditDeviceProfile: (deviceIp: string, range: AuditDeviceProfileRange = '24h') => sendJson<AuditDeviceProfileAISummary>('POST', '/api/audit/device-profile/ai', { deviceIp, range }, 28000),
 };

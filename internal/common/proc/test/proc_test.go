@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,77 +16,80 @@ import (
 	"singctl/internal/common/proc"
 )
 
-func TestAcquireLinkLock_ConcurrencyAndStaleRecovery(t *testing.T) {
-	lockPath := filepath.Join(t.TempDir(), "daemon.pid")
+func chk(t *testing.T, ok bool, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Fatal(args...)
+	}
+}
 
-	// Pre-populate stale lock file -> holder not alive -> must auto-recover
-	if err := os.WriteFile(lockPath, []byte("999999"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := proc.AcquireLinkLock(lockPath, []byte("1001"), func() bool { return false }); err != nil {
-		t.Fatalf("expected stale lock recovery, got %v", err)
-	}
+func writeFakeProc(t testing.TB, root string, pid int, comm, state, cmdline string) {
+	t.Helper()
+	dir := filepath.Join(root, strconv.Itoa(pid))
+	_ = os.MkdirAll(dir, 0755)
+	_ = os.WriteFile(filepath.Join(dir, "comm"), []byte(comm+"\n"), 0600)
+	_ = os.WriteFile(filepath.Join(dir, "stat"), []byte(strconv.Itoa(pid)+" ("+comm+") "+state+" 1 1 1\n"), 0600)
+	_ = os.WriteFile(filepath.Join(dir, "cmdline"), []byte(cmdline), 0600)
+}
+
+func TestAcquireLinkLock_And_ProcessLifecycle(t *testing.T) {
+	lockPath, freshLock := filepath.Join(t.TempDir(), "daemon.pid"), filepath.Join(t.TempDir(), "race.pid")
+	_ = os.WriteFile(lockPath, []byte("999999"), 0600)
+	chk(t, proc.AcquireLinkLock(lockPath, []byte("1001"), func() bool { return false }) == nil, "stale recovery")
 	st, err := os.Stat(lockPath)
-	if err != nil || st.Mode().Perm() != 0600 {
-		t.Fatalf("expected 0600 lock file, got %v (%v)", st, err)
-	}
-
-	// Active holder -> must return ErrLockHeld
-	if err := proc.AcquireLinkLock(lockPath, []byte("1002"), func() bool { return true }); !errors.Is(err, proc.ErrLockHeld) {
-		t.Fatalf("expected ErrLockHeld when holder is alive, got %v", err)
-	}
-
-	// High-concurrency race to claim a fresh lock: exactly 1 winner
-	freshLock := filepath.Join(t.TempDir(), "race.pid")
+	chk(t, err == nil && st.Mode().Perm() == 0600 && errors.Is(proc.AcquireLinkLock(lockPath, []byte("1002"), func() bool { return true }), proc.ErrLockHeld), st, err)
 	var winners atomic.Int32
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Go(func() {
-			err := proc.AcquireLinkLock(freshLock, []byte("winner"), func() bool { return true })
-			if err == nil {
+			if proc.AcquireLinkLock(freshLock, []byte("winner"), func() bool { return true }) == nil {
 				winners.Add(1)
 			}
 		})
 	}
 	wg.Wait()
-	if winners.Load() != 1 {
-		t.Fatalf("expected exactly 1 lock winner under contention, got %d", winners.Load())
+	_ = proc.ReadCmdline(os.Getpid())
+	_ = proc.PgrepMatch("definitely-nonexistent-proc-xyz-999")
+	chk(t, winners.Load() == 1 && !proc.IsAlive(0) && !proc.IsAlive(-5) && proc.IsAlive(os.Getpid()), winners.Load())
+	if runtime.GOOS != "windows" {
+		cmd := exec.Command("/bin/sleep", "30")
+		proc.SetDetachedAttr(cmd)
+		chk(t, cmd.SysProcAttr != nil && cmd.Start() == nil, "SetDetachedAttr/Start")
+		pid := cmd.Process.Pid
+		go func() { _ = cmd.Wait() }()
+		chk(t, proc.IsAlive(pid) && proc.TerminateGracefully(pid, 2*time.Second, time.Second) == nil && proc.WaitExit(pid, time.Second), pid)
 	}
 }
 
-func TestIsAlive_SetDetachedAttr_TerminateGracefully_Pgrep(t *testing.T) {
-	if proc.IsAlive(0) || proc.IsAlive(-5) {
-		t.Fatal("non-positive PID must not be alive")
+func BenchmarkPgrepMatch(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = proc.PgrepMatch("definitely-nonexistent-proc-xyz-999")
 	}
-	if !proc.IsAlive(os.Getpid()) {
-		t.Fatal("current process must be alive")
-	}
-	_ = proc.ReadCmdline(os.Getpid())
-	_ = proc.PgrepMatch("definitely-nonexistent-proc-xyz-999")
+}
 
-	if runtime.GOOS == "windows" {
-		return
-	}
+func TestPgrepMatchInProcRoot(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	writeFakeProc(t, root, 101, "sing-box", "Z", "/usr/bin/sing-box\x00run\x00")
+	z := proc.PgrepMatchInProcRoot(root, "sing-box")
+	writeFakeProc(t, root, 202, "sing-box", "S", "/usr/bin/sing-box\x00run\x00")
+	writeFakeProc(t, root, 303, "very-long-daemo", "S", "/usr/bin/very-long-daemon-name\x00--flag\x00")
+	m1, m2 := proc.PgrepMatchInProcRoot(root, "sing-box"), proc.PgrepMatchInProcRoot(root, "very-long-daemon-name")
+	_ = os.RemoveAll(filepath.Join(root, "202"))
+	rm := proc.PgrepMatchInProcRoot(root, "sing-box")
+	writeFakeProc(t, root, 404, "sing-box", "R", "/usr/bin/sing-box\x00")
+	chk(t, !z && m1 && m2 && !rm && proc.PgrepMatchInProcRoot(root, "sing-box"), z, m1, m2, rm)
+}
 
-	cmd := exec.Command("/bin/sleep", "30")
-	proc.SetDetachedAttr(cmd)
-	if cmd.SysProcAttr == nil {
-		t.Fatal("SetDetachedAttr did not populate SysProcAttr")
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	pid := cmd.Process.Pid
-	// Reap child in background so it doesn't stay zombie when killed
-	go func() { _ = cmd.Wait() }()
-
-	if !proc.IsAlive(pid) {
-		t.Fatalf("spawned sleep child pid=%d should be alive", pid)
-	}
-	if err := proc.TerminateGracefully(pid, 2*time.Second, time.Second); err != nil {
-		t.Fatalf("TerminateGracefully failed: %v", err)
-	}
-	if !proc.WaitExit(pid, time.Second) {
-		t.Fatalf("expected pid=%d to exit after TerminateGracefully", pid)
+func BenchmarkPgrepMatchInProcRoot_CachedHit(b *testing.B) {
+	root := b.TempDir()
+	writeFakeProc(b, root, 202, "sing-box", "S", "/usr/bin/sing-box\x00")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if !proc.PgrepMatchInProcRoot(root, "sing-box") {
+			b.Fatal("expected match")
+		}
 	}
 }

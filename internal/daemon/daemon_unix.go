@@ -16,7 +16,6 @@ func detachExecCmd(cmd *exec.Cmd) {
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 }
-
 func installReloadSignal(onReload func()) {
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGHUP)
@@ -28,7 +27,6 @@ func installReloadSignal(onReload func()) {
 		}
 	}()
 }
-
 func notifyPidReload(pid int) bool {
 	if pid <= 0 {
 		return false

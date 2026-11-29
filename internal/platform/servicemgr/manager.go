@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -21,7 +22,6 @@ const (
 	defaultProbeTimeout  = execx.DefaultProbeTimeout
 )
 
-// InitKind 描述当前宿主机的进程管理体系类型。
 type InitKind string
 
 const (
@@ -30,35 +30,42 @@ const (
 	InitProcd   InitKind = "procd"
 )
 
-// HostInfo 汇总当前宿主机的系统平台与初始化系统识别结果。
 type HostInfo struct {
 	OS        string
 	IsOpenWrt bool
 	Kind      InitKind
 }
 
-// CmdRunner 复用 common/execx.Runner 类型别名，保持全部消费侧与测试替身 100% 零改动兼容。
-type CmdRunner = execx.Runner
+type (
+	CmdRunner     = execx.Runner
+	DefaultRunner = execx.DefaultRunner
+)
 
-// DefaultRunner 复用 common/execx.DefaultRunner。
-type DefaultRunner = execx.DefaultRunner
-
-func activeRunner(runner CmdRunner) CmdRunner {
-	return execx.Active(runner)
+func wrapCmdErr(op string, out []byte, err error) error {
+	if msg := strings.TrimSpace(string(out)); msg != "" {
+		return fmt.Errorf("%s: %w (%s)", op, err, msg)
+	}
+	return fmt.Errorf("%s: %w", op, err)
 }
 
-// UnitSpec 描述一个托管守护服务在 systemd 与 OpenWrt procd 下的部署单元规格。
+func writeUnitFile(path, body, dirErrLabel string, perm os.FileMode) error {
+	if dir := filepath.Dir(path); dir != "" {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return fmt.Errorf("%s %s: %w", dirErrLabel, dir, err)
+		}
+	}
+	if err := os.WriteFile(path, []byte(body), perm); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	return nil
+}
+
 type UnitSpec struct {
-	Name        string
-	SystemdPath string
-	SystemdBody string
-	ProcdPath   string
-	ProcdBody   string
-	Env         map[string]string
-	BootOnly    bool // true 时 InstallUnit 仅写入单元并 enable，不立即触发 restart
+	Name, SystemdPath, SystemdBody, ProcdPath, ProcdBody string
+	Env                                                  map[string]string
+	BootOnly                                             bool
 }
 
-// Manager 定义极薄跨平台宿主服务启停与单元托管接口。
 type Manager interface {
 	Kind() InitKind
 	Start(ctx context.Context, name string) error
@@ -77,7 +84,6 @@ type Manager interface {
 
 var unitNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.@-]*$`)
 
-// ValidateUnitName 严格校验服务名称合法性，拒绝路径穿越、前导短横线参数注入与 Shell 元字符。
 func ValidateUnitName(name string) error {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" || trimmed != name || strings.Contains(trimmed, "..") || !unitNameRe.MatchString(trimmed) {
@@ -86,18 +92,10 @@ func ValidateUnitName(name string) error {
 	return nil
 }
 
-// IsOpenWrt 判断当前宿主机是否运行 OpenWrt / ImmortalWrt 固件系统（委托 common/sysinfo）。
-func IsOpenWrt() bool {
-	return sysinfo.IsOpenWrt()
-}
+func IsOpenWrt() bool { return sysinfo.IsOpenWrt() }
 
-// DetectHost 识别当前宿主机的平台类型与初始化管理器。
 func DetectHost() HostInfo {
-	info := HostInfo{
-		OS:        runtime.GOOS,
-		IsOpenWrt: IsOpenWrt(),
-		Kind:      InitUnknown,
-	}
+	info := HostInfo{OS: runtime.GOOS, IsOpenWrt: IsOpenWrt(), Kind: InitUnknown}
 	if runtime.GOOS != "linux" {
 		return info
 	}
@@ -115,7 +113,6 @@ func DetectHost() HostInfo {
 	return info
 }
 
-// Detect 根据当前宿主机环境自动构建适配的宿主服务管理器；runner 为 nil 时使用 DefaultRunner。
 func Detect(runner CmdRunner) Manager {
 	host := DetectHost()
 	switch host.Kind {
@@ -131,20 +128,12 @@ func Detect(runner CmdRunner) Manager {
 	}
 }
 
-// NoopManager 用于非 Linux 桌面或无服务管理器环境的安全空操作实现。
-type NoopManager struct {
-	osName string
-}
+type NoopManager struct{ osName string }
 
-// NewNoop 创建非受管平台空实现管理器。
-func NewNoop() *NoopManager {
-	return &NoopManager{osName: cmp.Or(runtime.GOOS, "unknown")}
-}
-
+func NewNoop() *NoopManager { return &NoopManager{osName: cmp.Or(runtime.GOOS, "unknown")} }
 func (n *NoopManager) unsupportedErr(action, name string) error {
 	return fmt.Errorf("service %s for %q is unsupported on host OS %s", action, name, n.osName)
 }
-
 func (n *NoopManager) Kind() InitKind { return InitUnknown }
 func (n *NoopManager) Start(_ context.Context, name string) error {
 	return n.unsupportedErr("start", name)
@@ -167,7 +156,7 @@ func (n *NoopManager) Enable(_ context.Context, name string) error {
 func (n *NoopManager) Disable(_ context.Context, name string) error {
 	return n.unsupportedErr("disable", name)
 }
-func (n *NoopManager) DaemonReload(context.Context) error    { return nil }
+func (n *NoopManager) DaemonReload(context.Context) error     { return nil }
 func (n *NoopManager) IsActive(context.Context, string) bool  { return false }
 func (n *NoopManager) IsEnabled(context.Context, string) bool { return false }
 func (n *NoopManager) InstallUnit(_ context.Context, s UnitSpec) error {

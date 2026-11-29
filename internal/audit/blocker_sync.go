@@ -1,31 +1,40 @@
-// 文件职责：负责审计黑名单对 AdGuard Home DNS 层与 sing-box 路由层的原子同步，以及 Clash 存量活跃连接匹配掐断。
+// 文件职责：负责审计黑名单对 DNS 层与 sing-box 路由层的原子同步、规则集整包导入解析校验及 Clash 存量连接匹配掐断。
 package audit
 
 import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
-	"strings"
-
+	"os/exec"
+	"path/filepath"
 	"singctl/internal/adguard"
+	"singctl/internal/common/fsx"
+	"singctl/internal/common/netx"
 	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/localdns"
 	"singctl/internal/platform/servicemgr"
 	"singctl/internal/singbox"
+	"singctl/internal/singbox/clashapi"
+	"slices"
+	"strings"
+	"time"
 )
 
 func (e *Enforcer) killMatchingBuiltinPCDNConnections(ctx context.Context) int {
 	var parsed DecompiledSRS
-	if err := json.Unmarshal(singbox.BuiltinPCDNRuleSetJSON(), &parsed); err != nil {
+	if json.Unmarshal(singbox.BuiltinPCDNRuleSetJSON(), &parsed) != nil {
 		return 0
 	}
 	return e.killMatchingRuleSetConnections(ctx, &parsed, "")
 }
-
 func hasActiveBuiltinPCDNRuleSet(rawBytes []byte) bool {
 	var root struct {
 		DNS *struct {
@@ -36,27 +45,21 @@ func hasActiveBuiltinPCDNRuleSet(rawBytes []byte) bool {
 			Rules   []map[string]any `json:"rules"`
 		} `json:"route"`
 	}
-	if err := json.Unmarshal(rawBytes, &root); err != nil {
+	if json.Unmarshal(rawBytes, &root) != nil {
 		return false
 	}
-
 	hasDef := false
 	for _, rs := range root.Route.RuleSet {
-		tag, _ := rs["tag"].(string)
-		if tag != singbox.BuiltinPCDNRuleSetTag {
+		if tag, _ := rs["tag"].(string); tag != singbox.BuiltinPCDNRuleSetTag {
 			continue
 		}
-		typ, _ := rs["type"].(string)
-		switch typ {
+		switch typ, _ := rs["type"].(string); typ {
 		case "local":
-			pathStr, _ := rs["path"].(string)
-			if pathStr != "" && singbox.IsBuiltinPCDNRuleSetFileCurrent(pathStr) {
-				hasDef = true
-			}
+			hasDef = rs["path"] != "" && singbox.IsBuiltinPCDNRuleSetFileCurrent(rs["path"].(string))
 		case "inline":
-			if rulesArr, ok := rs["rules"].([]any); ok && len(rulesArr) > 0 {
-				if firstRule, ok := rulesArr[0].(map[string]any); ok {
-					if ds, ok := firstRule["domain_suffix"].([]any); ok && len(ds) == len(singbox.BuiltinPCDNDomainSuffixes) {
+			if arr, ok := rs["rules"].([]any); ok && len(arr) > 0 {
+				if first, ok := arr[0].(map[string]any); ok {
+					if ds, ok := first["domain_suffix"].([]any); ok && len(ds) == len(singbox.BuiltinPCDNDomainSuffixes) {
 						hasDef = true
 					}
 				}
@@ -66,11 +69,9 @@ func hasActiveBuiltinPCDNRuleSet(rawBytes []byte) bool {
 	if !hasDef {
 		return false
 	}
-
 	ruleMatchesBuiltin := func(rules []map[string]any) bool {
 		for _, r := range rules {
-			act, _ := r["action"].(string)
-			if act != "reject" {
+			if act, _ := r["action"].(string); act != "reject" {
 				continue
 			}
 			if _, hasSrc := r["source_ip_cidr"]; hasSrc {
@@ -82,130 +83,280 @@ func hasActiveBuiltinPCDNRuleSet(rawBytes []byte) bool {
 					return true
 				}
 			case []any:
-				for _, item := range rs {
-					if s, ok := item.(string); ok && s == singbox.BuiltinPCDNRuleSetTag {
-						return true
-					}
+				if slices.Contains(rs, any(singbox.BuiltinPCDNRuleSetTag)) {
+					return true
 				}
 			}
 		}
 		return false
 	}
-
-	if !ruleMatchesBuiltin(root.Route.Rules) {
-		return false
-	}
-	if root.DNS != nil && !ruleMatchesBuiltin(root.DNS.Rules) {
-		return false
-	}
-	return true
+	return ruleMatchesBuiltin(root.Route.Rules) && (root.DNS == nil || ruleMatchesBuiltin(root.DNS.Rules))
 }
 
-// DNSBlockSyncOptions 描述审计黑名单同步至双引擎本地 DNS 时可显式注入的路径与服务管理依赖。
 type DNSBlockSyncOptions struct {
-	ConfigPath         string
-	AdGuardBinPath     string
-	AdGuardConfigPath  string
-	SmartDNSBinPath    string
-	SmartDNSConfigFile string
-	SmartDNSRulesDir   string
-	ServiceMgr         servicemgr.Manager
+	ConfigPath, AdGuardBinPath, AdGuardConfigPath         string
+	SmartDNSBinPath, SmartDNSConfigFile, SmartDNSRulesDir string
+	ServiceMgr                                            servicemgr.Manager
 }
 
-// SyncDNSBlockRulesForEngine 按当前活跃本地 DNS 引擎（smartdns / adguard）路由同步审计封禁列表。
-func SyncDNSBlockRulesForEngine(
-	ctx context.Context,
-	cfg *config.Config,
-	opts DNSBlockSyncOptions,
-	blocks []config.BlockRule,
-) (bool, string, error) {
+func SyncDNSBlockRulesForEngine(ctx context.Context, cfg *config.Config, opts DNSBlockSyncOptions, blocks []config.BlockRule) (bool, string, error) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-
 	configured := cfg.DNS.GetEngine()
-	// 兼容既有基于临时 AdGuardHome.yaml 路径的单测场景：未显式指定 smartdns 且注入了自定义 aghConfigPath 时沿用直写 YAML
-	if configured != constant.DNSEngineSmartDNS &&
-		opts.AdGuardConfigPath != "" && opts.AdGuardConfigPath != constant.AdGuardConfigFile {
+	tryDirectAGHYAML := func() (bool, string, error) {
 		if _, err := os.Stat(opts.AdGuardConfigPath); err == nil {
 			_, syncErr := adguard.SyncUserBlockRulesYAML(opts.AdGuardConfigPath, blocks)
 			return syncErr == nil, "yaml_file", syncErr
 		}
-		if configured == constant.DNSEngineAdGuard {
-			return false, "not_installed", nil
+		return false, "not_installed", nil
+	}
+	if configured != constant.DNSEngineSmartDNS && opts.AdGuardConfigPath != "" && opts.AdGuardConfigPath != constant.AdGuardConfigFile {
+		if ok, mode, err := tryDirectAGHYAML(); ok || err != nil || configured == constant.DNSEngineAdGuard {
+			return ok, mode, err
 		}
 	}
-
 	reg := localdns.NewRegistry(cfg, localdns.EngineDeps{
-		ConfigPath:         opts.ConfigPath,
-		AdGuardBinPath:     opts.AdGuardBinPath,
-		AdGuardConfigPath:  opts.AdGuardConfigPath,
-		SmartDNSBinPath:    opts.SmartDNSBinPath,
-		SmartDNSConfigFile: opts.SmartDNSConfigFile,
-		SmartDNSRulesDir:   opts.SmartDNSRulesDir,
-		ServiceMgr:         opts.ServiceMgr,
+		ConfigPath: opts.ConfigPath, AdGuardBinPath: opts.AdGuardBinPath, AdGuardConfigPath: opts.AdGuardConfigPath,
+		SmartDNSBinPath: opts.SmartDNSBinPath, SmartDNSConfigFile: opts.SmartDNSConfigFile,
+		SmartDNSRulesDir: opts.SmartDNSRulesDir, ServiceMgr: opts.ServiceMgr,
 	})
-
+	var eng localdns.Engine
 	switch configured {
 	case constant.DNSEngineSmartDNS:
-		eng, ok := reg.Get(constant.DNSEngineSmartDNS)
-		if !ok {
-			return false, "not_installed", nil
-		}
-		return eng.SyncBlockRules(ctx, blocks)
+		eng, _ = reg.Get(constant.DNSEngineSmartDNS)
 	case constant.DNSEngineAdGuard:
 		if opts.AdGuardConfigPath != "" && opts.AdGuardConfigPath != constant.AdGuardConfigFile {
-			if _, err := os.Stat(opts.AdGuardConfigPath); err == nil {
-				_, syncErr := adguard.SyncUserBlockRulesYAML(opts.AdGuardConfigPath, blocks)
-				return syncErr == nil, "yaml_file", syncErr
-			}
-			return false, "not_installed", nil
+			return tryDirectAGHYAML()
 		}
 		return adguard.NewManager(cfg, opts.ConfigPath).SyncBlockRules(ctx, blocks)
 	default:
-		active := reg.ActiveEngine()
-		if active == nil || !active.IsInstalled() {
-			return false, "not_installed", nil
+		if active := reg.ActiveEngine(); active != nil && active.IsInstalled() {
+			eng = active
 		}
-		return active.SyncBlockRules(ctx, blocks)
 	}
+	if eng == nil {
+		return false, "not_installed", nil
+	}
+	return eng.SyncBlockRules(ctx, blocks)
 }
-
-func (e *Enforcer) syncDNSLayer(ctx context.Context, blocks []config.BlockRule) (bool, string, error) {
-	return SyncDNSBlockRulesForEngine(ctx, e.cfg, DNSBlockSyncOptions{
-		ConfigPath:        e.configPath,
-		AdGuardConfigPath: cmp.Or(e.aghConfigPath, constant.AdGuardConfigFile),
-	}, blocks)
-}
-
-// syncSingBoxLayer 遵循规则 02（两阶段原子切换 + 预校验 + 自动回滚）：
-// 在校验通过后原子替换主配置（及存在时的沙盒运行时配置）并发送 SIGHUP 热重载。
-func (e *Enforcer) syncSingBoxLayer(ctx context.Context, oldBlocks, newBlocks []config.BlockRule) (bool, error) {
-	if e.sbConfigPath == "" {
+func (e *Enforcer) syncSingBoxWith(ctx context.Context, tag string, ignoreNotExist bool, transform func(string) (string, error)) (bool, error) {
+	if strings.TrimSpace(e.sbConfigPath) == "" {
 		return false, nil
 	}
 	rawBytes, err := os.ReadFile(e.sbConfigPath)
 	if err != nil {
+		if ignoreNotExist && os.IsNotExist(err) {
+			return false, nil
+		}
 		return false, err
 	}
-
-	updatedJSON, err := singbox.SyncBlockRulesInConfigJSON(string(rawBytes), oldBlocks, newBlocks)
+	updatedJSON, err := transform(string(rawBytes))
 	if err != nil {
 		return false, err
 	}
-
-	if err := singbox.ApplyLiveSingBoxConfig(ctx, e.sbConfigPath, e.sbWorkConfigPath, updatedJSON, "audit"); err != nil {
+	if err := singbox.ApplyLiveSingBoxConfig(ctx, e.sbConfigPath, e.sbWorkConfigPath, updatedJSON, tag); err != nil {
 		return false, err
 	}
 	if baseRaw, bErr := singbox.LoadBaseSnapshot(e.sbConfigPath); bErr == nil && strings.TrimSpace(baseRaw) != "" {
-		if updatedBase, uErr := singbox.SyncBlockRulesInConfigJSON(baseRaw, oldBlocks, newBlocks); uErr == nil {
+		if updatedBase, uErr := transform(baseRaw); uErr == nil {
 			_ = singbox.SaveBaseSnapshot(e.sbConfigPath, updatedBase)
 		}
 	}
 	return true, nil
 }
+func (e *Enforcer) syncSingBoxLayer(ctx context.Context, oldBlocks, newBlocks []config.BlockRule) (bool, error) {
+	return e.syncSingBoxWith(ctx, "audit", false, func(raw string) (string, error) { return singbox.SyncBlockRulesInConfigJSON(raw, oldBlocks, newBlocks) })
+}
 
-// killMatchingConnections 遍历 Clash API /connections，将所有命中被拉黑目标的存量活跃连接立即调用 DELETE /connections/{id} 斩断。
+type RuleSetImportSpec struct{ Tag, SourceURL, NormSource, DisplaySource string }
+
+func ParseRuleSetImportSpec(rawInput, customTag, rawSourceIP string) (RuleSetImportSpec, error) {
+	rawInput = strings.TrimSpace(rawInput)
+	if rawInput == "" {
+		return RuleSetImportSpec{}, fmt.Errorf("规则集地址不能为空")
+	}
+	normSource, displaySource, err := normalizeSourceOpt(rawSourceIP)
+	if err != nil {
+		return RuleSetImportSpec{}, err
+	}
+	var tag, sourceURL string
+	if strings.HasPrefix(strings.ToLower(rawInput), "ruleset:") {
+		tag = singbox.SanitizeRuleSetTag(rawInput[len("ruleset:"):])
+		if singbox.IsBuiltinPCDNTag(tag) {
+			tag = singbox.BuiltinPCDNRuleSetTag
+		}
+	} else {
+		u, uErr := url.Parse(rawInput)
+		if uErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return RuleSetImportSpec{}, fmt.Errorf("无效的规则集 URL: %q (需以 http:// 或 https:// 开头)", rawInput)
+		}
+		sourceURL, tag = rawInput, singbox.SanitizeRuleSetTag(cmp.Or(strings.TrimSpace(customTag), filepath.Base(u.Path)))
+		if tag != "" && !strings.HasPrefix(tag, "geosite-") && !strings.HasPrefix(tag, "geoip-") && !strings.HasPrefix(tag, "block-") {
+			tag = "block-" + tag
+		}
+	}
+	if tag == "" {
+		return RuleSetImportSpec{}, fmt.Errorf("无法从输入提取有效的规则集标识: %q", rawInput)
+	}
+	return RuleSetImportSpec{Tag: tag, SourceURL: sourceURL, NormSource: normSource, DisplaySource: displaySource}, nil
+}
+func (e *Enforcer) FetchRuleSetPayload(ctx context.Context, spec RuleSetImportSpec, dstSRSPath string) ([]byte, error) {
+	if spec.Tag == singbox.BuiltinPCDNRuleSetTag {
+		return singbox.BuiltinPCDNRuleSetJSON(), nil
+	}
+	if spec.SourceURL != "" {
+		mirrorURL, client, lastErr := "", &http.Client{Timeout: 12 * time.Second}, error(nil)
+		if e != nil && e.cfg != nil {
+			mirrorURL = e.cfg.GitHub.MirrorURL
+		}
+		if e != nil && e.httpClient != nil {
+			client = e.httpClient
+		}
+		for _, cand := range netx.BuildGitHubDownloadCandidates(spec.SourceURL, mirrorURL) {
+			req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, cand, nil)
+			if rErr != nil {
+				lastErr = rErr
+				continue
+			}
+			resp, doErr := client.Do(req)
+			if doErr != nil {
+				lastErr = doErr
+				continue
+			}
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && readErr == nil && len(body) > 12 {
+				return body, nil
+			}
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
+		if localBytes, err := os.ReadFile(dstSRSPath); err == nil && len(localBytes) > 16 {
+			return localBytes, nil
+		}
+		return nil, fmt.Errorf("下载规则集失败 (%s): %v", spec.SourceURL, lastErr)
+	}
+	localBytes, err := os.ReadFile(dstSRSPath)
+	if err != nil || len(localBytes) <= 16 {
+		return nil, fmt.Errorf("本地未找到规则集文件 %s，请提供完整的 .srs / .json 下载 URL", dstSRSPath)
+	}
+	return localBytes, nil
+}
+func runSingBoxRuleSetCmd(ctx context.Context, sbBin, action, tmpExt string, rawData []byte, outFile string) ([]byte, error) {
+	inPath := filepath.Join(os.TempDir(), fmt.Sprintf("singctl-rs-%d.%s", time.Now().UnixNano(), tmpExt))
+	_ = os.WriteFile(inPath, rawData, 0600)
+	defer os.Remove(inPath)
+	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cmdCtx, sbBin, "rule-set", action, inPath, "-o", outFile).CombinedOutput()
+	if err != nil {
+		return out, err
+	}
+	if outFile != "/dev/stdout" {
+		b, _ := os.ReadFile(outFile)
+		_ = os.Remove(outFile)
+		return b, nil
+	}
+	return out, nil
+}
+func compileOrDecompileRuleSet(ctx context.Context, rawData []byte, sbBin string) (srsBytes []byte, parsed DecompiledSRS, isJSON bool, err error) {
+	if strings.HasPrefix(strings.TrimSpace(string(rawData)), "{") {
+		if json.Unmarshal(rawData, &parsed) != nil || len(parsed.Rules) == 0 {
+			return nil, DecompiledSRS{}, true, fmt.Errorf("无效的 sing-box 源码规则集 JSON 格式")
+		}
+		if sbBin == "" {
+			return append([]byte("SRS\x02"), rawData...), parsed, true, nil
+		}
+		outFile := filepath.Join(os.TempDir(), fmt.Sprintf("singctl-rs-%d.srs", time.Now().UnixNano()))
+		srsBytes, compErr := runSingBoxRuleSetCmd(ctx, sbBin, "compile", "json", rawData, outFile)
+		if compErr != nil {
+			_ = os.Remove(outFile)
+			return nil, DecompiledSRS{}, true, fmt.Errorf("编译 JSON 规则集为 .srs 失败: %v (%s)", compErr, strings.TrimSpace(string(srsBytes)))
+		}
+		return srsBytes, parsed, true, nil
+	}
+	if strings.HasPrefix(string(rawData), "SRS") || strings.HasPrefix(string(rawData), "RULE") {
+		if sbBin != "" {
+			if out, decErr := runSingBoxRuleSetCmd(ctx, sbBin, "decompile", "srs", rawData, "/dev/stdout"); decErr == nil && len(out) > 0 {
+				_ = json.Unmarshal(out, &parsed)
+			}
+		}
+		return rawData, parsed, false, nil
+	}
+	return nil, DecompiledSRS{}, false, fmt.Errorf("不支持的规则集文件格式（仅支持 sing-box 二进制 .srs 或源码 .json 规则集）")
+}
+func ValidateDecompiledRuleSetSafety(cfg *config.Config, tag string, parsed *DecompiledSRS) (ruleCount int, samples []string, err error) {
+	if parsed == nil {
+		return 0, nil, nil
+	}
+	addSample := func(s string) {
+		if len(samples) < 8 && !slices.Contains(samples, s) {
+			samples = append(samples, s)
+		}
+	}
+	for _, r := range parsed.Rules {
+		for _, d := range append(slices.Clone(r.Domain), r.DomainSuffix...) {
+			if d = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(d)), "."); d != "" {
+				if _, _, safeErr := ValidateTargetSafety(cfg, d); safeErr != nil {
+					return 0, nil, fmt.Errorf("规则集安全校验未通过 (%s): %w", tag, safeErr)
+				}
+				ruleCount++
+				addSample(d)
+			}
+		}
+		for _, kw := range r.DomainKeyword {
+			if kw = strings.TrimSpace(kw); kw != "" {
+				ruleCount++
+				addSample("kw:" + kw)
+			}
+		}
+		for _, cidr := range r.IPCIDR {
+			if cidr = strings.TrimSpace(cidr); cidr != "" {
+				if _, _, safeErr := validateTargetSafety(cfg, cidr, false); safeErr != nil {
+					return 0, nil, fmt.Errorf("规则集安全校验未通过 (%s): %w", tag, safeErr)
+				}
+				ruleCount++
+				addSample(cidr)
+			}
+		}
+	}
+	return ruleCount, samples, nil
+}
+func persistImportedRuleSetFiles(ruleSetDir, dstSRSPath string, spec RuleSetImportSpec, srsBytes []byte, isJSON bool, parsed *DecompiledSRS) error {
+	if err := fsx.WriteAtomic(dstSRSPath, srsBytes, 0644); err != nil {
+		return fmt.Errorf("保存规则集文件失败: %w", err)
+	}
+	if spec.SourceURL != "" && !isJSON {
+		singbox.RecordRuleSetManifest(ruleSetDir, spec.Tag, spec.SourceURL, "binary")
+	}
+	if summaryBytes, err := json.Marshal(parsed); err == nil {
+		_ = fsx.WriteAtomic0600(blockedRuleSetSummaryPath(spec.Tag), summaryBytes)
+	}
+	return nil
+}
+func (e *Enforcer) killConnectionsMatching(ctx context.Context, sourcePlain string, matchFn func(host, destIP string) bool) int {
+	if e == nil || matchFn == nil || len(e.clashEndpoints) == 0 {
+		return 0
+	}
+	cli, killed := clashapi.NewClient(clashapi.Options{RequestTimeout: 2 * time.Second, HTTPClient: e.httpClient}), 0
+	for _, ep := range e.clashEndpoints {
+		parsed, err := cli.ConnectionsAt(ctx, ep, e.clashSecret)
+		if err != nil {
+			continue
+		}
+		for _, conn := range parsed.Connections {
+			if sourcePlain != "" && strings.TrimSpace(conn.Metadata.SourceIP) != sourcePlain {
+				continue
+			}
+			host := strings.ToLower(cmp.Or(strings.TrimSpace(conn.Metadata.SniffHost), strings.TrimSpace(conn.Metadata.Host)))
+			if matchFn(host, strings.TrimSpace(conn.Metadata.DestinationIP)) && cli.CloseConnectionAt(ctx, ep, e.clashSecret, conn.ID) == nil {
+				killed++
+			}
+		}
+		break
+	}
+	return killed
+}
 func (e *Enforcer) killMatchingConnections(ctx context.Context, targetPlain, sourcePlain string) int {
 	targetPrefix, targetIsIPPrefix := parseAuditIPPrefix(targetPlain)
 	return e.killConnectionsMatching(ctx, sourcePlain, func(host, destIP string) bool {
@@ -213,59 +364,45 @@ func (e *Enforcer) killMatchingConnections(ctx context.Context, targetPlain, sou
 			return true
 		}
 		if targetIsIPPrefix {
-			if addr, parseErr := netip.ParseAddr(destIP); parseErr == nil {
-				return targetPrefix.Contains(addr.Unmap())
-			}
-			if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
-				return targetPrefix.Contains(addr.Unmap())
+			for _, cand := range []string{destIP, host} {
+				if addr, err := netip.ParseAddr(cand); err == nil && targetPrefix.Contains(addr.Unmap()) {
+					return true
+				}
 			}
 		}
 		return false
 	})
 }
-
 func matchDecompiledRuleSet(parsed *DecompiledSRS, host, destIP string) bool {
 	if parsed == nil {
 		return false
 	}
-	host = strings.ToLower(strings.TrimSpace(host))
-	destIP = strings.TrimSpace(destIP)
+	host, destIP = strings.ToLower(strings.TrimSpace(host)), strings.TrimSpace(destIP)
 	parsedIP := net.ParseIP(destIP)
 	if parsedIP == nil && net.ParseIP(host) != nil {
 		parsedIP = net.ParseIP(host)
 	}
-
 	for _, r := range parsed.Rules {
-		if host != "" {
-			for _, d := range r.Domain {
-				if strings.EqualFold(host, strings.TrimSpace(d)) {
-					return true
-				}
-			}
-			for _, ds := range r.DomainSuffix {
+		if host != "" && (slices.ContainsFunc(r.Domain, func(d string) bool { return strings.EqualFold(host, strings.TrimSpace(d)) }) ||
+			slices.ContainsFunc(r.DomainSuffix, func(ds string) bool {
 				s := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ds), "."))
-				if s != "" && (host == s || strings.HasSuffix(host, "."+s)) {
-					return true
-				}
-			}
-			for _, kw := range r.DomainKeyword {
+				return s != "" && (host == s || strings.HasSuffix(host, "."+s))
+			}) ||
+			slices.ContainsFunc(r.DomainKeyword, func(kw string) bool {
 				k := strings.ToLower(strings.TrimSpace(kw))
-				if k != "" && strings.Contains(host, k) {
-					return true
-				}
-			}
+				return k != "" && strings.Contains(host, k)
+			})) {
+			return true
 		}
-		if parsedIP != nil {
-			for _, cidr := range r.IPCIDR {
-				if _, ipNet, err := net.ParseCIDR(strings.TrimSpace(cidr)); err == nil && ipNet != nil && ipNet.Contains(parsedIP) {
-					return true
-				}
-			}
+		if parsedIP != nil && slices.ContainsFunc(r.IPCIDR, func(cidr string) bool {
+			_, ipNet, err := net.ParseCIDR(strings.TrimSpace(cidr))
+			return err == nil && ipNet != nil && ipNet.Contains(parsedIP)
+		}) {
+			return true
 		}
 	}
 	return false
 }
-
 func loadBlockedRuleSetSummary(tag string) *DecompiledSRS {
 	data, err := os.ReadFile(blockedRuleSetSummaryPath(tag))
 	if err != nil || len(data) == 0 {
@@ -277,12 +414,9 @@ func loadBlockedRuleSetSummary(tag string) *DecompiledSRS {
 	}
 	return &parsed
 }
-
 func (e *Enforcer) killMatchingRuleSetConnections(ctx context.Context, parsed *DecompiledSRS, sourcePlain string) int {
 	if parsed == nil || len(parsed.Rules) == 0 {
 		return 0
 	}
-	return e.killConnectionsMatching(ctx, sourcePlain, func(host, destIP string) bool {
-		return matchDecompiledRuleSet(parsed, host, destIP)
-	})
+	return e.killConnectionsMatching(ctx, sourcePlain, func(host, destIP string) bool { return matchDecompiledRuleSet(parsed, host, destIP) })
 }
