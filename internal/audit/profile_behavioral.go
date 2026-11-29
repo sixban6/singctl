@@ -416,8 +416,9 @@ func computeBehavioralInsights(
 	// 3. 生物钟、睡眠推算与工作日 vs 周末分析
 	computeCircadianAndDrift(rep, sortedMins, hist, ip, mac, now, loc)
 
-	// 4. 六维雷达与综合侧写代号
+	// 4. 六维雷达、综合侧写代号与全方位人口学/人格深度侧写
 	computeRadarAndCodename(rep)
+	computeDeepPersonaProfile(rep)
 }
 
 func cosineSim24(a, b [24]int) float64 {

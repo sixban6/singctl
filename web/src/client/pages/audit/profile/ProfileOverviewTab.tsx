@@ -4,6 +4,7 @@ import { Badge, Button, InfoBanner, StatTile, formatBytes as fmtBytes } from '..
 import {
   AuditDeviceProfile, AuditDeviceProfileAISummary, AuditDeviceProfileSuggestion,
 } from '../../../types';
+import { ProfileDeepPersonaCard } from './ProfileDeepPersonaCard';
 import { ProfileRadarChart } from './ProfileRadarChart';
 import { CATEGORY_COLORS, fmtLiveBps, formatDwellMinutes } from './profileUtils';
 
@@ -67,6 +68,9 @@ export const ProfileOverviewTab: React.FC<{
           ))}
         </div>
       )}
+
+      {/* 全方位人口学、社会角色与人格侧写档案 */}
+      <ProfileDeepPersonaCard persona={profile.deepPersona} />
 
       {/* 行为标签条 */}
       <div className="rounded-xl bg-surface2/45 border border-subtle p-3 flex flex-wrap items-center gap-1.5">

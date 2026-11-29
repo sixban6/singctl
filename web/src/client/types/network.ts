@@ -95,6 +95,7 @@ export interface TailscaleP2PRuntimeSnapshot {
 }
 export interface TailscaleP2PReport {
   supported: boolean; isOpenWrt: boolean; fw4Available: boolean; ujailAvailable: boolean; daemonRunning: boolean;
+  webuiFallbackActive?: boolean;
   tailscaleRunning: boolean; defaultLanCidr?: string; openPinholes: number; openPinholeIPs?: string[];
   config: TailscaleP2PAssistConfig; runtime: TailscaleP2PRuntimeSnapshot; peers?: TailscaleP2PPeerView[];
   ok?: boolean; appliedLive?: boolean; applyMode?: string; message?: string;

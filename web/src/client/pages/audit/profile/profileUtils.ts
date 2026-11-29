@@ -97,7 +97,7 @@ export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditD
     `- **统计周期**：${rangeName}（生成时间：${prof.generatedAt}）`,
     `- **侧写代号**：${prof.codename || '常规终端'}`,
     `- **设备指纹**：${prof.fingerprint?.vendor || '未知厂商'} · ${prof.fingerprint?.osFamily || '未知系统'} · ${prof.fingerprint?.formFactor || prof.deviceRole}${prof.deviceMac ? ` · MAC \`${prof.deviceMac}\`` : ''}`,
-    `- **外网权限**：${prof.allowOverseas ? '允许外网（智能分流）' : '仅限直连'} · 出海代理占比 ${Number(prof.proxySharePct || 0).toFixed(1)}%`,
+    `- **分流分布**：出海代理占比 ${Number(prof.proxySharePct || 0).toFixed(1)}%`,
     `- **核心时长**：前台停留 ${formatDwellMinutes(prof.totalForegroundMinutes)} · 后台静默 ${formatDwellMinutes(prof.totalBackgroundMinutes)} · 累计流量 ↑${formatBytes(prof.uploadBytes)} / ↓${formatBytes(prof.downloadBytes)}`,
     '',
     '## 一、生物钟与注意力特征',
@@ -105,6 +105,20 @@ export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditD
     `- **作息规律度**：${prof.circadian?.regularityScore ?? 0}/100（${prof.circadian?.routineLabel || '—'}）· 凌晨活跃 ${prof.circadian?.nightMinutes ?? 0} 分钟`,
     `- **专注度模型**：${prof.attention?.focusScore ?? 0}/100（${prof.attention?.styleLabel || '—'}，每小时切屏 ${prof.attention?.switchingPerHour ?? 0} 次）`,
   ];
+  if (prof.deepPersona) {
+    const dp = prof.deepPersona;
+    lines.push(
+      '',
+      '## 全方位人口学与人格侧写',
+      `- **性别 / 年龄**：${dp.gender?.label || '—'}（置信 ${dp.gender?.confidence ?? 0}%）· ${dp.ageBracket?.label || '—'}（置信 ${dp.ageBracket?.confidence ?? 0}%）`,
+      `- **职业 / 家庭**：${dp.occupation?.label || '—'}（置信 ${dp.occupation?.confidence ?? 0}%）· ${dp.familyRole || '—'} · ${dp.lifeStage || '—'}`,
+      `- **人格与素养**：${dp.personality?.mbtiTendency || '—'} · ${dp.socioeconomic?.tier || '—'} · 技术深度 ${dp.socioeconomic?.techSavviness ?? 0}/100`,
+    );
+    if (dp.interests?.length) {
+      lines.push(`- **核心兴趣**：${dp.interests.map((it) => `${it.topic}(${it.score})`).join('、')}`);
+    }
+    if (dp.behaviorDossier) lines.push(`- **综合结论**：${dp.behaviorDossier}`);
+  }
   if (ai?.summary) {
     lines.push('', '## 二、AI 行为侧写总结', ai.summary);
     if (ai.highlights?.length) lines.push('', '**关键发现**：', ...ai.highlights.map((h) => `- ${h}`));

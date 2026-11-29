@@ -31,6 +31,8 @@ type TailscaleP2PTestHooks struct {
 	NeighText        string
 	MeshSync         func(ctx context.Context, subnetsCSV string, acceptRoutes bool) error
 	MeshSyncWithMode func(ctx context.Context, mode, subnetsCSV string, acceptRoutes, exitNode bool) error
+	DaemonRunning    func() bool
+	FallbackInterval time.Duration
 }
 
 type TailscaleUpgradeTestHooks struct {
@@ -93,17 +95,49 @@ func (s *Server) ujailAvailable() bool {
 	return runtime.GOOS == "linux" && tailscale.IsUjailAvailable()
 }
 
+func (s *Server) isDaemonRunning() bool {
+	if s.opts.TailscaleP2PForTest != nil && s.opts.TailscaleP2PForTest.DaemonRunning != nil {
+		return s.opts.TailscaleP2PForTest.DaemonRunning()
+	}
+	return daemon.IsDaemonRunning()
+}
+
+func (s *Server) tailscaleP2PFallbackInterval() time.Duration {
+	if s.opts.TailscaleP2PForTest != nil && s.opts.TailscaleP2PForTest.FallbackInterval > 0 {
+		return s.opts.TailscaleP2PForTest.FallbackInterval
+	}
+	return 3 * time.Second
+}
+
+func (s *Server) runTailscaleP2PFallbackOnce(ctx context.Context) {
+	cfg, err := s.loadConfigSnapshot()
+	if err != nil || cfg == nil || !cfg.Tailscale.P2PAssist.Enabled || s.isDaemonRunning() {
+		s.tsP2PFallbackActive.Store(false)
+		return
+	}
+	if !s.tsP2PFallbackBusy.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.tsP2PFallbackBusy.Store(false)
+	s.tsP2PFallbackActive.Store(true)
+	rCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	_, _ = s.tailscaleP2PController().Reconcile(rCtx, cfg.Tailscale.P2PAssist)
+}
+
 func (s *Server) buildTailscaleP2PReportWithNetMap(ctx context.Context, cfg *config.Config) (map[string]any, *tailscale.NetMapSnapshot) {
 	fw4OK := s.fw4Available()
+	dmRun := s.isDaemonRunning()
 	var netmapSnap *tailscale.NetMapSnapshot
 	report := tailscale.BuildP2PReport(ctx, tailscale.P2PReportOptions{
 		Config: cfg, Controller: s.tailscaleP2PController(),
-		DaemonRuntime: daemon.LoadRuntimeSnapshot().TailscaleP2P, DaemonRunning: daemon.IsDaemonRunning(),
+		DaemonRuntime: daemon.LoadRuntimeSnapshot().TailscaleP2P, DaemonRunning: dmRun,
 		Supported: runtime.GOOS == "linux" || s.opts.TailscaleP2PForTest != nil,
 		IsOpenWrt: isOpenWrtSystem() || fw4OK, FW4Available: fw4OK, UjailAvailable: s.ujailAvailable(),
 		DefaultLANCIDR: s.effectiveProtectedLANCIDRs(), Now: s.tailscaleP2PNow(),
 		OnNetMap: func(nm *tailscale.NetMapSnapshot) { netmapSnap = nm },
 	})
+	report["webuiFallbackActive"] = !dmRun && s.tsP2PFallbackActive.Load()
 	return report, netmapSnap
 }
 

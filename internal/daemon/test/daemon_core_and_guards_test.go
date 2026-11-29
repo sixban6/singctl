@@ -766,3 +766,66 @@ func TestBuildForegroundLifecycle_UsesPathsPidFileWhenWriterNil(t *testing.T) {
 		t.Fatalf("expected custom pid file %s removed on close, stat err=%v", customPid, err)
 	}
 }
+
+func TestBootInit_PureTailscaleStartsDaemon(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		cfg      *config.Config
+		wantDM   int
+		wantWeb  int
+		wantInit bool
+	}{
+		{
+			name: "p2p_assist_enabled_non_lowmem_starts_daemon_and_web",
+			cfg: &config.Config{
+				Tailscale: config.TailscaleConfig{P2PAssist: config.TailscaleP2PAssistConfig{Enabled: true}},
+			},
+			wantDM:   1,
+			wantWeb:  1,
+			wantInit: false,
+		},
+		{
+			name: "home_domain_enabled_non_lowmem_starts_daemon_and_web",
+			cfg: func() *config.Config {
+				on := true
+				return &config.Config{HomeDomain: config.HomeDomainConfig{Enabled: &on, Devices: []config.HomeDomainDevice{{Alias: "nas", IP: "192.0.2.10"}}}}
+			}(),
+			wantDM:   1,
+			wantWeb:  1,
+			wantInit: false,
+		},
+		{
+			name:     "neither_enabled_keeps_web_only",
+			cfg:      &config.Config{},
+			wantDM:   0,
+			wantWeb:  0,
+			wantInit: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dmRun, webRun := false, true
+			dmCalls, webCalls := 0, 0
+			deps := daemon.BootInitDeps{
+				SingBoxConfigExists:    func() bool { return false },
+				IsSingBoxRunning:       func() bool { return false },
+				IsDaemonRunning:        func() bool { return dmRun },
+				IsStandaloneWebRunning: func() bool { return webRun },
+				IsLowMemory:            func() bool { return false },
+				WaitNetworkReady:       func(context.Context) error { return nil },
+				StartDaemon:            func(context.Context) error { dmCalls++; dmRun = true; return nil },
+				StartWeb:               func(context.Context) error { webCalls++; webRun = true; return nil },
+			}
+			satBefore := daemon.IsBootInitSatisfied(tc.cfg, deps)
+			chk(t, satBefore == tc.wantInit, "IsBootInitSatisfied before:", satBefore, "want:", tc.wantInit)
+
+			if !satBefore {
+				webRun = false
+				testkit.AssertNoErr(t, daemon.RunBootInit(t.Context(), tc.cfg, deps))
+				chk(t, dmCalls == tc.wantDM && webCalls == tc.wantWeb && daemon.IsBootInitSatisfied(tc.cfg, deps),
+					dmCalls, webCalls, daemon.IsBootInitSatisfied(tc.cfg, deps))
+			}
+		})
+	}
+}

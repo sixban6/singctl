@@ -423,6 +423,13 @@ func resolveBootProbes(deps BootInitDeps) bootProbes {
 	return p
 }
 
+func needsDaemonWithoutSingBox(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	return cfg.Tailscale.P2PAssist.Enabled || (cfg.HomeDomain.IsEnabled() && len(cfg.HomeDomain.Devices) > 0)
+}
+
 // IsBootInitSatisfied 快速判断当前节点的服务运行态是否已满足自启动要求（已运行时 1ms 返回 true，零开销）。
 func IsBootInitSatisfied(cfg *config.Config, deps BootInitDeps) bool {
 	if cfg != nil && !cfg.Watchdog.IsAutoStartEnabled() {
@@ -434,6 +441,9 @@ func IsBootInitSatisfied(cfg *config.Config, deps BootInitDeps) bool {
 	}
 	if p.lowMem {
 		return p.isDMRunning()
+	}
+	if needsDaemonWithoutSingBox(cfg) && !p.isDMRunning() {
+		return false
 	}
 	return p.isWebRunning()
 }
@@ -482,13 +492,22 @@ func RunBootInit(ctx context.Context, cfg *config.Config, deps BootInitDeps) err
 	reconcileMainRouterVLANState(ctx, cfg)
 
 	if !((cfg == nil || cfg.NeedsSingBox()) && p.sbCfgExists) {
-		if p.lowMem && !p.isDMRunning() && deps.StartDaemon != nil {
-			return deps.StartDaemon(ctx)
+		if p.lowMem {
+			if !p.isDMRunning() && deps.StartDaemon != nil {
+				return deps.StartDaemon(ctx)
+			}
+			return nil
 		}
-		if !p.lowMem && !p.isWebRunning() && deps.StartWeb != nil {
-			return deps.StartWeb(ctx)
+		var dmErr error
+		if needsDaemonWithoutSingBox(cfg) && !p.isDMRunning() && deps.StartDaemon != nil {
+			dmErr = deps.StartDaemon(ctx)
 		}
-		return nil
+		if !p.isWebRunning() && deps.StartWeb != nil {
+			if wErr := deps.StartWeb(ctx); wErr != nil {
+				return wErr
+			}
+		}
+		return dmErr
 	}
 
 	var sbErr error

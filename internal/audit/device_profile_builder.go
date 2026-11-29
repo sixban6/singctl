@@ -124,6 +124,7 @@ type DeviceProfileReport struct {
 	Radar                  DeviceRadarScores          `json:"radar"`
 	BaselineDrift          DeviceBaselineDrift        `json:"baselineDrift"`
 	Shadow                 DeviceShadowProfile        `json:"shadow"`
+	DeepPersona            DeepPersonaProfile         `json:"deepPersona"`
 	Storage                DeviceProfileStorage       `json:"storage"`
 }
 
@@ -987,10 +988,7 @@ func finalizeProfileMetrics(
 		slices.SortFunc(allBlocks, func(a, b DeviceSessionBlock) int {
 			return cmp.Or(cmp.Compare(a.StartMin, b.StartMin), cmp.Compare(b.DurationMin, a.DurationMin), cmp.Compare(a.AppName, b.AppName))
 		})
-		if len(allBlocks) > 120 {
-			allBlocks = allBlocks[:120]
-		}
-		rep.SessionsTimeline = allBlocks
+		rep.SessionsTimeline = allBlocks[:min(120, len(allBlocks))]
 	}
 
 	rep.Fingerprint = InferDeviceFingerprint(rep.DeviceName, rep.DeviceMAC, rep.DeviceRole, rep.TopApps, rep.SystemApps)

@@ -41,6 +41,12 @@ type HouseDeviceProfileCard struct {
 	HourlySparkline    [24]int            `json:"hourlySparkline"`
 	PeakHourLabel      string             `json:"peakHourLabel"`
 	PersonaTags        []DevicePersonaTag `json:"personaTags"`
+	AgeBracket         string             `json:"ageBracket,omitempty"`
+	GenderLabel        string             `json:"genderLabel,omitempty"`
+	Occupation         string             `json:"occupation,omitempty"`
+	PersonalityType    string             `json:"personalityType,omitempty"`
+	FamilyRole         string             `json:"familyRole,omitempty"`
+	TechSavviness      int                `json:"techSavviness,omitempty"`
 }
 
 // HouseDeviceHourRow 描述全屋 24h 群体作息热力矩阵中的单行。
@@ -262,6 +268,12 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 			HourlySparkline:    spark,
 			PeakHourLabel:      rep.PeakHourLabel,
 			PersonaTags:        tags3,
+			AgeBracket:         rep.DeepPersona.AgeBracket.Label,
+			GenderLabel:        rep.DeepPersona.Gender.Label,
+			Occupation:         rep.DeepPersona.Occupation.Label,
+			PersonalityType:    rep.DeepPersona.Personality.MBTITendency,
+			FamilyRole:         rep.DeepPersona.FamilyRole,
+			TechSavviness:      rep.DeepPersona.Socioeconomic.TechSavviness,
 		}
 		pairs = append(pairs, builtPair{card: card, rep: rep})
 

@@ -110,11 +110,18 @@ export const HouseProfileView: React.FC<{
                             {d.onlineNow && <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" title="此刻在线活跃" />}
                             <span className="text-xs font-semibold text-primary truncate group-hover:text-accent">{d.deviceName}</span>
                             {d.vendor && <Badge tone="neutral">{d.vendor}</Badge>}
-                            {!d.allowOverseas && <Badge tone="warn">仅直连</Badge>}
                           </div>
                           <div className="text-[10.5px] font-mono text-muted mt-0.5">
                             {d.deviceIp}{d.codename ? ` · ${d.codename}` : ''}
                           </div>
+                          {(d.ageBracket || d.occupation || d.genderLabel || d.personalityType) && (
+                            <div className="flex items-center gap-1 flex-wrap mt-1">
+                              {d.ageBracket && <Badge tone="accent">{d.ageBracket}</Badge>}
+                              {d.genderLabel && d.genderLabel !== '样本不足' && <Badge tone="neutral">{d.genderLabel}</Badge>}
+                              {d.occupation && <Badge tone="neutral">{d.occupation}</Badge>}
+                              {d.personalityType && <Badge tone="ok">{d.personalityType}</Badge>}
+                            </div>
+                          )}
                         </div>
                         <div className="text-right shrink-0">
                           <div className="text-xs font-semibold text-accent tnum">{formatDwellMinutes(d.foregroundMinutes)}</div>

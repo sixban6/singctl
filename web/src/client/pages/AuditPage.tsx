@@ -227,8 +227,7 @@ export const AuditPage: React.FC<{ active?: boolean; status?: ClientStatusRespon
         onClose={() => setProfileDevice(null)}
         onFilterByDevice={(dev) => { ctrl.setSearchQuery(''); selectDevice(dev); }}
         onFilterByApp={(dev, appName) => { ctrl.setSearchQuery(appName); selectDevice(dev); }}
-        onRenameDevice={(d) => void handleOpenRenameDevice(d)} isAuditOnlyMode={isAuditOnlyMode} isDelegatedMode={isDelegatedMode}
-        busyDeviceIps={actions.busyDeviceIps} onToggleDeviceOverseas={(d, next) => void actions.handleToggleDeviceOverseas(d, next)}
+        onRenameDevice={(d) => void handleOpenRenameDevice(d)} isAuditOnlyMode={isAuditOnlyMode}
         routingReport={routeCtrl.routingReport} onUpsertRouteRule={routeCtrl.handleUpsertRouteRule}
         onBlockBatchItems={(items) => clientApi.blockAuditBatch(items).then((r) => { success(r.message || '已批量生效'); void ctrl.loadAudit(false); return r.ok; }).catch((e) => { error((e as Error)?.message || '封禁失败'); return false; })}
         onThrottleTarget={async (tgt, rate, comment) => {

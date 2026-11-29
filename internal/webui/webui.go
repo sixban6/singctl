@@ -178,6 +178,8 @@ type Server struct {
 	trafficMemUnsupportedUntil time.Time
 	tsP2PMu                    sync.Mutex
 	tsP2PCtrl                  *tailscale.P2PAssistController
+	tsP2PFallbackBusy          atomic.Bool
+	tsP2PFallbackActive        atomic.Bool
 	modemProxy                 *gateway.ModemProxyManager
 	modemVaultMu               sync.Mutex
 	lastReqUnixNano            atomic.Int64
@@ -535,16 +537,21 @@ func (s *Server) buildLifecycle(bgCtx context.Context, cancelBg context.CancelFu
 			go s.ensureDefaultPCDNBlockWithContext(bgCtx)
 			return nil
 		}},
-		lifecycle.FuncService{ServiceName: "webui-tailscale-p2p-boot-sync", OnPostStart: func(context.Context) error {
-			if runtime.GOOS == "linux" && !s.opts.EmbeddedInDaemon && s.opts.TailscaleP2PForTest == nil {
+		lifecycle.FuncService{ServiceName: "webui-tailscale-p2p-fallback", OnPostStart: func(context.Context) error {
+			testFallback := s.opts.TailscaleP2PForTest != nil && s.opts.TailscaleP2PForTest.FallbackInterval > 0
+			if !s.opts.EmbeddedInDaemon && ((runtime.GOOS == "linux" && s.opts.TailscaleP2PForTest == nil) || testFallback) {
 				go func() {
-					cfg, err := s.loadConfigSnapshot()
-					if err != nil || cfg == nil || !cfg.Tailscale.P2PAssist.Enabled {
-						return
+					s.runTailscaleP2PFallbackOnce(bgCtx)
+					ticker := time.NewTicker(s.tailscaleP2PFallbackInterval())
+					defer ticker.Stop()
+					for {
+						select {
+						case <-bgCtx.Done():
+							return
+						case <-ticker.C:
+							s.runTailscaleP2PFallbackOnce(bgCtx)
+						}
 					}
-					rCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
-					defer cancel()
-					_, _ = s.tailscaleP2PController().Reconcile(rCtx, cfg.Tailscale.P2PAssist)
 				}()
 			}
 			return nil

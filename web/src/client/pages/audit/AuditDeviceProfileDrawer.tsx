@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  ChevronLeft, ChevronRight, Download, Filter, Globe, HardDrive, Home, Laptop,
+  ChevronLeft, ChevronRight, Download, Filter, HardDrive, Laptop,
   Network, Pencil, RefreshCw, Trash2,
 } from 'lucide-react';
 import {
@@ -34,9 +34,6 @@ export const AuditDeviceProfileDrawer: React.FC<{
   onFilterByApp: (device: AuditSelectedDevice, appName: string) => void;
   onRenameDevice?: (device: AuditDeviceSummary) => void;
   isAuditOnlyMode?: boolean;
-  isDelegatedMode?: boolean;
-  busyDeviceIps?: Set<string>;
-  onToggleDeviceOverseas?: (device: AuditDeviceSummary, allowOverseas: boolean) => void;
   routingReport?: ClientRoutingReport | null;
   onUpsertRouteRule?: (req: AuditRouteRuleUpsertRequest) => Promise<void>;
   onBlockBatchItems?: (items: AuditBlockBatchItem[]) => Promise<boolean>;
@@ -46,8 +43,7 @@ export const AuditDeviceProfileDrawer: React.FC<{
   refreshSignal?: number;
 }> = ({
   device, devicesList = [], onSelectProfileDevice, onClose, onFilterByDevice, onFilterByApp,
-  onRenameDevice, isAuditOnlyMode = false, isDelegatedMode = false, busyDeviceIps,
-  onToggleDeviceOverseas, routingReport = null, onUpsertRouteRule, onBlockBatchItems,
+  onRenameDevice, isAuditOnlyMode = false, routingReport = null, onUpsertRouteRule, onBlockBatchItems,
   onThrottleTarget, onClassifyDomain, onProfileMutated, refreshSignal = 0,
 }) => {
   const { success, error, toast } = useToast();
@@ -210,9 +206,6 @@ export const AuditDeviceProfileDrawer: React.FC<{
     finally { setClearing(false); }
   };
 
-  const allowOverseas = profile?.allowOverseas ?? device?.allowOverseas !== false;
-  const overseasBusy = Boolean(device?.deviceIp && busyDeviceIps?.has(device.deviceIp));
-
   return (
     <>
       <SlideDrawer open={Boolean(device)} onClose={onClose} size="xl"
@@ -280,7 +273,7 @@ export const AuditDeviceProfileDrawer: React.FC<{
               </InfoBanner>
             )}
 
-            {/* 页签导航 + 就地外网权限快切 */}
+            {/* 页签导航 */}
             <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-subtle/60">
               <SegmentedTabs<ProfileTabKey> value={activeTab} onChange={setActiveTab}
                 items={[
@@ -289,20 +282,6 @@ export const AuditDeviceProfileDrawer: React.FC<{
                   { key: 'apps', label: `应用与治理 (${profile.topApps.length})` },
                   { key: 'shadow', label: `暗流与新现${(profile.shadow.highRiskFlows + profile.shadow.suspiciousFlows) > 0 ? ' !' : ''}` },
                 ]} />
-              {!isDelegatedMode && onToggleDeviceOverseas && device && device.deviceIp !== '127.0.0.1' && (
-                <div className="inline-flex items-center p-0.5 rounded-lg bg-surface2 border border-subtle text-[11px]">
-                  <button type="button" disabled={overseasBusy || allowOverseas}
-                    onClick={() => onToggleDeviceOverseas(device, true)}
-                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer ${allowOverseas ? 'bg-emerald-500/20 text-emerald-300 font-semibold' : 'text-muted hover:text-primary'}`}>
-                    <Globe className="w-3 h-3" /> 允许外网
-                  </button>
-                  <button type="button" disabled={overseasBusy || !allowOverseas}
-                    onClick={() => onToggleDeviceOverseas(device, false)}
-                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md cursor-pointer ${!allowOverseas ? 'bg-amber-500/20 text-amber-300 font-semibold' : 'text-muted hover:text-primary'}`}>
-                    <Home className="w-3 h-3" /> 仅限直连
-                  </button>
-                </div>
-              )}
             </div>
 
             {activeTab === 'overview' && (

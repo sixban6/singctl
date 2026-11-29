@@ -177,6 +177,66 @@ export interface AuditDevicePersonaTag {
   detail: string;
 }
 
+export interface AuditProfileCandidate {
+  label: string;
+  probabilityPct: number;
+}
+
+export interface AuditProfileTraitInference {
+  label: string;
+  subLabel?: string;
+  confidence: number;
+  evidence?: string[];
+  candidates?: AuditProfileCandidate[];
+}
+
+export interface AuditBigFiveScores {
+  openness: number;
+  conscientiousness: number;
+  extraversion: number;
+  agreeableness: number;
+  stability: number;
+}
+
+export interface AuditPersonalityProfile {
+  mbtiTendency: string;
+  archetype?: string;
+  summary: string;
+  bigFive: AuditBigFiveScores;
+  confidence: number;
+  evidence?: string[];
+}
+
+export interface AuditInterestAffinity {
+  topic: string;
+  score: number;
+  evidence?: string;
+}
+
+export interface AuditSocioeconomicProfile {
+  tier: string;
+  techSavviness: number;
+  globalIndex: number;
+  nightOwlIndex: number;
+  workLifeBalance: string;
+  confidence: number;
+  evidence?: string[];
+}
+
+export interface AuditDeepPersonaProfile {
+  dataQuality: 'high' | 'medium' | 'low' | 'insufficient' | 'non_human' | 'multi_user' | string;
+  sampleNote: string;
+  gender: AuditProfileTraitInference;
+  ageBracket: AuditProfileTraitInference;
+  occupation: AuditProfileTraitInference;
+  familyRole: string;
+  lifeStage: string;
+  personality: AuditPersonalityProfile;
+  socioeconomic: AuditSocioeconomicProfile;
+  interests?: AuditInterestAffinity[];
+  behaviorDossier: string;
+}
+
 export interface AuditDeviceProfileStorage {
   retentionDays: number;
   historyDays: number;
@@ -219,6 +279,7 @@ export interface AuditDeviceProfile {
   radar: AuditDeviceRadarScores;
   baselineDrift: AuditDeviceBaselineDrift;
   shadow: AuditDeviceShadowProfile;
+  deepPersona?: AuditDeepPersonaProfile;
   storage: AuditDeviceProfileStorage;
 }
 
@@ -272,6 +333,12 @@ export interface AuditHouseDeviceProfileCard {
   hourlySparkline: number[];
   peakHourLabel: string;
   personaTags: AuditDevicePersonaTag[];
+  ageBracket?: string;
+  genderLabel?: string;
+  occupation?: string;
+  personalityType?: string;
+  familyRole?: string;
+  techSavviness?: number;
 }
 
 export interface AuditHouseDeviceHourRow {

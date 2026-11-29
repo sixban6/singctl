@@ -68,7 +68,7 @@ func buildProfileAIFingerprint(prof *DeviceProfileReport) string {
 		return "nil"
 	}
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%s|%s|%d|%d|%d|%d|%.1f|%s",
+	_, _ = fmt.Fprintf(h, "%s|%s|%d|%d|%d|%d|%.1f|%s|%s|%s",
 		profileDeviceKey(prof.DeviceIP, prof.DeviceMAC),
 		prof.Range,
 		prof.TotalForegroundMinutes,
@@ -77,6 +77,8 @@ func buildProfileAIFingerprint(prof *DeviceProfileReport) string {
 		prof.DownloadBytes,
 		prof.ProxySharePct,
 		prof.Codename,
+		prof.DeepPersona.Occupation.Label,
+		prof.DeepPersona.AgeBracket.Label,
 	)
 	for i := 0; i < min(5, len(prof.TopApps)); i++ {
 		a := prof.TopApps[i]
@@ -122,6 +124,9 @@ func buildOfflineDeviceProfileInsights(prof *DeviceProfileReport) (summary strin
 	if prof.Circadian.WakeTime != "" && prof.Circadian.SleepTime != "" {
 		highlights = append(highlights, fmt.Sprintf("作息节律：%s 首次亮屏（%s）→ %s 熄屏（规律度 %d/100）",
 			prof.Circadian.WakeTime, cmp.Or(prof.Circadian.WakeApp, "未知"), prof.Circadian.SleepTime, prof.Circadian.RegularityScore))
+	}
+	if dp := prof.DeepPersona; dp.BehaviorDossier != "" && (dp.DataQuality == "medium" || dp.DataQuality == "high") {
+		highlights = append(highlights, fmt.Sprintf("深度侧写：%s · %s · %s（%s）", dp.Gender.Label, dp.AgeBracket.Label, dp.Occupation.Label, dp.Personality.MBTITendency))
 	}
 	if len(prof.HabitTransitions) > 0 {
 		ht := prof.HabitTransitions[0]
@@ -263,10 +268,22 @@ func (a *Advisor) SummarizeDeviceProfileWithOptions(ctx context.Context, prof *D
 		"categories":        cats,
 		"top_apps":          apps,
 		"persona_tags":      tags,
+		"deep_persona": map[string]any{
+			"data_quality":   prof.DeepPersona.DataQuality,
+			"gender":         prof.DeepPersona.Gender.Label,
+			"age_bracket":    prof.DeepPersona.AgeBracket.Label,
+			"occupation":     prof.DeepPersona.Occupation.Label,
+			"family_role":    prof.DeepPersona.FamilyRole,
+			"mbti_tendency":  prof.DeepPersona.Personality.MBTITendency,
+			"big_five":       prof.DeepPersona.Personality.BigFive,
+			"tier":           prof.DeepPersona.Socioeconomic.Tier,
+			"tech_savviness": prof.DeepPersona.Socioeconomic.TechSavviness,
+			"interests":      prof.DeepPersona.Interests,
+		},
 	})
 
-	sysPrompt := `你是一名行为侧写与家庭智能网关分析专家。请根据以下【已彻底脱敏、无任何 IP/MAC/真实主机名】的终端行为摘要，输出一段严谨、克制、信息密度极高的中文 JSON 侧写结论（严格只返回 JSON 对象，不要输出 Markdown 代码块）：
-{"summary":"2句客观行为侧写总览(不超过110字)","highlights":["关键行为发现1","关键行为发现2"],"risks":["异常偏移或风险提示(无异常可返回空数组)"]}`
+	sysPrompt := `你是一名行为侧写与家庭智能网关分析专家。请根据以下【已彻底脱敏、无任何 IP/MAC/真实主机名】的终端行为摘要与多维侧写指标（含人口学概率特征、职业倾向、大五人格、兴趣图谱），交叉印证后输出一段严谨、克制、信息密度极高的中文 JSON 侧写结论（严格只返回 JSON 对象，不要输出 Markdown 代码块）：
+{"summary":"2句客观行为侧写总览(不超过120字，融合生物钟、兴趣偏好与社会角色研判)","highlights":["关键行为发现1","关键行为发现2"],"risks":["异常偏移或风险提示(无异常可返回空数组)"]}`
 
 	var result *DeviceProfileAISummary
 	a.callFirstReachableEndpoint(ctx, callerIP, 25*time.Second, func(llmCtx context.Context, ep string) bool {

@@ -182,6 +182,14 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
             onRefreshAll={() => void handleRefreshAll()} onOpenUpgrade={() => setUpgradeDrawerOpen(true)}
             onRequestStop={() => setStopConfirmOpen(true)} onFixTun={() => onAction('ts-fix-tun')} />
 
+          {mesh?.p2p?.config?.enabled && !mesh.p2p.daemonRunning && (
+            <InfoBanner tone="warn" icon={<AlertTriangle className="w-4 h-4 text-amber-300" />} title="看门狗守护进程（singctl dm）未运行">
+              {mesh.p2p.webuiFallbackActive
+                ? '当前由独立 WebUI 暂代每 3 秒 P2P 自动打洞兜底巡检，建议在「守护与看门狗」或终端重启 singctl dm 以恢复完整守护。'
+                : '当前缺少持续 3 秒巡检循环，建议启动 singctl dm 以确保持续的零暴露自动打洞能力。'}
+            </InfoBanner>
+          )}
+
           {gatewayRole === 'side' && (
             <InfoBanner tone="accent" icon={<Info className="w-4 h-4 text-sky-300" />} title="旁路由无需重复开启 Tailscale">
               主路由开启即可覆盖全屋局域网；若仍需在本机启动，SingCtl 内核双通护盾（5260/5265）会自动防止局域网访问失联。
