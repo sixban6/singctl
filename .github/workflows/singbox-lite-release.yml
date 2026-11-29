@@ -500,7 +500,7 @@ jobs:
 
           - **上游版本**: [SagerNet/sing-box v${SB_VERSION}](https://github.com/SagerNet/sing-box/releases/tag/v${SB_VERSION})
           - **覆盖架构**: \`linux/amd64\`（解压 ELF: \`${AMD64_ELF}\`）、\`linux/arm64\`（解压 ELF: \`${ARM64_ELF}\`）
-          - **构建工艺**: 官方同版源码经 `scripts/prune-singbox-lite.sh` 深度裁剪纯客户端网关组件并保留 `with_quic,with_utls,with_clash_api` 全核心能力（完整支持 DoH/DoQ/DoH3、TProxy/Mixed/Redirect/SOCKS/HTTP、VLESS Reality + uTLS、Hysteria2/TUIC、Trojan、VMess、Shadowsocks、AnyTLS、Clash API 与 `cache_file`），彻底剥离服务端入站、gRPC/protobuf、`cobra`、`godbus/dbus`、`sing-snell`、`pprof`、UPnP/NAT-PMP、`x/text/language`、`powerreport` 等冗余依赖；采用控制面 `-gcflags="all=-l"` + 热数据面（`crypto`/`quic-go`/`bufio`/`ss`/`vmess`）`-l=4` 选择性内联编译与 `-trimpath -s -w` 剥离符号表，**未加 UPX 壳**以保留 Linux 内核 `RssFile` 代码页按需映射，较此前 ~39 MiB 精简版再减半（~19.4 MiB amd64 / ~17.7 MiB arm64）！
+          - **构建工艺**: 官方同版源码经 \`scripts/prune-singbox-lite.sh\` 深度裁剪纯客户端网关组件并保留 \`with_quic,with_utls,with_clash_api\` 全核心能力（完整支持 DoH/DoQ/DoH3、TProxy/Mixed/Redirect/SOCKS/HTTP、VLESS Reality + uTLS、Hysteria2/TUIC、Trojan、VMess、Shadowsocks、AnyTLS、Clash API 与 \`cache_file\`），彻底剥离服务端入站、gRPC/protobuf、\`cobra\`、\`godbus/dbus\`、\`sing-snell\`、\`pprof\`、UPnP/NAT-PMP、\`x/text/language\`、\`powerreport\` 等冗余依赖；采用控制面 \`-gcflags="all=-l"\` + 热数据面（\`crypto\`/\`quic-go\`/\`bufio\`/\`ss\`/\`vmess\`）\`-l=4\` 选择性内联编译与 \`-trimpath -s -w\` 剥离符号表，**未加 UPX 壳**以保留 Linux 内核 \`RssFile\` 代码页按需映射，较此前 ~39 MiB 精简版再减半（~19.4 MiB amd64 / ~17.7 MiB arm64）！
           - **发布通道**: 独立固定 \`prerelease\` 通道（\`--latest=false\`），绝不影响 \`singctl\` 主程序 \`/releases/latest\`
 
           ### SHA256 Checksums
