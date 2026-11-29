@@ -136,7 +136,11 @@ func TestLowMem_MeshDiscovery_And_LANShield(t *testing.T) {
 	if custom := byCIDR["10.99.0.0/24"]; custom.Kind != tailscale.LocalNetCustom || !custom.Selected {
 		t.Fatalf("custom: %+v", custom)
 	}
-	if fresh := tailscale.DiscoverLocalNetworks(t.Context(), tailscale.DiscoverOptions{PrimaryLANCIDR: "192.168.31.0/24"}); len(fresh) != 1 || !fresh[0].Selected {
+	if fresh := tailscale.DiscoverLocalNetworks(t.Context(), tailscale.DiscoverOptions{
+		PrimaryLANCIDR: "192.168.31.0/24",
+		RouteOutput:    "192.168.31.0/24 dev br-lan scope link src 192.168.31.1",
+		LeaseText:      " ", NeighText: " ", StaticHostIPs: map[string]bool{},
+	}); len(fresh) != 1 || !fresh[0].Selected {
 		t.Fatalf("fresh defaults: %+v", fresh)
 	}
 
