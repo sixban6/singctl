@@ -55,8 +55,8 @@ export const HouseProfileView: React.FC<{
           <span className="font-semibold text-primary">全屋行为指挥中心</span>
           {overview?.generatedAt && <span className="text-[11px] text-muted hidden sm:inline">更新于 {overview.generatedAt}</span>}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <SegmentedTabs<AuditDeviceProfileRange> value={range} onChange={onRangeChange}
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          <SegmentedTabs<AuditDeviceProfileRange> value={range} onChange={onRangeChange} className="w-full sm:w-auto"
             items={[{ key: 'today', label: '今日' }, { key: '24h', label: '近 24h' }, { key: '7d', label: '近 7 天' }]} />
           <Button size="xs" variant="secondary" icon={<Tag className="w-3 h-3 text-accent" />} onClick={onOpenCatalog}>
             词典管理
@@ -89,7 +89,7 @@ export const HouseProfileView: React.FC<{
           {/* 设备侧写排行卡 */}
           <SectionCard title="全屋终端侧写排行" subtitle="点击任意设备卡片立即打开 FBI 行为侧写档案" icon={<Laptop className="w-4 h-4" />}
             actions={
-              <SegmentedTabs<HouseSortMode> value={sortBy} onChange={setSortBy}
+              <SegmentedTabs<HouseSortMode> value={sortBy} onChange={setSortBy} className="w-full sm:w-auto"
                 items={[
                   { key: 'duration', label: '时长' }, { key: 'bytes', label: '流量' },
                   { key: 'gaming', label: '游戏' }, { key: 'video', label: '影音' }, { key: 'risk', label: '风险' },
@@ -103,7 +103,7 @@ export const HouseProfileView: React.FC<{
                   const sparkMax = Math.max(1, ...(d.hourlySparkline || [1]));
                   return (
                     <button key={d.deviceIp} type="button" onClick={() => onOpenDevice(d)}
-                      className="text-left rounded-xl bg-surface1/75 hover:bg-surface2/90 border border-subtle hover:border-accent/50 p-3 space-y-2 transition-all cursor-pointer group">
+                      className="text-left rounded-xl bg-surface1/75 hover:bg-surface2/90 border border-subtle hover:border-accent/50 p-3 space-y-2 transition-all cursor-pointer group min-w-0 overflow-hidden">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 flex-wrap">

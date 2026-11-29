@@ -80,7 +80,7 @@ export const ProfileTimelineCharts: React.FC<{
                 return (
                   <div key={lane.name} className="flex items-center gap-2">
                     <button type="button" onClick={() => onSelectAppName?.(lane.name)}
-                      className="w-24 sm:w-28 text-left text-[11px] text-secondary hover:text-accent truncate shrink-0 cursor-pointer" title={lane.name}>
+                      className="w-20 sm:w-28 text-left text-[11px] text-secondary hover:text-accent truncate shrink-0 cursor-pointer" title={lane.name}>
                       {lane.name}
                     </button>
                     <div className="relative flex-1 h-5 rounded-md bg-surface1/80 border border-subtle/60 overflow-hidden">
@@ -107,7 +107,7 @@ export const ProfileTimelineCharts: React.FC<{
                   </div>
                 );
               })}
-              <div className="flex justify-between text-[10px] font-mono tnum text-muted pl-26 sm:pl-30">
+              <div className="flex justify-between text-[10px] font-mono tnum text-muted pl-[5.5rem] sm:pl-[7.5rem]">
                 {['00:00', '06:00', '12:00', '18:00', '24:00'].map((t) => <span key={t}>{t}</span>)}
               </div>
               {hoveredBlock && (
@@ -138,7 +138,7 @@ export const ProfileTimelineCharts: React.FC<{
             )}
           </div>
         </div>
-        <div className="grid grid-cols-[repeat(24,minmax(0,1fr))] gap-1 items-end h-20 pt-1">
+        <div className="grid grid-cols-[repeat(24,minmax(0,1fr))] gap-[2px] sm:gap-1 items-end h-20 pt-1">
           {hourlyTimeline.map((h) => {
             const hPct = h.foregroundMinutes > 0 ? Math.max(12, Math.round((h.foregroundMinutes / hourlyMaxMins) * 100)) : 6;
             const active = selectedHour === h.hour;
@@ -222,7 +222,7 @@ export const ProfileTimelineCharts: React.FC<{
       {/* Markov App 习惯转移链 */}
       {habitTransitions.length > 0 && (
         <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-1">
             <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
               <GitBranch className="w-3.5 h-3.5 text-accent" />
               行为习惯转移链（Markov Habit Loops）

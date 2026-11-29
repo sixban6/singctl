@@ -10,7 +10,7 @@ export function SegmentedTabs<T extends string = string>({ items, value, onChang
         const active = item.key === value;
         return (
           <button key={item.key} type="button" role="tab" aria-selected={active} onClick={() => onChange(item.key)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-all whitespace-nowrap cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-medium border transition-all whitespace-nowrap cursor-pointer shrink-0 ${
               active ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30 shadow-sm font-semibold' : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/60 border-transparent'
             }`}>
             {item.icon && <span className="shrink-0 flex items-center">{item.icon}</span>}

@@ -93,10 +93,10 @@ export const ProfileAppGovernanceTab: React.FC<{
               <div key={app.appName} className={`rounded-xl border transition-all ${isOpen ? 'bg-surface2/75 border-accent/45' : 'bg-surface1/70 border-subtle/80 hover:border-accent/35'}`}>
                 <button type="button" onClick={() => onToggleExpandApp(isOpen ? null : app.appName)}
                   className="w-full text-left p-2.5 cursor-pointer group">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="text-[11px] font-mono tnum text-muted w-5 shrink-0">#{idx + 1}</span>
-                      <span className="text-xs font-semibold text-primary truncate group-hover:text-accent">{app.appName}</span>
+                  <div className="flex items-start sm:items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-wrap">
+                      <span className="text-[11px] font-mono tnum text-muted shrink-0">#{idx + 1}</span>
+                      <span className="text-xs font-semibold text-primary truncate max-w-[10.5rem] sm:max-w-none group-hover:text-accent">{app.appName}</span>
                       <Badge tone="neutral">{app.categoryLabel}</Badge>
                       {app.isFirstSeen && <Badge tone="warn">7日新现</Badge>}
                       {(app.activeConns || 0) > 0 && (
@@ -138,8 +138,8 @@ export const ProfileAppGovernanceTab: React.FC<{
                         </div>
                         <div className="space-y-1 max-h-48 overflow-y-auto pr-1">
                           {app.targets.map((t) => (
-                            <div key={t.target} className="flex items-center justify-between gap-2 rounded-lg bg-surface1/75 px-2.5 py-1.5 text-[11px]">
-                              <div className="flex items-center gap-2 min-w-0">
+                            <div key={t.target} className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-1.5 sm:gap-2 rounded-lg bg-surface1/75 px-2.5 py-1.5 text-[11px]">
+                              <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
                                 <span className="font-mono text-primary truncate">{t.target}</span>
                                 {t.outbound && <Badge tone="neutral">{t.outbound}</Badge>}
                                 {(t.riskScore || 0) >= 35 && <Badge tone="warn">风险 {t.riskScore}</Badge>}

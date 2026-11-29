@@ -210,26 +210,30 @@ export const AuditDeviceProfileDrawer: React.FC<{
     <>
       <SlideDrawer open={Boolean(device)} onClose={onClose} size="xl"
         title={
-          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-wrap">
             <Laptop className="w-4 h-4 text-accent shrink-0" />
-            <span className="truncate">{profile?.deviceName || device?.deviceName || device?.deviceIp}</span>
+            <span className="truncate max-w-[11rem] sm:max-w-none">{profile?.deviceName || device?.deviceName || device?.deviceIp}</span>
             <Badge tone="neutral">{formatDeviceRoleLabel(profile?.deviceRole || device?.deviceRole)}</Badge>
-            {profile?.fingerprint?.vendor && <Badge tone="accent">{profile.fingerprint.vendor}{profile.fingerprint.osFamily ? ` · ${profile.fingerprint.osFamily}` : ''}</Badge>}
+            {profile?.fingerprint?.vendor && (
+              <span className="hidden sm:inline-flex">
+                <Badge tone="accent">{profile.fingerprint.vendor}{profile.fingerprint.osFamily ? ` · ${profile.fingerprint.osFamily}` : ''}</Badge>
+              </span>
+            )}
             {onRenameDevice && device && device.deviceIp !== '127.0.0.1' && (
               <button type="button" onClick={() => onRenameDevice(device)} title="修改设备昵称与 .home 域名"
-                className="p-1 rounded-md text-muted hover:text-accent hover:bg-surface2 cursor-pointer">
+                className="p-1 rounded-md text-muted hover:text-accent hover:bg-surface2 cursor-pointer shrink-0">
                 <Pencil className="w-3.5 h-3.5" />
               </button>
             )}
           </div>
         }
         subtitle={
-          device ? `${(profile?.associatedIps?.length ? profile.associatedIps.join(' / ') : device.deviceIp)}${device.deviceMac ? ` · ${device.deviceMac}` : ''}${profile?.peakHourLabel ? ` · 高峰 ${profile.peakHourLabel}` : ''}` : undefined
+          device ? `${(profile?.associatedIps?.length ? profile.associatedIps.join(' / ') : device.deviceIp)}${device.deviceMac ? ` · ${device.deviceMac}` : ''}${profile?.fingerprint?.vendor ? ` · ${profile.fingerprint.vendor}` : ''}${profile?.peakHourLabel ? ` · 高峰 ${profile.peakHourLabel}` : ''}` : undefined
         }
         headerExtra={device ? (
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex items-center justify-between sm:justify-end gap-1.5 w-full sm:w-auto min-w-0">
             {devicesList.length > 1 && onSelectProfileDevice && (
-              <div className="inline-flex items-center rounded-lg bg-surface2 border border-subtle p-0.5">
+              <div className="inline-flex items-center rounded-lg bg-surface2 border border-subtle p-0.5 shrink-0">
                 <button type="button" disabled={!prevDevice} onClick={() => prevDevice && onSelectProfileDevice(prevDevice)}
                   title={prevDevice ? `上一台: ${prevDevice.deviceName || prevDevice.deviceIp}` : '已是第一台'}
                   className="p-1 rounded text-secondary hover:text-primary disabled:opacity-35 cursor-pointer disabled:cursor-not-allowed">
@@ -243,21 +247,35 @@ export const AuditDeviceProfileDrawer: React.FC<{
               </div>
             )}
             <SegmentedTabs<AuditDeviceProfileRange> value={range} onChange={setRange}
-              items={[{ key: 'today', label: '今日' }, { key: '24h', label: '近 24h' }, { key: '7d', label: '近 7 天' }]} />
-            <Button size="xs" variant="secondary" loading={loading} icon={<RefreshCw className="w-3 h-3" />} onClick={() => void loadProfile(device.deviceIp, range, undefined, true)} title="刷新设备画像">刷新</Button>
+              className="flex-1 sm:flex-initial min-w-0"
+              items={[{ key: 'today', label: '今日' }, { key: '24h', label: '24h' }, { key: '7d', label: '7天' }]} />
+            <Button size="xs" variant="secondary" loading={loading} icon={<RefreshCw className="w-3 h-3" />} onClick={() => void loadProfile(device.deviceIp, range, undefined, true)} title="刷新设备画像" className="shrink-0">
+              <span className="hidden sm:inline">刷新</span>
+            </Button>
           </div>
         ) : undefined}
         footer={device && selectedPayload ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 w-full">
-            <span className="text-[11px] text-muted flex items-center gap-1.5">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 w-full">
+            <span className="hidden sm:flex text-[11px] text-muted items-center gap-1.5">
               <HardDrive className="w-3.5 h-3.5 shrink-0" />
               {profile?.storage ? `7天历史：${profile.storage.historyDays}/${profile.storage.retentionDays}天 · ${fmtBytes(profile.storage.historyBytes)} / ${fmtBytes(profile.storage.maxHistoryBytes)}` : '基于 1 分钟前景位图聚合'}
             </span>
-            <div className="flex flex-wrap items-center gap-2">
-              {profile && <Button size="xs" variant="secondary" icon={<Download className="w-3 h-3" />} onClick={handleExportMarkdown}>导出档案</Button>}
-              <Button size="xs" variant="secondary" icon={<Trash2 className="w-3 h-3 text-rose-400" />} onClick={() => setClearConfirmOpen(true)}>清除历史</Button>
-              <Button size="xs" variant="secondary" icon={<Filter className="w-3 h-3" />} onClick={() => { onFilterByDevice(selectedPayload); onClose(); }}>连接明细</Button>
-              <Button size="xs" variant="primary" onClick={onClose}>关闭</Button>
+            <div className="grid grid-cols-4 sm:flex sm:items-center gap-1.5 sm:gap-2 w-full sm:w-auto">
+              {profile && (
+                <Button size="xs" variant="secondary" icon={<Download className="w-3 h-3" />} onClick={handleExportMarkdown} className="justify-center">
+                  <span className="sm:hidden">导出</span>
+                  <span className="hidden sm:inline">导出档案</span>
+                </Button>
+              )}
+              <Button size="xs" variant="secondary" icon={<Trash2 className="w-3 h-3 text-rose-400" />} onClick={() => setClearConfirmOpen(true)} className="justify-center">
+                <span className="sm:hidden">清除</span>
+                <span className="hidden sm:inline">清除历史</span>
+              </Button>
+              <Button size="xs" variant="secondary" icon={<Filter className="w-3 h-3" />} onClick={() => { onFilterByDevice(selectedPayload); onClose(); }} className="justify-center">
+                <span className="sm:hidden">明细</span>
+                <span className="hidden sm:inline">连接明细</span>
+              </Button>
+              <Button size="xs" variant="primary" onClick={onClose} className={`justify-center ${profile ? '' : 'col-span-2 sm:col-span-1'}`}>关闭</Button>
             </div>
           </div>
         ) : undefined}>
@@ -274,13 +292,13 @@ export const AuditDeviceProfileDrawer: React.FC<{
             )}
 
             {/* 页签导航 */}
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-1 border-b border-subtle/60">
-              <SegmentedTabs<ProfileTabKey> value={activeTab} onChange={setActiveTab}
+            <div className="pb-1 border-b border-subtle/60">
+              <SegmentedTabs<ProfileTabKey> value={activeTab} onChange={setActiveTab} className="w-full sm:w-auto"
                 items={[
                   { key: 'overview', label: '总览侧写' },
-                  { key: 'timeline', label: '时间轴与习惯' },
-                  { key: 'apps', label: `应用与治理 (${profile.topApps.length})` },
-                  { key: 'shadow', label: `暗流与新现${(profile.shadow.highRiskFlows + profile.shadow.suspiciousFlows) > 0 ? ' !' : ''}` },
+                  { key: 'timeline', label: '时间轴' },
+                  { key: 'apps', label: `应用 (${profile.topApps.length})` },
+                  { key: 'shadow', label: `暗流${(profile.shadow.highRiskFlows + profile.shadow.suspiciousFlows) > 0 ? ' !' : ''}` },
                 ]} />
             </div>
 
@@ -319,6 +337,11 @@ export const AuditDeviceProfileDrawer: React.FC<{
                 onClassifyDomain={(dom) => onClassifyDomain?.(dom)}
               />
             )}
+
+            <div className="sm:hidden text-[11px] text-muted flex items-center gap-1.5 pt-1 border-t border-subtle/40">
+              <HardDrive className="w-3.5 h-3.5 shrink-0" />
+              <span>{profile?.storage ? `7天历史：${profile.storage.historyDays}/${profile.storage.retentionDays}天 · ${fmtBytes(profile.storage.historyBytes)} / ${fmtBytes(profile.storage.maxHistoryBytes)}` : '基于 1 分钟前景位图聚合'}</span>
+            </div>
           </div>
         )}
       </SlideDrawer>

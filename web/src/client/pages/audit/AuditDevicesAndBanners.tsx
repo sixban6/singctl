@@ -143,19 +143,74 @@ export const AuditDevicesAndBanners: React.FC<{
             <SegmentedTabs<DeviceQuickFilter> value={quickFilter} onChange={setQuickFilter} items={[{ key: 'all', label: '全部' }, { key: 'risky', label: '有风险' }, { key: 'direct', label: '仅限直连' }]} />
           </div>
         ) : undefined}>
-        <DataTable columns={deviceColumns} rows={displayedDevices} rowKey={(d) => d.deviceIp} loading={loading}
-          emptyText={isFiltering ? '未找到匹配条件的设备' : '暂无局域网设备活跃流量'}
-          emptyAction={isFiltering ? <Button size="xs" variant="secondary" onClick={() => { setSearchQuery(''); setQuickFilter('all'); }}>清除设备过滤</Button> : undefined}
-          compact sortBy={sortBy === 'default' ? undefined : sortBy} sortDir={sortDir} onSort={handleSort} onRowClick={onOpenProfile}
-          rowClassName={(d) => `${onOpenProfile ? 'cursor-pointer' : ''} ${selectedDevice?.ip.toLowerCase() === d.deviceIp.toLowerCase() ? 'bg-accent/10' : ''}`.trim()}
-          maxHeightClassName={expanded && displayedDevices.length > 10 ? 'max-h-[460px] overflow-y-auto' : undefined} stickyHeader={expanded && displayedDevices.length > 10}
-          footerSlot={!isFiltering && filteredDevices.length > DEFAULT_VISIBLE_DEVICES ? (
-            <div className="px-4 py-2 border-t border-subtle/60 bg-surface2/30 flex items-center justify-center">
-              <button type="button" onClick={() => setExpanded((v) => !v)} className="inline-flex items-center gap-1.5 text-xs font-medium text-accent hover:text-primary transition-colors cursor-pointer py-0.5 px-3 rounded-lg hover:bg-surface2">
-                {expanded ? <><ChevronUp className="w-3.5 h-3.5" /><span>收起为前 {DEFAULT_VISIBLE_DEVICES} 台</span></> : <><ChevronDown className="w-3.5 h-3.5" /><span>展开剩余 {Math.max(0, filteredDevices.length - displayedDevices.length)} 台（共 {filteredDevices.length} 台）</span></>}
-              </button>
+        <div className="hidden md:block">
+          <DataTable columns={deviceColumns} rows={displayedDevices} rowKey={(d) => d.deviceIp} loading={loading}
+            emptyText={isFiltering ? '未找到匹配条件的设备' : '暂无局域网设备活跃流量'}
+            emptyAction={isFiltering ? <Button size="xs" variant="secondary" onClick={() => { setSearchQuery(''); setQuickFilter('all'); }}>清除设备过滤</Button> : undefined}
+            compact sortBy={sortBy === 'default' ? undefined : sortBy} sortDir={sortDir} onSort={handleSort} onRowClick={onOpenProfile}
+            rowClassName={(d) => `${onOpenProfile ? 'cursor-pointer' : ''} ${selectedDevice?.ip.toLowerCase() === d.deviceIp.toLowerCase() ? 'bg-accent/10' : ''}`.trim()}
+            maxHeightClassName={expanded && displayedDevices.length > 10 ? 'max-h-[460px] overflow-y-auto' : undefined} stickyHeader={expanded && displayedDevices.length > 10}
+            footerSlot={!isFiltering && filteredDevices.length > DEFAULT_VISIBLE_DEVICES ? (
+              <div className="px-4 py-2 border-t border-subtle/60 bg-surface2/30 flex items-center justify-center">
+                <button type="button" onClick={() => setExpanded((v) => !v)} className="inline-flex items-center gap-1.5 text-xs font-medium text-accent hover:text-primary transition-colors cursor-pointer py-0.5 px-3 rounded-lg hover:bg-surface2">
+                  {expanded ? <><ChevronUp className="w-3.5 h-3.5" /><span>收起为前 {DEFAULT_VISIBLE_DEVICES} 台</span></> : <><ChevronDown className="w-3.5 h-3.5" /><span>展开剩余 {Math.max(0, filteredDevices.length - displayedDevices.length)} 台（共 {filteredDevices.length} 台）</span></>}
+                </button>
+              </div>
+            ) : undefined} />
+        </div>
+        <div className="md:hidden">
+          {loading && !displayedDevices.length ? (
+            <div className="p-4 text-xs text-muted text-center">加载局域网设备列表…</div>
+          ) : !displayedDevices.length ? (
+            <div className="py-10 px-4 text-center space-y-2">
+              <p className="text-xs text-muted">{isFiltering ? '未找到匹配条件的设备' : '暂无局域网设备活跃流量'}</p>
+              {isFiltering && <Button size="xs" variant="secondary" onClick={() => { setSearchQuery(''); setQuickFilter('all'); }}>清除设备过滤</Button>}
             </div>
-          ) : undefined} />
+          ) : (
+            <div className="divide-y divide-[var(--border-subtle)]">
+              {displayedDevices.map((d) => {
+                const active = selectedDevice?.ip.toLowerCase() === d.deviceIp.toLowerCase();
+                const isSelf = !d.deviceIp || d.deviceIp === '127.0.0.1' || d.deviceIp === '::1';
+                const allowed = d.allowOverseas !== false;
+                return (
+                  <div key={d.deviceIp} onClick={() => onOpenProfile?.(d)}
+                    className={`p-3 space-y-2 transition-colors ${onOpenProfile ? 'cursor-pointer active:bg-surfaceHover/60' : ''} ${active ? 'bg-accent/10' : ''}`}>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-semibold text-xs text-primary truncate max-w-[11rem]">{d.deviceName || d.deviceIp}</span>
+                          <Badge tone="neutral">{formatDeviceRoleLabel(d.deviceRole)}</Badge>
+                          <Badge tone={d.maxRiskScore >= 80 ? 'danger' : d.maxRiskScore >= 60 ? 'warn' : d.maxRiskScore >= 35 ? 'accent' : 'ok'}>总 {d.maxRiskScore || 0}</Badge>
+                        </div>
+                        <div className="font-mono text-[10.5px] text-muted truncate mt-0.5">{d.deviceIp}{d.deviceMac ? ` · ${d.deviceMac}` : ''}</div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                        {onOpenProfile && <Button size="xs" variant="primary" icon={<Activity className="w-3 h-3" />} onClick={() => onOpenProfile(d)}>画像</Button>}
+                        <Button size="xs" variant={active ? 'primary' : 'secondary'} icon={<Filter className="w-3 h-3" />} onClick={() => onSelectDevice(active ? null : { ip: d.deviceIp, label: d.deviceName || d.deviceIp, mac: d.deviceMac })}>{active ? '取消' : '只看'}</Button>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tnum text-secondary">
+                      <span>{d.activeConns ? `${d.activeConns}活跃/` : ''}{d.flowCount || 0}流 · ↑{fmtBytes(d.uploadBytes)} ↓{fmtBytes(d.downloadBytes)}</span>
+                      {!isSelf && !isDelegatedMode && onToggleDeviceOverseas && (
+                        <button type="button" disabled={busyDeviceIps?.has(d.deviceIp)} onClick={(e) => { e.stopPropagation(); onToggleDeviceOverseas(d, !allowed); }}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] border ${allowed ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35' : 'bg-amber-500/15 text-amber-300 border-amber-500/35'}`}>
+                          {allowed ? <><Globe className="w-3 h-3" /> 允许外网</> : <><Home className="w-3 h-3" /> 仅限直连</>}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+              {!isFiltering && filteredDevices.length > DEFAULT_VISIBLE_DEVICES && (
+                <div className="px-4 py-2.5 bg-surface2/30 flex items-center justify-center">
+                  <button type="button" onClick={() => setExpanded((v) => !v)} className="inline-flex items-center gap-1.5 text-xs font-medium text-accent hover:text-primary cursor-pointer py-0.5 px-3">
+                    {expanded ? <><ChevronUp className="w-3.5 h-3.5" /><span>收起为前 {DEFAULT_VISIBLE_DEVICES} 台</span></> : <><ChevronDown className="w-3.5 h-3.5" /><span>展开剩余 {Math.max(0, filteredDevices.length - displayedDevices.length)} 台（共 {filteredDevices.length} 台）</span></>}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </SectionCard>
     </>
   );

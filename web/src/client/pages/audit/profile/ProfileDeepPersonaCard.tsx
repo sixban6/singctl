@@ -26,7 +26,7 @@ const TraitTile: React.FC<{
   trait: AuditProfileTraitInference;
   showTopCandidates?: boolean;
 }> = ({ title, icon, trait, showTopCandidates = true }) => (
-  <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2.5 space-y-1.5">
+  <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2.5 space-y-1.5 min-w-0">
     <div className="flex items-center justify-between gap-2 text-[10.5px] text-muted">
       <span className="flex items-center gap-1">{icon}{title}</span>
       <span className="font-mono tnum text-accent">置信 {trait.confidence}%</span>
@@ -61,7 +61,7 @@ export const ProfileDeepPersonaCard: React.FC<{ persona?: AuditDeepPersonaProfil
   const socio = persona.socioeconomic;
 
   return (
-    <div className="rounded-xl bg-surface2/45 border border-subtle p-3.5 space-y-3">
+    <div className="rounded-xl bg-surface2/45 border border-subtle p-3 sm:p-3.5 space-y-3 min-w-0">
       {/* 头部情报徽章条 */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 flex-wrap">
@@ -90,7 +90,7 @@ export const ProfileDeepPersonaCard: React.FC<{ persona?: AuditDeepPersonaProfil
         <TraitTile title="年龄代际评估" icon={<Users className="w-3 h-3 text-emerald-400" />} trait={persona.ageBracket} />
         <TraitTile title="职业与社会角色" icon={<Briefcase className="w-3 h-3 text-amber-400" />} trait={persona.occupation} />
 
-        <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2.5 space-y-1.5">
+        <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2.5 space-y-1.5 min-w-0">
           <div className="text-[10.5px] text-muted flex items-center gap-1"><Compass className="w-3 h-3 text-violet-400" /> 家庭角色 & 生活阶段</div>
           <div className="text-xs font-semibold text-primary">{persona.familyRole || '—'}</div>
           <div className="text-[11px] text-secondary">{persona.lifeStage || '—'}</div>
@@ -99,12 +99,12 @@ export const ProfileDeepPersonaCard: React.FC<{ persona?: AuditDeepPersonaProfil
           </div>
         </div>
 
-        <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2.5 space-y-2 sm:col-span-2 lg:col-span-2">
-          <div className="flex items-center justify-between text-[10.5px] text-muted">
-            <span className="flex items-center gap-1"><ShieldCheck className="w-3 h-3 text-emerald-400" /> 数字素养 · 生态消费层级与跨境视野</span>
+        <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2.5 space-y-2 sm:col-span-2 lg:col-span-2 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] text-muted">
+            <span className="flex items-center gap-1"><ShieldCheck className="w-3 h-3 text-emerald-400 shrink-0" /> 数字素养 · 生态消费层级与跨境视野</span>
             <Badge tone="accent">{socio?.tier || '大众主流'}</Badge>
           </div>
-          <div className="grid grid-cols-3 gap-2.5 text-[11px]">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 sm:gap-2.5 text-[11px]">
             {[
               { label: '数字技术深度', val: socio?.techSavviness ?? 0, cls: 'bg-emerald-400' },
               { label: '跨境信息指数', val: socio?.globalIndex ?? 0, cls: 'bg-sky-400' },
@@ -138,8 +138,8 @@ export const ProfileDeepPersonaCard: React.FC<{ persona?: AuditDeepPersonaProfil
               {OCEAN_AXES.map((ax) => {
                 const v = ocean[ax.key] ?? 0;
                 return (
-                  <div key={ax.key} className="flex items-center gap-2 text-[11px]">
-                    <span className="w-32 shrink-0 text-secondary truncate">{ax.label}</span>
+                  <div key={ax.key} className="flex items-center gap-2 text-[10.5px] sm:text-[11px]">
+                    <span className="w-28 sm:w-32 shrink-0 text-secondary truncate">{ax.label}</span>
                     <div className="flex-1 h-1.5 rounded-full bg-surface2 overflow-hidden">
                       <div className={`h-full rounded-full ${ax.bar}`} style={{ width: `${Math.min(100, Math.max(5, v))}%` }} />
                     </div>

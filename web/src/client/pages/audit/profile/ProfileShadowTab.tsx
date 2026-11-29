@@ -49,7 +49,7 @@ export const ProfileShadowTab: React.FC<{
 
       {/* 暗流与高风险目标 */}
       <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2.5">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-1">
           <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
             <EyeOff className="w-3.5 h-3.5 text-rose-400" />
             息屏暗流与风险连接目标
@@ -83,7 +83,7 @@ export const ProfileShadowTab: React.FC<{
         <CollapsibleBox title={`系统底座与后台静默服务（${systemApps.length} 项）`} badge={<span className="text-[11px] text-muted">未计入前景 App 停留时长</span>}>
           <div className="space-y-1.5 pt-1">
             {systemApps.map((app) => (
-              <div key={app.appName} className="flex items-center justify-between gap-2 text-[11px] py-1">
+              <div key={app.appName} className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-1.5 sm:gap-2 text-[11px] py-1">
                 <div className="flex items-center gap-2 min-w-0">
                   <span className="text-secondary truncate">{app.appName}</span>
                   <Badge tone="neutral">{app.categoryLabel}</Badge>
