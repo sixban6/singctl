@@ -175,17 +175,33 @@ func (c *Collector) resolveLANDevicesLocked() map[string]lanDeviceInfo {
 	}
 	if len(base) > 0 {
 		macNames := make(map[string]string, len(base))
+		nameMACs := make(map[string]string, len(base))
+		dupName := make(map[string]bool)
 		for ip, info := range base {
-			if mac := strings.ToLower(strings.TrimSpace(info.MAC)); mac != "" && info.Name != "" && info.Name != ip {
+			mac := strings.ToLower(strings.TrimSpace(info.MAC))
+			if mac != "" && info.Name != "" && info.Name != ip {
 				if existing, exists := macNames[mac]; !exists || (isIPv4Literal(ip) && existing != info.Name) {
 					macNames[mac] = info.Name
+				}
+				lowerName := strings.ToLower(strings.TrimSpace(info.Name))
+				if prevMAC, exists := nameMACs[lowerName]; !exists {
+					nameMACs[lowerName] = mac
+				} else if prevMAC != mac {
+					dupName[lowerName] = true
 				}
 			}
 		}
 		for ip, info := range base {
-			if mac := strings.ToLower(strings.TrimSpace(info.MAC)); mac != "" && info.Name == "" && macNames[mac] != "" {
+			mac := strings.ToLower(strings.TrimSpace(info.MAC))
+			if mac != "" && info.Name == "" && macNames[mac] != "" {
 				info.Name = macNames[mac]
 				base[ip] = info
+			} else if mac == "" && info.Name != "" && info.Name != ip {
+				lowerName := strings.ToLower(strings.TrimSpace(info.Name))
+				if !dupName[lowerName] && nameMACs[lowerName] != "" {
+					info.MAC = nameMACs[lowerName]
+					base[ip] = info
+				}
 			}
 		}
 	}

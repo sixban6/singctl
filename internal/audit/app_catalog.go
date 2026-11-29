@@ -26,7 +26,9 @@ const (
 	AppCategorySocial      AppCategory = "social"
 	AppCategoryAIDev       AppCategory = "ai_dev"
 	AppCategoryShopping    AppCategory = "shopping"
-	AppCategoryGamingMusic AppCategory = "gaming_music"
+	AppCategoryGaming      AppCategory = "gaming"
+	AppCategoryMusic       AppCategory = "music"
+	AppCategoryGamingMusic AppCategory = "gaming_music" // 向后兼容历史与外部自定义词典
 	AppCategorySystem      AppCategory = "system"
 	AppCategoryOther       AppCategory = "other"
 )
@@ -60,11 +62,11 @@ type AppCatalogFile struct {
 
 // AppCatalogItem 描述词典中单个应用的品类、别名与域名后缀集合。
 type AppCatalogItem struct {
-	Name     string   `yaml:"name"`
-	Category string   `yaml:"category,omitempty"`
-	Infra    *bool    `yaml:"infra,omitempty"` // 使用指针以支持 merge 模式省略时保留原有 infra 属性
-	Aliases  []string `yaml:"aliases,omitempty"`
-	Suffixes []string `yaml:"suffixes,omitempty"`
+	Name     string   `yaml:"name" json:"name"`
+	Category string   `yaml:"category,omitempty" json:"category,omitempty"`
+	Infra    *bool    `yaml:"infra,omitempty" json:"infra,omitempty"` // 使用指针以支持 merge 模式省略时保留原有 infra 属性
+	Aliases  []string `yaml:"aliases,omitempty" json:"aliases,omitempty"`
+	Suffixes []string `yaml:"suffixes,omitempty" json:"suffixes,omitempty"`
 }
 
 // AppCatalogStats 描述当前词典快照的统计与热重载状态。
@@ -115,6 +117,8 @@ var categoryDisplayLabels = map[AppCategory]string{
 	AppCategorySocial:      "社交社区",
 	AppCategoryAIDev:       "AI与开发",
 	AppCategoryShopping:    "购物生活",
+	AppCategoryGaming:      "游戏娱乐",
+	AppCategoryMusic:       "音乐播客",
 	AppCategoryGamingMusic: "游戏音乐",
 	AppCategorySystem:      "系统与底座",
 	AppCategoryOther:       "其他网站",
@@ -291,12 +295,14 @@ type AppCatalogStore struct {
 	snap              atomic.Pointer[compiledAppCatalog]
 	lastCheckUnixNano atomic.Int64
 
-	mu          sync.Mutex
-	hasOverride bool
-	hasStat     bool
-	modTime     time.Time
-	size        int64
-	lastErr     error
+	mu           sync.Mutex
+	editMu       sync.Mutex
+	overrideFile *AppCatalogFile
+	hasOverride  bool
+	hasStat      bool
+	modTime      time.Time
+	size         int64
+	lastErr      error
 }
 
 // NewAppCatalogStore 构建词典存储实例并加载内置基线及可选本地覆盖文件。
@@ -350,6 +356,7 @@ func (s *AppCatalogStore) resetOverride() bool {
 	had := s.hasOverride
 	if s.hasOverride || s.hasStat || s.lastErr != nil {
 		s.snap.Store(s.baseSnap)
+		s.overrideFile = nil
 		s.hasOverride, s.hasStat, s.modTime, s.size, s.lastErr = false, false, time.Time{}, 0, nil
 	}
 	return had
@@ -400,6 +407,7 @@ func (s *AppCatalogStore) ReloadIfChanged(force bool) (bool, error) {
 	}
 
 	s.snap.Store(compileAppCatalog(s.baseFile, overrideFile))
+	s.overrideFile = overrideFile
 	s.recordOverrideStat(fi, nil)
 	s.hasOverride = true
 	return true, nil
@@ -460,6 +468,11 @@ func (s *AppCatalogStore) ClassifyApp(target, destIP, ruleStr string, rawHints .
 var defaultAppCatalogStore = sync.OnceValue(func() *AppCatalogStore {
 	return NewAppCatalogStore(constant.AppCatalogOverrideFile)
 })
+
+// DefaultAppCatalogStore 返回全局默认应用识别词典存储实例。
+func DefaultAppCatalogStore() *AppCatalogStore {
+	return defaultAppCatalogStore()
+}
 
 // ClassifyApp 对连接目标执行细粒度应用与品类识别（优先具体 App，未命中时无缝回退既有规则集与内置特征）。
 func ClassifyApp(target, destIP, ruleStr string, rawHints ...string) AppCatalogEntry {

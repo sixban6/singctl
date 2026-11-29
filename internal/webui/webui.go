@@ -90,6 +90,7 @@ type Options struct {
 	IOSGenerator                       func(cfg *config.Config) (string, error)
 	AuditCollector                     *audit.Collector
 	AuditLimiter                       *AuditRateLimiter
+	AppCatalogStoreForTest             *audit.AppCatalogStore
 	SkipAdGuardProbeForTest            bool
 	GatewayProberForTest               func() gateway.TopologyInfo
 	FlowOffloadProberForTest           func(ctx context.Context) gateway.FlowOffloadStatus
@@ -149,6 +150,7 @@ type Server struct {
 	iosCacheKey, iosCacheVal   string
 	statusCache                *swrcache.Bounded[map[string]any]
 	auditCache                 *swrcache.Bounded[*audit.Report]
+	profileOverviewCache       *swrcache.Bounded[*audit.HouseProfileOverview]
 	wifiCache                  *swrcache.Bounded[*wifiopt.Overview]
 	hostCapCache               *swrcache.Bounded[HostCapabilities]
 	cfgMu                      sync.Mutex
@@ -233,6 +235,7 @@ func New(opts Options) *Server {
 		return s.collectStatusSnapshot(ctx), nil
 	})
 	s.auditCache = swrcache.NewBounded(1500*time.Millisecond, 3500*time.Millisecond, s.collectDefaultAuditReport)
+	s.profileOverviewCache = swrcache.NewBounded(3*time.Second, 3500*time.Millisecond, s.collectDefaultProfileOverview)
 	s.wifiCache = swrcache.NewBounded(3*time.Second, 2500*time.Millisecond, s.wifiOverviewLoader)
 	s.hostCapCache = swrcache.NewBounded(60*time.Second, 2*time.Second, func(ctx context.Context) (HostCapabilities, error) {
 		return s.probeHostCapabilities(ctx, false), nil
@@ -360,9 +363,14 @@ func (s *Server) registerRoutes() {
 		{"POST /api/adguard/filters", handleJSONBody(false, s.handleDNSFiltersPost)},
 		{"GET /api/audit", s.handleAuditGet},
 		{"GET /api/audit/device-profile", handleJSON(s.handleAuditDeviceProfileGet)},
+		{"DELETE /api/audit/device-profile", handleAuditBody(s.auditWritePrep, 4096, s.handleAuditDeviceProfileDelete)},
 		{"POST /api/audit/device-profile/ai", handleAuditBody(func(r *http.Request) error {
 			return s.auditGuardErr(r, "write", 60, "请求过于频繁，请稍后再试")
 		}, 16*1024, s.handleAuditDeviceProfileAIPost)},
+		{"GET /api/audit/profiles/overview", handleJSON(s.handleAuditProfilesOverviewGet)},
+		{"GET /api/audit/app-catalog", handleJSON(s.handleAuditAppCatalogGet)},
+		{"POST /api/audit/app-catalog", handleAuditBody(s.auditWritePrep, 32*1024, s.handleAuditAppCatalogPost)},
+		{"DELETE /api/audit/app-catalog", handleAuditBody(s.auditWritePrep, 16*1024, s.handleAuditAppCatalogDelete)},
 		{"GET /api/audit/ai-config", handleJSON(s.handleAuditAIConfigGet)},
 		{"POST /api/audit/ai-config", handleAuditBody(s.auditWritePrep, httpx.DefaultMaxBodyBytes, s.handleAuditAIConfigPost)},
 		{"POST /api/audit/ai-models", handleJSON(s.handleAuditAIModelsPost)},

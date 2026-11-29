@@ -79,10 +79,25 @@ func (s *Server) collectDefaultAuditReport(ctx context.Context) (*audit.Report, 
 	return s.activeAuditCollector(cfg).CollectWithConfig(ctx, cfg, audit.CollectOptions{Limit: -1, SortBy: "active"}), nil
 }
 
+func (s *Server) collectDefaultProfileOverview(ctx context.Context) (*audit.HouseProfileOverview, error) {
+	cfg := s.readConfigOrEmpty()
+	return s.activeAuditCollector(cfg).BuildHouseProfileOverview(ctx, cfg, audit.ProfileRange24h), nil
+}
+
 func (s *Server) invalidateAuditCache() {
 	if s.auditCache != nil {
 		s.auditCache.Invalidate()
 	}
+	if s.profileOverviewCache != nil {
+		s.profileOverviewCache.Invalidate()
+	}
+}
+
+func (s *Server) activeAppCatalogStore() *audit.AppCatalogStore {
+	if s.opts.AppCatalogStoreForTest != nil {
+		return s.opts.AppCatalogStoreForTest
+	}
+	return audit.DefaultAppCatalogStore()
 }
 
 func (s *Server) activeAuditCollector(cfg *config.Config) *audit.Collector {
@@ -441,10 +456,14 @@ func (s *Server) handleAuditDeviceAccess(r *http.Request, req struct {
 }
 
 func parseProfileRange(raw string) audit.DeviceProfileRange {
-	if strings.EqualFold(strings.TrimSpace(raw), string(audit.ProfileRange7d)) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(audit.ProfileRangeToday):
+		return audit.ProfileRangeToday
+	case string(audit.ProfileRange7d):
 		return audit.ProfileRange7d
+	default:
+		return audit.ProfileRange24h
 	}
-	return audit.ProfileRange24h
 }
 
 func (s *Server) handleAuditDeviceProfileGet(r *http.Request) (any, error) {
@@ -460,9 +479,27 @@ func (s *Server) handleAuditDeviceProfileGet(r *http.Request) (any, error) {
 	return s.activeAuditCollector(cfg).BuildDeviceProfile(r.Context(), cfg, rawIP, parseProfileRange(q.Get("range"))), nil
 }
 
+func (s *Server) handleAuditDeviceProfileDelete(r *http.Request, req struct {
+	DeviceIP string `json:"deviceIp"`
+}) (any, error) {
+	rawIP := strings.TrimSpace(req.DeviceIP)
+	if net.ParseIP(rawIP) == nil {
+		return nil, httpx.BadRequest("请提供有效的局域网设备 IP")
+	}
+	cfg := s.readConfigOrEmpty()
+	cleared := s.activeAuditCollector(cfg).ClearDeviceProfile(rawIP)
+	s.invalidateAuditCache()
+	msg := "该设备暂无历史画像记录"
+	if cleared {
+		msg = "已清除该设备的画像与 7 天历史记录"
+	}
+	return map[string]any{"ok": true, "cleared": cleared, "deviceIp": rawIP, "message": msg}, nil
+}
+
 func (s *Server) handleAuditDeviceProfileAIPost(r *http.Request, req struct {
 	DeviceIP string `json:"deviceIp"`
 	Range    string `json:"range,omitempty"`
+	Force    bool   `json:"force,omitempty"`
 }) (any, error) {
 	rawIP := strings.TrimSpace(req.DeviceIP)
 	if net.ParseIP(rawIP) == nil {
@@ -470,7 +507,54 @@ func (s *Server) handleAuditDeviceProfileAIPost(r *http.Request, req struct {
 	}
 	cfg := s.readConfigOrEmpty()
 	prof := s.activeAuditCollector(cfg).BuildDeviceProfile(r.Context(), cfg, rawIP, parseProfileRange(req.Range))
-	return audit.NewAdvisor(cfg.Audit.AI).SummarizeDeviceProfile(r.Context(), prof, httpx.RemoteHost(r)), nil
+	return audit.NewAdvisor(cfg.Audit.AI).SummarizeDeviceProfileWithOptions(r.Context(), prof, httpx.RemoteHost(r), req.Force), nil
+}
+
+func (s *Server) handleAuditProfilesOverviewGet(r *http.Request) (any, error) {
+	if err := s.auditGuardErr(r, "read", 180, "请求过于频繁或触发反爬虫保护，请稍后再试"); err != nil {
+		return nil, err
+	}
+	q := r.URL.Query()
+	rng := parseProfileRange(q.Get("range"))
+	if rng == audit.ProfileRange24h && q.Get("fresh") != "1" && s.profileOverviewCache != nil {
+		if cached, err := s.profileOverviewCache.Get(r.Context()); err == nil && cached != nil {
+			return cached, nil
+		}
+	}
+	cfg := s.readConfigOrEmpty()
+	return s.activeAuditCollector(cfg).BuildHouseProfileOverview(r.Context(), cfg, rng), nil
+}
+
+func (s *Server) handleAuditAppCatalogGet(r *http.Request) (any, error) {
+	if err := s.auditGuardErr(r, "read", 180, "请求过于频繁或触发反爬虫保护，请稍后再试"); err != nil {
+		return nil, err
+	}
+	return s.activeAppCatalogStore().ExportCatalogView(), nil
+}
+
+func (s *Server) handleAuditAppCatalogPost(_ *http.Request, req audit.AppCatalogUpsertRequest) (any, error) {
+	res, err := s.activeAppCatalogStore().UpsertOverrideItem(req)
+	if err != nil {
+		return nil, httpx.BadRequest(err.Error())
+	}
+	cfg := s.readConfigOrEmpty()
+	s.activeAuditCollector(cfg).ReclassifyProfiles()
+	s.invalidateAuditCache()
+	return res, nil
+}
+
+func (s *Server) handleAuditAppCatalogDelete(_ *http.Request, req struct {
+	Name   string `json:"name"`
+	Suffix string `json:"suffix,omitempty"`
+}) (any, error) {
+	res, err := s.activeAppCatalogStore().RemoveOverrideItem(req.Name, req.Suffix)
+	if err != nil {
+		return nil, httpx.BadRequest(err.Error())
+	}
+	cfg := s.readConfigOrEmpty()
+	s.activeAuditCollector(cfg).ReclassifyProfiles()
+	s.invalidateAuditCache()
+	return res, nil
 }
 
 var (

@@ -83,6 +83,7 @@ type Collector struct {
 	maxProfileDevices, maxAppsPerDevice, historyDirtyNewMins           int
 	deviceRefreshInterval, ipv6RefreshInterval, selfIPsRefreshInterval time.Duration
 	cachedHistory                                                      *persistedProfileHistory
+	catalogStore                                                       *AppCatalogStore
 }
 
 func IsLowMemoryAuditMemInfo(mi sysinfo.MemInfo) bool {
@@ -181,6 +182,17 @@ func (c *Collector) SetNowFuncForTest(fn func() time.Time) {
 		c.nowFunc = fn
 	}
 }
+func (c *Collector) SetAppCatalogStoreForTest(store *AppCatalogStore) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.catalogStore = store
+}
+func (c *Collector) effectiveCatalogStoreLocked() *AppCatalogStore {
+	if c != nil && c.catalogStore != nil {
+		return c.catalogStore
+	}
+	return DefaultAppCatalogStore()
+}
 func (c *Collector) SetPTRLookupFuncForTest(fn func(ctx context.Context, ip string) (string, error)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -250,8 +262,23 @@ func purgeBlockedFlows(state *persistedAuditState, selfIPs map[string]bool, devD
 			continue
 		}
 		normDev := normalizeSourceDeviceIP(prof.DeviceIP, selfIPs, devDirectory)
+		for tgt := range prof.ShadowTargets {
+			if engine.IsBlocked(normDev, tgt) {
+				delete(prof.ShadowTargets, tgt)
+				changed = true
+			}
+		}
 		for _, app := range prof.Apps {
-			if app == nil || len(app.SampleTargets) == 0 {
+			if app == nil {
+				continue
+			}
+			for tgt := range app.TargetBytes {
+				if engine.IsBlocked(normDev, tgt) {
+					delete(app.TargetBytes, tgt)
+					changed = true
+				}
+			}
+			if len(app.SampleTargets) == 0 {
 				continue
 			}
 			kept := app.SampleTargets[:0]
@@ -366,7 +393,7 @@ func baseFlowRecord(e *persistedFlowEntry, normDevIP, devName string, activeCoun
 		NightHits: e.NightHits, IntervalCV: computeIntervalCV(e.ArrivalsUnix),
 	}
 }
-func buildRawFlowRecords(cfg *config.Config, state *persistedAuditState, activeByKey map[string][]string, liveRates map[string]flowLiveRate, activeDetails map[string][]ActiveConnDetail, devDirectory map[string]lanDeviceInfo, selfIPs map[string]bool, engine *NonlinearEngine, now time.Time) []FlowRecord {
+func buildRawFlowRecords(cfg *config.Config, store *AppCatalogStore, state *persistedAuditState, activeByKey map[string][]string, liveRates map[string]flowLiveRate, activeDetails map[string][]ActiveConnDetail, devDirectory map[string]lanDeviceInfo, selfIPs map[string]bool, engine *NonlinearEngine, now time.Time) []FlowRecord {
 	rawFlows, displayLoc := make([]FlowRecord, 0, len(state.Flows)), now.Location()
 	for _, entry := range state.Flows {
 		normDevIP := normalizeSourceDeviceIP(entry.DeviceIP, selfIPs, devDirectory)
@@ -377,7 +404,7 @@ func buildRawFlowRecords(cfg *config.Config, state *persistedAuditState, activeB
 		devName, activeIDs := FormatFriendlyDeviceName(cfg, normDevIP, devMAC, devName), activeByKey[entry.Key]
 		rec := baseFlowRecord(entry, normDevIP, devName, len(activeIDs))
 		rec.DeviceMAC, rec.Chains, rec.Rule = devMAC, slices.Clone(entry.Chains), entry.Rule
-		rec.AppName = cmp.Or(ClassifyApp(entry.Target, entry.DestIP, entry.Rule, entry.RawHost).Name, IdentifyApp(entry.Target, entry.DestIP, entry.Rule, entry.RawHost))
+		rec.AppName = cmp.Or(store.ClassifyApp(entry.Target, entry.DestIP, entry.Rule, entry.RawHost).Name, IdentifyApp(entry.Target, entry.DestIP, entry.Rule, entry.RawHost))
 		rec.ThrottledRateKBps, rec.ActiveConnIDs = matchThrottleRateKBps(cfg, entry.Target, entry.DestPort), activeIDs
 		rec.FirstSeen, rec.LastSeen = time.Unix(entry.FirstSeenUnix, 0).In(displayLoc).Format("15:04:05"), time.Unix(entry.LastSeenUnix, 0).In(displayLoc).Format("15:04:05")
 		rec.LastSeenUnix, rec.AIReview = entry.LastSeenUnix, LookupCachedAIReview(entry.Target)
@@ -470,7 +497,7 @@ func (c *Collector) collectLocked(ctx context.Context, opts CollectOptions) *Rep
 	} else {
 		rep.Reachable, rep.ControllerAddr = true, usedAddr
 	}
-	rawFlows := buildRawFlowRecords(c.cfg, state, activeByKey, c.flowLiveRates, c.flowActiveDetails, devDirectory, selfIPs, engine, now)
+	rawFlows := buildRawFlowRecords(c.cfg, c.effectiveCatalogStoreLocked(), state, activeByKey, c.flowLiveRates, c.flowActiveDetails, devDirectory, selfIPs, engine, now)
 	allFlows, deviceAgg := evaluateAndFilterFlows(engine, rawFlows, opts, rep)
 	devices := make([]DeviceSummary, 0, len(deviceAgg))
 	for _, ds := range deviceAgg {

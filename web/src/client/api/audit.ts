@@ -1,7 +1,8 @@
 import {
-  AuditAIConfig, AuditAIModelsResponse, AuditAIReview, AuditBlockBatchItem, AuditBlockBatchResult,
-  AuditDeviceAccessResult, AuditDeviceProfile, AuditDeviceProfileAISummary, AuditDeviceProfileRange,
-  AuditFlowRecord, AuditReport, AuditRouteRuleDeleteRequest, AuditRouteRuleResponse, AuditRouteRuleUpsertRequest,
+  AuditAIConfig, AuditAIModelsResponse, AuditAIReview, AuditAppCatalogMutationResult, AuditAppCatalogUpsertRequest,
+  AuditAppCatalogView, AuditBlockBatchItem, AuditBlockBatchResult, AuditDeviceAccessResult, AuditDeviceProfile,
+  AuditDeviceProfileAISummary, AuditDeviceProfileRange, AuditFlowRecord, AuditHouseProfileOverview, AuditReport,
+  AuditRouteRuleDeleteRequest, AuditRouteRuleResponse, AuditRouteRuleUpsertRequest,
 } from '../types';
 import { clientHttp, request, sendJson } from './session';
 
@@ -24,5 +25,16 @@ export const auditApi = {
   deleteAuditRouteRule: (payload: AuditRouteRuleDeleteRequest) => sendJson<AuditRouteRuleResponse>('DELETE', '/api/audit/route-rule', payload),
   getAuditDeviceProfile: (deviceIp: string, range: AuditDeviceProfileRange = '24h', signal?: AbortSignal) =>
     request<AuditDeviceProfile>(`/api/audit/device-profile?ip=${encodeURIComponent(deviceIp)}&range=${encodeURIComponent(range)}`, { timeoutMs: 8000, ...(signal ? { signal } : {}) }),
-  summarizeAuditDeviceProfile: (deviceIp: string, range: AuditDeviceProfileRange = '24h') => sendJson<AuditDeviceProfileAISummary>('POST', '/api/audit/device-profile/ai', { deviceIp, range }, 28000),
+  clearAuditDeviceProfile: (deviceIp: string) =>
+    sendJson<{ ok: boolean; cleared: boolean; deviceIp: string; message: string }>('DELETE', '/api/audit/device-profile', { deviceIp }),
+  summarizeAuditDeviceProfile: (deviceIp: string, range: AuditDeviceProfileRange = '24h', force = false) =>
+    sendJson<AuditDeviceProfileAISummary>('POST', '/api/audit/device-profile/ai', { deviceIp, range, force }, 28000),
+  getAuditProfileOverview: (range: AuditDeviceProfileRange = '24h', fresh = false, signal?: AbortSignal) =>
+    request<AuditHouseProfileOverview>(`/api/audit/profiles/overview?range=${encodeURIComponent(range)}${fresh ? '&fresh=1' : ''}`, { timeoutMs: 10000, ...(signal ? { signal } : {}) }),
+  getAuditAppCatalog: (signal?: AbortSignal) =>
+    request<AuditAppCatalogView>('/api/audit/app-catalog', { timeoutMs: 6000, ...(signal ? { signal } : {}) }),
+  upsertAuditAppCatalog: (payload: AuditAppCatalogUpsertRequest) =>
+    sendJson<AuditAppCatalogMutationResult>('POST', '/api/audit/app-catalog', payload),
+  deleteAuditAppCatalog: (payload: { name: string; suffix?: string }) =>
+    sendJson<AuditAppCatalogMutationResult>('DELETE', '/api/audit/app-catalog', payload),
 };

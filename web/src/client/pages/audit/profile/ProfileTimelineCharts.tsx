@@ -1,0 +1,253 @@
+import React, { useMemo, useState } from 'react';
+import { Activity, ArrowRight, Clock, GitBranch, Layers } from 'lucide-react';
+import { Badge, formatBytes as fmtBytes } from '../../../../ui';
+import {
+  AuditDeviceAppStat, AuditDeviceDayStat, AuditDeviceHabitTransition, AuditDeviceHourStat, AuditDeviceSessionBlock,
+} from '../../../types';
+import { CATEGORY_COLORS, CATEGORY_HEX, formatDwellMinutes } from './profileUtils';
+
+export const ProfileTimelineCharts: React.FC<{
+  range: string;
+  hourlyTimeline: AuditDeviceHourStat[];
+  sessionsTimeline: AuditDeviceSessionBlock[];
+  dailyTrend: AuditDeviceDayStat[];
+  dailyAppBreakdown?: Record<string, AuditDeviceAppStat[]>;
+  habitTransitions: AuditDeviceHabitTransition[];
+  peakHourLabel: string;
+  selectedHour: number | null;
+  onSelectHour: (hour: number | null) => void;
+  onSelectAppName?: (appName: string) => void;
+}> = ({
+  range, hourlyTimeline, sessionsTimeline, dailyTrend, dailyAppBreakdown,
+  habitTransitions, peakHourLabel, selectedHour, onSelectHour, onSelectAppName,
+}) => {
+  const [hoveredBlock, setHoveredBlock] = useState<AuditDeviceSessionBlock | null>(null);
+  const [selectedDay, setSelectedDay] = useState<string | null>(null);
+
+  const hourlyMaxMins = useMemo(() => Math.max(1, ...hourlyTimeline.map((h) => h.foregroundMinutes)), [hourlyTimeline]);
+  const dailyMaxMins = useMemo(() => Math.max(1, ...dailyTrend.map((d) => d.foregroundMinutes)), [dailyTrend]);
+  const dailyAvgMins = useMemo(() => {
+    const activeDays = dailyTrend.filter((d) => d.foregroundMinutes > 0);
+    if (!activeDays.length) return 0;
+    return Math.round(activeDays.reduce((acc, d) => acc + d.foregroundMinutes, 0) / activeDays.length);
+  }, [dailyTrend]);
+
+  const nowMinOfDay = useMemo(() => {
+    const d = new Date();
+    return d.getHours() * 60 + d.getMinutes();
+  }, []);
+
+  const topLaneApps = useMemo(() => {
+    const counts = new Map<string, { dur: number; cat: string }>();
+    for (const s of sessionsTimeline) {
+      const prev = counts.get(s.appName) || { dur: 0, cat: s.category };
+      counts.set(s.appName, { dur: prev.dur + s.durationMin, cat: s.category });
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1].dur - a[1].dur)
+      .slice(0, 6)
+      .map(([name, meta]) => ({ name, ...meta }));
+  }, [sessionsTimeline]);
+
+  const activeDayDetailApps = useMemo(() => {
+    if (!selectedDay || !dailyAppBreakdown) return [];
+    return dailyAppBreakdown[selectedDay] || [];
+  }, [selectedDay, dailyAppBreakdown]);
+
+  return (
+    <div className="space-y-4">
+      {/* 24h 1分钟级行为甘特泳道 */}
+      {range !== '7d' && (
+        <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
+              <Layers className="w-3.5 h-3.5 text-accent" />
+              24h 行为时间轴（1 分钟位图还原 · 点击片段或小时柱联动过滤）
+            </span>
+            {selectedHour !== null && (
+              <button type="button" onClick={() => onSelectHour(null)} className="text-[11px] text-accent hover:underline cursor-pointer">
+                已筛选 {String(selectedHour).padStart(2, '0')}:00 时段 · 点此恢复全部
+              </button>
+            )}
+          </div>
+
+          {!sessionsTimeline.length ? (
+            <p className="text-xs text-muted py-3 text-center">当前窗口暂无连续前台会话时间轴记录</p>
+          ) : (
+            <div className="space-y-1.5">
+              {topLaneApps.map((lane) => {
+                const blocks = sessionsTimeline.filter((b) => b.appName === lane.name);
+                return (
+                  <div key={lane.name} className="flex items-center gap-2">
+                    <button type="button" onClick={() => onSelectAppName?.(lane.name)}
+                      className="w-24 sm:w-28 text-left text-[11px] text-secondary hover:text-accent truncate shrink-0 cursor-pointer" title={lane.name}>
+                      {lane.name}
+                    </button>
+                    <div className="relative flex-1 h-5 rounded-md bg-surface1/80 border border-subtle/60 overflow-hidden">
+                      {/* 凌晨 01-05 阴影区 */}
+                      <div className="absolute inset-y-0 bg-amber-500/8 border-x border-amber-500/15 pointer-events-none"
+                        style={{ left: `${(60 / 1440) * 100}%`, width: `${(300 / 1440) * 100}%` }} />
+                      {/* 当前时刻线 */}
+                      <div className="absolute inset-y-0 w-px bg-rose-400/70 pointer-events-none z-10"
+                        style={{ left: `${(nowMinOfDay / 1440) * 100}%` }} />
+                      {blocks.map((b, idx) => {
+                        const leftPct = Math.max(0, Math.min(99, (b.startMin / 1440) * 100));
+                        const widthPct = Math.max(0.8, Math.min(100 - leftPct, (b.durationMin / 1440) * 100));
+                        const color = CATEGORY_HEX[b.category] || '#38bdf8';
+                        const isSelected = selectedHour === b.hour;
+                        return (
+                          <button key={`${b.startMin}-${idx}`} type="button"
+                            onMouseEnter={() => setHoveredBlock(b)} onClick={() => { setHoveredBlock(b); onSelectHour(selectedHour === b.hour ? null : b.hour); }}
+                            className={`absolute top-0.5 bottom-0.5 rounded-sm transition-opacity cursor-pointer ${isSelected ? 'ring-1 ring-white z-20' : 'opacity-85 hover:opacity-100'}`}
+                            style={{ left: `${leftPct}%`, width: `${widthPct}%`, backgroundColor: color }}
+                            title={`${b.appName} · ${b.startLabel}–${b.endLabel} (${b.durationMin}m)`} />
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+              <div className="flex justify-between text-[10px] font-mono tnum text-muted pl-26 sm:pl-30">
+                {['00:00', '06:00', '12:00', '18:00', '24:00'].map((t) => <span key={t}>{t}</span>)}
+              </div>
+              {hoveredBlock && (
+                <div className="rounded-lg bg-surface1/90 border border-accent/30 px-2.5 py-1.5 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-primary font-medium">
+                    <span className="inline-block w-2 h-2 rounded-full mr-1.5" style={{ backgroundColor: CATEGORY_HEX[hoveredBlock.category] || '#38bdf8' }} />
+                    {hoveredBlock.appName} <span className="text-muted">({hoveredBlock.categoryLabel})</span>
+                  </span>
+                  <span className="font-mono tnum text-accent">{hoveredBlock.startLabel} – {hoveredBlock.endLabel} · 停留 {hoveredBlock.durationMin} 分钟</span>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 24 小时分时柱图（支持点击选时段） */}
+      <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
+            <Clock className="w-3.5 h-3.5 text-accent" />
+            {range === '7d' ? '7 天累计分时作息热力' : '24 小时分时活跃分布'}
+          </span>
+          <div className="flex items-center gap-2 text-[11px] text-muted">
+            {peakHourLabel && <span>高峰：{peakHourLabel}</span>}
+            {selectedHour !== null && (
+              <Badge tone="accent">已选 {String(selectedHour).padStart(2, '0')}:00</Badge>
+            )}
+          </div>
+        </div>
+        <div className="grid grid-cols-[repeat(24,minmax(0,1fr))] gap-1 items-end h-20 pt-1">
+          {hourlyTimeline.map((h) => {
+            const hPct = h.foregroundMinutes > 0 ? Math.max(12, Math.round((h.foregroundMinutes / hourlyMaxMins) * 100)) : 6;
+            const active = selectedHour === h.hour;
+            const isNight = h.hour >= 1 && h.hour <= 5;
+            return (
+              <button key={h.hour} type="button"
+                onClick={() => onSelectHour(active ? null : h.hour)}
+                title={`${String(h.hour).padStart(2, '0')}:00 · 前台 ${h.foregroundMinutes} 分钟${h.bytes > 0 ? ` · 流量 ${fmtBytes(h.bytes)}` : ''}`}
+                className={`flex flex-col items-center justify-end h-full group cursor-pointer rounded-t-sm ${active ? 'ring-1 ring-accent bg-accent/15' : ''}`}>
+                <div className={`w-full rounded-t-sm transition-all ${
+                  h.foregroundMinutes === 0 ? 'bg-surface2' : isNight ? 'bg-amber-400/80 group-hover:bg-amber-300' : 'bg-sky-400/75 group-hover:bg-sky-300'
+                }`} style={{ height: `${hPct}%` }} />
+              </button>
+            );
+          })}
+        </div>
+        <div className="flex justify-between text-[10px] font-mono tnum text-muted">
+          {['00:00', '06:00', '12:00', '18:00', '23:00'].map((t) => <span key={t}>{t}</span>)}
+        </div>
+      </div>
+
+      {/* 近 7 天日趋势（含均值参考线 & 点击单日钻取） */}
+      {range === '7d' && dailyTrend.length > 0 && (
+        <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
+              <Activity className="w-3.5 h-3.5 text-accent" />
+              近 7 天日使用趋势（点击日期柱条钻取当日 App）
+            </span>
+            <span className="text-[11px] text-muted">7日活跃均值：{formatDwellMinutes(dailyAvgMins)}/天</span>
+          </div>
+          <div className="relative grid grid-cols-7 gap-2 items-end h-28 pt-3">
+            {dailyAvgMins > 0 && (
+              <div className="absolute left-0 right-0 border-t border-dashed border-amber-400/50 pointer-events-none"
+                style={{ bottom: `${Math.min(90, Math.max(14, Math.round((dailyAvgMins / dailyMaxMins) * 78)))}px` }} />
+            )}
+            {dailyTrend.map((d) => {
+              const pct = Math.max(6, Math.round((d.foregroundMinutes / dailyMaxMins) * 100));
+              const isSel = selectedDay === d.date;
+              return (
+                <button key={d.date} type="button"
+                  onClick={() => setSelectedDay(isSel ? null : d.date)}
+                  title={`${d.date} · 前台 ${formatDwellMinutes(d.foregroundMinutes)} · 流量 ${fmtBytes(d.uploadBytes + d.downloadBytes)}${d.topApp ? ` · 最常用: ${d.topApp} (${d.topAppMinutes || 0}m)` : ''}`}
+                  className={`flex flex-col items-center justify-end h-full gap-1 group cursor-pointer rounded-lg px-0.5 ${isSel ? 'bg-accent/12 ring-1 ring-accent/40' : ''}`}>
+                  <span className="text-[10px] font-mono tnum text-muted group-hover:text-primary">{d.foregroundMinutes > 0 ? `${d.foregroundMinutes}m` : '-'}</span>
+                  <div className="w-full max-w-[30px] flex-1 flex items-end">
+                    <div className={`w-full rounded-t-md transition-all ${d.foregroundMinutes > 0 ? (isSel ? 'bg-accent' : 'bg-accent/75 group-hover:bg-accent') : 'bg-surface2'}`}
+                      style={{ height: d.foregroundMinutes > 0 ? `${pct}%` : '4px' }} />
+                  </div>
+                  <span className="text-[10px] font-mono tnum text-muted">{d.date.slice(5)}</span>
+                </button>
+              );
+            })}
+          </div>
+          {selectedDay && (
+            <div className="rounded-lg bg-surface1/80 border border-subtle p-2.5 space-y-1.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-primary">{selectedDay} 当日应用明细</span>
+                <button type="button" onClick={() => setSelectedDay(null)} className="text-muted hover:text-primary cursor-pointer">收起</button>
+              </div>
+              {!activeDayDetailApps.length ? (
+                <p className="text-[11px] text-muted">当日暂无独立应用留存明细</p>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {activeDayDetailApps.map((a) => (
+                    <div key={a.appName} className="flex items-center justify-between gap-2 text-[11px] bg-surface2/50 rounded-md px-2 py-1">
+                      <span className="flex items-center gap-1.5 truncate text-primary">
+                        <span className={`w-2 h-2 rounded-full ${CATEGORY_COLORS[a.category] || 'bg-slate-400'}`} />
+                        <span className="truncate">{a.appName}</span>
+                      </span>
+                      <span className="font-mono tnum text-accent shrink-0">{a.foregroundMinutes}m · {fmtBytes(a.uploadBytes + a.downloadBytes)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Markov App 习惯转移链 */}
+      {habitTransitions.length > 0 && (
+        <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
+              <GitBranch className="w-3.5 h-3.5 text-accent" />
+              行为习惯转移链（Markov Habit Loops）
+            </span>
+            <span className="text-[11px] text-muted">高频“刚用完 A → 紧接着打开 B”</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {habitTransitions.map((t, idx) => (
+              <div key={`${t.fromApp}-${t.toApp}-${idx}`} className="rounded-lg bg-surface1/70 border border-subtle/70 px-2.5 py-2 space-y-1">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-1.5 min-w-0 font-medium text-primary">
+                    <span className="truncate">{t.fromApp}</span>
+                    <ArrowRight className="w-3 h-3 text-accent shrink-0" />
+                    <span className="truncate text-accent">{t.toApp}</span>
+                  </div>
+                  <span className="font-mono tnum text-[11px] text-secondary shrink-0">{t.probabilityPct}% ({t.count}次)</span>
+                </div>
+                <div className="h-1 rounded-full bg-surface2 overflow-hidden">
+                  <div className="h-full bg-accent/80 rounded-full" style={{ width: `${Math.min(100, Math.max(8, t.probabilityPct))}%` }} />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

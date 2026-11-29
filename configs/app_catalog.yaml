@@ -428,9 +428,9 @@ apps:
   - name: 加密货币 Crypto
     category: shopping
 
-  # ==================== 游戏与音乐 (gaming_music) ====================
+  # ==================== 游戏娱乐 (gaming) ====================
   - name: 王者荣耀国际服
-    category: gaming_music
+    category: gaming
     suffixes:
       - honorofkings.com
       - hok5v5.com
@@ -441,13 +441,13 @@ apps:
       - singaporepaya.com
 
   - name: Supercell
-    category: gaming_music
+    category: gaming
     suffixes:
       - supercell.com
       - supercellgame.cn
 
   - name: 腾讯游戏
-    category: gaming_music
+    category: gaming
     suffixes:
       - game.qq.com
       - pvp.qq.com
@@ -455,7 +455,7 @@ apps:
       - yzfchat.com
 
   - name: Steam
-    category: gaming_music
+    category: gaming
     suffixes:
       - steampowered.com
       - steamstatic.com
@@ -463,44 +463,45 @@ apps:
       - steamcommunity.com
 
   - name: PlayStation
-    category: gaming_music
+    category: gaming
     suffixes:
       - playstation.com
       - playstation.net
       - sonyentertainmentnetwork.com
 
   - name: Nintendo
-    category: gaming_music
+    category: gaming
     suffixes:
       - nintendo.com
       - nintendo.net
       - nintendowifi.net
 
   - name: 米哈游
-    category: gaming_music
+    category: gaming
     suffixes:
       - mihoyo.com
       - hoyoverse.com
 
+  # ==================== 音乐播客 (music) ====================
   - name: Spotify
-    category: gaming_music
+    category: music
     suffixes:
       - spotify.com
       - scdn.co
 
   - name: Apple Music
-    category: gaming_music
+    category: music
     suffixes:
       - music.apple.com
 
   - name: 网易云音乐
-    category: gaming_music
+    category: music
     suffixes:
       - music.163.com
       - music.126.net
 
   - name: QQ音乐
-    category: gaming_music
+    category: music
     suffixes:
       - y.qq.com
       - qqmusic.qq.com

@@ -1,0 +1,370 @@
+export type AuditAppCategory =
+  | 'video'
+  | 'social'
+  | 'ai_dev'
+  | 'shopping'
+  | 'gaming'
+  | 'music'
+  | 'gaming_music'
+  | 'system'
+  | 'other';
+
+export type AuditDeviceProfileRange = 'today' | '24h' | '7d';
+
+export interface AuditDeviceTargetStat {
+  target: string;
+  bytes: number;
+  uploadBytes?: number;
+  downloadBytes?: number;
+  isUnknown?: boolean;
+  outbound?: string;
+  riskScore?: number;
+}
+
+export interface AuditDeviceLiveApp {
+  appName: string;
+  category: string;
+  categoryLabel: string;
+  outbound: string;
+  chains?: string[];
+  uploadBps: number;
+  downloadBps: number;
+  activeConns: number;
+  sampleTarget?: string;
+}
+
+export interface AuditDeviceSessionBlock {
+  appName: string;
+  category: AuditAppCategory | string;
+  categoryLabel: string;
+  startMin: number;
+  endMin: number;
+  startLabel: string;
+  endLabel: string;
+  durationMin: number;
+  hour: number;
+}
+
+export interface AuditDeviceCircadianProfile {
+  wakeTime?: string;
+  sleepTime?: string;
+  estSleepHours?: number;
+  wakeApp?: string;
+  bedtimeApp?: string;
+  regularityScore: number;
+  routineLabel: string;
+  nightMinutes: number;
+  weekdayAvgMin: number;
+  weekendAvgMin: number;
+  weekendShiftPct: number;
+}
+
+export interface AuditDeviceHabitTransition {
+  fromApp: string;
+  toApp: string;
+  count: number;
+  probabilityPct: number;
+}
+
+export interface AuditDeviceAttentionProfile {
+  focusScore: number;
+  switchingPerHour: number;
+  shortSessionPct: number;
+  multiTaskPct: number;
+  styleLabel: string;
+  styleDetail: string;
+}
+
+export interface AuditDeviceRadarScores {
+  focus: number;
+  techAi: number;
+  media: number;
+  social: number;
+  global: number;
+  discipline: number;
+}
+
+export interface AuditDeviceBehaviorAnomaly {
+  id: string;
+  severity: 'high' | 'warn' | 'info' | string;
+  title: string;
+  detail: string;
+  metric?: string;
+}
+
+export interface AuditDeviceBaselineDrift {
+  baselineAvgMinutes: number;
+  deltaPct: number;
+  trend: 'surge' | 'drop' | 'steady' | 'insufficient' | string;
+  anomalies: AuditDeviceBehaviorAnomaly[];
+  newApps?: string[];
+  newDomains?: string[];
+}
+
+export interface AuditDeviceShadowProfile {
+  offScreenUploadBytes: number;
+  offScreenDownloadBytes: number;
+  backgroundMinutes: number;
+  suspiciousFlows: number;
+  highRiskFlows: number;
+  maxSecurityScore: number;
+  maxPrivacyScore: number;
+  pcdnFlows: number;
+  topShadowTargets: AuditDeviceTargetStat[];
+}
+
+export interface AuditDeviceFingerprint {
+  vendor: string;
+  osFamily: string;
+  formFactor: string;
+  confidence: 'high' | 'medium' | 'low' | string;
+  evidence?: string[];
+}
+
+export interface AuditDeviceAppStat {
+  appName: string;
+  category: AuditAppCategory | string;
+  categoryLabel: string;
+  isInfra: boolean;
+  foregroundMinutes: number;
+  backgroundMinutes: number;
+  sessions: number;
+  avgSessionMin: number;
+  longestSessionMin: number;
+  uploadBytes: number;
+  downloadBytes: number;
+  proxySharePct?: number;
+  primaryOutbound?: string;
+  peakPeriod: string;
+  lastSeen?: string;
+  sampleTargets?: string[];
+  catalogSuffixes?: string[];
+  targets?: AuditDeviceTargetStat[];
+  sessionsList?: string[];
+  liveUploadBps?: number;
+  liveDownloadBps?: number;
+  activeConns?: number;
+  isFirstSeen?: boolean;
+}
+
+export interface AuditDeviceCategoryStat {
+  category: AuditAppCategory | string;
+  label: string;
+  minutes: number;
+  sharePct: number;
+  bytes: number;
+}
+
+export interface AuditDeviceHourStat {
+  hour: number;
+  foregroundMinutes: number;
+  bytes: number;
+}
+
+export interface AuditDeviceDayStat {
+  date: string;
+  foregroundMinutes: number;
+  uploadBytes: number;
+  downloadBytes: number;
+  topApp?: string;
+  topAppMinutes?: number;
+}
+
+export interface AuditDevicePersonaTag {
+  id: string;
+  label: string;
+  tone: 'accent' | 'ok' | 'warn' | 'neutral' | string;
+  detail: string;
+}
+
+export interface AuditDeviceProfileStorage {
+  retentionDays: number;
+  historyDays: number;
+  historyBytes: number;
+  maxHistoryBytes: number;
+  autoCleanup: boolean;
+}
+
+export interface AuditDeviceProfile {
+  deviceIp: string;
+  associatedIps?: string[];
+  deviceName: string;
+  deviceMac?: string;
+  deviceRole: string;
+  allowOverseas: boolean;
+  range: AuditDeviceProfileRange;
+  generatedAt: string;
+  codename?: string;
+  fingerprint: AuditDeviceFingerprint;
+  totalForegroundMinutes: number;
+  totalBackgroundMinutes: number;
+  activeAppCount: number;
+  uploadBytes: number;
+  downloadBytes: number;
+  proxySharePct: number;
+  isNatSubRouter: boolean;
+  peakHourLabel: string;
+  personaTags: AuditDevicePersonaTag[];
+  categories: AuditDeviceCategoryStat[];
+  topApps: AuditDeviceAppStat[];
+  systemApps: AuditDeviceAppStat[];
+  hourlyTimeline: AuditDeviceHourStat[];
+  dailyTrend: AuditDeviceDayStat[];
+  dailyAppBreakdown?: Record<string, AuditDeviceAppStat[]>;
+  liveNow: AuditDeviceLiveApp[];
+  sessionsTimeline: AuditDeviceSessionBlock[];
+  circadian: AuditDeviceCircadianProfile;
+  attention: AuditDeviceAttentionProfile;
+  habitTransitions: AuditDeviceHabitTransition[];
+  radar: AuditDeviceRadarScores;
+  baselineDrift: AuditDeviceBaselineDrift;
+  shadow: AuditDeviceShadowProfile;
+  storage: AuditDeviceProfileStorage;
+}
+
+export interface AuditDeviceProfileSuggestion {
+  id: string;
+  action: 'route_app' | 'block_app' | 'classify_domain' | 'limit_device' | 'inspect_shadow' | string;
+  title: string;
+  detail: string;
+  target?: string;
+  appName?: string;
+  tone?: 'accent' | 'warn' | 'ok' | 'neutral' | string;
+}
+
+export interface AuditDeviceProfileAISummary {
+  ok: boolean;
+  source: string;
+  codename?: string;
+  summary: string;
+  highlights?: string[];
+  risks?: string[];
+  suggestions?: AuditDeviceProfileSuggestion[];
+  cached?: boolean;
+  generatedAt: string;
+}
+
+export interface AuditHouseDeviceProfileCard {
+  deviceIp: string;
+  associatedIps?: string[];
+  deviceName: string;
+  deviceMac?: string;
+  deviceRole: string;
+  vendor?: string;
+  osFamily?: string;
+  codename?: string;
+  allowOverseas: boolean;
+  onlineNow: boolean;
+  liveApps?: AuditDeviceLiveApp[];
+  foregroundMinutes: number;
+  baselineAvgMinutes: number;
+  deltaPct: number;
+  uploadBytes: number;
+  downloadBytes: number;
+  proxySharePct: number;
+  nightMinutes: number;
+  gamingMinutes: number;
+  videoMinutes: number;
+  maxRiskScore: number;
+  highRiskCount: number;
+  suspiciousCount: number;
+  topApps: AuditDeviceAppStat[];
+  hourlySparkline: number[];
+  peakHourLabel: string;
+  personaTags: AuditDevicePersonaTag[];
+}
+
+export interface AuditHouseDeviceHourRow {
+  deviceIp: string;
+  deviceName: string;
+  deviceRole: string;
+  totalMins: number;
+  hours: number[];
+}
+
+export interface AuditHouseAppDeviceShare {
+  deviceIp: string;
+  deviceName: string;
+  foregroundMinutes: number;
+  bytes: number;
+}
+
+export interface AuditHouseAppDistribution {
+  appName: string;
+  category: AuditAppCategory | string;
+  categoryLabel: string;
+  totalMinutes: number;
+  totalBytes: number;
+  deviceCount: number;
+  catalogSuffixes?: string[];
+  devices: AuditHouseAppDeviceShare[];
+}
+
+export interface AuditDeviceCoOccurrence {
+  deviceAIp: string;
+  deviceAName: string;
+  deviceBIp: string;
+  deviceBName: string;
+  similarityPct: number;
+  sharedApps: string[];
+  hypothesis: string;
+}
+
+export interface AuditHouseUnknownDomain {
+  domain: string;
+  totalBytes: number;
+  deviceCount: number;
+  primaryDeviceIp: string;
+  primaryDeviceName: string;
+  devices: string[];
+}
+
+export interface AuditHouseProfileOverview {
+  range: AuditDeviceProfileRange;
+  generatedAt: string;
+  activeDeviceCount: number;
+  onlineDeviceCount: number;
+  totalForegroundMinutes: number;
+  totalUploadBytes: number;
+  totalDownloadBytes: number;
+  proxySharePct: number;
+  nightActiveDevices: string[];
+  unknownDomainCount: number;
+  devices: AuditHouseDeviceProfileCard[];
+  hourlyMatrix: AuditHouseDeviceHourRow[];
+  topApps: AuditHouseAppDistribution[];
+  coOccurrences: AuditDeviceCoOccurrence[];
+  unknownDomains: AuditHouseUnknownDomain[];
+}
+
+export interface AuditAppCatalogItem {
+  name: string;
+  category?: string;
+  infra?: boolean;
+  aliases?: string[];
+  suffixes?: string[];
+}
+
+export interface AuditAppCatalogView {
+  appCount: number;
+  suffixCount: number;
+  aliasCount: number;
+  hasOverride: boolean;
+  overridePath: string;
+  lastError?: string;
+  customItems: AuditAppCatalogItem[];
+  builtinApps: string[];
+}
+
+export interface AuditAppCatalogUpsertRequest {
+  name: string;
+  category: string;
+  infra?: boolean;
+  suffixes: string[];
+}
+
+export interface AuditAppCatalogMutationResult {
+  ok: boolean;
+  message: string;
+  view: AuditAppCatalogView;
+}

@@ -1,0 +1,106 @@
+// 文件职责：覆盖行为侧写 2.0 WebUI API（today/24h/7d 单设备档案、全屋侧写概览缓存、应用词典可视化增删与重分类、单设备清理、结构化 AI 侧写）。
+package webui_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"singctl/configs"
+	"singctl/internal/audit"
+	"singctl/internal/config"
+	"singctl/internal/testkit"
+	"singctl/internal/webui"
+)
+
+func TestProfileV2_APIsOverviewCatalogAndClear(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfgPath := testkit.NewTempConfigYAML(t, string(configs.ClientConfigYAML))
+	overPath := filepath.Join(dir, "app-catalog.yaml")
+	store := audit.NewAppCatalogStore(overPath, audit.WithBaseYAML(configs.DefaultAppCatalogYAML))
+
+	tz := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 11, 28, 21, 15, 10, 0, tz)
+	sTS := now.Format(time.RFC3339)
+
+	clashSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/connections" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"connections": []map[string]any{
+				{"id": "c-yt", "upload": 12288, "download": 524288, "start": sTS, "chains": []string{"HK-1", "Proxy"}, "rule": "rule_set=geosite-youtube", "metadata": map[string]any{"network": "tcp", "sourceIP": "192.168.1.50", "destinationIP": "203.0.113.88", "destinationPort": "443", "host": "www.youtube.com"}},
+				{"id": "c-unk", "upload": 8192, "download": 163840, "start": sTS, "chains": []string{"DIRECT"}, "rule": "final", "metadata": map[string]any{"network": "tcp", "sourceIP": "192.168.1.50", "destinationIP": "203.0.113.99", "destinationPort": "443", "host": "portal.mycloud.example.com"}},
+				{"id": "c-gh", "upload": 16384, "download": 98304, "start": sTS, "chains": []string{"JP-1", "#VPS"}, "rule": "rule_set=geosite-github", "metadata": map[string]any{"network": "tcp", "sourceIP": "192.168.1.51", "destinationIP": "203.0.113.30", "destinationPort": "443", "host": "api.github.com"}},
+			},
+		})
+	}))
+	t.Cleanup(clashSrv.Close)
+
+	leasePath := filepath.Join(dir, "dhcp.leases")
+	testkit.WriteFile0600(t, leasePath, []byte("1890000000 00:03:93:aa:bb:cc 192.168.1.50 iPhone-Test *\n1890000000 28:6c:07:dd:ee:ff 192.168.1.51 Workstation *\n"))
+
+	col := audit.NewCollector(&config.Config{})
+	col.SetAppCatalogStoreForTest(store)
+	col.SetEndpointsForTest([]string{clashSrv.URL}, "", filepath.Join(dir, "audit-state.json"))
+	col.SetProfileHistoryPathForTest(filepath.Join(dir, "profile-history.json"), 64<<10)
+	col.SetLeaseFilesForTest([]string{leasePath}, filepath.Join(dir, "no-arp"), filepath.Join(dir, "no-hosts"))
+	col.SetNowFuncForTest(func() time.Time { return now })
+	chk(t, col.SampleActiveConnections(t.Context()), "seed connections")
+
+	srv := newUI(t, func(o *webui.Options) {
+		o.ConfigPath = cfgPath
+		o.Password = "profile-v2-secret"
+		o.AuditCollector = col
+		o.AppCatalogStoreForTest = store
+	})
+	tk := srv.SessionToken()
+
+	// 1. 单设备 today/24h/7d 档案含 FBI 侧写字段
+	for _, rng := range []string{"today", "24h", "7d"} {
+		prof := doJSON[audit.DeviceProfileReport](t, srv, http.MethodGet, "/api/audit/device-profile?ip=192.168.1.50&range="+rng, nil, tk)
+		chk(t, prof.Codename != "" && prof.Fingerprint.Vendor == "Apple" && len(prof.LiveNow) >= 1 && len(prof.SessionsTimeline) >= 1, rng, prof)
+	}
+
+	// 2. 结构化 AI 侧写（含 force）
+	ai1 := doJSON[audit.DeviceProfileAISummary](t, srv, http.MethodPost, "/api/audit/device-profile/ai", `{"deviceIp":"192.168.1.50","range":"24h"}`, tk)
+	ai2 := doJSON[audit.DeviceProfileAISummary](t, srv, http.MethodPost, "/api/audit/device-profile/ai", `{"deviceIp":"192.168.1.50","range":"24h","force":false}`, tk)
+	aiForce := doJSON[audit.DeviceProfileAISummary](t, srv, http.MethodPost, "/api/audit/device-profile/ai", `{"deviceIp":"192.168.1.50","range":"24h","force":true}`, tk)
+	chk(t, ai1.OK && !ai1.Cached && ai2.Cached && !aiForce.Cached && len(ai1.Highlights) >= 1 && len(ai1.Suggestions) >= 1, ai1, ai2, aiForce)
+
+	// 3. 全屋全景概览
+	ov := doJSON[audit.HouseProfileOverview](t, srv, http.MethodGet, "/api/audit/profiles/overview?range=24h", nil, tk)
+	chk(t, ov.ActiveDeviceCount >= 2 && ov.OnlineDeviceCount >= 2 && len(ov.Devices) >= 2 && len(ov.HourlyMatrix) >= 2 && len(ov.UnknownDomains) >= 1, ov)
+	chk(t, slices.ContainsFunc(ov.UnknownDomains, func(d audit.HouseUnknownDomain) bool { return d.Domain == "portal.mycloud.example.com" }), ov.UnknownDomains)
+
+	// 4. 应用词典可视化查询、校验拦截、热写入重分类与删除
+	catView := doJSON[audit.AppCatalogView](t, srv, http.MethodGet, "/api/audit/app-catalog", nil, tk)
+	chk(t, catView.AppCount >= 50 && !catView.HasOverride, catView)
+
+	mustCode(t, srv, http.MethodPost, "/api/audit/app-catalog", `{"name":"Bad","category":"ai_dev","suffixes":["dns.google"]}`, http.StatusBadRequest, tk)
+	mustCode(t, srv, http.MethodPost, "/api/audit/app-catalog", `{"name":"Bad","category":"invalid_cat","suffixes":["x.example.com"]}`, http.StatusBadRequest, tk)
+
+	mutRes := doJSON[audit.AppCatalogMutationResult](t, srv, http.MethodPost, "/api/audit/app-catalog", `{"name":"自建云盘","category":"ai_dev","suffixes":["mycloud.example.com"]}`, tk)
+	chk(t, mutRes.OK && mutRes.View.HasOverride && len(mutRes.View.CustomItems) == 1, mutRes)
+	testkit.AssertPerm0600(t, overPath)
+
+	profAfterCat := doJSON[audit.DeviceProfileReport](t, srv, http.MethodGet, "/api/audit/device-profile?ip=192.168.1.50&range=24h", nil, tk)
+	chk(t, slices.ContainsFunc(profAfterCat.TopApps, func(a audit.DeviceAppStat) bool { return a.AppName == "自建云盘" }), profAfterCat.TopApps)
+
+	delRes := doJSON[audit.AppCatalogMutationResult](t, srv, http.MethodDelete, "/api/audit/app-catalog", `{"name":"自建云盘"}`, tk)
+	chk(t, delRes.OK && len(delRes.View.CustomItems) == 0, delRes)
+
+	// 5. 单设备画像清除
+	mustCode(t, srv, http.MethodDelete, "/api/audit/device-profile", `{"deviceIp":"not-an-ip"}`, http.StatusBadRequest, tk)
+	clr := doMap(t, srv, http.MethodDelete, "/api/audit/device-profile", `{"deviceIp":"192.168.1.50"}`, tk)
+	chk(t, clr["ok"] == true && strings.Contains(clr["message"].(string), "清除"), clr)
+	profCleared := doJSON[audit.DeviceProfileReport](t, srv, http.MethodGet, "/api/audit/device-profile?ip=192.168.1.50&range=24h", nil, tk)
+	chk(t, profCleared.TotalForegroundMinutes == 0 && len(profCleared.TopApps) == 0, profCleared)
+}
