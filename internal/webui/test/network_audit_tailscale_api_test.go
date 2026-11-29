@@ -64,6 +64,7 @@ func newTestWifiWebServer(t *testing.T, password string, muts ...func(*webui.Opt
 	uciW := "wireless.MT7986_1_1=wifi-device\nwireless.MT7986_1_1.type='mtwifi'\nwireless.MT7986_1_1.phy='ra0'\nwireless.MT7986_1_1.band='2g'\nwireless.MT7986_1_1.channel='4'\nwireless.MT7986_1_1.htmode='HE40'\nwireless.MT7986_1_1.txpower='100'\nwireless.default_MT7986_1_1=wifi-iface\nwireless.default_MT7986_1_1.device='MT7986_1_1'\nwireless.default_MT7986_1_1.mode='ap'\nwireless.default_MT7986_1_1.ssid='homewifi'\nwireless.default_MT7986_1_1.encryption='sae-mixed'\nwireless.default_MT7986_1_1.key='TopSecretWifiKey'\nwireless.default_MT7986_1_1.network='lan'\nwireless.MT7986_1_2=wifi-device\nwireless.MT7986_1_2.type='mtwifi'\nwireless.MT7986_1_2.phy='rax0'\nwireless.MT7986_1_2.band='5g'\nwireless.MT7986_1_2.channel='auto'\nwireless.MT7986_1_2.htmode='HE160'\nwireless.MT7986_1_2.txpower='100'\nwireless.default_MT7986_1_2=wifi-iface\nwireless.default_MT7986_1_2.device='MT7986_1_2'\nwireless.default_MT7986_1_2.mode='ap'\nwireless.default_MT7986_1_2.ssid='homewifi-5G'\nwireless.default_MT7986_1_2.encryption='sae-mixed'\nwireless.default_MT7986_1_2.network='lan'\n"
 	iwAll := "ra0       ESSID: \"homewifi\"\n          Mode: Master  Channel: 4 (2.427 GHz)\n          Tx-Power: 23 dBm\n          Bit Rate: 286.0 MBit/s\n          Hardware: 14C3:7986 14C3:7986 [MediaTek MT7986]\nrax0      ESSID: \"homewifi-5G\"\n          Mode: Master  Channel: 52 (5.260 GHz)\n          Tx-Power: 23 dBm\n          Bit Rate: 4803.0 MBit/s\n          Hardware: 14C3:7986 14C3:7986 [MediaTek MT7986]\n"
 	env := wifiopt.Env{
+		GOOS:         "linux",
 		WirelessFile: wifiFile, SysctlFile: sysctlFile, QuicSysctlFile: quicSysctl, RCLocalFile: rcLocalFile, PollInterval: time.Millisecond, VerifyTimeout: 20 * time.Millisecond, CPUCount: 2,
 		Now: func() time.Time { return time.Unix(1795552000, 0) }, Sleep: func(context.Context, time.Duration) error { return nil }, LookPath: func(n string) (string, error) { return "/usr/sbin/" + n, nil },
 		ReadFile: func(p string) ([]byte, error) {
@@ -71,6 +72,9 @@ func newTestWifiWebServer(t *testing.T, password string, muts ...func(*webui.Opt
 			defer mu.Unlock()
 			if b, ok := files[p]; ok {
 				return slices.Clone(b), nil
+			}
+			if strings.HasPrefix(p, "/proc/") || strings.HasPrefix(p, "/sys/") {
+				return nil, os.ErrNotExist
 			}
 			return os.ReadFile(p)
 		},
@@ -143,7 +147,7 @@ func TestWifiAndChassisAPI_AuthOverviewApplyAsync(t *testing.T) {
 		{http.MethodPost, "/api/wifi/apply", `{"action":"rm -rf"}`, 400, nil}, {http.MethodPost, "/api/wifi/retest", `{}`, 200, []string{`"supported":true`, `"statsScope":"retest"`}}, {http.MethodGet, "/api/wifi/overview?fresh=1", nil, 200, []string{`"statsScope":"retest"`}},
 	})
 	chk(t, !strings.Contains(ovRec.Body.String(), "TopSecretWifiKey") && ov.Supported && len(ov.Radios) == 2 && !strings.Contains(scRec.Body.String(), "HiddenNeighbor") &&
-		sc.Recommended2GCh == 1 && sc.Recommended5GCh == 149 && dry0 && doJSON[wifiopt.ChassisApplyResult](t, srv, http.MethodPost, "/api/wifi/chassis", `{"enableRps":true,"tuneConntrack":true}`).Chassis.Optimal, ov, sc)
+		sc.Recommended2GCh == 1 && sc.Recommended5GCh == 149 && dry0 && doJSON[wifiopt.ChassisApplyResult](t, srv, http.MethodPost, "/api/wifi/chassis", `{"enableRps":true,"tuneConntrack":true,"tuneSocketBuffer":true}`).Chassis.Optimal, ov, sc)
 	delay := 25 * time.Millisecond
 	asyncSrv, aReloads, done := newTestWifiWebServer(t, "", func(o *webui.Options, _ *wifiopt.Env, _ map[string][]byte) { o.WifiAsyncReloadDelayForTest = &delay })
 	mustResp(t, asyncSrv, http.MethodPost, "/api/wifi/apply", `{"action":"auto_optimize","recommended5gChannel":149}`, http.StatusOK, `"ok":true`, `"asyncReload":true`, `"safeCommitToken":"`)
