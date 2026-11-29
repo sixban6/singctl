@@ -11,7 +11,7 @@ import { ChassisAccelCard } from './ChassisAccelCard';
 import { GatewayFlowOffloadSection, GatewayIPv6Section, SideRouterDelegationCard } from './GatewaySections';
 
 export interface GatewayModePageProps {
-  status?: ClientStatusResponse | null; busy: boolean; privacyMask?: boolean;
+  status?: ClientStatusResponse | null; busy: boolean; privacyMask?: boolean; embedded?: boolean;
   onAction?: (name: string, params?: Record<string, unknown>, confirmMsg?: string) => void;
   onNavigate?: (tab: string, sub?: string) => void; onSaved?: () => void;
 }
@@ -26,7 +26,7 @@ const ROLE_LABELS: Record<GatewayUIRole, string> = { standalone: '独立路由',
 const roleLabel = (r: GatewayUIRole | null) => (r ? ROLE_LABELS[r] : '读取中…');
 
 export const GatewayModePage: React.FC<GatewayModePageProps> = ({
-  status, busy, privacyMask = false, onAction, onNavigate, onSaved,
+  status, busy, privacyMask = false, embedded = false, onAction, onNavigate, onSaved,
 }) => {
   const { toast, success, error } = useToast();
   const { data, loading, refreshing, setData: setGatewayData, refetch: refetchGateway } = useCachedQuery<ClientGatewayConfigResponse>(
@@ -146,13 +146,20 @@ export const GatewayModePage: React.FC<GatewayModePageProps> = ({
 
   return (
     <div className="space-y-5">
-      <PageHeader title="网关模式" description="按实际流量流向选择本机路由器角色，以及 IPv6 双栈与硬件加速策略"
-        badge={<Badge tone={!savedRole ? 'neutral' : savedRole === 'side' ? 'accent' : 'ok'} dot={Boolean(savedRole)}>{!savedRole ? '读取中…' : `${roleLabel(savedRole)} · 已生效`}</Badge>}
-        actions={<Button size="xs" loading={loading || refreshing} onClick={() => void loadGateway()} icon={<RefreshCw className="w-3 h-3" />}>重新探测拓扑</Button>} />
+      {!embedded && (
+        <PageHeader title="网关模式" description="按实际流量流向选择本机路由器角色，以及 IPv6 双栈与硬件加速策略"
+          badge={<Badge tone={!savedRole ? 'neutral' : savedRole === 'side' ? 'accent' : 'ok'} dot={Boolean(savedRole)}>{!savedRole ? '读取中…' : `${roleLabel(savedRole)} · 已生效`}</Badge>}
+          actions={<Button size="xs" loading={loading || refreshing} onClick={() => void loadGateway()} icon={<RefreshCw className="w-3 h-3" />}>重新探测拓扑</Button>} />
+      )}
 
       <SectionCard title="选择路由器角色" icon={<GitFork className="w-4 h-4" />}
         subtitle="按流量去向三选一：独立路由由本机直跑分流，旁挂路由专职承接分流，托管路由把分流转交给局域网旁挂节点"
-        actions={<Badge tone={!savedRole ? 'neutral' : savedRole === 'side' ? 'accent' : 'ok'} dot={Boolean(savedRole)}>{roleCardBadgeText}</Badge>}>
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge tone={!savedRole ? 'neutral' : savedRole === 'side' ? 'accent' : 'ok'} dot={Boolean(savedRole)}>{roleCardBadgeText}</Badge>
+            {embedded && <Button size="xs" variant="secondary" loading={loading || refreshing} onClick={() => void loadGateway()} icon={<RefreshCw className="w-3 h-3" />}>重新探测拓扑</Button>}
+          </div>
+        }>
         <div className="space-y-4">
           {topo?.selfLooped && (
             <InfoBanner tone="warn" icon={<AlertTriangle className="w-4 h-4 text-amber-400" />}>

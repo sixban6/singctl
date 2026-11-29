@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { AlertTriangle, Clock, Dog, GitBranch, RefreshCw, RotateCcw, Settings2, ShieldCheck, Zap } from 'lucide-react';
-import { Badge, Button, FIELD_CLS, FormField, InfoBanner, SectionCard, SELECT_CLS, StatTile, TEXTAREA_CLS, ToggleSwitch } from '../../../ui';
+import { Badge, Button, FIELD_CLS, FormField, InfoBanner, SectionCard, SELECT_CLS, StatusDot, TEXTAREA_CLS, ToggleSwitch } from '../../../ui';
 import { CacheResponse, WatchdogActiveFailover, WatchdogEventItem, WatchdogGuardCategory, WatchdogGuardItem, WatchdogReport, WatchdogSelectorGroup } from '../../types';
 
 export const DEFAULT_FO_GROUPS = ['Proxy', 'AI', '#VPS'];
@@ -33,10 +33,46 @@ export const WatchdogControlBarCard: React.FC<{
       }>
       <div className="space-y-3">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-          <StatTile label="进程状态" value={dm?.running ? `运行中 · PID ${dm.pid || '-'}${dm.daemonVersion ? ` (v${dm.daemonVersion.replace(/^v/, '')})` : ''}` : '未运行'} />
-          <StatTile label="上次健康巡检" value={rt?.lastHealthAt ? `${rt.lastHealthOK ? '✓ 正常' : '✗ 异常'}${rt.lastHealthDelayMs ? ` (${rt.lastHealthDelayMs}ms)` : ''} · ${rt.lastHealthAt}` : '等待首轮巡检'} />
-          <StatTile label="熔断与重启统计" value={`1h: ${dm?.restarts || 0}/${dm?.maxRestarts || 3} · 累计: ${dm?.totalRestarts || 0} 次`} />
-          <StatTile label="守护日志占用" value={`${fmtKB(dm?.logSizeBytes || 0)} / ${fmtKB(dm?.logMaxBytes || 524288)}`} />
+          <div className="rounded-xl bg-slate-950/60 border border-slate-800/80 px-3.5 py-2.5 space-y-1">
+            <div className="text-[11px] text-secondary">进程状态</div>
+            <div className={`text-xs sm:text-[13px] font-semibold tnum flex items-center gap-1.5 ${dm?.running ? 'text-emerald-400' : 'text-slate-300'}`}>
+              <StatusDot tone={dm?.running ? 'ok' : 'neutral'} pulse={Boolean(dm?.running)} />
+              <span>{dm?.running ? '运行中' : '未运行'}</span>
+            </div>
+            <div className="text-[11px] text-muted font-mono truncate">
+              {dm?.running ? `PID ${dm.pid || '-'}${dm.daemonVersion ? ` · v${dm.daemonVersion.replace(/^v/, '')}` : ''}` : '守护进程已停止'}
+            </div>
+          </div>
+          <div className="rounded-xl bg-slate-950/60 border border-slate-800/80 px-3.5 py-2.5 space-y-1">
+            <div className="text-[11px] text-secondary">上次健康巡检</div>
+            <div className={`text-xs sm:text-[13px] font-semibold tnum flex items-center gap-1.5 ${
+              rt?.lastHealthAt ? (rt.lastHealthOK ? 'text-emerald-400' : 'text-rose-400') : 'text-slate-300'
+            }`}>
+              <span>{rt?.lastHealthAt ? (rt.lastHealthOK ? `✓ 正常${rt.lastHealthDelayMs ? ` · ${rt.lastHealthDelayMs}ms` : ''}` : '✗ 异常') : '等待首轮巡检'}</span>
+            </div>
+            <div className="text-[11px] text-muted font-mono truncate">
+              {rt?.lastHealthAt ? rt.lastHealthAt : '守护进程运行后自动周期巡检'}
+            </div>
+          </div>
+          <div className="rounded-xl bg-slate-950/60 border border-slate-800/80 px-3.5 py-2.5 space-y-1">
+            <div className="text-[11px] text-secondary">熔断与重启</div>
+            <div className="text-xs sm:text-[13px] font-semibold tnum flex items-center gap-1.5 text-primary">
+              <span>{`${dm?.restarts || 0} / ${dm?.maxRestarts || 3}`}</span>
+              <span className="text-[11px] font-normal text-secondary">（1小时内）</span>
+            </div>
+            <div className="text-[11px] text-muted font-mono truncate">
+              {`累计重启 ${dm?.totalRestarts || 0} 次`}
+            </div>
+          </div>
+          <div className="rounded-xl bg-slate-950/60 border border-slate-800/80 px-3.5 py-2.5 space-y-1">
+            <div className="text-[11px] text-secondary">守护日志占用</div>
+            <div className="text-xs sm:text-[13px] font-semibold tnum flex items-center gap-1.5 text-primary">
+              <span>{fmtKB(dm?.logSizeBytes || 0)}</span>
+            </div>
+            <div className="text-[11px] text-muted font-mono truncate">
+              {`上限 ${fmtKB(dm?.logMaxBytes || 524288)}`}
+            </div>
+          </div>
         </div>
         {embedded && <div className="text-[11px] text-secondary px-1">提示：单进程合体模式下，WebUI 与看门狗共享同一进程；若只想调试或停用某项巡检而不断开控制台，请直接切换下方守护开关。</div>}
       </div>

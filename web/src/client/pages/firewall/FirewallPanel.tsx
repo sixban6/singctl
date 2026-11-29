@@ -10,8 +10,8 @@ import {
 } from './FirewallSections';
 
 export const FirewallPanel: React.FC<{
-  status: ClientStatusResponse | null; busy: boolean; privacyMask?: boolean; onRefreshStatus?: () => void;
-}> = ({ status, busy, privacyMask = false, onRefreshStatus }) => {
+  status: ClientStatusResponse | null; busy: boolean; privacyMask?: boolean; embedded?: boolean; onRefreshStatus?: () => void;
+}> = ({ status, busy, privacyMask = false, embedded = false, onRefreshStatus }) => {
   const { toast, error } = useToast();
   const { isKeyBusy, run } = useAsyncAction();
   const [overview, setOverview] = useState<FirewallOverviewResponse | null>(null), [loading, setLoading] = useState(true);
@@ -104,15 +104,23 @@ export const FirewallPanel: React.FC<{
     : drifted ? <Badge tone="warn" dot>规则异常 ({kernelActive ? '未设自启' : '内核未加载'})</Badge>
     : kernelActive ? <Badge tone="ok" dot>运行中 · {overview?.status?.mode === 'minimal' ? '极简黑名单' : '标准护盾'}</Badge> : <Badge tone="neutral">未启用</Badge>;
 
+  const firewallActions = (
+    <div className="flex flex-wrap items-center gap-2">
+      <Button size="sm" variant="secondary" disabled={loading} icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />} onClick={() => void loadOverview()}>刷新</Button>
+      {supported && <><Button size="sm" variant="secondary" icon={<Terminal className="w-3.5 h-3.5" />} onClick={() => { setLogsDrawerOpen(true); void loadLogs(); }}>拦截日志</Button>{kernelActive && <Button size="sm" variant="secondary" icon={<FileCode2 className="w-3.5 h-3.5" />} onClick={() => setRulesDrawerOpen(true)}>规则透视</Button>}</>}
+    </div>
+  );
+
   return (
     <div className="space-y-5">
-      <PageHeader title="防火墙加固" description="基于内核 nftables inet security 表的公网入口防扫描、高危端口诱捕与防自锁管理" badge={statusBadge}
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <Button size="sm" variant="secondary" disabled={loading} icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />} onClick={() => void loadOverview()}>刷新</Button>
-            {supported && <><Button size="sm" variant="secondary" icon={<Terminal className="w-3.5 h-3.5" />} onClick={() => { setLogsDrawerOpen(true); void loadLogs(); }}>拦截日志</Button>{kernelActive && <Button size="sm" variant="secondary" icon={<FileCode2 className="w-3.5 h-3.5" />} onClick={() => setRulesDrawerOpen(true)}>规则透视</Button>}</>}
-          </div>
-        } />
+      {embedded ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">{statusBadge}</div>
+          {firewallActions}
+        </div>
+      ) : (
+        <PageHeader title="防火墙加固" description="基于内核 nftables inet security 表的公网入口防扫描、高危端口诱捕与防自锁管理" badge={statusBadge} actions={firewallActions} />
+      )}
 
       <FirewallOverviewSection overview={overview} supported={supported} kernelActive={kernelActive} autostartEnabled={autostartEnabled}
         drifted={drifted} acting={acting} isDisabledAll={isDisabledAll} privacyMask={privacyMask} modeInput={modeInput}

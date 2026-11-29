@@ -13,7 +13,7 @@ import { TailscaleAdvancedDrawer, TailscaleRoleAuthCard, TailscaleUpgradeDrawer,
 import { LocalSubnetDraft, PeerPolicyDraft, TailscaleMeshPanel, meshPeerKey } from './TailscaleMeshPanel';
 
 export interface TailscalePageProps {
-  status: ClientStatusResponse | null; busy: boolean; privacyMask?: boolean;
+  status: ClientStatusResponse | null; busy: boolean; privacyMask?: boolean; embedded?: boolean;
   onAction: (name: string, params?: Record<string, unknown>, confirmMsg?: string) => void; onRefreshStatus?: () => void;
 }
 
@@ -40,7 +40,7 @@ function buildDraftFromMesh(mesh: TailscaleMeshTopologyResponse) {
   };
 }
 
-export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, privacyMask = false, onAction, onRefreshStatus }) => {
+export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, privacyMask = false, embedded = false, onAction, onRefreshStatus }) => {
   const { error, toast } = useToast();
   const { isKeyBusy, run } = useAsyncAction();
   const { data: mesh, loading: meshLoading, setData: setMeshData, refetch: refetchMesh } = useCachedQuery<TailscaleMeshTopologyResponse>(
@@ -144,9 +144,11 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
 
   return (
     <div className="space-y-4">
-      <PageHeader title="Tailscale 异地组网"
-        description={!ts ? '正在读取 Tailscale 状态…' : !ts.installed ? '尚未安装 Tailscale 二进制' : `v${ts.version || '-'}${ts.selfIp ? ` · ${maskFullIP(ts.selfIp, privacyMask)}` : ''}`}
-        badge={<Badge tone={!ts?.installed ? 'warn' : ts.state === 'Running' ? 'ok' : ts.running ? 'warn' : 'neutral'} dot={Boolean(ts?.running)} pulse={ts?.state === 'Running'}>{!ts?.installed ? '未安装' : ts.state === 'Running' ? '组网已连接' : ts.running ? ts.state : '未运行'}</Badge>} />
+      {!embedded && (
+        <PageHeader title="Tailscale 异地组网"
+          description={!ts ? '正在读取 Tailscale 状态…' : !ts.installed ? '尚未安装 Tailscale 二进制' : `v${ts.version || '-'}${ts.selfIp ? ` · ${maskFullIP(ts.selfIp, privacyMask)}` : ''}`}
+          badge={<Badge tone={!ts?.installed ? 'warn' : ts.state === 'Running' ? 'ok' : ts.running ? 'warn' : 'neutral'} dot={Boolean(ts?.running)} pulse={ts?.state === 'Running'}>{!ts?.installed ? '未安装' : ts.state === 'Running' ? '组网已连接' : ts.running ? ts.state : '未运行'}</Badge>} />
+      )}
 
       {ts && !ts.installed ? (
         <SectionCard title="安装并启用 Tailscale 组网" icon={<Share2 className="w-4 h-4" />} subtitle="一键拉取架构适配安装包（含官方 SHA256 强校验），先填好授权密钥启动即连">

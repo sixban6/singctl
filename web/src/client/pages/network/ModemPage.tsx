@@ -27,7 +27,7 @@ const parsePortFromTarget = (target?: string) => {
   try { const u = new URL(target); return u.port ? Number(u.port) : u.protocol === 'https:' ? 443 : 80; } catch { return null; }
 };
 
-export const ModemPage: React.FC<{ busy: boolean; privacyMask?: boolean }> = ({ busy, privacyMask = false }) => {
+export const ModemPage: React.FC<{ busy: boolean; privacyMask?: boolean; embedded?: boolean }> = ({ busy, privacyMask = false, embedded = false }) => {
   const { success, error, toast } = useToast();
   const { isKeyBusy, run } = useAsyncAction();
   const { data: status, loading, refreshing, setData: setStatus, refetch: refetchStatus } = useCachedQuery<ModemStatusResponse>(
@@ -130,13 +130,21 @@ export const ModemPage: React.FC<{ busy: boolean; privacyMask?: boolean }> = ({ 
 
   return (
     <div className="space-y-5">
-      <PageHeader title="上游光猫与宽带接入" description="按需探测多跳上游路由链、真光猫指纹与公网 / CGNAT 属性，并提供带 0600 凭据保险箱与一键登录的内嵌控制台"
-        badge={<Badge tone={modeMeta.tone} dot={Boolean(status)}>{status ? modeMeta.label : '探测中…'}</Badge>}
-        actions={<Button size="xs" loading={loading || refreshing} onClick={() => void refetchStatus(false).then(() => success('已刷新上游光猫与 WAN 接入状态')).catch((e: unknown) => error(e instanceof Error ? e.message : '探测上游光猫状态失败'))} icon={<RefreshCw className="w-3 h-3" />}>重新探测光猫</Button>} />
+      {!embedded && (
+        <PageHeader title="上游光猫与宽带接入" description="按需探测多跳上游路由链、真光猫指纹与公网 / CGNAT 属性，并提供带 0600 凭据保险箱与一键登录的内嵌控制台"
+          badge={<Badge tone={modeMeta.tone} dot={Boolean(status)}>{status ? modeMeta.label : '探测中…'}</Badge>}
+          actions={<Button size="xs" loading={loading || refreshing} onClick={() => void refetchStatus(false).then(() => success('已刷新上游光猫与 WAN 接入状态')).catch((e: unknown) => error(e instanceof Error ? e.message : '探测上游光猫状态失败'))} icon={<RefreshCw className="w-3 h-3" />}>重新探测光猫</Button>} />
+      )}
 
       <SectionCard title="光猫连通性与 WAN 多跳拓扑摘要" icon={<Router className="w-4 h-4" />}
         subtitle="不运行常驻后台轮询，零小内存负担；自动追踪公网前所有私网跳数并区分真光猫与中间家用路由器"
-        actions={<Badge tone={status?.online ? 'ok' : 'warn'} dot>{status?.online ? `在线 · ${status.scheme?.toUpperCase() || 'HTTP'}:${normalPort}${status.adminPort ? ` / :${status.adminPort}` : ''} (${status.latencyMs || 1}ms)` : status ? '暂不可达 / 未绑定' : '探测中…'}</Badge>}>
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            {embedded && <Badge tone={modeMeta.tone} dot={Boolean(status)}>{status ? modeMeta.label : '探测中…'}</Badge>}
+            <Badge tone={status?.online ? 'ok' : 'warn'} dot>{status?.online ? `在线 · ${status.scheme?.toUpperCase() || 'HTTP'}:${normalPort}${status.adminPort ? ` / :${status.adminPort}` : ''} (${status.latencyMs || 1}ms)` : status ? '暂不可达 / 未绑定' : '探测中…'}</Badge>
+            {embedded && <Button size="xs" variant="secondary" loading={loading || refreshing} onClick={() => void refetchStatus(false).then(() => success('已刷新上游光猫与 WAN 接入状态')).catch((e: unknown) => error(e instanceof Error ? e.message : '探测上游光猫状态失败'))} icon={<RefreshCw className="w-3 h-3" />}>重新探测光猫</Button>}
+          </div>
+        }>
         <div className="space-y-4">
           {status && (
             <div className="rounded-xl border border-subtle bg-surface2/60 px-3.5 py-2.5 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">

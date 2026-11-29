@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Eye, EyeOff, Flame, GitFork, Globe, Monitor, Network, RefreshCw, Router, Share2, ShieldAlert, Wifi, X } from 'lucide-react';
+import { Eye, EyeOff, Flame, GitFork, Globe, Monitor, Network, RefreshCw, Router, Share2, Shield, ShieldAlert, Wifi, X } from 'lucide-react';
 import { Badge, Button, CopyButton, SegmentedTabItem, SegmentedTabs, useToast } from '../../ui';
 import { BROWSER_DOH_EVENT, getCachedBrowserDoH, runBrowserDoHCheckFlow } from '../components/DNSLeakTestCard';
 import { copyPlainText, detectBrowserDoHGuide } from '../lib/leakProbes';
@@ -17,9 +17,63 @@ export { GatewayModePage, TailscalePage };
 export type { GatewayModePageProps, TailscalePageProps };
 
 export type NetSubTab = 'gw' | 'ts' | 'home' | 'fw' | 'vlan' | 'wifi' | 'modem';
-type EffectiveNetSubTab = 'gw' | 'ts' | 'fw' | 'vlan' | 'wifi' | 'modem';
-const normalizeNetSubTab = (raw?: string): EffectiveNetSubTab =>
-  raw === 'fw' ? 'fw' : raw === 'ts' || raw === 'home' ? 'ts' : raw === 'vlan' ? 'vlan' : raw === 'wifi' ? 'wifi' : raw === 'modem' ? 'modem' : 'gw';
+type NetGroup = 'gw' | 'mesh' | 'lan';
+type GwView = 'gw' | 'modem';
+type MeshView = 'ts' | 'home';
+type LanView = 'vlan' | 'wifi' | 'fw';
+
+interface BentoModuleItem<T extends string> {
+  key: T;
+  label: string;
+  icon: React.ReactNode;
+  badge?: React.ReactNode;
+  summary: string;
+}
+
+const groupForSub = (raw?: string): NetGroup =>
+  raw === 'ts' || raw === 'home' ? 'mesh' : raw === 'vlan' || raw === 'wifi' || raw === 'fw' ? 'lan' : 'gw';
+
+const formatIPv6Label = (mode?: string): string =>
+  mode === 'full' ? 'IPv6 全局' : mode === 'cn_only' ? 'IPv6 仅国内' : 'IPv6 关闭';
+
+function BentoModuleGrid<T extends string>({ items, value, onChange }: {
+  items: BentoModuleItem<T>[];
+  value: T;
+  onChange: (next: T) => void;
+}) {
+  if (items.length <= 1) return null;
+  return (
+    <div className={`grid gap-2.5 ${items.length === 2 ? 'grid-cols-2' : 'grid-cols-1 sm:grid-cols-3'}`} role="tablist">
+      {items.map((item) => {
+        const active = item.key === value;
+        return (
+          <button key={item.key} type="button" role="tab" aria-selected={active} onClick={() => onChange(item.key)}
+            className={`relative overflow-hidden rounded-xl border px-3.5 py-2.5 text-left transition-all cursor-pointer ${
+              active
+                ? 'bg-gradient-to-br from-emerald-500/[0.09] via-surface1 to-surface1 border-emerald-500/45 shadow-[0_0_0_1px_rgba(16,185,129,0.16)]'
+                : 'bg-surface1/70 hover:bg-surface2/75 border-subtle hover:border-slate-700/80'
+            }`}>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 border transition-colors ${
+                  active ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : 'bg-surface2 text-secondary border-subtle'
+                }`}>
+                  {item.icon}
+                </span>
+                <span className={`text-xs sm:text-[13px] font-semibold truncate ${active ? 'text-primary' : 'text-slate-200'}`}>
+                  {item.label}
+                </span>
+              </div>
+              {item.badge !== undefined && <span className="shrink-0">{item.badge}</span>}
+            </div>
+            <p className="mt-1.5 text-[11px] text-secondary truncate">{item.summary}</p>
+            {active && <span className="pointer-events-none absolute inset-x-4 bottom-0 h-[2px] rounded-full bg-emerald-400/80" />}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 export const NetworkHubPage: React.FC<{
   status: ClientStatusResponse | null; busy: boolean; initialSub?: string; onSubChange?: (sub: NetSubTab) => void;
@@ -27,8 +81,11 @@ export const NetworkHubPage: React.FC<{
   onNavigate?: (tab: string, sub?: string) => void; onRefreshStatus?: () => void; onSafeCommitUpdated?: (sc: SafeCommitStatusReport) => void;
 }> = ({ status, busy, initialSub, onSubChange, onAction, onNavigate, onRefreshStatus, onSafeCommitUpdated }) => {
   const { success, toast } = useToast();
-  const [sub, setSub] = useState<EffectiveNetSubTab>(() => normalizeNetSubTab(initialSub));
-  const [meshView, setMeshView] = useState<'ts' | 'home'>(() => (initialSub === 'home' ? 'home' : 'ts'));
+  const [group, setGroup] = useState<NetGroup>(() => groupForSub(initialSub));
+  const [gwView, setGwView] = useState<GwView>(() => (initialSub === 'modem' ? 'modem' : 'gw'));
+  const [meshView, setMeshView] = useState<MeshView>(() => (initialSub === 'home' ? 'home' : 'ts'));
+  const [lanView, setLanView] = useState<LanView>(() =>
+    initialSub === 'wifi' ? 'wifi' : initialSub === 'fw' ? 'fw' : 'vlan');
   const [privacyMask, setPrivacyMask] = useState<boolean>(() => readPrivacyMaskPref());
   const [browserDoH, setBrowserDoH] = useState<BrowserDoHCheckResponse | null>(() => getCachedBrowserDoH());
   const [dohChecking, setDohChecking] = useState(false);
@@ -36,23 +93,94 @@ export const NetworkHubPage: React.FC<{
   const dohGuide = useMemo(() => detectBrowserDoHGuide(), []);
 
   useEffect(() => {
-    if (initialSub !== undefined) { setSub(normalizeNetSubTab(initialSub)); if (initialSub === 'home' || initialSub === 'ts') setMeshView(initialSub); }
+    if (initialSub === undefined) return;
+    const nextGroup = groupForSub(initialSub);
+    setGroup(nextGroup);
+    if (initialSub === 'gw' || initialSub === 'modem') setGwView(initialSub);
+    else if (initialSub === 'ts' || initialSub === 'home') setMeshView(initialSub);
+    else if (initialSub === 'vlan' || initialSub === 'wifi' || initialSub === 'fw') setLanView(initialSub);
   }, [initialSub]);
 
   const caps = status?.host?.capabilities;
   const showFirewall = caps ? caps.firewall : Boolean(status?.firewall?.supported);
-  const showVlan = Boolean(caps?.vlan), showWifi = Boolean(caps?.wifi);
+  const showVlan = Boolean(caps?.vlan);
+  const showWifi = Boolean(caps?.wifi);
 
-  const tabItems = useMemo<SegmentedTabItem<EffectiveNetSubTab>[]>(() => [
-    { key: 'gw', label: '网关模式 (主/旁路由)', icon: <GitFork className="w-3.5 h-3.5" /> },
-    { key: 'ts', label: '异地组网与域名', icon: <Share2 className="w-3.5 h-3.5" /> },
-    ...(showFirewall ? [{ key: 'fw' as const, label: 'nftables 防火墙加固', icon: <Flame className="w-3.5 h-3.5" /> }] : []),
-    ...(showVlan ? [{ key: 'vlan' as const, label: '子网隔离 (VLAN)', icon: <Network className="w-3.5 h-3.5" /> }] : []),
-    ...(showWifi ? [{ key: 'wifi' as const, label: 'Wi-Fi 调优', icon: <Wifi className="w-3.5 h-3.5" /> }] : []),
-    { key: 'modem', label: '上游光猫', icon: <Router className="w-3.5 h-3.5" /> },
-  ], [showFirewall, showVlan, showWifi]);
+  const gwItems = useMemo<BentoModuleItem<GwView>[]>(() => {
+    const gw = status?.gateway;
+    const gwRoleLabel = gw?.mode === 'side' ? '旁挂路由' : gw?.effectiveWorkMode === 'delegated' ? '托管路由' : '独立主路由';
+    return [
+      {
+        key: 'gw', label: '网关模式', icon: <GitFork className="w-3.5 h-3.5" />,
+        badge: gw ? <Badge tone={gw.mode === 'side' ? 'accent' : 'ok'} dot>{gwRoleLabel}</Badge> : undefined,
+        summary: gw ? `${gwRoleLabel} · ${formatIPv6Label(gw.ipv6Mode)}` : '路由器角色、IPv6 双栈与硬件加速策略',
+      },
+      {
+        key: 'modem', label: '上游光猫', icon: <Router className="w-3.5 h-3.5" />,
+        summary: 'WAN 多跳拓扑与光猫控制台（按需探测）',
+      },
+    ];
+  }, [status?.gateway]);
 
-  useEffect(() => { if (caps && !tabItems.some((i) => i.key === sub)) { setSub('gw'); onSubChange?.('gw'); } }, [caps, onSubChange, sub, tabItems]);
+  const meshItems = useMemo<BentoModuleItem<MeshView>[]>(() => {
+    const ts = status?.tailscale;
+    const tsBadge = ts ? (
+      <Badge tone={ts.running ? 'ok' : ts.installed ? 'warn' : 'neutral'} dot={ts.running} pulse={ts.state === 'Running'}>
+        {ts.running ? '在线' : ts.installed ? '已停止' : '未安装'}
+      </Badge>
+    ) : undefined;
+    return [
+      {
+        key: 'ts', label: 'Tailscale 异地组网', icon: <Share2 className="w-3.5 h-3.5" />,
+        badge: tsBadge,
+        summary: ts?.installed ? `v${ts.version || '-'} · 点对点直连与子网穿透` : '跨公网点对点直连与子网穿透',
+      },
+      {
+        key: 'home', label: '本地域名 (.home)', icon: <Globe className="w-3.5 h-3.5" />,
+        summary: '内网 .home 短域名与 Split-DNS',
+      },
+    ];
+  }, [status?.tailscale]);
+
+  const lanItems = useMemo<BentoModuleItem<LanView>[]>(() => [
+    ...(showVlan ? [{
+      key: 'vlan' as const, label: '子网隔离 (VLAN)', icon: <Network className="w-3.5 h-3.5" />,
+      summary: '家庭访客与 IoT 独立网络分区',
+    }] : []),
+    ...(showWifi ? [{
+      key: 'wifi' as const, label: 'Wi-Fi 调优', icon: <Wifi className="w-3.5 h-3.5" />,
+      summary: '无线信道、频宽与漫游性能调优',
+    }] : []),
+    ...(showFirewall ? [{
+      key: 'fw' as const, label: '防火墙加固', icon: <Flame className="w-3.5 h-3.5" />,
+      badge: status?.firewall ? (
+        <Badge tone={status.firewall.enabled ? 'ok' : 'neutral'} dot={status.firewall.enabled}>
+          {status.firewall.enabled ? '已加固' : '未开启'}
+        </Badge>
+      ) : undefined,
+      summary: 'nftables 公网防扫描与端口诱捕',
+    }] : []),
+  ], [showVlan, showWifi, showFirewall, status?.firewall]);
+
+  const tabItems = useMemo<SegmentedTabItem<NetGroup>[]>(() => [
+    { key: 'gw', label: '网关与接入', icon: <GitFork className="w-3.5 h-3.5" /> },
+    { key: 'mesh', label: '异地组网与域名', icon: <Share2 className="w-3.5 h-3.5" /> },
+    ...(lanItems.length > 0 ? [{ key: 'lan' as const, label: '局域网与安全', icon: <Shield className="w-3.5 h-3.5" /> }] : []),
+  ], [lanItems.length]);
+
+  useEffect(() => {
+    if (!caps) return;
+    if (group === 'lan') {
+      if (lanItems.length === 0) {
+        setGroup('gw');
+        onSubChange?.(gwView);
+      } else if (!lanItems.some((item) => item.key === lanView)) {
+        const fallback = lanItems[0].key;
+        setLanView(fallback);
+        onSubChange?.(fallback);
+      }
+    }
+  }, [caps, group, gwView, lanItems, lanView, onSubChange]);
 
   useEffect(() => {
     const onMask = (ev: Event) => { const d = (ev as CustomEvent<boolean>).detail; setPrivacyMask(typeof d === 'boolean' ? d : readPrivacyMaskPref()); };
@@ -67,12 +195,23 @@ export const NetworkHubPage: React.FC<{
     void runBrowserDoHCheckFlow().then((r) => { if (r) setBrowserDoH(r); }).finally(() => setDohChecking(false));
   }, []);
 
+  const effectiveLanView: LanView = lanItems.some((item) => item.key === lanView)
+    ? lanView
+    : (lanItems[0]?.key ?? 'fw');
+
+  const handleGroupChange = (nextGroup: NetGroup) => {
+    setGroup(nextGroup);
+    if (nextGroup === 'gw') onSubChange?.(gwView);
+    else if (nextGroup === 'mesh') onSubChange?.(meshView);
+    else onSubChange?.(effectiveLanView);
+  };
+
   const showDoHAlert = !dohDismissed && (browserDoH?.status === 'detected' || browserDoH?.status === 'suspected');
 
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <SegmentedTabs<EffectiveNetSubTab> value={sub} onChange={(k) => { setSub(k); onSubChange?.(k); }} items={tabItems} />
+        <SegmentedTabs<NetGroup> value={group} onChange={handleGroupChange} items={tabItems} />
         <Button size="sm" variant={privacyMask ? 'primary' : 'secondary'} icon={privacyMask ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
           onClick={() => { const n = !privacyMask; setPrivacyMask(n); writePrivacyMaskPref(n); toast(n ? '已开启隐私完全遮挡（适合截图分享）' : '已解除隐私遮挡', 'info'); }}
           title="完全遮挡本页与防泄漏面板中的 IP、IPv6 前缀、地理位置、运营商/ASN 及 Tailscale 节点信息">
@@ -107,23 +246,38 @@ export const NetworkHubPage: React.FC<{
         </div>
       )}
 
-      {sub === 'gw' && <GatewayModePage status={status} busy={busy} privacyMask={privacyMask} onAction={onAction} onNavigate={onNavigate} onSaved={onRefreshStatus} />}
-      {sub === 'ts' && (
+      {group === 'gw' && (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <SegmentedTabs<'ts' | 'home'> value={meshView} onChange={setMeshView} items={[
-              { key: 'ts', label: 'Tailscale 异地组网', icon: <Share2 className="w-3.5 h-3.5" /> },
-              { key: 'home', label: '本地域名 (.home)', icon: <Globe className="w-3.5 h-3.5" /> },
-            ]} />
-            <span className="text-[11px] text-secondary">{meshView === 'ts' ? '跨公网点对点直连、子网穿透与接入控制' : '统一的 .home 内网短域名映射与跨 Tailscale Split-DNS 解析'}</span>
-          </div>
-          {meshView === 'ts' ? <TailscalePage status={status} busy={busy} privacyMask={privacyMask} onAction={onAction} onRefreshStatus={onRefreshStatus} /> : <HomeDomainSection busy={busy} privacyMask={privacyMask} onRefreshStatus={onRefreshStatus} />}
+          <BentoModuleGrid<GwView> value={gwView} items={gwItems} onChange={(k) => { setGwView(k); onSubChange?.(k); }} />
+          {gwView === 'gw'
+            ? <GatewayModePage embedded status={status} busy={busy} privacyMask={privacyMask} onAction={onAction} onNavigate={onNavigate} onSaved={onRefreshStatus} />
+            : <ModemPage embedded busy={busy} privacyMask={privacyMask} />}
         </div>
       )}
-      {sub === 'fw' && showFirewall && <FirewallPanel status={status} busy={busy} privacyMask={privacyMask} onRefreshStatus={onRefreshStatus} />}
-      {sub === 'vlan' && showVlan && <VlanManagerSection busy={busy} privacyMask={privacyMask} safeCommit={status?.safeCommit} onRefreshStatus={onRefreshStatus} onSafeCommitUpdated={onSafeCommitUpdated} />}
-      {sub === 'wifi' && showWifi && <WifiOptSection busy={busy} privacyMask={privacyMask} onRefreshStatus={onRefreshStatus} onSafeCommitUpdated={onSafeCommitUpdated} />}
-      {sub === 'modem' && <ModemPage busy={busy} privacyMask={privacyMask} />}
+
+      {group === 'mesh' && (
+        <div className="space-y-4">
+          <BentoModuleGrid<MeshView> value={meshView} items={meshItems} onChange={(k) => { setMeshView(k); onSubChange?.(k); }} />
+          {meshView === 'ts'
+            ? <TailscalePage embedded status={status} busy={busy} privacyMask={privacyMask} onAction={onAction} onRefreshStatus={onRefreshStatus} />
+            : <HomeDomainSection busy={busy} privacyMask={privacyMask} onRefreshStatus={onRefreshStatus} />}
+        </div>
+      )}
+
+      {group === 'lan' && lanItems.length > 0 && (
+        <div className="space-y-4">
+          <BentoModuleGrid<LanView> value={effectiveLanView} items={lanItems} onChange={(k) => { setLanView(k); onSubChange?.(k); }} />
+          {effectiveLanView === 'vlan' && showVlan && (
+            <VlanManagerSection busy={busy} privacyMask={privacyMask} safeCommit={status?.safeCommit} onRefreshStatus={onRefreshStatus} onSafeCommitUpdated={onSafeCommitUpdated} />
+          )}
+          {effectiveLanView === 'wifi' && showWifi && (
+            <WifiOptSection busy={busy} privacyMask={privacyMask} onRefreshStatus={onRefreshStatus} onSafeCommitUpdated={onSafeCommitUpdated} />
+          )}
+          {effectiveLanView === 'fw' && showFirewall && (
+            <FirewallPanel embedded={lanItems.length > 1} status={status} busy={busy} privacyMask={privacyMask} onRefreshStatus={onRefreshStatus} />
+          )}
+        </div>
+      )}
     </div>
   );
 };
