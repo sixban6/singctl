@@ -87,8 +87,9 @@ var snapshotItems = []snapshotItem{
 	{"geoip-cn", "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs", "binary"},
 	{"geoip-private", "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/private.srs", "binary"},
 	// ── 第三方维护与本仓自托管自定义规则集 ──
+	// 注：geosite-ad2 (~762 KiB .srs.gz) 体积过大且高熵不可二次压缩，仅在大内存主机联网时按需在线拉取，
+	// 离线兜底快照保留核心高频广告集 geosite-ad1 以大幅缩减标准版二进制与 .tar.xz 体积。
 	{"geosite-ad1", "https://github.com/Toperlock/sing-box-geosite/raw/main/rule/adservers.srs", "binary"},
-	{"geosite-ad2", "https://raw.githubusercontent.com/privacy-protection-tools/anti-ad.github.io/master/docs/anti-ad-sing-box.srs", "binary"},
 	{"geosite-ctm_cn", constant.RuleSetReleaseBaseURL + "/direct_cn.srs", "binary"},
 	{"geosite-hok", constant.RuleSetReleaseBaseURL + "/hok.srs", "binary"},
 }

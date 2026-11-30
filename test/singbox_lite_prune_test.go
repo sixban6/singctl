@@ -363,6 +363,7 @@ func TestSingCtlReleaseWorkflowGuards(t *testing.T) {
 
 	requiredTokens := []string{
 		"xz-utils",
+		"GOEXPERIMENT=nojsonv2",
 		"scripts/build-tiny-go-linker.py",
 		`-toolexec=`,
 		`-gcflags="all=-l"`,
@@ -376,6 +377,12 @@ func TestSingCtlReleaseWorkflowGuards(t *testing.T) {
 		if !strings.Contains(wfText, tok) {
 			t.Errorf("release.yml missing required token %q", tok)
 		}
+	}
+	if cnt := strings.Count(wfText, `-toolexec=`); cnt < 8 {
+		t.Errorf("release.yml must apply tiny-linker -toolexec across all 8 build targets, found %d", cnt)
+	}
+	if cnt := strings.Count(wfText, `-gcflags="all=-l"`); cnt < 8 {
+		t.Errorf("release.yml must apply -gcflags=\"all=-l\" across all 8 build targets, found %d", cnt)
 	}
 
 	if strings.Contains(wfText, `cp -r ../configs "${package_name}/"`) {

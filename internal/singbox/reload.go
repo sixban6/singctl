@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"testing"
 	"time"
 )
 
@@ -181,8 +180,23 @@ func FindSingBoxRunPIDs(procRoot string) []int {
 	slices.Sort(pids)
 	return pids
 }
+func isRunningUnderGoTest() bool {
+	if len(os.Args) == 0 {
+		return false
+	}
+	base := filepath.Base(os.Args[0])
+	if strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe") {
+		return true
+	}
+	for _, arg := range os.Args[1:] {
+		if strings.HasPrefix(arg, "-test.") {
+			return true
+		}
+	}
+	return false
+}
 func ReloadSingBoxProcess() {
-	if testing.Testing() {
+	if isRunningUnderGoTest() {
 		return
 	}
 	if runtime.GOOS == "linux" {

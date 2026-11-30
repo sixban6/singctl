@@ -1,6 +1,6 @@
 {
   "generated_at": "2026-08-17T16:46:29Z",
-  "count": 46,
+  "count": 45,
   "entries": {
     "geoip-apple": {
       "url": "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geoip/apple.srs",
@@ -62,15 +62,6 @@
       "file": "geosite-ad1.srs.gz",
       "sha256": "e714d1d1d4cd37bff5bd62b4db879911ef4ef7592af1cc83160a1aa88c4cbc48",
       "size": 10486,
-      "via": "direct",
-      "updated_at": "2026-08-17T16:46:29Z"
-    },
-    "geosite-ad2": {
-      "url": "https://raw.githubusercontent.com/privacy-protection-tools/anti-ad.github.io/master/docs/anti-ad-sing-box.srs",
-      "format": "binary",
-      "file": "geosite-ad2.srs.gz",
-      "sha256": "b4e01a98c12db9508dd75ef8cb9fdf10c35e9eaa561c8d2a3083e0085e36bf30",
-      "size": 780413,
       "via": "direct",
       "updated_at": "2026-08-17T16:46:29Z"
     },

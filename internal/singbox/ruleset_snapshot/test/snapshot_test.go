@@ -52,6 +52,10 @@ func TestSnapshot_LoadConcurrencyAndBuildVariantContract(t *testing.T) {
 		return
 	}
 	chk(t, snap.Count() > 0, "expected non-zero snapshot entries")
+	_, _, _, hasAd2 := snap.Lookup("geosite-ad2", "")
+	_, _, _, hasAd1 := snap.Lookup("geosite-ad1", "")
+	_, _, _, hasCN := snap.Lookup("geosite-cn", "")
+	chk(t, !hasAd2 && hasAd1 && hasCN && snap.Count() == 45, "geosite-ad2 must be excluded from embedded snapshot (count=%d hasAd2=%v hasAd1=%v hasCN=%v)", snap.Count(), hasAd2, hasAd1, hasCN)
 	tag := pickLargestSnapshotTag(t, snap)
 	matched, url, format, okLU := snap.Lookup(tag, "")
 	wantBytes, err := snap.Extract(tag)

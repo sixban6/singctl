@@ -48,10 +48,37 @@ func TestLiteBuild_DepsExcludeHeavyServerPackages(t *testing.T) {
 		"github.com/goccy/go-json/internal/encoder/vm",
 		"github.com/goccy/go-json/internal/decoder",
 		"github.com/goccy/go-json/jsontext",
+		"testing",
+		"runtime/trace",
+		"archive/zip",
 	}
 	for _, pkg := range forbidden {
 		if deps[pkg] {
 			t.Errorf("-tags lite ./cmd/singctl must NOT import heavy package %q", pkg)
+		}
+	}
+}
+
+func TestFullAndLiteBuild_ExcludeTestHarnessPackages(t *testing.T) {
+	repoRoot, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	c := exec.CommandContext(t.Context(), "go", "list", "-deps", "./cmd/singctl")
+	c.Dir = repoRoot
+	out, err := c.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -deps ./cmd/singctl failed: %v\n%s", err, string(out))
+	}
+	deps := make(map[string]bool)
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			deps[trimmed] = true
+		}
+	}
+	for _, pkg := range []string{"testing", "runtime/trace"} {
+		if deps[pkg] {
+			t.Errorf("./cmd/singctl must NOT import test harness package %q", pkg)
 		}
 	}
 }
