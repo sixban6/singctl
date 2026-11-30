@@ -135,14 +135,14 @@ func TestInstallScript_UnifiedClientTUIAndCardAlignment(t *testing.T) {
 	_ = os.MkdirAll(cfgDir, 0700)
 	seed, cfgFile := "subs:\n  - name: \"main\"\n    url: \"https://sub.example.com/1\"\n", filepath.Join(cfgDir, "singctl.yaml")
 	testkit.WriteFile0600(t, cfgFile, []byte(seed))
-	tb := makeArchiveBytes(false, map[string]string{
+	tb := makeTarXzBytes(t, map[string]string{
 		"singctl-darwin-arm64/singctl":              "#!/bin/sh\ncase \"${1:-}\" in version) echo v1.14.999;; internal-migrate) echo '2026/11/29 02:10:43 [SUCCESS] Config migration completed successfully.';; web) echo 'WebUI running at http://192.168.1.25:8090';; esac\n",
 		"singctl-darwin-arm64/configs/singctl.yaml": seed,
 	})
-	pkg, chkFile := filepath.Join(dir, "singctl-darwin-arm64.tar.gz"), filepath.Join(dir, "checksums.txt")
+	pkg, chkFile := filepath.Join(dir, "singctl-darwin-arm64.tar.xz"), filepath.Join(dir, "checksums.txt")
 	_ = os.WriteFile(pkg, tb, 0644)
 	sum := sha256.Sum256(tb)
-	_ = os.WriteFile(chkFile, []byte(fmt.Sprintf("%s  singctl-darwin-arm64.tar.gz\n", hex.EncodeToString(sum[:]))), 0644)
+	_ = os.WriteFile(chkFile, []byte(fmt.Sprintf("%s  singctl-darwin-arm64.tar.xz\n", hex.EncodeToString(sum[:]))), 0644)
 	realID, _ := exec.LookPath("id")
 	writeExec(t, mockBin, "id", "#!/bin/sh\n[ \"${1:-}\" = \"macuser\" ] && { echo \"uid=501(macuser)\"; exit 0; }\n[ \"${1:-}\" = \"-u\" ] && { echo 0; exit 0; }\nexec \""+realID+"\" \"$@\"\n")
 	writeExec(t, mockBin, "chown", "#!/bin/sh\nexit 0\n")

@@ -3,13 +3,17 @@ REPO_URL='{{.RepoURL}}'
 if ! command -v singctl >/dev/null 2>&1; then
   ARCH=$(uname -m)
   case "$ARCH" in
-    x86_64|amd64) PKG="singctl-linux-amd64.tar.gz" ;;
-    aarch64|arm64) PKG="singctl-linux-arm64.tar.gz" ;;
+    x86_64|amd64) BASE="singctl-linux-amd64" ;;
+    aarch64|arm64) BASE="singctl-linux-arm64" ;;
     *) echo "Unsupported arch: $ARCH" >&2; exit 1 ;;
   esac
   TMPD=$(mktemp -d)
   curl -fsSL "${REPO_URL}/releases/latest/download/checksums.txt" -o "${TMPD}/checksums.txt" || true
-  curl -fsSL "${REPO_URL}/releases/latest/download/${PKG}" -o "${TMPD}/${PKG}"
+  PKG="${BASE}.tar.xz"
+  if ! curl -fsSL "${REPO_URL}/releases/latest/download/${PKG}" -o "${TMPD}/${PKG}"; then
+    PKG="${BASE}.tar.gz"
+    curl -fsSL "${REPO_URL}/releases/latest/download/${PKG}" -o "${TMPD}/${PKG}"
+  fi
   if [ -s "${TMPD}/checksums.txt" ] && command -v sha256sum >/dev/null 2>&1; then
     EXPECTED=$(grep "  ${PKG}$" "${TMPD}/checksums.txt" | awk '{print $1}')
     ACTUAL=$(sha256sum "${TMPD}/${PKG}" | awk '{print $1}')
@@ -19,7 +23,31 @@ if ! command -v singctl >/dev/null 2>&1; then
       exit 1
     fi
   fi
-  tar -xzf "${TMPD}/${PKG}" -C "${TMPD}"
+  case "${PKG}" in
+    *.tar.xz)
+      if ! command -v xz >/dev/null 2>&1 && ! command -v unxz >/dev/null 2>&1; then
+        if command -v apt-get >/dev/null 2>&1; then
+          apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq xz-utils >/dev/null 2>&1 || true
+        elif command -v dnf >/dev/null 2>&1; then
+          dnf install -y -q xz >/dev/null 2>&1 || true
+        elif command -v yum >/dev/null 2>&1; then
+          yum install -y -q xz >/dev/null 2>&1 || true
+        elif command -v apk >/dev/null 2>&1; then
+          apk add --no-cache xz >/dev/null 2>&1 || true
+        fi
+      fi
+      if command -v xz >/dev/null 2>&1; then
+        xz -dc "${TMPD}/${PKG}" | tar -xf - -C "${TMPD}"
+      elif command -v unxz >/dev/null 2>&1; then
+        unxz -dc "${TMPD}/${PKG}" | tar -xf - -C "${TMPD}"
+      else
+        tar -xJf "${TMPD}/${PKG}" -C "${TMPD}"
+      fi
+      ;;
+    *)
+      tar -xzf "${TMPD}/${PKG}" -C "${TMPD}"
+      ;;
+  esac
   BIN=$(find "${TMPD}" -type f -name singctl | head -n1)
   install -m 0755 "$BIN" /usr/local/bin/singctl
   rm -rf "${TMPD}"

@@ -19,7 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	json "github.com/goccy/go-json"
+	"encoding/json"
 
 	"singctl/internal/common/fsx"
 	"singctl/internal/common/sysinfo"

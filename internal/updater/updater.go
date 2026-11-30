@@ -281,23 +281,36 @@ func SanitizeExecutablePath(exe string) string {
 		p = next
 	}
 }
+func singctlArchiveRank(lowerName string) int {
+	switch {
+	case strings.HasSuffix(lowerName, ".tar.xz"), strings.HasSuffix(lowerName, ".txz"):
+		return 3
+	case strings.HasSuffix(lowerName, ".tar.gz"), strings.HasSuffix(lowerName, ".tgz"):
+		return 2
+	case strings.HasSuffix(lowerName, ".zip"):
+		return 1
+	default:
+		return 0
+	}
+}
 func SelectSingCtlAsset(assets []releasepkg.Asset, goos, goarch string, isLite bool) *releasepkg.Asset {
 	goos, goarch = strings.ToLower(goos), strings.ToLower(goarch)
 	var stdMatch, liteMatch *releasepkg.Asset
+	var stdRank, liteRank int
 	for i := range assets {
 		name := strings.ToLower(assets[i].Name)
-		if strings.Contains(name, "checksums") || !strings.Contains(name, "singctl") || !strings.Contains(name, goos) ||
+		rank := singctlArchiveRank(name)
+		if rank == 0 || strings.Contains(name, "checksums") || !strings.Contains(name, "singctl") || !strings.Contains(name, goos) ||
 			(goarch == "amd64" && !strings.Contains(name, "amd64") && !strings.Contains(name, "x86_64")) ||
-			(goarch != "amd64" && !strings.Contains(name, goarch)) ||
-			(!strings.HasSuffix(name, ".tar.gz") && !strings.HasSuffix(name, ".zip")) {
+			(goarch != "amd64" && !strings.Contains(name, goarch)) {
 			continue
 		}
 		if strings.Contains(name, "-lite.") || strings.Contains(name, "-lite-") || strings.Contains(name, "_lite.") {
-			if liteMatch == nil {
-				liteMatch = &assets[i]
+			if liteMatch == nil || rank > liteRank {
+				liteMatch, liteRank = &assets[i], rank
 			}
-		} else if stdMatch == nil {
-			stdMatch = &assets[i]
+		} else if stdMatch == nil || rank > stdRank {
+			stdMatch, stdRank = &assets[i], rank
 		}
 	}
 	if isLite && liteMatch != nil {
@@ -320,7 +333,7 @@ func (u *Updater) shouldUseZeroTmpStreaming(asset *releasepkg.Asset) bool {
 	if asset == nil {
 		return false
 	}
-	if lower := strings.ToLower(strings.TrimSpace(asset.Name)); !strings.HasSuffix(lower, ".tar.gz") && !strings.HasSuffix(lower, ".tgz") {
+	if lower := strings.ToLower(strings.TrimSpace(asset.Name)); !strings.HasSuffix(lower, ".tar.xz") && !strings.HasSuffix(lower, ".txz") && !strings.HasSuffix(lower, ".tar.gz") && !strings.HasSuffix(lower, ".tgz") {
 		return false
 	}
 	if u.isLowMemoryHost() || u.isLowFlashHost() {
@@ -414,8 +427,17 @@ func (u *Updater) updateSelfZeroTmpStream(ctx context.Context, client *releasepk
 				logger.Success("✅ sha256 流式校验通过 (%s)", asset.Name)
 			}
 		}
-		if err := fsx.SafeReplace(currentExe, stagedPath); err != nil {
-			return err
+		if goos == "windows" {
+			if err := fsx.SafeReplace(currentExe, stagedPath); err != nil {
+				return err
+			}
+		} else {
+			if err := os.Chmod(stagedPath, 0755); err != nil {
+				return fmt.Errorf("chmod staged binary %s: %w", stagedPath, err)
+			}
+			if err := os.Rename(stagedPath, currentExe); err != nil {
+				return fmt.Errorf("atomic replace %s: %w", currentExe, err)
+			}
 		}
 		_ = os.Remove(stagedPath)
 		if configPath != "" && statExists(configPath) {

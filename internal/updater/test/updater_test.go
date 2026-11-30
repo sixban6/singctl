@@ -22,7 +22,36 @@ import (
 	"singctl/internal/common/sysinfo"
 	"singctl/internal/testkit"
 	"singctl/internal/updater"
+
+	"github.com/ulikunitz/xz"
 )
+
+func buildTestTarXz(t *testing.T, entries map[string]string) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	xw, err := xz.NewWriter(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(xw)
+	for name, body := range entries {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0755, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := xw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw := buf.Bytes()
+	sum := sha256.Sum256(raw)
+	return raw, hex.EncodeToString(sum[:])
+}
 
 func buildTestTarGz(t *testing.T, entries map[string]string) ([]byte, string) {
 	t.Helper()
@@ -119,6 +148,30 @@ func TestUpdater_PathSanitizeAndAssetSelection(t *testing.T) {
 	}
 	if got := updater.SelectSingCtlAsset(assets[:2], "linux", "amd64", false); got != nil {
 		t.Fatalf("expected nil, got %+v", got)
+	}
+
+	// Prefer .tar.xz over .tar.gz even when .tar.gz appears earlier in asset slice; .zip on windows.
+	mixedAssets := []release.Asset{
+		{Name: "checksums.txt"},
+		{Name: "singctl-linux-amd64-lite.tar.gz"},
+		{Name: "singctl-linux-amd64.tar.gz"},
+		{Name: "singctl-darwin-arm64.tar.gz"},
+		{Name: "singctl-linux-amd64-lite.tar.xz"},
+		{Name: "singctl-linux-amd64.tar.xz"},
+		{Name: "singctl-darwin-arm64.tar.xz"},
+		{Name: "singctl-windows-amd64.zip"},
+	}
+	if got := updater.SelectSingCtlAsset(mixedAssets, "linux", "amd64", true); got == nil || got.Name != "singctl-linux-amd64-lite.tar.xz" {
+		t.Fatalf("expected lite .tar.xz preferred, got %+v", got)
+	}
+	if got := updater.SelectSingCtlAsset(mixedAssets, "linux", "amd64", false); got == nil || got.Name != "singctl-linux-amd64.tar.xz" {
+		t.Fatalf("expected std .tar.xz preferred, got %+v", got)
+	}
+	if got := updater.SelectSingCtlAsset(mixedAssets, "darwin", "arm64", false); got == nil || got.Name != "singctl-darwin-arm64.tar.xz" {
+		t.Fatalf("expected darwin .tar.xz preferred, got %+v", got)
+	}
+	if got := updater.SelectSingCtlAsset(mixedAssets, "windows", "amd64", false); got == nil || got.Name != "singctl-windows-amd64.zip" {
+		t.Fatalf("expected windows .zip, got %+v", got)
 	}
 }
 
@@ -301,6 +354,53 @@ func TestUpdater_AutoLiteSelectionAndZeroTmpStreaming(t *testing.T) {
 				if strings.Contains(after, f) {
 					t.Fatalf("unexpected %q in:\n%s", f, after)
 				}
+			}
+		})
+	}
+	// 4. Streaming zero-/tmp self-update with .tar.xz (both lite and low-/tmp standard)
+	xzLiteBin, xzStdBin := "#!/bin/sh\necho singctl-lite-xz\n", "#!/bin/sh\necho singctl-std-xz\n"
+	xzLite, xzLiteSHA := buildTestTarXz(t, map[string]string{"singctl-linux-arm64-lite/singctl": xzLiteBin, "singctl-linux-arm64-lite/configs/singctl.yaml": "# xz\n"})
+	xzStd, xzStdSHA := buildTestTarXz(t, map[string]string{"singctl-linux-amd64/singctl": xzStdBin})
+	xzSrv, xzDls := newMockReleaseSrv(t, "v1.14.234", []mockAsset{
+		{name: "singctl-linux-arm64-lite.tar.xz", data: xzLite, sha: xzLiteSHA},
+		{name: "singctl-linux-amd64.tar.xz", data: xzStd, sha: xzStdSHA},
+	}, "")
+	for _, tc := range []struct {
+		name, goarch, wantAsset, wantBin string
+		lite                             bool
+	}{
+		{"xz_lite_stream", "arm64", "singctl-linux-arm64-lite.tar.xz", xzLiteBin, true},
+		{"xz_std_lowtmp_stream", "amd64", "singctl-linux-amd64.tar.xz", xzStdBin, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmpXZ, instXZ := filepath.Join(t.TempDir(), "tmpfs"), filepath.Join(t.TempDir(), "bin")
+			_ = os.MkdirAll(tmpXZ, 0755)
+			_ = os.MkdirAll(instXZ, 0755)
+			exeXZ := filepath.Join(instXZ, "singctl")
+			_ = os.WriteFile(exeXZ, []byte("old-xz"), 0755)
+			liteFlag := tc.lite
+			uxz := updater.NewWithDeps("", xzSrv.URL, updater.Deps{
+				APIBase: xzSrv.URL, DLBase: xzSrv.URL, HTTPClient: xzSrv.Client(), Repo: "test/singctl",
+				GOOS: "linux", GOARCH: tc.goarch, IsLite: &liteFlag,
+				ReadTotalRAMBytes: func() uint64 { return 2048 * mib },
+				StatTmpSpace:      func(string) (sysinfo.DiskSpace, error) { return sysinfo.DiskSpace{TotalBytes: 32 * mib, AvailBytes: 12 * mib}, nil },
+				ResolveExePath:    func() (string, error) { return exeXZ, nil }, TempDir: tmpXZ,
+			})
+			if err := uxz.UpdateSelf("", "v1.14.100"); err != nil {
+				t.Fatalf("UpdateSelf(.tar.xz): %v", err)
+			}
+			if got := string(mustRead(t, exeXZ)); got != tc.wantBin {
+				t.Fatalf("exe=%q want %q", got, tc.wantBin)
+			}
+			if entries, _ := os.ReadDir(tmpXZ); len(entries) != 0 {
+				t.Fatalf("expected 0 tmp writes for .tar.xz streaming, got %v", entries)
+			}
+			if entries, _ := os.ReadDir(instXZ); len(entries) != 1 || entries[0].Name() != "singctl" {
+				t.Fatalf("expected only singctl in installDir, got %v", entries)
+			}
+			dls := xzDls()
+			if len(dls) == 0 || dls[len(dls)-1] != tc.wantAsset {
+				t.Fatalf("downloads=%v want last=%s", dls, tc.wantAsset)
 			}
 		})
 	}

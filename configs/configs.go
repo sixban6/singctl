@@ -2,11 +2,6 @@ package configs
 
 import _ "embed"
 
-// DefaultConfigYAML embeds the full singctl.yaml template.
-//
-//go:embed singctl.yaml
-var DefaultConfigYAML []byte
-
 // DefaultGroupsYAML embeds the starter /etc/singctl/groups.yaml template.
 //
 //go:embed groups.yaml

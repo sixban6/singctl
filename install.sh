@@ -883,14 +883,14 @@ set_package_urls() {
     echo_info "目标安装包: $PACKAGE_FILENAME"
 }
 
-# 构建下载URL（OpenWrt 低内存/小闪存自动优先选择 -lite 精简包，不存在时回退标准包）
+# 构建下载URL（OpenWrt 低内存/小闪存自动优先选择 -lite 精简包，不存在时回退标准包；全 Unix/macOS 统一采用 .tar.xz 并在旧版本缺失时平滑回退 .tar.gz）
 build_download_url() {
-    local std_pkg="singctl-${OS}-${ARCH}.tar.gz"
+    local std_pkg="singctl-${OS}-${ARCH}.tar.xz"
     FALLBACK_PACKAGE_FILENAME=""
     if should_use_lite_package "$@"; then
         FALLBACK_PACKAGE_FILENAME="$std_pkg"
         echo_info "检测到低内存/小闪存路由器环境或 --lite 参数，优先选择轻量精简包"
-        set_package_urls "singctl-${OS}-${ARCH}-lite.tar.gz"
+        set_package_urls "singctl-${OS}-${ARCH}-lite.tar.xz"
     else
         set_package_urls "$std_pkg"
     fi
@@ -949,25 +949,99 @@ download_archive_from_sources() {
     return 1
 }
 
+# 跨平台解压 .tar.xz / .tar.gz（兼容 macOS bsdtar、GNU tar、OpenWrt BusyBox 与精简容器）
+extract_archive() {
+    local archive_path="$1"
+    local dest_dir="$2"
+    case "$archive_path" in
+        *.tar.gz|*.tgz)
+            tar -xzf "$archive_path" -C "$dest_dir"
+            return $?
+            ;;
+        *.tar.xz|*.txz)
+            if command -v xz >/dev/null 2>&1; then
+                xz -dc "$archive_path" | tar -xf - -C "$dest_dir"
+                return $?
+            fi
+            if command -v unxz >/dev/null 2>&1; then
+                unxz -dc "$archive_path" | tar -xf - -C "$dest_dir"
+                return $?
+            fi
+            if tar -xJf "$archive_path" -C "$dest_dir" 2>/dev/null; then
+                return 0
+            fi
+            if command -v python3 >/dev/null 2>&1; then
+                if python3 -c 'import sys,tarfile; tarfile.open(sys.argv[1],"r:xz").extractall(sys.argv[2])' "$archive_path" "$dest_dir" 2>/dev/null; then
+                    return 0
+                fi
+            fi
+            echo_warning "当前系统未内置 xz 解压器，尝试自动安装 xz 工具..."
+            if command -v opkg >/dev/null 2>&1; then
+                opkg update >/dev/null 2>&1 || true
+                opkg install xz >/dev/null 2>&1 || opkg install xz-utils >/dev/null 2>&1 || true
+            elif command -v apk >/dev/null 2>&1; then
+                apk add --no-cache xz >/dev/null 2>&1 || true
+            elif command -v apt-get >/dev/null 2>&1; then
+                apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq xz-utils >/dev/null 2>&1 || true
+            elif command -v dnf >/dev/null 2>&1; then
+                dnf install -y -q xz >/dev/null 2>&1 || true
+            elif command -v yum >/dev/null 2>&1; then
+                yum install -y -q xz >/dev/null 2>&1 || true
+            fi
+            if command -v xz >/dev/null 2>&1; then
+                xz -dc "$archive_path" | tar -xf - -C "$dest_dir"
+                return $?
+            fi
+            if command -v unxz >/dev/null 2>&1; then
+                unxz -dc "$archive_path" | tar -xf - -C "$dest_dir"
+                return $?
+            fi
+            tar -xJf "$archive_path" -C "$dest_dir"
+            return $?
+            ;;
+        *)
+            tar -xf "$archive_path" -C "$dest_dir"
+            return $?
+            ;;
+    esac
+}
+
 download_and_extract() {
     ui_progress 2 4 "下载官方安装包 ($PACKAGE_FILENAME)"
 
     # 1. 创建临时目录
     mkdir -p "$TEMP_DIR"
-    tar_file="$TEMP_DIR/singctl.tar.gz"
+    tar_file="$TEMP_DIR/$PACKAGE_FILENAME"
 
-    # 2. 下载（优先直连 GitHub 保障海外 VPS 满速稳定，失败回退多镜像；若 -lite 包不存在则平滑回退标准包）
+    # 2. 下载（优先直连 GitHub 保障海外 VPS 满速稳定，失败回退多镜像；若 -lite 或 .tar.xz 不可用则平滑回退标准包与旧版 .tar.gz）
     if ! download_archive_from_sources "$tar_file"; then
+        local downloaded="false"
         if [ -n "${FALLBACK_PACKAGE_FILENAME:-}" ] && [ "$PACKAGE_FILENAME" != "$FALLBACK_PACKAGE_FILENAME" ]; then
             echo_warning "轻量精简包 ($PACKAGE_FILENAME) 暂不可用，平滑回退下载标准安装包: $FALLBACK_PACKAGE_FILENAME"
             rm -f "$tar_file"
             local fallback_pkg="$FALLBACK_PACKAGE_FILENAME"
             FALLBACK_PACKAGE_FILENAME=""
             set_package_urls "$fallback_pkg"
-            if ! download_archive_from_sources "$tar_file"; then
-                error_exit "下载失败，所有下载源均不可达，请检查主机网络连接"
+            tar_file="$TEMP_DIR/$PACKAGE_FILENAME"
+            if download_archive_from_sources "$tar_file"; then
+                downloaded="true"
             fi
-        else
+        fi
+        if [ "$downloaded" != "true" ]; then
+            case "$PACKAGE_FILENAME" in
+                *.tar.xz)
+                    local legacy_pkg="${PACKAGE_FILENAME%.tar.xz}.tar.gz"
+                    echo_warning "归档包 ($PACKAGE_FILENAME) 暂不可用，尝试兼容回退旧版格式: $legacy_pkg"
+                    rm -f "$tar_file"
+                    set_package_urls "$legacy_pkg"
+                    tar_file="$TEMP_DIR/$PACKAGE_FILENAME"
+                    if download_archive_from_sources "$tar_file"; then
+                        downloaded="true"
+                    fi
+                    ;;
+            esac
+        fi
+        if [ "$downloaded" != "true" ]; then
             error_exit "下载失败，所有下载源均不可达，请检查主机网络连接"
         fi
     fi
@@ -977,7 +1051,7 @@ download_and_extract() {
     ui_progress 3 4 "校验 SHA-256 签名完整性"
     verify_checksum
 
-    if ! tar -xzf "$tar_file" -C "$TEMP_DIR"; then
+    if ! extract_archive "$tar_file" "$TEMP_DIR"; then
         error_exit "解压失败"
     fi
     rm -f "$tar_file"

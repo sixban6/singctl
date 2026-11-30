@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	json "github.com/goccy/go-json"
+	"encoding/json"
 
 	"singctl/internal/singbox"
 	"singctl/internal/singbox/clashapi"

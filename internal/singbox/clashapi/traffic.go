@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	json "github.com/goccy/go-json"
+	"encoding/json"
 )
 
 // ConnectionsAt 获取指定 Clash 端点当前的完整活跃连接快照（GET /connections）。

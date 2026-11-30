@@ -80,3 +80,15 @@ func NewSSHCmd() *cobra.Command {
 func NewUtilCmd() *cobra.Command {
 	return newLiteStubCmd("util", []string{"ut"}, "带宽测速工具集 (标准完整版专属)")
 }
+
+// NewGFWCmd 返回 lite 精简版 GFW 主动探测占位桩。
+func NewGFWCmd() *cobra.Command {
+	return newLiteStubCmd("gfw", []string{"probe", "detect"}, "广域网主动探测模拟器 (标准完整版专属)")
+}
+
+func netEditionSubcommands() []*cobra.Command {
+	return []*cobra.Command{
+		newLiteStubCmd("return", nil, "VPS 服务端三网回程测试 (标准完整版专属)"),
+		newLiteStubCmd("advice", nil, "VPS 选型与配置指南 (标准完整版专属)"),
+	}
+}

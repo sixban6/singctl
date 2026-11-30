@@ -1,3 +1,6 @@
+//go:build !lite
+
+// 文件职责：提供 VPS 服务端三网回程路由探测与运营商适配评估（标准完整版专属）。
 package netdiag
 
 import (

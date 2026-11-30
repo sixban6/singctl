@@ -3,13 +3,10 @@ package cmd
 import (
 	"context"
 	"fmt"
-	"net"
 	"os"
-	"strings"
 	"time"
 
 	"singctl/internal/config"
-	"singctl/internal/gfw"
 	"singctl/internal/logger"
 	"singctl/internal/netdiag"
 
@@ -23,7 +20,8 @@ func NewNetCmd(configPath string) *cobra.Command {
 		Short: "网络  : 网络线路画像、丢包抖动诊断与选型建议(简写:singctl n)",
 		Long:  "综合网络诊断与骨干线路识别工具集。支持 TCP/ICMP 丢包与抖动分析、三网骨干线路特征识别、VPS 回程测试及选型建议。",
 	}
-	cmd.AddCommand(newNetDiagCmd(configPath), newNetPingCmd(), newNetTraceCmd(), newNetReturnCmd(), newNetAdviceCmd())
+	cmd.AddCommand(newNetDiagCmd(configPath), newNetPingCmd(), newNetTraceCmd())
+	cmd.AddCommand(netEditionSubcommands()...)
 	return cmd
 }
 
@@ -138,121 +136,5 @@ func newNetTraceCmd() *cobra.Command {
 	cmd.Flags().IntVarP(&maxHops, "max-hops", "m", 25, "最大跳数")
 	cmd.Flags().IntVarP(&timeoutSec, "timeout", "t", 1, "单跳超时时间 (秒)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "以 JSON 格式输出结果")
-	return cmd
-}
-
-func newNetReturnCmd() *cobra.Command {
-	var count int
-	var jsonOutput bool
-	cmd := newCmd("return", nil, "VPS 服务端三网回程测试 (探测回程到国内电信/联通/移动的真实线路与丢包)", cobra.NoArgs, func(_ *cobra.Command, _ []string) error {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		defer cancel()
-		logger.Info("正在执行 VPS 服务端回程三网探测 (国内电信/联通/移动骨干节点)...")
-		summary, err := netdiag.RunReturnRoute(ctx, count)
-		if err != nil {
-			return err
-		}
-		if jsonOutput {
-			return netdiag.PrintJSON(os.Stdout, summary)
-		}
-		netdiag.PrintReturnSummary(os.Stdout, summary)
-		return nil
-	})
-	cmd.Flags().IntVarP(&count, "count", "n", 5, "回程节点 Ping 探测轮数")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "以 JSON 格式输出结果")
-	return cmd
-}
-
-func newNetAdviceCmd() *cobra.Command {
-	var showAll bool
-	var carrier string
-	cmd := newCmd("advice", nil, "自动检测本地宽带并输出专属适配的 VPS 选型与配置指南", cobra.NoArgs, func(cmd *cobra.Command, _ []string) error {
-		if showAll {
-			fmt.Fprint(cmd.OutOrStdout(), netdiag.GetCarrierBuyingGuide())
-			return nil
-		}
-		if carrier != "" {
-			c := strings.ToLower(carrier)
-			targetType := netdiag.ISPTelecom
-			if strings.Contains(c, "cu") || strings.Contains(c, "unicom") || strings.Contains(c, "联通") {
-				targetType = netdiag.ISPUnicom
-			} else if strings.Contains(c, "cm") || strings.Contains(c, "mobile") || strings.Contains(c, "移动") {
-				targetType = netdiag.ISPMobile
-			}
-			fmt.Fprint(cmd.OutOrStdout(), netdiag.GetTailoredCarrierAdvice(&netdiag.ISPInfo{
-				IP: "手动指定", Country: "中国", Region: "-", City: "-", Type: targetType,
-			}))
-			return nil
-		}
-		logger.Info("正在自动探测本地物理宽带网络环境...")
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		isp, err := netdiag.GetPublicISP(ctx)
-		if err != nil {
-			logger.Warn("未能自动探测到本地宽带信息 (%v)，将展示三网全量选型指南", err)
-			fmt.Fprint(cmd.OutOrStdout(), netdiag.GetCarrierBuyingGuide())
-			return nil
-		}
-		fmt.Fprint(cmd.OutOrStdout(), netdiag.GetTailoredCarrierAdvice(isp))
-		return nil
-	})
-	cmd.Flags().BoolVarP(&showAll, "all", "a", false, "查看三大运营商全量选型对比百科")
-	cmd.Flags().StringVarP(&carrier, "carrier", "o", "", "手动指定运营商类型 (ct: 电信, cu: 联通, cm: 移动)")
-	return cmd
-}
-
-// NewGFWCmd 创建 GFW 模拟主动探测与打分命令
-func NewGFWCmd() *cobra.Command {
-	var ports []int
-	var sni, domain string
-	var timeoutSec int
-	var verbose, jsonOutput bool
-	cmd := newCmd("gfw <ip>", []string{"probe", "detect"}, "探测  : 模拟 广域网主动探测并对节点是否为代理进行打分 (0-100分)", cobra.ExactArgs(1), func(_ *cobra.Command, args []string) error {
-		targetIP := args[0]
-		if net.ParseIP(targetIP) == nil {
-			ips, err := net.LookupIP(targetIP)
-			if err != nil || len(ips) == 0 {
-				return fmt.Errorf("invalid IP address or domain: %s", targetIP)
-			}
-			logger.Info("域名 %s 已解析至 IP: %s", targetIP, ips[0].String())
-			if domain == "" {
-				domain = targetIP
-			}
-			targetIP = ips[0].String()
-		}
-		if !jsonOutput {
-			logger.Info("正在启动 广域网主动探测模拟器...")
-			logger.Info("目标 IP: %s | 超时: %ds | 详细模式: %v", targetIP, timeoutSec, verbose)
-			if len(ports) > 0 {
-				logger.Info("指定端口: %v", ports)
-			}
-			if sni != "" {
-				logger.Info("伪装 SNI: %s", sni)
-			}
-			if domain != "" {
-				logger.Info("节点域名: %s", domain)
-			}
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec*5)*time.Second)
-		defer cancel()
-		report, err := gfw.NewDetector(gfw.ProbeOptions{
-			IP: targetIP, Ports: ports, SNI: sni, Domain: domain,
-			Timeout: time.Duration(timeoutSec) * time.Second, Verbose: verbose, JSONOutput: jsonOutput,
-		}).Run(ctx)
-		if err != nil {
-			return fmt.Errorf("probe failed: %w", err)
-		}
-		if jsonOutput {
-			return gfw.PrintJSONReport(os.Stdout, report)
-		}
-		return gfw.PrintReport(os.Stdout, report, verbose)
-	})
-	cmd.Long = "模拟防火墙 (GFW) 经典主动探测 (Active Probing) 手段，对指定 IP 进行多维度探测与特征画像分析，给出 0~100 分风险评分。"
-	cmd.Flags().IntSliceVarP(&ports, "ports", "p", nil, "自定义探测端口列表 (默认: 80,443，例如: -p 80,443 或 -p 8443)")
-	cmd.Flags().StringVar(&sni, "sni", "", "Reality / 伪装 SNI 域名 (例如 swdist.apple.com)")
-	cmd.Flags().StringVar(&domain, "domain", "", "节点所属域名 (例如 cdn.l1.example.com)")
-	cmd.Flags().IntVarP(&timeoutSec, "timeout", "t", 4, "单项探测超时时间 (秒)")
-	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "显示详细的探测过程与调试信息")
-	cmd.Flags().BoolVar(&jsonOutput, "json", false, "以 JSON 格式输出检测报告")
 	return cmd
 }

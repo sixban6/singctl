@@ -19,6 +19,8 @@ import (
 	"testing"
 
 	"singctl/internal/daemon"
+
+	"github.com/ulikunitz/xz"
 )
 
 func ok(t testing.TB, err error) {
@@ -106,6 +108,22 @@ func makeArchiveBytes(isZip bool, files map[string]string, mode ...int64) []byte
 	}
 	_ = tw.Close()
 	_ = gw.Close()
+	return buf.Bytes()
+}
+func makeTarXzBytes(t testing.TB, files map[string]string, mode ...int64) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	m := append(mode, 0o755)[0]
+	xw, err := xz.NewWriter(&buf)
+	ok(t, err)
+	tw := tar.NewWriter(xw)
+	for n, c := range files {
+		ok(t, tw.WriteHeader(&tar.Header{Name: n, Mode: m, Size: int64(len(c))}))
+		_, err := tw.Write([]byte(c))
+		ok(t, err)
+	}
+	ok(t, tw.Close())
+	ok(t, xw.Close())
 	return buf.Bytes()
 }
 func runSh(t *testing.T, shBin, script string, env []string, args ...string) (string, error) {

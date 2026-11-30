@@ -1,3 +1,5 @@
+//go:build !lite
+
 // 文件职责：提供流媒体与 AI 服务（OpenAI/Netflix/YouTube/Disney+/Google）双出口（原生直连与 WARP）解锁探测。
 package doctor
 

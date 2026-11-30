@@ -38,16 +38,16 @@ func TestInstallSh_LiteFallbackCircuitBreakerAndGatewayIndent(t *testing.T) {
 	t.Parallel()
 	shPath := installShPath(t)
 
-	// 1. build_download_url package selection matrix
+	// 1. build_download_url package selection matrix (.tar.xz default)
 	for _, tc := range []struct {
 		name, osName, arch, openwrt, role, mem, diskKB, want string
 		args                                                 []string
 	}{
-		{"n60pro", "linux", "arm64", "true", "", "MemTotal: 491040 kB\nMemAvailable: 210260 kB\n", "51916", "PKG=singctl-linux-arm64-lite.tar.gz FALLBACK=singctl-linux-arm64.tar.gz", nil},
-		{"small_flash", "linux", "amd64", "true", "", "MemTotal: 1048576 kB\nMemAvailable: 800000 kB\n", "65536", "PKG=singctl-linux-amd64-lite.tar.gz FALLBACK=singctl-linux-amd64.tar.gz", nil},
-		{"big_router", "linux", "amd64", "true", "", "MemTotal: 2097152 kB\nMemAvailable: 1800000 kB\n", "2097152", "PKG=singctl-linux-amd64.tar.gz FALLBACK=", nil},
-		{"explicit_lite", "linux", "amd64", "false", "", "MemTotal: 4194304 kB\nMemAvailable: 3500000 kB\n", "10485760", "PKG=singctl-linux-amd64-lite.tar.gz", []string{"--lite"}},
-		{"server_never_lite", "linux", "amd64", "false", "server", "MemTotal: 491040 kB\nMemAvailable: 210260 kB\n", "512000", "PKG=singctl-linux-amd64.tar.gz FALLBACK=", nil},
+		{"n60pro", "linux", "arm64", "true", "", "MemTotal: 491040 kB\nMemAvailable: 210260 kB\n", "51916", "PKG=singctl-linux-arm64-lite.tar.xz FALLBACK=singctl-linux-arm64.tar.xz", nil},
+		{"small_flash", "linux", "amd64", "true", "", "MemTotal: 1048576 kB\nMemAvailable: 800000 kB\n", "65536", "PKG=singctl-linux-amd64-lite.tar.xz FALLBACK=singctl-linux-amd64.tar.xz", nil},
+		{"big_router", "linux", "amd64", "true", "", "MemTotal: 2097152 kB\nMemAvailable: 1800000 kB\n", "2097152", "PKG=singctl-linux-amd64.tar.xz FALLBACK=", nil},
+		{"explicit_lite", "linux", "amd64", "false", "", "MemTotal: 4194304 kB\nMemAvailable: 3500000 kB\n", "10485760", "PKG=singctl-linux-amd64-lite.tar.xz", []string{"--lite"}},
+		{"server_never_lite", "linux", "amd64", "false", "server", "MemTotal: 491040 kB\nMemAvailable: 210260 kB\n", "512000", "PKG=singctl-linux-amd64.tar.xz FALLBACK=", nil},
 	} {
 		rootfs := t.TempDir()
 		_ = os.MkdirAll(filepath.Join(rootfs, "proc"), 0755)
@@ -64,12 +64,15 @@ func TestInstallSh_LiteFallbackCircuitBreakerAndGatewayIndent(t *testing.T) {
 		}
 	}
 
-	// 2. Fallback from -lite 404 -> standard + circuit breaker + mirror affinity
+	// 2. Fallback from -lite.tar.xz 404 -> standard.tar.xz + legacy .tar.gz fallback + circuit breaker + mirror affinity
 	dir := t.TempDir()
-	stdTar, stdSHA := buildTestTarGz(t, map[string]string{"singctl-linux-arm64/singctl": "#!/bin/sh\necho ok\n"})
-	stdPath, chkPath, tracePath := filepath.Join(dir, "std.tar.gz"), filepath.Join(dir, "checksums.txt"), filepath.Join(dir, "curl.log")
-	_ = os.WriteFile(stdPath, stdTar, 0644)
-	_ = os.WriteFile(chkPath, fmt.Appendf(nil, "%s  singctl-linux-arm64.tar.gz\n", stdSHA), 0644)
+	stdTarXz, stdXzSHA := buildTestTarXz(t, map[string]string{"singctl-linux-arm64/singctl": "#!/bin/sh\necho ok-xz\n"})
+	stdTarGz, stdGzSHA := buildTestTarGz(t, map[string]string{"singctl-linux-arm64/singctl": "#!/bin/sh\necho ok-gz\n"})
+	stdXzPath, stdGzPath := filepath.Join(dir, "std.tar.xz"), filepath.Join(dir, "std.tar.gz")
+	chkPath, tracePath := filepath.Join(dir, "checksums.txt"), filepath.Join(dir, "curl.log")
+	_ = os.WriteFile(stdXzPath, stdTarXz, 0644)
+	_ = os.WriteFile(stdGzPath, stdTarGz, 0644)
+	_ = os.WriteFile(chkPath, fmt.Appendf(nil, "%s  singctl-linux-arm64.tar.xz\n%s  singctl-linux-arm64.tar.gz\n", stdXzSHA, stdGzSHA), 0644)
 	binDir := filepath.Join(dir, "bin")
 	_ = os.MkdirAll(binDir, 0755)
 	_ = os.WriteFile(filepath.Join(binDir, "curl"), fmt.Appendf(nil, `#!/bin/sh
@@ -77,38 +80,54 @@ echo "CALL $*" >> %q
 out=""; url=""
 while [ $# -gt 0 ]; do case "$1" in -o) shift; out="$1" ;; http*://*) url="$1" ;; esac; shift; done
 case "$url" in
-  https://ghfast.top/https://api.github.com/*) printf '{"tag_name":"v1.14.195"}\n'; exit 0 ;;
-  *singctl-linux-arm64-lite.tar.gz) exit 22 ;;
+  https://ghfast.top/https://api.github.com/*) printf '{"tag_name":"v1.14.234"}\n'; exit 0 ;;
+  *singctl-linux-arm64-lite.tar.xz|*singctl-linux-arm64-lite.tar.gz) exit 22 ;;
+  */v1.14.190/*singctl-linux-arm64.tar.xz) exit 22 ;;
+  https://ghfast.top/https://github.com/*/singctl-linux-arm64.tar.xz) cp %q "$out"; exit 0 ;;
   https://ghfast.top/https://github.com/*/singctl-linux-arm64.tar.gz) cp %q "$out"; exit 0 ;;
   https://ghfast.top/https://github.com/*/checksums.txt) cp %q "$out"; exit 0 ;;
   https://api.github.com/*|https://github.com/*) exit 28 ;;
+  *singctl-linux-arm64.tar.xz) cp %q "$out"; exit 0 ;;
   *singctl-linux-arm64.tar.gz) cp %q "$out"; exit 0 ;;
   *checksums.txt) cp %q "$out"; exit 0 ;;
 esac
 exit 22
-`, tracePath, stdPath, chkPath, stdPath, chkPath), 0755)
+`, tracePath, stdXzPath, stdGzPath, chkPath, stdXzPath, stdGzPath, chkPath), 0755)
 
-	// 2a. Fallback from -lite 404 -> standard
+	// 2a. Fallback from -lite.tar.xz 404 -> standard .tar.xz
 	tmpFb := filepath.Join(dir, "tmp-fb")
-	outFb := runInstallSh(t, fmt.Sprintf("#!/bin/sh\nset -e\nexport PATH=%q:\"$PATH\" SINGCTL_INSTALL_LIB_ONLY=1\n. %q\nOS=linux ARCH=arm64 IS_OPENWRT=true LATEST_VERSION=v1.14.200 TEMP_DIR=%q\nbuild_download_url --lite\ndownload_and_extract\nprintf 'FINAL_PKG=%%s\\n' \"$PACKAGE_FILENAME\"\n", binDir, shPath, tmpFb))
-	if !strings.Contains(outFb, "FINAL_PKG=singctl-linux-arm64.tar.gz") {
-		t.Fatalf("lite fallback failed:\n%s", outFb)
+	outFb := runInstallSh(t, fmt.Sprintf("#!/bin/sh\nset -e\nexport PATH=%q:\"$PATH\" SINGCTL_INSTALL_LIB_ONLY=1\n. %q\nOS=linux ARCH=arm64 IS_OPENWRT=true LATEST_VERSION=v1.14.234 TEMP_DIR=%q\nbuild_download_url --lite\ndownload_and_extract\nprintf 'FINAL_PKG=%%s\\n' \"$PACKAGE_FILENAME\"\n", binDir, shPath, tmpFb))
+	if !strings.Contains(outFb, "FINAL_PKG=singctl-linux-arm64.tar.xz") {
+		t.Fatalf("lite .tar.xz fallback failed:\n%s", outFb)
 	}
-	if _, err := os.Stat(filepath.Join(tmpFb, "singctl.tar.gz")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(tmpFb, "singctl-linux-arm64/singctl")); err != nil {
+		t.Fatalf("extracted .tar.xz binary missing: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tmpFb, "singctl-linux-arm64.tar.xz")); !os.IsNotExist(err) {
 		t.Fatal("archive not removed from TEMP_DIR")
+	}
+
+	// 2a-legacy. Fallback from .tar.xz 404 (older tag) -> legacy .tar.gz
+	tmpLegacy := filepath.Join(dir, "tmp-legacy")
+	outLegacy := runInstallSh(t, fmt.Sprintf("#!/bin/sh\nset -e\nexport PATH=%q:\"$PATH\" SINGCTL_INSTALL_LIB_ONLY=1\n. %q\nOS=linux ARCH=arm64 IS_OPENWRT=false LATEST_VERSION=v1.14.190 TEMP_DIR=%q\nbuild_download_url --full\ndownload_and_extract\nprintf 'FINAL_PKG=%%s\\n' \"$PACKAGE_FILENAME\"\n", binDir, shPath, tmpLegacy))
+	if !strings.Contains(outLegacy, "FINAL_PKG=singctl-linux-arm64.tar.gz") {
+		t.Fatalf("legacy .tar.gz fallback failed:\n%s", outLegacy)
+	}
+	if _, err := os.Stat(filepath.Join(tmpLegacy, "singctl-linux-arm64/singctl")); err != nil {
+		t.Fatalf("extracted legacy .tar.gz binary missing: %v", err)
 	}
 
 	// 2b. Mirror affinity from get_latest_version skips direct download/checksums
 	_ = os.WriteFile(tracePath, nil, 0644)
 	outMir := runInstallSh(t, fmt.Sprintf("#!/bin/sh\nset -e\nexport PATH=%q:\"$PATH\" SINGCTL_INSTALL_LIB_ONLY=1\n. %q\nOS=linux ARCH=arm64 IS_OPENWRT=false TEMP_DIR=%q\nget_latest_version\nprintf 'PREFER=%%s\\n' \"${PREFER_MIRROR:-}\"\nbuild_download_url --full\ndownload_and_extract\n", binDir, shPath, filepath.Join(dir, "tmp-a")))
 	traceA := string(mustRead(t, tracePath))
-	if !strings.Contains(outMir, "PREFER=true") || !strings.Contains(traceA, "https://ghfast.top/https://github.com/sixban6/singctl/releases/download/v1.14.195/singctl-linux-arm64.tar.gz") {
+	if !strings.Contains(outMir, "PREFER=true") || !strings.Contains(traceA, "https://ghfast.top/https://github.com/sixban6/singctl/releases/download/v1.14.234/singctl-linux-arm64.tar.xz") {
 		t.Fatalf("mirror affinity failed: out=%s\ntrace=%s", outMir, traceA)
 	}
 
 	// 2c. Direct download speed-limit circuit breaker
 	_ = os.WriteFile(tracePath, nil, 0644)
-	outCB := runInstallSh(t, fmt.Sprintf("#!/bin/sh\nset -e\nexport PATH=%q:\"$PATH\" SINGCTL_INSTALL_LIB_ONLY=1\n. %q\nOS=linux ARCH=arm64 IS_OPENWRT=false LATEST_VERSION=v1.14.195 PREFER_MIRROR=false TEMP_DIR=%q\nbuild_download_url --full\ndownload_and_extract\nprintf 'PREFER=%%s\\n' \"${PREFER_MIRROR:-}\"\n", binDir, shPath, filepath.Join(dir, "tmp-b")))
+	outCB := runInstallSh(t, fmt.Sprintf("#!/bin/sh\nset -e\nexport PATH=%q:\"$PATH\" SINGCTL_INSTALL_LIB_ONLY=1\n. %q\nOS=linux ARCH=arm64 IS_OPENWRT=false LATEST_VERSION=v1.14.234 PREFER_MIRROR=false TEMP_DIR=%q\nbuild_download_url --full\ndownload_and_extract\nprintf 'PREFER=%%s\\n' \"${PREFER_MIRROR:-}\"\n", binDir, shPath, filepath.Join(dir, "tmp-b")))
 	traceB := string(mustRead(t, tracePath))
 	if !strings.Contains(outCB, "PREFER=true") || !strings.Contains(traceB, "--speed-limit 102400") || !strings.Contains(traceB, "--speed-time 5") {
 		t.Fatalf("circuit breaker failed: out=%s\ntrace=%s", outCB, traceB)

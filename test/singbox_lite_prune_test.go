@@ -344,3 +344,41 @@ func TestSingBoxLitePruneScriptRejectsInvalidArgs(t *testing.T) {
 		t.Fatalf("canary file in empty temp dir was modified/deleted: err=%v got=%q", err, string(got))
 	}
 }
+
+func TestSingCtlReleaseWorkflowGuards(t *testing.T) {
+	root := repoRootDir(t)
+	wfPath := filepath.Join(root, ".github", "workflows", "release.yml")
+	wfRaw, err := os.ReadFile(wfPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", wfPath, err)
+	}
+	wfText := string(wfRaw)
+
+	if m := forbiddenUPXCmdRe.FindString(wfText); m != "" {
+		t.Errorf("release.yml must NOT invoke UPX compression, matched %q", m)
+	}
+	if strings.Contains(wfText, "--x86") || strings.Contains(wfText, "--arm64") {
+		t.Errorf("release.yml must NOT enable XZ BCJ filters (--x86/--arm64) incompatible with pure-Go ulikunitz/xz")
+	}
+
+	requiredTokens := []string{
+		"xz-utils",
+		"scripts/build-tiny-go-linker.py",
+		`-toolexec=`,
+		`-gcflags="all=-l"`,
+		`cp ../configs/*.yaml "${package_name}/configs/"`,
+		`XZ_OPT="--lzma2=preset=9e,dict=8MiB"`,
+		`tar -cJf "${package_name}.tar.xz"`,
+		`sha256sum *.tar.xz *.zip > checksums.txt`,
+		`dist/*.tar.xz`,
+	}
+	for _, tok := range requiredTokens {
+		if !strings.Contains(wfText, tok) {
+			t.Errorf("release.yml missing required token %q", tok)
+		}
+	}
+
+	if strings.Contains(wfText, `cp -r ../configs "${package_name}/"`) {
+		t.Errorf("release.yml must NOT copy configs/*.go source files into release archives")
+	}
+}

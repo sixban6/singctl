@@ -69,3 +69,13 @@ func PrintDoctorReport(r *DoctorReport) {
 		}
 	}
 }
+
+// MediaUnlockReport 为 -tags lite 下的极薄服务端流媒体解锁报告占位类型。
+type MediaUnlockReport struct {
+	TestedAt string `json:"testedAt"`
+}
+
+// CheckMediaUnlock 在 -tags lite 纯客户端精简版中返回空兼容报告。
+func CheckMediaUnlock() *MediaUnlockReport {
+	return &MediaUnlockReport{TestedAt: time.Now().Format("2006-01-02 15:04:05")}
+}

@@ -43,6 +43,11 @@ func TestLiteBuild_DepsExcludeHeavyServerPackages(t *testing.T) {
 		"golang.org/x/crypto/ssh",
 		"github.com/mattn/go-runewidth",
 		"github.com/showwin/speedtest-go/speedtest",
+		"singctl/internal/gfw",
+		"github.com/goccy/go-json/internal/encoder",
+		"github.com/goccy/go-json/internal/encoder/vm",
+		"github.com/goccy/go-json/internal/decoder",
+		"github.com/goccy/go-json/jsontext",
 	}
 	for _, pkg := range forbidden {
 		if deps[pkg] {

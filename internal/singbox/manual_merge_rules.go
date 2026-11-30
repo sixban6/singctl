@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	json "github.com/goccy/go-json"
+	"encoding/json"
 )
 
 func mergeOrderedRules3Way(baseRules, curRules, freshRules []any, isValid func(map[string]any) bool) ([]any, int) {

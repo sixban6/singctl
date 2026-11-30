@@ -23,6 +23,9 @@ func TestLiteEdition_ServerCommandStubsReturnFriendlyError(t *testing.T) {
 		{"ssh", "node1"},
 		{"term", "install"},
 		{"ut", "testbd"},
+		{"gfw", "192.0.2.1"},
+		{"net", "return"},
+		{"net", "advice", "--all"},
 	}
 
 	for _, args := range cases {

@@ -13,7 +13,7 @@ import (
 	"slices"
 	"strings"
 
-	json "github.com/goccy/go-json"
+	"encoding/json"
 )
 
 // BaseSnapshotPath 返回与 config.json 同目录的受管基线快照路径（例如 /etc/sing-box/.config.json.singctl-base）。

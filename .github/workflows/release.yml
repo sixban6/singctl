@@ -62,7 +62,7 @@ jobs:
             exit 1
           fi
           go test -race ./internal/...
-          go test -race -tags lite ./internal/singbox/ruleset_snapshot/... ./internal/serverweb/... ./internal/cmd/... ./internal/webui/... ./internal/doctor/... ./internal/common/netx/...
+          go test -race -tags lite ./internal/singbox/ruleset_snapshot/... ./internal/serverweb/... ./internal/cmd/... ./internal/webui/... ./internal/doctor/... ./internal/common/netx/... ./internal/netdiag/...
           go test -short ./test/...
 
       - name: Upload Built Server WebUI Static Assets
@@ -159,7 +159,7 @@ jobs:
       - name: Install Packaging Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y zip
+          sudo apt-get install -y zip xz-utils
 
       - name: Build Cross-Platform SingCtl Binaries
         run: |
@@ -168,6 +168,9 @@ jobs:
           BUILD_TIME="$(date -u '+%Y-%m-%d_%H:%M:%S')"
           GIT_COMMIT="$(git rev-parse --short HEAD)"
           LDFLAGS="-X main.Version=${VERSION} -X main.BuildTime=${BUILD_TIME} -X main.GitCommit=${GIT_COMMIT} -s -w"
+
+          # 构建轻量 Go 链接器封装（-toolexec），仅用于 -tags lite 路由器客户端压缩非必需的 .gopclntab 文件名/行号表（严格保留 GC stackmaps/pcsp，不使用 UPX）
+          python3 scripts/build-tiny-go-linker.py . /tmp/tiny-linker
 
           mkdir -p dist/{linux-amd64,linux-arm64,linux-amd64-lite,linux-arm64-lite,darwin-arm64,darwin-amd64,windows-amd64,windows-arm64}
 
@@ -179,9 +182,9 @@ jobs:
 
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o dist/linux-arm64/singctl ./cmd/singctl
 
-          # Linux / OpenWrt Lite (<=512MB RAM / 128MB small-flash client routers: pure-client build stripping server/fleet/SSH/speedtest deps, embedded rulesets & server WebUI; embeds precompressed .gz client WebUI)
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags lite -trimpath -ldflags "${LDFLAGS}" -o dist/linux-amd64-lite/singctl ./cmd/singctl
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags lite -trimpath -ldflags "${LDFLAGS}" -o dist/linux-arm64-lite/singctl ./cmd/singctl
+          # Linux / OpenWrt Lite (<=512MB RAM / 128MB small-flash client routers: pure-client build stripping all server/fleet/SSH/GFW/return/advice/speedtest deps, embedded rulesets & server WebUI; compacted .gopclntab + -gcflags="all=-l", zero UPX)
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -toolexec="/tmp/tiny-linker/toolexec.sh" -tags lite -trimpath -gcflags="all=-l" -ldflags "${LDFLAGS}" -o dist/linux-amd64-lite/singctl ./cmd/singctl
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -toolexec="/tmp/tiny-linker/toolexec.sh" -tags lite -trimpath -gcflags="all=-l" -ldflags "${LDFLAGS}" -o dist/linux-arm64-lite/singctl ./cmd/singctl
 
           # macOS (Apple Silicon & Intel — un-UPX'd for macOS Gatekeeper compatibility)
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o dist/darwin-arm64/singctl ./cmd/singctl
@@ -198,23 +201,25 @@ jobs:
 
           for platform_dir in linux-amd64 linux-arm64 linux-amd64-lite linux-arm64-lite darwin-arm64 darwin-amd64; do
             package_name="singctl-${platform_dir}"
-            mkdir -p "${package_name}"
+            mkdir -p "${package_name}/configs"
             cp "${platform_dir}/singctl" "${package_name}/"
-            cp -r ../configs "${package_name}/"
-            tar -czf "${package_name}.tar.gz" "${package_name}"
+            cp ../configs/*.yaml "${package_name}/configs/"
+            # 单滤镜 LZMA2 + 8MiB 字典，严格禁用 BCJ 滤镜以兼容纯 Go ulikunitz/xz 零 /tmp 流式解压
+            XZ_OPT="--lzma2=preset=9e,dict=8MiB" tar -cJf "${package_name}.tar.xz" "${package_name}"
             rm -rf "${package_name}" "${platform_dir}"
           done
 
           for win_dir in windows-amd64 windows-arm64; do
             package_name="singctl-${win_dir}"
-            mkdir -p "${package_name}"
+            mkdir -p "${package_name}/configs"
             cp "${win_dir}/singctl.exe" "${package_name}/"
-            cp -r ../configs "${package_name}/"
+            cp ../configs/*.yaml "${package_name}/configs/"
             zip -rq "${package_name}.zip" "${package_name}"
             rm -rf "${package_name}" "${win_dir}"
           done
 
-          sha256sum *.tar.gz *.zip > checksums.txt
+          sha256sum *.tar.xz *.zip > checksums.txt
+          ls -lh *.tar.xz *.zip
           cat checksums.txt
 
       - name: Generate Release Notes from Commits
@@ -249,7 +254,7 @@ jobs:
           generate_release_notes: false
           make_latest: true
           files: |
-            dist/*.tar.gz
+            dist/*.tar.xz
             dist/*.zip
             dist/checksums.txt
         env:
