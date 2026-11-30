@@ -74,7 +74,7 @@ export const HouseProfileView: React.FC<{
     return m;
   }, [overview?.hourlyMatrix]);
 
-  const findCardByIP = (ip: string) => overview?.devices.find((d) => d.deviceIp === ip);
+  const findCardByIP = (ip: string) => (overview?.devices || []).find((d) => d.deviceIp === ip);
 
   return (
     <div className="space-y-4">
@@ -222,7 +222,7 @@ export const HouseProfileView: React.FC<{
           </SectionCard>
 
           {/* 全屋当日 24h 群体作息热力矩阵 */}
-          {overview.hourlyMatrix.length > 0 && (
+          {(overview.hourlyMatrix || []).length > 0 && (
             <SectionCard
               title={range === '7d' ? '全屋 7 天累计分时作息热力矩阵' : `全屋今日 24h 群体作息热力矩阵（${clockInfo.dateBadge} · 00:00–24:00）`}
               subtitle={range === '7d' ? '7 天各小时累计活跃密度 · 凌晨 01–05 为琥珀警示色 · 点击设备定位档案' : '严格展示当日 00:00–24:00（跨零点自动重置为全新一天）· 凌晨 01–05 为琥珀警示色'}
@@ -235,14 +235,14 @@ export const HouseProfileView: React.FC<{
                       {Array.from({ length: 24 }, (_, h) => <span key={h}>{h % 3 === 0 ? String(h).padStart(2, '0') : ''}</span>)}
                     </div>
                   </div>
-                  {overview.hourlyMatrix.map((row) => (
+                  {(overview.hourlyMatrix || []).map((row) => (
                     <div key={row.deviceIp} className="flex items-center gap-2">
                       <button type="button" onClick={() => { const c = findCardByIP(row.deviceIp); if (c) onOpenDevice(c); }}
                         className="w-28 text-left text-[11px] text-secondary hover:text-accent truncate shrink-0 cursor-pointer">
                         {row.deviceName}
                       </button>
                       <div className="flex-1 grid grid-cols-[repeat(24,minmax(0,1fr))] gap-0.5">
-                        {row.hours.map((mins, h) => {
+                        {(row.hours || []).map((mins, h) => {
                           const isFuture = range !== '7d' && h > clockInfo.hour && mins <= 0;
                           const alpha = mins <= 0 ? 0 : Math.min(0.95, 0.2 + (mins / maxMatrixMin) * 0.75);
                           const isNight = h >= 1 && h <= 5;
@@ -265,20 +265,20 @@ export const HouseProfileView: React.FC<{
           {/* 跨设备同频关联 & 全屋 Top App 分布 */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <SectionCard title="跨设备同频关联推理" subtitle="基于 24h 作息相似度与共享应用自动发现同人多端" icon={<Link2 className="w-4 h-4" />} collapsible defaultOpen>
-              {!overview.coOccurrences.length ? (
+              {!(overview.coOccurrences || []).length ? (
                 <p className="text-xs text-muted py-4 text-center">暂未发现高度同频的设备配对（需两台设备均有 15 分钟以上样本）</p>
               ) : (
                 <div className="space-y-2">
-                  {overview.coOccurrences.map((co, i) => (
+                  {(overview.coOccurrences || []).map((co, i) => (
                     <div key={`${co.deviceAIp}-${co.deviceBIp}-${i}`} className="rounded-lg bg-surface1/75 border border-subtle/70 p-2.5 space-y-1 text-xs">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-primary truncate">{co.deviceAName} ↔ {co.deviceBName}</span>
                         <Badge tone="accent">同频度 {co.similarityPct}%</Badge>
                       </div>
                       <p className="text-[11px] text-secondary">{co.hypothesis}</p>
-                      {co.sharedApps.length > 0 && (
+                      {(co.sharedApps || []).length > 0 && (
                         <div className="flex flex-wrap gap-1 pt-0.5">
-                          {co.sharedApps.slice(0, 5).map((sa) => <Badge key={sa} tone="neutral">{sa}</Badge>)}
+                          {(co.sharedApps || []).slice(0, 5).map((sa) => <Badge key={sa} tone="neutral">{sa}</Badge>)}
                         </div>
                       )}
                     </div>
@@ -288,11 +288,11 @@ export const HouseProfileView: React.FC<{
             </SectionCard>
 
             <SectionCard title="全屋高频应用与跨设备归属" subtitle="点开查看同一 App 家里哪几台设备在用" icon={<Flame className="w-4 h-4" />} collapsible defaultOpen>
-              {!overview.topApps.length ? (
+              {!(overview.topApps || []).length ? (
                 <p className="text-xs text-muted py-4 text-center">暂无全屋高频应用聚合数据</p>
               ) : (
                 <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
-                  {overview.topApps.map((app) => {
+                  {(overview.topApps || []).map((app) => {
                     const isOpen = expandedApp === app.appName;
                     return (
                       <div key={app.appName} className="rounded-lg bg-surface1/75 border border-subtle/70">
@@ -307,7 +307,7 @@ export const HouseProfileView: React.FC<{
                         </button>
                         {isOpen && (
                           <div className="px-2.5 pb-2 pt-1 border-t border-subtle/50 space-y-1">
-                            {app.devices.map((dev) => (
+                            {(app.devices || []).map((dev) => (
                               <div key={dev.deviceIp} className="flex items-center justify-between text-[11px] text-secondary">
                                 <button type="button" onClick={() => { const c = findCardByIP(dev.deviceIp); if (c) onOpenDevice(c); }}
                                   className="hover:text-accent cursor-pointer truncate">{dev.deviceName}</button>
@@ -325,10 +325,10 @@ export const HouseProfileView: React.FC<{
           </div>
 
           {/* 全屋高频未知域名榜 */}
-          {overview.unknownDomains.length > 0 && (
+          {(overview.unknownDomains || []).length > 0 && (
             <SectionCard title="全屋未归类高频域名（待收编词典）" subtitle="点「归类」立即写入自定义词典并实时重算全屋画像" icon={<Cpu className="w-4 h-4" />} collapsible defaultOpen>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                {overview.unknownDomains.map((u) => (
+                {(overview.unknownDomains || []).map((u) => (
                   <div key={u.domain} className="flex items-center justify-between gap-2 rounded-lg bg-surface1/75 border border-subtle/70 px-2.5 py-2 text-xs">
                     <div className="min-w-0">
                       <div className="font-mono text-primary truncate">{u.domain}</div>

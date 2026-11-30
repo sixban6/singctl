@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"encoding/json"
+
+	"singctl/internal/constant"
 )
 
 // ValidateProbeURL 校验延迟测速目标 URL，拦截内网/回环/链路本地/认证凭据等 SSRF 风险地址。
@@ -146,7 +148,7 @@ type dnsQueryResponse struct {
 // QueryDNSAcross 对候选 Clash API 端点依次发起内部 DNS A 记录探测并返回耗时毫秒与诊断详情。
 func (c *Client) QueryDNSAcross(ctx context.Context, endpoints []string, secret string, domains []string) (ok bool, latencyMs int, detail string) {
 	if len(domains) == 0 {
-		domains = []string{"cn.bing.com", "www.google.com"}
+		domains = []string{constant.DefaultDNSProbeDomain, "cn.bing.com", "www.google.com"}
 	}
 	var lastErr string
 

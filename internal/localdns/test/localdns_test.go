@@ -26,6 +26,7 @@ import (
 	"singctl/internal/localdns"
 	"singctl/internal/platform/servicemgr"
 	"singctl/internal/singbox"
+	"singctl/internal/singbox/clashapi"
 	"singctl/internal/singbox/sboption"
 	"singctl/internal/smartdns"
 	"singctl/internal/testkit"
@@ -524,7 +525,7 @@ func TestSwitchEngine_MigrationPortShiftGuardsAndRollback(t *testing.T) {
 		if loaded, err := config.Load(f.cfgPath); err != nil || loaded.DNS.GetEngine() != constant.DNSEngineSmartDNS {
 			t.Fatalf("persisted engine = (%v, %v)", loaded, err)
 		}
-		pIdx, lIdx := slices.IndexFunc(steps, func(s string) bool { return strings.HasPrefix(s, "probe:qq.com") }), slices.Index(steps, "link_external")
+		pIdx, lIdx := slices.IndexFunc(steps, func(s string) bool { return strings.HasPrefix(s, "probe:bing.com") }), slices.Index(steps, "link_external")
 		if pIdx < 0 || lIdx < 0 || pIdx > lIdx {
 			t.Fatalf("probe must precede link_external: %v", steps)
 		}
@@ -615,4 +616,40 @@ func TestSwitchEngine_MigrationPortShiftGuardsAndRollback(t *testing.T) {
 			t.Fatalf("persisted dns_port = %d", loaded.DNS.GetDNSPort())
 		}
 	})
+}
+
+func TestDefaultDNSProbeDomain_BingCom(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// 1. SmartDNS 引擎默认探测域名应为 bing.com
+	cfg := &config.Config{DNS: config.ClientDNSConfig{Engine: constant.DNSEngineSmartDNS, DNSPort: 5353, Upstreams: []string{"https://223.5.5.5/dns-query"}}}
+	f := newLocalDNSFixture(t, cfg, false)
+	var probedDomain string
+	deps := f.baseDeps()
+	deps.ProbeDNSFunc = func(string, time.Duration) error { return nil }
+	deps.ProbeResolutionFunc = func(_ string, domain string, _ time.Duration) ([]string, time.Duration, error) {
+		probedDomain = domain
+		return []string{"192.0.2.10"}, 2 * time.Millisecond, nil
+	}
+	deps.ProbeUpstreamListFunc = func(_ context.Context, ups []string, domain string, _ time.Duration) []adguard.UpstreamProbeItem {
+		return []adguard.UpstreamProbeItem{{Address: ups[0], Healthy: true, Resolved: "192.0.2.10", LatencyMs: 2, Name: domain}}
+	}
+	rep := localdns.NewRegistry(cfg, deps).ActiveEngine().ProbeUpstreams(ctx, "")
+	if rep == nil || rep.Domain != "bing.com" || probedDomain != "bing.com" {
+		t.Fatalf("SmartDNS ProbeUpstreams default domain = (%v, probed=%q), want bing.com", rep, probedDomain)
+	}
+
+	// 2. Clash API 内部 DNS 探活默认优先探测 bing.com
+	var queried []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Query().Get("name")
+		queried = append(queried, name)
+		_ = json.NewEncoder(w).Encode(map[string]any{"Status": 0, "Answer": []map[string]any{{"Name": name, "Type": 1, "TTL": 60, "data": "198.51.100.10"}}})
+	}))
+	defer srv.Close()
+	ok, _, detail := clashapi.NewClient(clashapi.Options{}).QueryDNSAcross(ctx, []string{srv.URL}, "", nil)
+	if !ok || len(queried) == 0 || queried[0] != "bing.com" || !strings.Contains(detail, "bing.com") {
+		t.Fatalf("Clash API QueryDNSAcross = (ok=%v, queried=%v, detail=%q), want first bing.com", ok, queried, detail)
+	}
 }

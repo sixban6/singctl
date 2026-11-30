@@ -416,10 +416,10 @@ func (r *Registry) verifyExternalDNSReady(ctx context.Context, engineID string, 
 			lastErr = fmt.Errorf("端口 %s 未就绪: %w", dnsAddr, err)
 		} else if r.deps.SkipProbeForTest && r.deps.ProbeResolutionFunc == nil {
 			return nil
-		} else if ips, _, resErr := probeRes(dnsAddr, "qq.com", 3*time.Second); resErr != nil || len(ips) == 0 {
-			lastErr = fmt.Errorf("实测解析 qq.com 未返回有效记录")
+		} else if ips, _, resErr := probeRes(dnsAddr, constant.DefaultDNSProbeDomain, 3*time.Second); resErr != nil || len(ips) == 0 {
+			lastErr = fmt.Errorf("实测解析 %s 未返回有效记录", constant.DefaultDNSProbeDomain)
 			if resErr != nil {
-				lastErr = fmt.Errorf("实测解析 qq.com 失败: %w", resErr)
+				lastErr = fmt.Errorf("实测解析 %s 失败: %w", constant.DefaultDNSProbeDomain, resErr)
 			}
 			if attempts >= 2 {
 				return lastErr

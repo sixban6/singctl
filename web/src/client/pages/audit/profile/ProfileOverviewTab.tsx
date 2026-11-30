@@ -82,7 +82,7 @@ export const ProfileOverviewTab: React.FC<{
 
       {/* 行为标签条 */}
       <div className="rounded-xl bg-surface2/45 border border-subtle p-3 flex flex-wrap items-center gap-1.5">
-        {profile.personaTags.length ? profile.personaTags.map((tag) => (
+        {(profile.personaTags || []).length ? (profile.personaTags || []).map((tag) => (
           <Badge key={tag.id} tone={tag.tone === 'ok' || tag.tone === 'warn' || tag.tone === 'accent' ? tag.tone : 'neutral'} title={tag.detail}>
             {tag.label}
           </Badge>
@@ -148,18 +148,18 @@ export const ProfileOverviewTab: React.FC<{
       </div>
 
       {/* 品类占比条 */}
-      {profile.categories.length > 0 && (
+      {(profile.categories || []).length > 0 && (
         <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2">
           <div className="text-xs font-semibold text-primary">使用品类偏好</div>
           <div className="h-2.5 w-full rounded-full bg-surface2 overflow-hidden flex">
-            {profile.categories.map((cat) => (
+            {(profile.categories || []).map((cat) => (
               <div key={cat.category} title={`${cat.label}: ${cat.sharePct}% (${cat.minutes} 分钟)`}
                 className={`${CATEGORY_COLORS[cat.category] || 'bg-slate-400'} h-full transition-all`}
                 style={{ width: `${Math.max(2, cat.sharePct)}%` }} />
             ))}
           </div>
           <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
-            {profile.categories.map((cat) => (
+            {(profile.categories || []).map((cat) => (
               <span key={cat.category} className="inline-flex items-center gap-1.5 text-secondary">
                 <span className={`w-2 h-2 rounded-full ${CATEGORY_COLORS[cat.category] || 'bg-slate-400'}`} />
                 <span>{cat.label}</span>

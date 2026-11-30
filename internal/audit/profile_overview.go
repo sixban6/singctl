@@ -312,7 +312,7 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 							devBytes  map[string]int64
 							devNames  map[string]string
 							devLabels []string
-						}{domain: tgt.Target, devBytes: make(map[string]int64), devNames: make(map[string]string)}
+						}{domain: tgt.Target, devBytes: make(map[string]int64), devNames: make(map[string]string), devLabels: []string{}}
 						unkAgg[tgt.Target] = u
 					}
 					u.bytes += tgt.Bytes
@@ -430,7 +430,7 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 				continue
 			}
 			timeSim := cosineSim24(pa.simHours, pb.simHours)
-			var shared []string
+			shared := []string{}
 			unionCount := len(appSetA)
 			for _, b := range pb.rep.TopApps {
 				if b.AppName == defaultUnclassifiedWebsiteApp {

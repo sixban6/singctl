@@ -171,6 +171,38 @@ func TestProfileTimeline_ResetsToBrandNewDayAfterMidnight(t *testing.T) {
 	}
 }
 
+func TestHouseProfileOverview_CoOccurrenceZeroSharedAppsNeverSerializesNullSlices(t *testing.T) {
+	t.Parallel()
+	tz := time.FixedZone("CST", 8*3600)
+	day := time.Date(2026, 11, 30, 0, 0, 0, 0, tz)
+	nowFn, setNow, _ := newTestClock(day.Add(10 * time.Hour))
+	srv, setConns, _ := newMockClashServer(t, "")
+	c, dir := newTestCollector(t, &config.Config{}, []string{srv.URL}, "")
+	c.SetProfileHistoryPathForTest(filepath.Join(dir, "hist.json"), 256<<10)
+	c.SetNowFuncForTest(nowFn)
+
+	leasePath := filepath.Join(dir, "dhcp.leases")
+	testkit.WriteFile0600(t, leasePath, []byte(
+		"1890000000 00:03:93:11:22:01 192.168.1.91 Dev-Alpha *\n"+
+			"1890000000 00:03:93:11:22:02 192.168.1.92 Dev-Beta *\n",
+	))
+	c.SetLeaseFilesForTest([]string{leasePath}, filepath.Join(dir, "no-arp"), filepath.Join(dir, "no-hosts"))
+
+	// 两台设备在完全相同时段活跃 25 分钟，但均仅访问未归类域名（共享已识别应用数为 0，timeSim=1.0 -> combined=0.70 >= 0.55）
+	emitProfileMinutes(t, setNow, setConns, c, day, 10*60, 25, "192.168.1.91", "alpha.unknown1.example.com", false, 16*1024, 128*1024)
+	emitProfileMinutes(t, setNow, setConns, c, day, 10*60, 25, "192.168.1.92", "beta.unknown2.example.com", false, 16*1024, 128*1024)
+	setNow(day.Add(10*time.Hour + 30*time.Minute))
+
+	for _, rng := range []audit.DeviceProfileRange{audit.ProfileRangeToday, audit.ProfileRange24h} {
+		ov := c.BuildHouseProfileOverview(t.Context(), &config.Config{}, rng)
+		chk(t, len(ov.CoOccurrences) >= 1, "co-occurrence pair must be detected", rng, ov.CoOccurrences)
+		chk(t, ov.CoOccurrences[0].SharedApps != nil && len(ov.CoOccurrences[0].SharedApps) == 0, "sharedApps must be non-nil empty slice", rng, ov.CoOccurrences[0])
+		raw, err := json.Marshal(ov)
+		chk(t, err == nil, err)
+		chk(t, !strings.Contains(string(raw), ":null"), "overview JSON must never contain :null slice fields", rng, string(raw))
+	}
+}
+
 func TestDeepPersona_HistoricalBaselineFusionAndActionableInsights(t *testing.T) {
 	t.Parallel()
 	tz := time.FixedZone("CST", 8*3600)

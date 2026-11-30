@@ -25,6 +25,8 @@ import (
 	"sync"
 	"time"
 
+	"singctl/internal/constant"
+
 	"gopkg.in/yaml.v3"
 )
 
@@ -403,7 +405,7 @@ func ApplyUpstreamPlan(ctx context.Context, spec UpstreamBatchSpec) (cleaned, no
 				probeFn = ProbeUpstreamList
 			}
 			anyHealthy, firstErr := false, ""
-			for _, it := range probeFn(ctx, probeTargets, "qq.com", 2800*time.Millisecond) {
+			for _, it := range probeFn(ctx, probeTargets, constant.DefaultDNSProbeDomain, 2800*time.Millisecond) {
 				if _, existed := prevSet[strings.ToLower(strings.TrimSpace(it.Address))]; !existed && len(prevSet) > 0 && !it.Healthy {
 					return nil, nil, fmt.Errorf("新增上游 %s 探测失败，已拦截添加：%s", it.Address, cmp.Or(it.Error, "连接超时"))
 				}
@@ -490,7 +492,7 @@ func RunProbeReport(ctx context.Context, dnsAddr, targetDomain, mode, modeLabel,
 	return report
 }
 func (m *Manager) ProbeAllUpstreams(ctx context.Context, domain string) *ProbeReport {
-	targetDomain, dnsAddr := cmp.Or(strings.TrimSpace(domain), "qq.com"), net.JoinHostPort("127.0.0.1", strconv.Itoa(m.cfg.DNS.GetDNSPort()))
+	targetDomain, dnsAddr := cmp.Or(strings.TrimSpace(domain), constant.DefaultDNSProbeDomain), net.JoinHostPort("127.0.0.1", strconv.Itoa(m.cfg.DNS.GetDNSPort()))
 	upstreams, mode := m.GetConfiguredUpstreams(ctx)
 	return RunProbeReport(ctx, dnsAddr, targetDomain, mode, UpstreamModeDescription(mode), "本地引擎未返回有效解析记录", upstreams, func(addr, dom string) ([]string, time.Duration, error) {
 		if err := ProbeDNS(addr, 1200*time.Millisecond); err != nil {

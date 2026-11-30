@@ -245,7 +245,7 @@ func (s *Server) handleDNSCacheClearPost(r *http.Request) (any, error) {
 }
 
 func (s *Server) handleDNSProbePost(r *http.Request) (any, error) {
-	return s.newDNSRegistry(s.readConfigOrEmpty()).ActiveEngine().ProbeUpstreams(r.Context(), "qq.com"), nil
+	return s.newDNSRegistry(s.readConfigOrEmpty()).ActiveEngine().ProbeUpstreams(r.Context(), constant.DefaultDNSProbeDomain), nil
 }
 
 func (s *Server) handleDNSUpstreamsPost(r *http.Request, body struct {

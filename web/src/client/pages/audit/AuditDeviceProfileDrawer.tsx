@@ -321,8 +321,8 @@ export const AuditDeviceProfileDrawer: React.FC<{
                   { key: 'overview', label: '总览侧写' },
                   { key: 'psyche', label: '人格性格' },
                   { key: 'timeline', label: '时间轴' },
-                  { key: 'apps', label: `应用 (${profile.topApps.length})` },
-                  { key: 'shadow', label: `暗流${(profile.shadow.highRiskFlows + profile.shadow.suspiciousFlows) > 0 ? ' !' : ''}` },
+                  { key: 'apps', label: `应用 (${(profile.topApps || []).length})` },
+                  { key: 'shadow', label: `暗流${((profile.shadow?.highRiskFlows || 0) + (profile.shadow?.suspiciousFlows || 0)) > 0 ? ' !' : ''}` },
                 ]} />
             </div>
 

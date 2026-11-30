@@ -51,17 +51,22 @@ export const ProfileTimelineCharts: React.FC<{
     return () => window.clearInterval(timer);
   }, [generatedAt]);
 
-  const hourlyMaxMins = useMemo(() => Math.max(1, ...hourlyTimeline.map((h) => h.foregroundMinutes)), [hourlyTimeline]);
-  const dailyMaxMins = useMemo(() => Math.max(1, ...dailyTrend.map((d) => d.foregroundMinutes)), [dailyTrend]);
+  const safeHourly = useMemo(() => hourlyTimeline || [], [hourlyTimeline]);
+  const safeSessions = useMemo(() => sessionsTimeline || [], [sessionsTimeline]);
+  const safeDaily = useMemo(() => dailyTrend || [], [dailyTrend]);
+  const safeTransitions = useMemo(() => habitTransitions || [], [habitTransitions]);
+
+  const hourlyMaxMins = useMemo(() => Math.max(1, ...safeHourly.map((h) => h.foregroundMinutes)), [safeHourly]);
+  const dailyMaxMins = useMemo(() => Math.max(1, ...safeDaily.map((d) => d.foregroundMinutes)), [safeDaily]);
   const dailyAvgMins = useMemo(() => {
-    const activeDays = dailyTrend.filter((d) => d.foregroundMinutes > 0);
+    const activeDays = safeDaily.filter((d) => d.foregroundMinutes > 0);
     if (!activeDays.length) return 0;
     return Math.round(activeDays.reduce((acc, d) => acc + d.foregroundMinutes, 0) / activeDays.length);
-  }, [dailyTrend]);
+  }, [safeDaily]);
 
   const topLaneApps = useMemo(() => {
     const counts = new Map<string, { dur: number; cat: string }>();
-    for (const s of sessionsTimeline) {
+    for (const s of safeSessions) {
       const prev = counts.get(s.appName) || { dur: 0, cat: s.category };
       counts.set(s.appName, { dur: prev.dur + s.durationMin, cat: s.category });
     }
@@ -69,7 +74,7 @@ export const ProfileTimelineCharts: React.FC<{
       .sort((a, b) => b[1].dur - a[1].dur)
       .slice(0, 6)
       .map(([name, meta]) => ({ name, ...meta }));
-  }, [sessionsTimeline]);
+  }, [safeSessions]);
 
   const activeDayDetailApps = useMemo(() => {
     if (!selectedDay || !dailyAppBreakdown) return [];
@@ -98,14 +103,14 @@ export const ProfileTimelineCharts: React.FC<{
             )}
           </div>
 
-          {!sessionsTimeline.length ? (
+          {!safeSessions.length ? (
             <p className="text-xs text-muted py-3 text-center">
               今日（{nowClock.dateBadge} 00:00 起）暂无连续前台会话记录，跨过零点已自动开启全新一天时间轴
             </p>
           ) : (
             <div className="space-y-1.5">
               {topLaneApps.map((lane) => {
-                const blocks = sessionsTimeline.filter((b) => b.appName === lane.name);
+                const blocks = safeSessions.filter((b) => b.appName === lane.name);
                 return (
                   <div key={lane.name} className="flex items-center gap-2">
                     <button type="button" onClick={() => onSelectAppName?.(lane.name)}
@@ -173,7 +178,7 @@ export const ProfileTimelineCharts: React.FC<{
           </div>
         </div>
         <div className="grid grid-cols-[repeat(24,minmax(0,1fr))] gap-[2px] sm:gap-1 items-end h-20 pt-1">
-          {hourlyTimeline.map((h) => {
+          {safeHourly.map((h) => {
             const isFuture = range !== '7d' && h.hour > nowClock.hour && h.foregroundMinutes === 0;
             const hPct = h.foregroundMinutes > 0 ? Math.max(12, Math.round((h.foregroundMinutes / hourlyMaxMins) * 100)) : 6;
             const active = selectedHour === h.hour;
@@ -205,7 +210,7 @@ export const ProfileTimelineCharts: React.FC<{
       </div>
 
       {/* 近 7 天日趋势（含均值参考线 & 点击单日钻取） */}
-      {range === '7d' && dailyTrend.length > 0 && (
+      {range === '7d' && safeDaily.length > 0 && (
         <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
@@ -219,7 +224,7 @@ export const ProfileTimelineCharts: React.FC<{
               <div className="absolute left-0 right-0 border-t border-dashed border-amber-400/50 pointer-events-none"
                 style={{ bottom: `${Math.min(90, Math.max(14, Math.round((dailyAvgMins / dailyMaxMins) * 78)))}px` }} />
             )}
-            {dailyTrend.map((d) => {
+            {safeDaily.map((d) => {
               const pct = Math.max(6, Math.round((d.foregroundMinutes / dailyMaxMins) * 100));
               const isSel = selectedDay === d.date;
               return (
@@ -264,7 +269,7 @@ export const ProfileTimelineCharts: React.FC<{
       )}
 
       {/* Markov App 习惯转移链 */}
-      {habitTransitions.length > 0 && (
+      {safeTransitions.length > 0 && (
         <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-1">
             <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
@@ -274,7 +279,7 @@ export const ProfileTimelineCharts: React.FC<{
             <span className="text-[11px] text-muted">高频“刚用完 A → 紧接着打开 B”</span>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {habitTransitions.map((t, idx) => (
+            {safeTransitions.map((t, idx) => (
               <div key={`${t.fromApp}-${t.toApp}-${idx}`} className="rounded-lg bg-surface1/70 border border-subtle/70 px-2.5 py-2 space-y-1">
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-1.5 min-w-0 font-medium text-primary">

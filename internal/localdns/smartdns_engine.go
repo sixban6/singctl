@@ -456,7 +456,7 @@ func (e *SmartDNSEngine) SetProtection(ctx context.Context, enabled bool, durati
 	return e.saveAndApply(ctx)
 }
 func (e *SmartDNSEngine) ProbeUpstreams(ctx context.Context, domain string) *adguard.ProbeReport {
-	targetDomain, dnsAddr, upstreams := cmp.Or(strings.TrimSpace(domain), "qq.com"), net.JoinHostPort("127.0.0.1", strconv.Itoa(e.cfg.DNS.GetDNSPort())), e.cfg.DNS.Upstreams
+	targetDomain, dnsAddr, upstreams := cmp.Or(strings.TrimSpace(domain), constant.DefaultDNSProbeDomain), net.JoinHostPort("127.0.0.1", strconv.Itoa(e.cfg.DNS.GetDNSPort())), e.cfg.DNS.Upstreams
 	if len(upstreams) == 0 {
 		upstreams = smartdns.DefaultUpstreams()
 	}

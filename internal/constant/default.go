@@ -36,6 +36,9 @@ const (
 	DNSEngineAdGuard  = "adguard"
 	DNSEngineSmartDNS = "smartdns"
 
+	// DefaultDNSProbeDomain 定义本地防劫持 DNS 上游测速、切换就绪校验与看门狗 DNS 巡检的统一默认探测域名。
+	DefaultDNSProbeDomain = "bing.com"
+
 	// SmartDNS 权威路径与服务常量（单一权威归属）。
 	SmartDNSInstallPath  = "/usr/bin/smartdns"
 	SmartDNSConfigDir    = "/etc/singctl"
