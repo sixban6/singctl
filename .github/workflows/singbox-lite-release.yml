@@ -177,7 +177,7 @@ jobs:
             "github.com/hashicorp/yamux" \
             "github.com/sagernet/sing-mux" \
             "encoding/xml"; do
-            if printf '%s\n' "${ALL_DEPS}" | awk -v p="${forbidden}" '$0 == p || index($0, p "/") == 1 { f=1; exit 0 } END { exit !f }'; then
+            if awk -v p="${forbidden}" '$0 == p || index($0, p "/") == 1 { f=1 } END { exit !f }' <<<"${ALL_DEPS}"; then
               echo "::error::Forbidden heavy dependency leaked into sing-box-lite: ${forbidden}"
               exit 1
             fi
@@ -225,7 +225,7 @@ jobs:
               echo "==> Runner 真机冒烟门禁验证 (linux/amd64)..."
               VER_OUT=$("${PKG_PATH}/sing-box" version)
               echo "${VER_OUT}"
-              FIRST_LINE=$(printf '%s\n' "${VER_OUT}" | head -n 1)
+              FIRST_LINE="${VER_OUT%%$'\n'*}"
               if [[ "${FIRST_LINE}" != *"${SB_VERSION}"* ]]; then
                 echo "::error::Smoke version mismatch! expected '${SB_VERSION}', got '${FIRST_LINE}'"
                 exit 1
@@ -419,12 +419,12 @@ jobs:
                 sleep 0.2
               done
 
-              curl -fsS -H "Authorization: Bearer smoke-sec" http://127.0.0.1:19090/version | grep -q "${SB_VERSION}"
-              curl -fsS -H "Authorization: Bearer smoke-sec" http://127.0.0.1:19090/proxies | grep -q '"Proxy"'
+              grep -q "${SB_VERSION}" <<<"$(curl -fsS -H "Authorization: Bearer smoke-sec" http://127.0.0.1:19090/version)"
+              grep -q '"Proxy"' <<<"$(curl -fsS -H "Authorization: Bearer smoke-sec" http://127.0.0.1:19090/proxies)"
               curl -fsS -X PUT -H "Authorization: Bearer smoke-sec" -H "Content-Type: application/json" -d '{"name":"block-out"}' http://127.0.0.1:19090/proxies/Proxy
-              curl -fsS -H "Authorization: Bearer smoke-sec" http://127.0.0.1:19090/configs | grep -q '"mode"'
+              grep -q '"mode"' <<<"$(curl -fsS -H "Authorization: Bearer smoke-sec" http://127.0.0.1:19090/configs)"
               curl -fsS -X PATCH -H "Authorization: Bearer smoke-sec" -H "Content-Type: application/json" -d '{"mode":"direct"}' http://127.0.0.1:19090/configs
-              curl -fsS -H "Authorization: Bearer smoke-sec" http://127.0.0.1:19090/connections | grep -q '"connections"'
+              grep -q '"connections"' <<<"$(curl -fsS -H "Authorization: Bearer smoke-sec" http://127.0.0.1:19090/connections)"
               UNAUTH_CODE=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19090/version)
               if [ "${UNAUTH_CODE}" != "401" ]; then
                 echo "::error::Expected 401 for unauthenticated Clash API request, got ${UNAUTH_CODE}"

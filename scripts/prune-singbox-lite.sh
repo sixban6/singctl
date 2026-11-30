@@ -1229,7 +1229,11 @@ EOF
 fi
 
 # 2) utls: strip Zstd certificate decompression (klauspost/compress/zstd) while keeping Brotli & Zlib.
-UTLS_MOD=$(go list -m all | awk '$1 ~ /\/utls$/ {print $1; exit}')
+UTLS_MOD=$(awk '$1 ~ /\/utls$/ && $1 !~ /^\/\// {print $1; exit}' go.mod)
+if [ -z "${UTLS_MOD}" ]; then
+  MOD_LIST=$(go list -m all)
+  UTLS_MOD=$(awk '$1 ~ /\/utls$/ && !found {print $1; found=1}' <<<"${MOD_LIST}")
+fi
 if [ -z "${UTLS_MOD}" ]; then
   UTLS_MOD="github.com/sagernet/utls"
 fi

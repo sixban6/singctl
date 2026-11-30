@@ -133,12 +133,20 @@ func TestSingBoxLitePruneScriptAndWorkflowGuards(t *testing.T) {
 		}
 	}
 
+	if m := regexp.MustCompile(`go list[^\n]*\|[^\n]*\bexit\b`).FindString(scriptText); m != "" {
+		t.Errorf("scripts/prune-singbox-lite.sh must NOT pipe go list into an early-exit awk/command under pipefail (SIGPIPE 141), matched %q", m)
+	}
+
 	wfPath := filepath.Join(root, ".github", "workflows", "singbox-lite-release.yml")
 	wfRaw, err := os.ReadFile(wfPath)
 	if err != nil {
 		t.Fatalf("read %s: %v", wfPath, err)
 	}
 	wfText := string(wfRaw)
+
+	if m := regexp.MustCompile(`curl[^\n]*\|[[:space:]]*grep[[:space:]]+-q`).FindString(wfText); m != "" {
+		t.Errorf("singbox-lite-release.yml must NOT pipe curl directly into grep -q under pipefail (SIGPIPE risk), matched %q", m)
+	}
 
 	if m := forbiddenUPXCmdRe.FindString(wfText); m != "" {
 		t.Errorf("singbox-lite-release.yml must NOT invoke UPX compression, matched %q", m)
