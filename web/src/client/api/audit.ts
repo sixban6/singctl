@@ -31,6 +31,12 @@ export const auditApi = {
     sendJson<AuditDeviceProfileAISummary>('POST', '/api/audit/device-profile/ai', { deviceIp, range, force }, 28000),
   getAuditProfileOverview: (range: AuditDeviceProfileRange = '24h', fresh = false, signal?: AbortSignal) =>
     request<AuditHouseProfileOverview>(`/api/audit/profiles/overview?range=${encodeURIComponent(range)}${fresh ? '&fresh=1' : ''}`, { timeoutMs: 10000, ...(signal ? { signal } : {}) }),
+  mergeAuditProfiles: (primaryIp: string, aliasIp: string) =>
+    sendJson<{ ok: boolean; primaryIp: string; aliasIp: string; message: string }>('POST', '/api/audit/profiles/merge', { primaryIp, aliasIp }),
+  splitAuditProfiles: (ipA: string, ipB?: string) =>
+    sendJson<{ ok: boolean; message: string }>('POST', '/api/audit/profiles/split', { ipA, ipB }),
+  saveAuditProfileMergeConfig: (enabled: boolean, autoThreshold: number) =>
+    sendJson<{ ok: boolean; enabled: boolean; autoThreshold: number; message: string }>('POST', '/api/audit/profiles/merge-config', { enabled, autoThreshold }),
   getAuditAppCatalog: (signal?: AbortSignal) =>
     request<AuditAppCatalogView>('/api/audit/app-catalog', { timeoutMs: 6000, ...(signal ? { signal } : {}) }),
   upsertAuditAppCatalog: (payload: AuditAppCatalogUpsertRequest) =>

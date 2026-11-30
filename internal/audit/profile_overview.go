@@ -16,6 +16,7 @@ import (
 type HouseDeviceProfileCard struct {
 	DeviceIP           string             `json:"deviceIp"`
 	AssociatedIPs      []string           `json:"associatedIps,omitempty"`
+	MergedPeers        []DeviceMergedPeer `json:"mergedPeers,omitempty"`
 	DeviceName         string             `json:"deviceName"`
 	DeviceMAC          string             `json:"deviceMac,omitempty"`
 	DeviceRole         string             `json:"deviceRole"`
@@ -119,9 +120,11 @@ type HouseProfileOverview struct {
 	TopApps                []HouseAppDistribution   `json:"topApps"`
 	CoOccurrences          []DeviceCoOccurrence     `json:"coOccurrences"`
 	UnknownDomains         []HouseUnknownDomain     `json:"unknownDomains"`
+	DriftSuggestions       []DeviceDriftSuggestion  `json:"driftSuggestions"`
+	MergeConfig            ProfileMergeSettings     `json:"mergeConfig"`
 }
 
-func collectCandidateDeviceIPs(state *persistedAuditState, hist *persistedProfileHistory) []string {
+func collectCandidateDeviceIPs(state *persistedAuditState, hist *persistedProfileHistory, plan *identityResolutionPlan) []string {
 	seen := make(map[string]struct{})
 	var ips []string
 	add := func(ip, mac string, assoc []string) {
@@ -132,7 +135,11 @@ func collectCandidateDeviceIPs(state *persistedAuditState, hist *persistedProfil
 		if cand == "" || cand == "127.0.0.1" || cand == "::1" {
 			return
 		}
+		cand = plan.canonicalIP(cand)
 		dedupKey := profileDeviceKey(cand, mac)
+		if plan.clusterForIP(cand) != nil {
+			dedupKey = "cluster:" + cand
+		}
 		if _, ok := seen[dedupKey]; ok {
 			return
 		}
@@ -182,9 +189,16 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 		TopApps:            []HouseAppDistribution{},
 		CoOccurrences:      []DeviceCoOccurrence{},
 		UnknownDomains:     []HouseUnknownDomain{},
+		DriftSuggestions:   []DeviceDriftSuggestion{},
+	}
+	if env.identityPlan != nil {
+		ov.MergeConfig = env.identityPlan.settings
+		if len(env.identityPlan.suggestions) > 0 {
+			ov.DriftSuggestions = slices.Clone(env.identityPlan.suggestions)
+		}
 	}
 
-	candIPs := collectCandidateDeviceIPs(state, hist)
+	candIPs := collectCandidateDeviceIPs(state, hist, env.identityPlan)
 	type builtPair struct {
 		card     HouseDeviceProfileCard
 		rep      *DeviceProfileReport
@@ -235,7 +249,13 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 		}
 		simHours := spark
 		if rng == ProfileRange24h && sparkTotal < 15 && state != nil {
-			if devProf := findPersistedDeviceProfile(state.Profiles, rep.DeviceIP, rep.DeviceMAC); devProf != nil {
+			var devProf *persistedDeviceProfile
+			if cl := env.identityPlan.clusterForIP(rep.DeviceIP); cl != nil {
+				devProf = synthesizeMergedPersistedProfile(state.Profiles, cl, env.curMin, env.curLocalHour)
+			} else {
+				devProf = findPersistedDeviceProfile(state.Profiles, rep.DeviceIP, rep.DeviceMAC)
+			}
+			if devProf != nil {
 				simHours = compute24hRollingHourVector(devProf, rollingStartMin, env.curMin, env.tzOffMin, env.useFastTZ, env.loc)
 			}
 		}
@@ -259,6 +279,7 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 		card := HouseDeviceProfileCard{
 			DeviceIP:           rep.DeviceIP,
 			AssociatedIPs:      rep.AssociatedIPs,
+			MergedPeers:        rep.MergedPeers,
 			DeviceName:         rep.DeviceName,
 			DeviceMAC:          rep.DeviceMAC,
 			DeviceRole:         rep.DeviceRole,

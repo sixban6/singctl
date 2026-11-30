@@ -93,6 +93,7 @@ type Collector struct {
 	lastProfileEnvStatMono                                             time.Time
 	cachedFlowIndex                                                    *profileFlowIndex
 	cachedHistDigest                                                   *profileHistDigest
+	cachedIdentityPlan                                                 *identityResolutionPlan
 	profileCacheStamp                                                  profileCacheStamp
 	profileReportCache                                                 map[profileCacheKey]*DeviceProfileReport
 	houseOverviewCache                                                 map[DeviceProfileRange]*HouseProfileOverview

@@ -290,6 +290,18 @@ func InferDeviceFingerprint(name, mac, role string, topApps, sysApps []DeviceApp
 		}
 	}
 
+	if isIOSNameToken(lowerName) {
+		fp.Vendor = cmp.Or(fp.Vendor, "Apple")
+		fp.OSFamily = cmp.Or(fp.OSFamily, "iOS / iPadOS")
+		fp.FormFactor = cmp.Or(fp.FormFactor, "iPhone / iPad")
+		if fp.Confidence == "low" {
+			fp.Confidence = "medium"
+		}
+		if !slices.Contains(fp.Evidence, "主机名特征匹配 ios") {
+			fp.Evidence = append(fp.Evidence, "主机名特征匹配 ios")
+		}
+	}
+
 	if fp.FormFactor == "" {
 		fp.FormFactor = cmp.Or(map[string]string{
 			"desktop": "桌面工作站 / PC",
@@ -299,4 +311,21 @@ func InferDeviceFingerprint(name, mac, role string, topApps, sysApps []DeviceApp
 		}[role], "局域网未知终端")
 	}
 	return fp
+}
+
+func isIOSNameToken(lowerName string) bool {
+	isDelim := func(b byte) bool {
+		return b == '-' || b == '_' || b == '.' || b == ' ' || b == '/'
+	}
+	for i := 0; i+3 <= len(lowerName); i++ {
+		if lowerName[i:i+3] != "ios" {
+			continue
+		}
+		leftOK := i == 0 || isDelim(lowerName[i-1])
+		rightOK := i+3 == len(lowerName) || isDelim(lowerName[i+3])
+		if leftOK && rightOK {
+			return true
+		}
+	}
+	return false
 }

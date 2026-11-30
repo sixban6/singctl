@@ -374,6 +374,9 @@ func (s *Server) registerRoutes() {
 			return s.auditGuardErr(r, "write", 60, "请求过于频繁，请稍后再试")
 		}, 16*1024, s.handleAuditDeviceProfileAIPost)},
 		{"GET /api/audit/profiles/overview", handleJSON(s.handleAuditProfilesOverviewGet)},
+		{"POST /api/audit/profiles/merge", handleAuditBody(s.auditWritePrep, 4096, s.handleAuditProfileMergePost)},
+		{"POST /api/audit/profiles/split", handleAuditBody(s.auditWritePrep, 4096, s.handleAuditProfileSplitPost)},
+		{"POST /api/audit/profiles/merge-config", handleAuditBody(s.auditWritePrep, 4096, s.handleAuditProfileMergeConfigPost)},
 		{"GET /api/audit/app-catalog", handleJSON(s.handleAuditAppCatalogGet)},
 		{"POST /api/audit/app-catalog", handleAuditBody(s.auditWritePrep, 32*1024, s.handleAuditAppCatalogPost)},
 		{"DELETE /api/audit/app-catalog", handleAuditBody(s.auditWritePrep, 16*1024, s.handleAuditAppCatalogDelete)},

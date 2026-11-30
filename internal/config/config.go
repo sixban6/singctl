@@ -259,7 +259,7 @@ var (
 		"bypass_guard", "layers", "dot_doq", "public_doh", "sdk_httpdns", "app_httpdns", "app_groups", "exempt_source_ips",
 		"bilibili", "bytedance", "jd", "netease", "meituan", "ctrip", "oem", "wechat",
 		"gateway", "work_mode", "main_router_ip", "side_router_ip", "side_router_failover", "singbox_enabled", "modem_ip", "lan_iface", "ipv6_mode",
-		"audit", "whitelist", "pcdn_block", "direct_devices", "throttles", "rate_kbps", "comment", "ai", "endpoint", "api_key", "model",
+		"audit", "whitelist", "pcdn_block", "direct_devices", "throttles", "rate_kbps", "comment", "profile_merge", "auto_threshold", "ai", "endpoint", "api_key", "model",
 		"firewall", "ban_timeout_days", "ping_limit_per_sec", "extra_forever_ban", "protected_ports", "traffic_routing", "outbound", "rules", "match_type",
 		"home_domain", "suffix", "tailscale_dns", "follow_dhcp", "devices", "alias", "display_name", "ip", "mac", "source", "wildcard", "services", "label", "scheme", "note",
 		"notify", "cooldown_minutes", "daily_limit", "quiet_hours", "events", "watchdog_heal", "safe_commit_rollback", "resource_guard", "audit_high_risk", "new_device", "sub_or_node_fail", "server_quota_or_ban",
@@ -503,7 +503,7 @@ func (c *Config) Clone() *Config {
 	out.Watchdog.Failover.Enabled, out.Watchdog.Failover.Groups, out.Watchdog.Failover.ProbeURLs = cloneBoolPtr(c.Watchdog.Failover.Enabled), slices.Clone(c.Watchdog.Failover.Groups), slices.Clone(c.Watchdog.Failover.ProbeURLs)
 	out.Watchdog.Guards = c.Watchdog.Guards.Clone()
 	out.Firewall.Whitelist, out.Firewall.ExtraForeverBan, out.Firewall.ProtectedPorts = slices.Clone(c.Firewall.Whitelist), slices.Clone(c.Firewall.ExtraForeverBan), slices.Clone(c.Firewall.ProtectedPorts)
-	out.Audit.Whitelist, out.Audit.PCDNBlock, out.Audit.DirectDevices, out.Audit.Throttles = slices.Clone(c.Audit.Whitelist), cloneBoolPtr(c.Audit.PCDNBlock), slices.Clone(c.Audit.DirectDevices), slices.Clone(c.Audit.Throttles)
+	out.Audit.Whitelist, out.Audit.PCDNBlock, out.Audit.DirectDevices, out.Audit.Throttles, out.Audit.ProfileMerge.Enabled = slices.Clone(c.Audit.Whitelist), cloneBoolPtr(c.Audit.PCDNBlock), slices.Clone(c.Audit.DirectDevices), slices.Clone(c.Audit.Throttles), cloneBoolPtr(c.Audit.ProfileMerge.Enabled)
 	out.CustomRules.Block = slices.Clone(c.CustomRules.Block)
 	out.CustomRules.Outbounds = cloneSliceWith(c.CustomRules.Outbounds, func(ob OutboundRule) OutboundRule {
 		ob.Outbounds, ob.InterruptExistConnections = slices.Clone(ob.Outbounds), cloneBoolPtr(ob.InterruptExistConnections)

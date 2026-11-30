@@ -254,4 +254,37 @@ func TestSaveAST_LowMemoryIndentationAndToggles(t *testing.T) {
 		z.Audit.IsEmpty() || !z.Audit.SetDeviceOverseasAllowed("192.168.1.50", true) || len(z.Audit.DirectDevices) != 0 {
 		t.Fatal("AutoStart / DirectDevices failed")
 	}
+
+	// ProfileMerge defaults, clamping, deep clone, and AST save/cleanup roundtrip
+	var pmZero config.Config
+	if !pmZero.Audit.ProfileMerge.IsEnabled() ||
+		pmZero.Audit.ProfileMerge.EffectiveAutoThreshold() != config.DefaultProfileMergeThreshold ||
+		config.DefaultProfileMergeThreshold != 88 ||
+		!pmZero.Audit.ProfileMerge.IsEmpty() {
+		t.Fatal("ProfileMerge default values mismatch")
+	}
+	pmLow := config.AuditProfileMergeConfig{AutoThreshold: 40}
+	pmHigh := config.AuditProfileMergeConfig{AutoThreshold: 120}
+	if pmLow.EffectiveAutoThreshold() != config.MinProfileMergeThreshold ||
+		pmHigh.EffectiveAutoThreshold() != config.MaxProfileMergeThreshold {
+		t.Fatal("ProfileMerge clamping failed")
+	}
+	pmZero.Audit.ProfileMerge.SetEnabled(false)
+	pmZero.Audit.ProfileMerge.AutoThreshold = 93
+	pmClone := pmZero.Clone()
+	pmClone.Audit.ProfileMerge.SetEnabled(true)
+	if pmZero.Audit.ProfileMerge.IsEnabled() || !pmClone.Audit.ProfileMerge.IsEnabled() || pmZero.Audit.ProfileMerge.IsEmpty() {
+		t.Fatal("ProfileMerge Clone failed")
+	}
+	pmPath := filepath.Join(t.TempDir(), "pm-rt.yaml")
+	pmSaved := saveAndReload0600(t, pmPath, &pmZero)
+	if pmSaved.Audit.ProfileMerge.IsEnabled() || pmSaved.Audit.ProfileMerge.EffectiveAutoThreshold() != 93 ||
+		!strings.Contains(readFileStr(t, pmPath), "profile_merge:") {
+		t.Fatal("Save/Load lost Audit.ProfileMerge")
+	}
+	pmSaved.Audit.ProfileMerge = config.AuditProfileMergeConfig{}
+	pmCleared := saveAndReload0600(t, pmPath, pmSaved)
+	if !pmCleared.Audit.ProfileMerge.IsEmpty() || strings.Contains(readFileStr(t, pmPath), "\n  profile_merge:") {
+		t.Fatal("cleared profile_merge survived")
+	}
 }

@@ -3,7 +3,7 @@ import { AlertTriangle, ArrowRightLeft, Ban, BookOpen, Bot, Download, RefreshCw,
 import { Badge, Button, ConfirmDialog, PageHeader, SegmentedTabs, useToast } from '../../ui';
 import { auditApi, clientApi } from '../api';
 import {
-  AuditDeviceProfileRange, AuditDeviceSummary, AuditHouseDeviceProfileCard,
+  AuditDeviceDriftSuggestion, AuditDeviceProfileRange, AuditDeviceSummary, AuditHouseDeviceProfileCard,
   AuditHouseProfileOverview, ClientStatusResponse, HomeDomainDeviceUpsertPayload,
 } from '../types';
 import { DeviceEditDrawer, DeviceEditInitial } from './network/homedomain/DeviceEditDrawer';
@@ -43,6 +43,7 @@ export const AuditPage: React.FC<{ active?: boolean; status?: ClientStatusRespon
   const [houseOverview, setHouseOverview] = useState<AuditHouseProfileOverview | null>(null);
   const [houseLoading, setHouseLoading] = useState(false);
   const [houseError, setHouseError] = useState<string | null>(null);
+  const [mergeBusy, setMergeBusy] = useState(false);
 
   const [catalogModalOpen, setCatalogModalOpen] = useState(false);
   const [catalogDomain, setCatalogDomain] = useState('');
@@ -154,6 +155,48 @@ export const AuditPage: React.FC<{ active?: boolean; status?: ClientStatusRespon
     if (mainView === 'house') void loadHouseOverview(houseRange, true);
   };
 
+  const handleMergeDrift = async (sg: AuditDeviceDriftSuggestion) => {
+    setMergeBusy(true);
+    try {
+      const res = await auditApi.mergeAuditProfiles(sg.newIp, sg.oldIp);
+      success(res.message || `已合并 ${sg.oldIp} → ${sg.newIp}`);
+      handleCatalogMutated();
+    } catch (e) { error((e as Error)?.message || '合并设备画像失败'); }
+    finally { setMergeBusy(false); }
+  };
+
+  const handleDismissDrift = async (sg: AuditDeviceDriftSuggestion) => {
+    setMergeBusy(true);
+    try {
+      const res = await auditApi.splitAuditProfiles(sg.oldIp, sg.newIp);
+      success(res.message || '已标记为不同设备');
+      handleCatalogMutated();
+    } catch (e) { error((e as Error)?.message || '标记失败'); }
+    finally { setMergeBusy(false); }
+  };
+
+  const handleSplitMergedPeer = async (ipA: string, ipB: string) => {
+    setMergeBusy(true);
+    try {
+      const res = await auditApi.splitAuditProfiles(ipA, ipB);
+      success(res.message || '已拆开设备画像');
+      handleCatalogMutated();
+    } catch (e) { error((e as Error)?.message || '拆分设备失败'); }
+    finally { setMergeBusy(false); }
+  };
+
+  const handleUpdateMergeConfig = async (enabled: boolean, autoThreshold: number) => {
+    setMergeBusy(true);
+    try {
+      const res = await auditApi.saveAuditProfileMergeConfig(enabled, autoThreshold);
+      success(res.message || '漂移合档策略已更新');
+      invalidateDeviceProfileCache();
+      setProfileRefreshSeq((n) => n + 1);
+      if (mainView === 'house') void loadHouseOverview(houseRange, true);
+    } catch (e) { error((e as Error)?.message || '更新合档策略失败'); }
+    finally { setMergeBusy(false); }
+  };
+
   const blockCount = ctrl.report?.blockedCount ?? ctrl.report?.blockRules?.length ?? 0;
   const whitelist = ctrl.report?.whitelist || [], whitelistCount = ctrl.report?.whitelistCount ?? whitelist.length;
   const pcdnOn = ctrl.report?.pcdnBlockEnabled ?? true, customRoutesCount = routeCtrl.routingReport?.customRules?.length ?? 0;
@@ -188,7 +231,11 @@ export const AuditPage: React.FC<{ active?: boolean; status?: ClientStatusRespon
           range={houseRange} onRangeChange={setHouseRange} onRefresh={() => void loadHouseOverview(houseRange, true)}
           onOpenDevice={openHouseCardProfile}
           onClassifyDomain={(dom) => { setCatalogDomain(dom); setCatalogModalOpen(true); }}
-          onOpenCatalog={() => { setCatalogDomain(''); setCatalogModalOpen(true); }} />
+          onOpenCatalog={() => { setCatalogDomain(''); setCatalogModalOpen(true); }}
+          mergeBusy={mergeBusy}
+          onMergeDrift={(sg) => void handleMergeDrift(sg)}
+          onDismissDrift={(sg) => void handleDismissDrift(sg)}
+          onUpdateMergeConfig={(en, th) => void handleUpdateMergeConfig(en, th)} />
       ) : (
         <>
           <AuditDevicesAndBanners report={ctrl.report} loading={ctrl.loading} selectedDevice={ctrl.selectedDevice} onSelectDevice={selectDevice}
@@ -250,6 +297,7 @@ export const AuditPage: React.FC<{ active?: boolean; status?: ClientStatusRespon
         }}
         onClassifyDomain={(dom) => { setCatalogDomain(dom); setCatalogModalOpen(true); }}
         onProfileMutated={handleCatalogMutated}
+        onSplitMergedPeer={handleSplitMergedPeer}
         refreshSignal={profileRefreshSeq} />
 
       <AuditFlowDetailDrawer detailFlow={ctrl.detailFlow} detailIndex={ctrl.detailIndex} totalCount={ctrl.processedFlows.length}

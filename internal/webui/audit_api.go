@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -529,6 +530,60 @@ func (s *Server) handleAuditProfilesOverviewGet(r *http.Request) (any, error) {
 	}
 	cfg := s.readConfigOrEmpty()
 	return s.activeAuditCollector(cfg).BuildHouseProfileOverview(r.Context(), cfg, rng), nil
+}
+
+func (s *Server) handleAuditProfileMergePost(_ *http.Request, req struct {
+	PrimaryIP string `json:"primaryIp"`
+	AliasIP   string `json:"aliasIp"`
+}) (any, error) {
+	cfg := s.readConfigOrEmpty()
+	if err := s.activeAuditCollector(cfg).MergeDeviceIdentities(req.PrimaryIP, req.AliasIP); err != nil {
+		return nil, httpx.BadRequest(err.Error())
+	}
+	s.invalidateAuditCache()
+	return map[string]any{"ok": true, "primaryIp": strings.TrimSpace(req.PrimaryIP), "aliasIp": strings.TrimSpace(req.AliasIP), "message": "已合并两台设备的行为画像与历史趋势"}, nil
+}
+
+func (s *Server) handleAuditProfileSplitPost(_ *http.Request, req struct {
+	IPA string `json:"ipA"`
+	IPB string `json:"ipB,omitempty"`
+}) (any, error) {
+	addrA, errA := netip.ParseAddr(strings.TrimSpace(req.IPA))
+	if errA != nil || !addrA.Unmap().Is4() {
+		return nil, httpx.BadRequest("请提供有效的局域网 IPv4 地址 (ipA)")
+	}
+	if b := strings.TrimSpace(req.IPB); b != "" {
+		addrB, errB := netip.ParseAddr(b)
+		if errB != nil || !addrB.Unmap().Is4() {
+			return nil, httpx.BadRequest("请提供有效的局域网 IPv4 地址 (ipB)")
+		}
+	}
+	cfg := s.readConfigOrEmpty()
+	ok := s.activeAuditCollector(cfg).SplitDeviceIdentities(req.IPA, req.IPB)
+	s.invalidateAuditCache()
+	return map[string]any{"ok": ok, "message": "已拆开设备关联并加入防重复合并保护"}, nil
+}
+
+func (s *Server) handleAuditProfileMergeConfigPost(_ *http.Request, req struct {
+	Enabled       bool `json:"enabled"`
+	AutoThreshold int  `json:"autoThreshold"`
+}) (any, error) {
+	if req.AutoThreshold != 0 && (req.AutoThreshold < config.MinProfileMergeThreshold || req.AutoThreshold > config.MaxProfileMergeThreshold) {
+		return nil, httpx.BadRequest(fmt.Sprintf("自动合并置信度阈值需在 %d%% ~ %d%% 之间", config.MinProfileMergeThreshold, config.MaxProfileMergeThreshold))
+	}
+	cfg := s.readConfigOrEmpty().Clone()
+	cfg.Audit.ProfileMerge.SetEnabled(req.Enabled)
+	cfg.Audit.ProfileMerge.AutoThreshold = req.AutoThreshold
+	if err := s.saveConfig(cfg); err != nil {
+		return nil, err
+	}
+	s.invalidateAuditCache()
+	return map[string]any{
+		"ok":            true,
+		"enabled":       cfg.Audit.ProfileMerge.IsEnabled(),
+		"autoThreshold": cfg.Audit.ProfileMerge.EffectiveAutoThreshold(),
+		"message":       "跨 IP 自动合并策略已更新",
+	}, nil
 }
 
 func (s *Server) handleAuditAppCatalogGet(r *http.Request) (any, error) {

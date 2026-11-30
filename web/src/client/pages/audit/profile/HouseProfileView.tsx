@@ -4,8 +4,9 @@ import {
   Badge, Button, CardSkeleton, ErrorRetryBanner, FIELD_CLS, InfoBanner, SectionCard, SegmentedTabs, StatTile, formatBytes as fmtBytes,
 } from '../../../../ui';
 import {
-  AuditDeviceProfileRange, AuditHouseDeviceProfileCard, AuditHouseProfileOverview,
+  AuditDeviceDriftSuggestion, AuditDeviceProfileRange, AuditHouseDeviceProfileCard, AuditHouseProfileOverview,
 } from '../../../types';
+import { ProfileDriftSuggestionsBanner, ProfileMergeModeBar } from './ProfileDriftMergePanel';
 import { CATEGORY_COLORS, fmtLiveBps, formatDwellMinutes } from './profileUtils';
 
 type HouseSortMode = 'duration' | 'bytes' | 'gaming' | 'video' | 'risk';
@@ -32,8 +33,13 @@ export const HouseProfileView: React.FC<{
   onOpenDevice: (card: AuditHouseDeviceProfileCard) => void;
   onClassifyDomain: (domain: string) => void;
   onOpenCatalog: () => void;
+  mergeBusy?: boolean;
+  onMergeDrift?: (s: AuditDeviceDriftSuggestion) => void;
+  onDismissDrift?: (s: AuditDeviceDriftSuggestion) => void;
+  onUpdateMergeConfig?: (enabled: boolean, autoThreshold: number) => void;
 }> = ({
   overview, loading, errorMsg, range, onRangeChange, onRefresh, onOpenDevice, onClassifyDomain, onOpenCatalog,
+  mergeBusy, onMergeDrift, onDismissDrift, onUpdateMergeConfig,
 }) => {
   const [sortBy, setSortBy] = useState<HouseSortMode>('duration');
   const [searchTerm, setSearchTerm] = useState('');
@@ -85,6 +91,9 @@ export const HouseProfileView: React.FC<{
           {overview?.generatedAt && <span className="text-[11px] text-muted hidden sm:inline">更新于 {overview.generatedAt}</span>}
         </div>
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          {onUpdateMergeConfig && (
+            <ProfileMergeModeBar mergeConfig={overview?.mergeConfig} busy={mergeBusy} onChange={onUpdateMergeConfig} />
+          )}
           <SegmentedTabs<AuditDeviceProfileRange> value={range} onChange={onRangeChange} className="w-full sm:w-auto"
             items={[{ key: 'today', label: '今日' }, { key: '24h', label: '近 24h' }, { key: '7d', label: '近 7 天' }]} />
           <Button size="xs" variant="secondary" icon={<Tag className="w-3 h-3 text-accent" />} onClick={onOpenCatalog}>
@@ -113,6 +122,15 @@ export const HouseProfileView: React.FC<{
               <strong className="text-primary">凌晨活跃提醒（01:00–05:59）：</strong>
               {overview.nightActiveDevices.join('、')} 在凌晨时段产生主动交互，建议点开设备档案查看具体应用与时间轴。
             </InfoBanner>
+          )}
+
+          {onMergeDrift && onDismissDrift && (overview.driftSuggestions || []).length > 0 && (
+            <ProfileDriftSuggestionsBanner
+              suggestions={overview.driftSuggestions || []}
+              busy={mergeBusy}
+              onMerge={onMergeDrift}
+              onDismiss={onDismissDrift}
+            />
           )}
 
           {/* 设备侧写排行卡 */}
@@ -155,6 +173,11 @@ export const HouseProfileView: React.FC<{
                             {d.onlineNow && <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" title="此刻在线活跃" />}
                             <span className="text-xs font-semibold text-primary truncate group-hover:text-accent">{d.deviceName}</span>
                             {d.vendor && <Badge tone="neutral">{d.vendor}</Badge>}
+                            {(d.mergedPeers || []).length > 0 && (
+                              <Badge tone="accent" title={`已整合 ${(d.mergedPeers || []).map((p) => p.ip).join(', ')}`}>
+                                已合并 {(d.mergedPeers || []).length + 1} IP
+                              </Badge>
+                            )}
                           </div>
                           <div className="text-[10.5px] font-mono text-muted mt-0.5">
                             {d.deviceIp}{d.codename ? ` · ${d.codename}` : ''}

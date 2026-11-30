@@ -123,4 +123,22 @@ func TestProfileV2_APIsOverviewCatalogAndClear(t *testing.T) {
 	chk(t, clr["ok"] == true && strings.Contains(clr["message"].(string), "清除"), clr)
 	profCleared := doJSON[audit.DeviceProfileReport](t, srv, http.MethodGet, "/api/audit/device-profile?ip=192.168.1.50&range=24h", nil, tk)
 	chk(t, profCleared.TotalForegroundMinutes == 0 && len(profCleared.TopApps) == 0, profCleared)
+
+	// 6. 跨 IP 漂移合并配置、手动合并与拆分接口契约
+	mustCode(t, srv, http.MethodPost, "/api/audit/profiles/merge-config", `{"enabled":true,"autoThreshold":50}`, http.StatusBadRequest, tk)
+	mustCode(t, srv, http.MethodPost, "/api/audit/profiles/merge-config", `{"enabled":true,"autoThreshold":100}`, http.StatusBadRequest, tk)
+	mcRes := doMap(t, srv, http.MethodPost, "/api/audit/profiles/merge-config", `{"enabled":true,"autoThreshold":93}`, tk)
+	chk(t, mcRes["ok"] == true, mcRes)
+	testkit.AssertPerm0600(t, cfgPath)
+	ovMC := doJSON[audit.HouseProfileOverview](t, srv, http.MethodGet, "/api/audit/profiles/overview?range=24h", nil, tk)
+	chk(t, ovMC.MergeConfig.Enabled && ovMC.MergeConfig.AutoThreshold == 93, ovMC.MergeConfig)
+
+	mustCode(t, srv, http.MethodPost, "/api/audit/profiles/merge", `{"primaryIp":"bad-ip","aliasIp":"192.168.1.51"}`, http.StatusBadRequest, tk)
+	mustCode(t, srv, http.MethodPost, "/api/audit/profiles/merge", `{"primaryIp":"192.168.1.51","aliasIp":"192.168.1.51"}`, http.StatusBadRequest, tk)
+	mgRes := doMap(t, srv, http.MethodPost, "/api/audit/profiles/merge", `{"primaryIp":"192.168.1.51","aliasIp":"192.168.1.50"}`, tk)
+	chk(t, mgRes["ok"] == true, mgRes)
+
+	mustCode(t, srv, http.MethodPost, "/api/audit/profiles/split", `{"ipA":"bad"}`, http.StatusBadRequest, tk)
+	spRes := doMap(t, srv, http.MethodPost, "/api/audit/profiles/split", `{"ipA":"192.168.1.51","ipB":"192.168.1.50"}`, tk)
+	chk(t, spRes["ok"] == true, spRes)
 }

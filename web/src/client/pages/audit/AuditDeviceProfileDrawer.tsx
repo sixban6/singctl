@@ -16,6 +16,7 @@ import {
 import { AuditSelectedDevice } from './auditFlowModel';
 import { formatDeviceRoleLabel, isProtectedBootstrapTarget } from './auditHelpers';
 import { ProfileAppGovernanceTab } from './profile/ProfileAppGovernanceTab';
+import { ProfileMergedPeersStrip } from './profile/ProfileDriftMergePanel';
 import { ProfileOverviewTab } from './profile/ProfileOverviewTab';
 import { ProfilePsycheTab, PsycheSchoolFocus } from './profile/ProfilePsycheTab';
 import { ProfileShadowTab } from './profile/ProfileShadowTab';
@@ -41,11 +42,12 @@ export const AuditDeviceProfileDrawer: React.FC<{
   onThrottleTarget?: (target: string, rateKbps: number, comment: string) => Promise<void>;
   onClassifyDomain?: (domain: string) => void;
   onProfileMutated?: () => void;
+  onSplitMergedPeer?: (ipA: string, ipB: string) => Promise<void>;
   refreshSignal?: number;
 }> = ({
   device, devicesList = [], onSelectProfileDevice, onClose, onFilterByDevice, onFilterByApp,
   onRenameDevice, isAuditOnlyMode = false, routingReport = null, onUpsertRouteRule, onBlockBatchItems,
-  onThrottleTarget, onClassifyDomain, onProfileMutated, refreshSignal = 0,
+  onThrottleTarget, onClassifyDomain, onProfileMutated, onSplitMergedPeer, refreshSignal = 0,
 }) => {
   const { success, error, toast } = useToast();
   const [range, setRange] = useState<AuditDeviceProfileRange>('24h');
@@ -312,6 +314,15 @@ export const AuditDeviceProfileDrawer: React.FC<{
               <InfoBanner tone="warn" icon={<Network className="w-4 h-4 text-amber-400" />}>
                 <strong>下级路由 NAT 汇聚提示：</strong>该 IP 承载了多台下级终端的 NAT 合并流量，以下侧写反映该子网的整体作息与偏好。
               </InfoBanner>
+            )}
+
+            {onSplitMergedPeer && (profile.mergedPeers || []).length > 0 && (
+              <ProfileMergedPeersStrip
+                primaryIp={profile.deviceIp}
+                peers={profile.mergedPeers || []}
+                busy={govBusy}
+                onSplit={(ipA, ipB) => void onSplitMergedPeer(ipA, ipB)}
+              />
             )}
 
             {/* 页签导航 */}

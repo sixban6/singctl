@@ -91,6 +91,7 @@ type DeviceProfileStorage struct {
 type DeviceProfileReport struct {
 	DeviceIP               string                     `json:"deviceIp"`
 	AssociatedIPs          []string                   `json:"associatedIps,omitempty"`
+	MergedPeers            []DeviceMergedPeer         `json:"mergedPeers,omitempty"`
 	DeviceName             string                     `json:"deviceName"`
 	DeviceMAC              string                     `json:"deviceMac,omitempty"`
 	DeviceRole             string                     `json:"deviceRole"`
@@ -226,9 +227,11 @@ type dailyProfileSnapshot struct {
 }
 
 type persistedProfileHistory struct {
-	SchemaVersion int                              `json:"schemaVersion,omitempty"`
-	UpdatedUnix   int64                            `json:"updatedUnix,omitempty"`
-	Days          map[string]*dailyProfileSnapshot `json:"days,omitempty"`
+	SchemaVersion      int                              `json:"schemaVersion,omitempty"`
+	UpdatedUnix        int64                            `json:"updatedUnix,omitempty"`
+	Days               map[string]*dailyProfileSnapshot `json:"days,omitempty"`
+	IdentityLinks      []profileIdentityLink            `json:"identityLinks,omitempty"`
+	IdentityExclusions []profileIdentityExclusion       `json:"identityExclusions,omitempty"`
 }
 
 func normalizeProfileRange(rng DeviceProfileRange) DeviceProfileRange {
@@ -250,10 +253,14 @@ func (c *Collector) BuildDeviceProfile(_ context.Context, cfg *config.Config, de
 
 func (c *Collector) buildDeviceProfileInternalLocked(env *profileBuildEnv, deviceIP string, rng DeviceProfileRange, summaryOnly bool) *DeviceProfileReport {
 	normIP := strings.TrimSpace(deviceIP)
+	cluster := env.identityPlan.clusterForIP(normIP)
+	if cluster != nil {
+		normIP = cluster.primaryIP
+	}
 	if cached := c.lookupCachedDeviceProfileLocked(normIP, rng); cached != nil {
 		return cached
 	}
-	cfg, state, devDir, hist := env.cfg, env.state, env.devDir, env.hist
+	cfg, hist := env.cfg, env.hist
 	hourly := make([]DeviceHourStat, 24)
 	for h := range 24 {
 		hourly[h].Hour = h
@@ -273,25 +280,16 @@ func (c *Collector) buildDeviceProfileInternalLocked(env *profileBuildEnv, devic
 		Shadow:        DeviceShadowProfile{TopShadowTargets: []DeviceTargetStat{}},
 		Storage:       DeviceProfileStorage{RetentionDays: profileRetentionDays, HistoryDays: histDays, HistoryBytes: env.histBytes, MaxHistoryBytes: cmp.Or(c.profileHistoryMaxBytes, DefaultProfileHistoryMaxBytes), AutoCleanup: true},
 	}
-	name, mac, role := resolveProfileDeviceIdentity(cfg, state, hist, devDir, normIP)
+	name, mac, role, devProf, assoc, peers := resolveDeviceProfileState(env, cluster, normIP)
 	rep.DeviceName, rep.DeviceMAC, rep.DeviceRole = name, mac, role
-	rep.IsNatSubRouter = role == "router" || (env.flowIdx != nil && env.flowIdx.totalFlows >= 20 && float64(env.flowIdx.ipFlowCounts[normIP])/float64(env.flowIdx.totalFlows) >= 0.7)
+	rep.AssociatedIPs, rep.MergedPeers = assoc, peers
+	rep.IsNatSubRouter = isLikelyNatSubRouter(role, normIP, env, devProf)
 
 	windowStartMin := max(int64(0), env.curMin-(profileDayMinutes-1))
 	windowStartLocalHour := env.curLocalHour - 23
 	if rng == ProfileRangeToday {
 		windowStartMin = env.todayStartMin
 		windowStartLocalHour = env.todayStartLocalHour
-	}
-	var devProf *persistedDeviceProfile
-	if state != nil {
-		devProf = findPersistedDeviceProfile(state.Profiles, normIP, mac)
-	}
-	if devProf != nil {
-		rep.AssociatedIPs = slices.Clone(devProf.AssociatedIPs)
-	}
-	if len(rep.AssociatedIPs) == 0 && normIP != "" {
-		rep.AssociatedIPs = []string{normIP}
 	}
 
 	var scratch behavioralWindowScratch
@@ -616,7 +614,11 @@ func populateProfileFrom7dFast(rep *DeviceProfileReport, env *profileBuildEnv, l
 		dayStat := DeviceDayStat{Date: dStr}
 		var dr *dailyDeviceRollup
 		if hist != nil && hist.Days[dStr] != nil {
-			dr = findDailyDeviceRollup(hist.Days[dStr].Devices, ip, mac)
+			if cl := env.identityPlan.clusterForIP(ip); cl != nil {
+				dr = mergeDailyRollupsForCluster(hist.Days[dStr].Devices, cl)
+			} else {
+				dr = findDailyDeviceRollup(hist.Days[dStr].Devices, ip, mac)
+			}
 		}
 		var topDayApp string
 		var topDayMins int

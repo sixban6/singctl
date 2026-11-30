@@ -98,6 +98,9 @@ watchdog:                                      # (可选) 看门狗守护进程�
 # audit:                                        # (可选) 客户端局域网设备流量审计与防 PCDN 配置
 #   pcdn_block: true                            # 默认开启内置防 PCDN 规则集拦截 (设为 false 可关闭)
 #   direct_devices: ["192.168.1.50"]            # (可选) 禁止走海外代理的局域网设备 IP 列表 (全部流量强制走 Direct 直连)
+#   profile_merge:                              # (可选) 跨 IP 漂移可逆自动合并引擎（应对 iOS/Android 随机 MAC 轮换）
+#     enabled: true                             # 默认开启
+#     auto_threshold: 88                        # 自动合并置信度阈值 (75~98, 默认 88%; 70%~(阈值-1) 进入人工确认推荐)
 #   whitelist:                                  # 信任放行域名后缀或 IP/CIDR 白名单
 #     - "sync.example.com"
 #   throttles:                                  # 单目标上行限速防爆列表 (不断网封顶)

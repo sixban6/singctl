@@ -111,6 +111,7 @@ type profileBuildEnv struct {
 	hist                *persistedProfileHistory
 	histBytes           int
 	histDigest          *profileHistDigest
+	identityPlan        *identityResolutionPlan
 	engine              *NonlinearEngine
 	store               *AppCatalogStore
 	catalogSnap         *compiledAppCatalog
@@ -133,6 +134,11 @@ type profileBuildEnv struct {
 func (env *profileBuildEnv) lookupDeviceHistDigest(ip, mac string) *deviceHistDigest {
 	if env == nil || env.histDigest == nil {
 		return nil
+	}
+	if cl := env.identityPlan.clusterForIP(ip); cl != nil {
+		if d := env.lookupClusterHistDigest(cl); d != nil {
+			return d
+		}
 	}
 	if mac != "" {
 		if d := env.histDigest.byKey["mac:"+strings.ToLower(strings.TrimSpace(mac))]; d != nil {
@@ -513,7 +519,7 @@ func profileCfgFingerprint(cfg *config.Config) string {
 	if cfg == nil {
 		return "nil"
 	}
-	if cfg.HomeDomain.Suffix == "" && len(cfg.HomeDomain.Devices) == 0 && len(cfg.Audit.DirectDevices) == 0 {
+	if cfg.HomeDomain.Suffix == "" && len(cfg.HomeDomain.Devices) == 0 && len(cfg.Audit.DirectDevices) == 0 && cfg.Audit.ProfileMerge.IsEmpty() {
 		return "#"
 	}
 	var b strings.Builder
@@ -532,6 +538,9 @@ func profileCfgFingerprint(cfg *config.Config) string {
 	for _, ip := range cfg.Audit.DirectDevices {
 		b.WriteByte(',')
 		b.WriteString(ip)
+	}
+	if !cfg.Audit.ProfileMerge.IsEmpty() {
+		fmt.Fprintf(&b, "|pm=%v:%d", cfg.Audit.ProfileMerge.IsEnabled(), cfg.Audit.ProfileMerge.EffectiveAutoThreshold())
 	}
 	return b.String()
 }
@@ -883,6 +892,7 @@ func (c *Collector) prepareProfileBuildEnvLocked(cfg *config.Config, now time.Ti
 	}
 	if c.profileCacheStamp != stamp {
 		c.profileCacheStamp = stamp
+		c.cachedIdentityPlan = nil
 		if len(c.profileReportCache) > 0 {
 			clear(c.profileReportCache)
 		}
@@ -891,7 +901,7 @@ func (c *Collector) prepareProfileBuildEnvLocked(cfg *config.Config, now time.Ti
 		}
 	}
 
-	return &profileBuildEnv{
+	env := &profileBuildEnv{
 		cfg:                 cfg,
 		state:               state,
 		devDir:              devDir,
@@ -916,6 +926,8 @@ func (c *Collector) prepareProfileBuildEnvLocked(cfg *config.Config, now time.Ti
 		generatedAt:         now.Format("2006-01-02 15:04:05"),
 		stamp:               stamp,
 	}
+	env.identityPlan = c.resolveIdentityClustersLocked(env)
+	return env
 }
 
 func (c *Collector) lookupCachedDeviceProfileLocked(ip string, rng DeviceProfileRange) *DeviceProfileReport {

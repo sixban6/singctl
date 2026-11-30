@@ -315,9 +315,35 @@ export interface AuditDeviceProfileStorage {
   autoCleanup: boolean;
 }
 
+export interface AuditDeviceMergedPeer {
+  ip: string;
+  originalName: string;
+  source: 'auto' | 'manual' | string;
+  confidence: number;
+  reasons: string[];
+  linkedAt?: string;
+}
+
+export interface AuditDeviceDriftSuggestion {
+  oldIp: string;
+  oldName: string;
+  newIp: string;
+  newName: string;
+  confidence: number;
+  reasons: string[];
+  sharedApps: string[];
+  sharedRareDomains: string[];
+}
+
+export interface AuditProfileMergeConfig {
+  enabled: boolean;
+  autoThreshold: number;
+}
+
 export interface AuditDeviceProfile {
   deviceIp: string;
   associatedIps?: string[];
+  mergedPeers?: AuditDeviceMergedPeer[];
   deviceName: string;
   deviceMac?: string;
   deviceRole: string;
@@ -378,6 +404,7 @@ export interface AuditDeviceProfileAISummary {
 export interface AuditHouseDeviceProfileCard {
   deviceIp: string;
   associatedIps?: string[];
+  mergedPeers?: AuditDeviceMergedPeer[];
   deviceName: string;
   deviceMac?: string;
   deviceRole: string;
@@ -475,6 +502,8 @@ export interface AuditHouseProfileOverview {
   topApps: AuditHouseAppDistribution[];
   coOccurrences: AuditDeviceCoOccurrence[];
   unknownDomains: AuditHouseUnknownDomain[];
+  driftSuggestions?: AuditDeviceDriftSuggestion[];
+  mergeConfig?: AuditProfileMergeConfig;
 }
 
 export interface AuditAppCatalogItem {

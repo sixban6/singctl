@@ -924,7 +924,21 @@ func (c *Collector) ClearDeviceProfile(deviceIP string) bool {
 			removed = true
 			c.historyDirty = true
 			c.cachedHistDigest = nil
+			c.cachedIdentityPlan = nil
 			c.lastProfileEnvStatMono = time.Time{}
+			c.profileSeq++
+			c.flushProfileHistoryLocked(now)
+		}
+	}
+	if hist != nil && (len(hist.IdentityLinks) > 0 || len(hist.IdentityExclusions) > 0) {
+		prevL, prevE := len(hist.IdentityLinks), len(hist.IdentityExclusions)
+		hist.IdentityLinks = slices.DeleteFunc(hist.IdentityLinks, func(lk profileIdentityLink) bool { return lk.PrimaryIP == normIP || lk.AliasIP == normIP })
+		hist.IdentityExclusions = slices.DeleteFunc(hist.IdentityExclusions, func(ex profileIdentityExclusion) bool { return ex.IPA == normIP || ex.IPB == normIP })
+		if len(hist.IdentityLinks) != prevL || len(hist.IdentityExclusions) != prevE {
+			removed = true
+			c.historyDirty = true
+			c.cachedIdentityPlan = nil
+			c.cachedHistDigest = nil
 			c.profileSeq++
 			c.flushProfileHistoryLocked(now)
 		}

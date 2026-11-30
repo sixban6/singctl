@@ -288,6 +288,7 @@ Linux / OpenWrt 客户端网关可通过 `singctl dns install` 一键部署本�
 - **默认开启内置 PCDN 防护与跨段蜂群审计**：内置零外部依赖的商用 PCDN 域名规则集（`block-builtin-pcdn`，由 `audit.pcdn_block` 控制，默认开启），在 `sing-box` 中自动编译本地 `.srs`（或 iOS 内联规则）实现 DNS + 路由双层拦截，并支持在客户端 WebUI 顶部或 `POST /api/audit/pcdn-block` 一键启停；审计引擎同步区分 PCDN 偷跑上传、拉流下载与跨 `/16`（或 IPv6 `/32`）无域名高上传蜂群行为，并对合法厂商 CDN（如 Apple/Brave）及常见 IoT/摄像头/游戏 UDP 端口降噪防误报。
 - **单目标限速防爆（不断网）、15s 轻量采样与长时心跳降误报**：支持通过 `audit.throttles` 或 WebUI 详情抽屉 / `POST /api/audit/throttle` 在独立 `nftables` 表（`singctl_audit_throttle`）对指定域名/公网 IP 设置上行封顶速率（如 `5 / 20 / 100 KB/s`），在不切断智能设备长连接的前提下防止突发跑满宽带；守护进程以 15 秒轻量增量采样降低高速下载短连接漏计，明细表支持独立按 `上传 ↑` / `下载 ↓` 排序，并按存活跨度折算低速 IoT 心跳均速避免误判高危。
 - **单设备外网分流 / 全量 Direct 一键开关**：支持在 WebUI「局域网设备活跃排行」每行一键切换 `允许外网` / `仅限直连`（或持久化 `audit.direct_devices` / 调用 `POST /api/audit/device-access`），无需划分独立 VLAN 即可保持同网段投屏与 NAS 互访，同时免拉订阅原地热更新 `sing-box` 路由（`#DC`）与 DNS（`dns_local`）双层规则并秒断存量代理连接，依然完整保留去广告、防 PCDN 与流量审计能力。
+- **跨 IP 漂移可逆自动合并引擎 (`audit.profile_merge`)**：面向跨三层旁路由或关闭不了终端随机轮换 MAC（iOS/Android 私有地址）的场景，结合时间轴零重叠接力、同子网 IP 邻近度、应用时长余弦签名、全屋独占长尾域名指纹、OS/主机名兼容与并发冲突自动解绑，默认以 `88%` 置信度可逆自动合并漂移画像并继承昵称，支持 `关闭 / 保守 93% / 均衡 88% / 积极 82%` 四档调节及 `70%～87%` 人工一键确认/排除。
 
 ```bash
 # 查看局域网设备行为审计报告（支持 --suspicious、--device 192.168.1.50、--ai、--json、--csv）
