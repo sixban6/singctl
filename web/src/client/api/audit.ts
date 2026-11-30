@@ -35,8 +35,12 @@ export const auditApi = {
     sendJson<{ ok: boolean; primaryIp: string; aliasIp: string; message: string }>('POST', '/api/audit/profiles/merge', { primaryIp, aliasIp }),
   splitAuditProfiles: (ipA: string, ipB?: string) =>
     sendJson<{ ok: boolean; message: string }>('POST', '/api/audit/profiles/split', { ipA, ipB }),
-  saveAuditProfileMergeConfig: (enabled: boolean, autoThreshold: number) =>
-    sendJson<{ ok: boolean; enabled: boolean; autoThreshold: number; message: string }>('POST', '/api/audit/profiles/merge-config', { enabled, autoThreshold }),
+  saveAuditProfileMergeConfig: (enabled: boolean, autoThreshold: number, policyFollow?: boolean) =>
+    sendJson<{ ok: boolean; enabled: boolean; autoThreshold: number; policyFollow?: boolean; policyThreshold?: number; policySummary?: string; message: string }>(
+      'POST',
+      '/api/audit/profiles/merge-config',
+      { enabled, autoThreshold, ...(policyFollow !== undefined ? { policyFollow } : {}) },
+    ),
   getAuditAppCatalog: (signal?: AbortSignal) =>
     request<AuditAppCatalogView>('/api/audit/app-catalog', { timeoutMs: 6000, ...(signal ? { signal } : {}) }),
   upsertAuditAppCatalog: (payload: AuditAppCatalogUpsertRequest) =>

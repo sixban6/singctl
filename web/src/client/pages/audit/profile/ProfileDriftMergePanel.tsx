@@ -1,5 +1,5 @@
 import React from 'react';
-import { GitMerge, Sparkles, Unlink2, X } from 'lucide-react';
+import { GitMerge, ShieldCheck, Sparkles, Unlink2, X } from 'lucide-react';
 import { Badge, Button, InfoBanner, SegmentedTabs } from '../../../../ui';
 import { AuditDeviceDriftSuggestion, AuditProfileMergeConfig } from '../../../types';
 
@@ -16,17 +16,25 @@ function presetFromConfig(cfg?: AuditProfileMergeConfig): MergePresetKey {
 export const ProfileMergeModeBar: React.FC<{
   mergeConfig?: AuditProfileMergeConfig;
   busy?: boolean;
-  onChange: (enabled: boolean, autoThreshold: number) => void;
+  onChange: (enabled: boolean, autoThreshold: number, policyFollow: boolean) => void;
 }> = ({ mergeConfig, busy, onChange }) => {
   const mode = presetFromConfig(mergeConfig);
+  const policyFollow = mergeConfig?.policyFollow !== false;
+  const policyThreshold = mergeConfig?.policyThreshold || 90;
+
   const handleSelect = (next: MergePresetKey) => {
     if (busy || next === mode) return;
-    if (next === 'off') onChange(false, mergeConfig?.autoThreshold || 88);
-    else onChange(true, Number(next));
+    if (next === 'off') onChange(false, mergeConfig?.autoThreshold || 88, policyFollow);
+    else onChange(true, Number(next), policyFollow);
+  };
+
+  const handleTogglePolicyFollow = () => {
+    if (busy || mode === 'off') return;
+    onChange(true, mergeConfig?.autoThreshold || Number(mode), !policyFollow);
   };
 
   return (
-    <div className="flex items-center gap-1.5" title="针对随机 MAC 导致 IP 漂移的同一物理终端，自动可逆合并画像并在同时在线时自动拆分">
+    <div className="flex flex-wrap items-center gap-1.5" title="针对随机 MAC 导致 IP 漂移的同一物理终端，自动可逆合并画像并在同时在线时自动拆分">
       <GitMerge className="w-3.5 h-3.5 text-accent shrink-0" />
       <span className="text-[11px] text-muted hidden md:inline shrink-0">漂移合档:</span>
       <SegmentedTabs<MergePresetKey>
@@ -39,6 +47,22 @@ export const ProfileMergeModeBar: React.FC<{
           { key: '82', label: '积极82%' },
         ]}
       />
+      {mode !== 'off' && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={handleTogglePolicyFollow}
+          title={`达到 ≥${policyThreshold}% 置信度或手动确认合并时，自动继承同网段 Tailscale 白/黑名单与禁出海策略；若发生并发冲突自动拆分或手动拆分则自动撤销新增 IP 授权`}
+          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] transition-colors cursor-pointer disabled:opacity-45 ${
+            policyFollow
+              ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300 hover:bg-emerald-500/20'
+              : 'border-subtle bg-surface1/70 text-muted hover:text-primary'
+          }`}
+        >
+          <ShieldCheck className="w-3 h-3 shrink-0" />
+          <span>{policyFollow ? '策略跟随: 开' : '策略跟随: 关'}</span>
+        </button>
+      )}
     </div>
   );
 };
@@ -104,7 +128,7 @@ export const ProfileDriftSuggestionsBanner: React.FC<{
 
 export const ProfileMergedPeersStrip: React.FC<{
   primaryIp: string;
-  peers: Array<{ ip: string; originalName: string; source: string; confidence: number; reasons?: string[] }>;
+  peers: Array<{ ip: string; originalName: string; source: string; confidence: number; reasons?: string[]; policyBadges?: string[] }>;
   busy?: boolean;
   onSplit: (ipA: string, ipB: string) => void;
 }> = ({ primaryIp, peers, busy, onSplit }) => {
@@ -115,12 +139,15 @@ export const ProfileMergedPeersStrip: React.FC<{
         <GitMerge className="w-3.5 h-3.5 text-accent shrink-0" />
         <span className="font-semibold text-primary">已整合漂移 IP 轨迹：</span>
         {peers.map((p) => (
-          <span key={p.ip} className="inline-flex items-center gap-1.5 bg-surface1/80 border border-subtle rounded-md px-2 py-0.5">
+          <span key={p.ip} className="inline-flex flex-wrap items-center gap-1.5 bg-surface1/80 border border-subtle rounded-md px-2 py-0.5">
             <span className="font-mono text-secondary">{p.ip}</span>
             {p.originalName && p.originalName !== p.ip && <span className="text-muted">({p.originalName})</span>}
             <Badge tone={p.source === 'auto' ? 'accent' : 'ok'}>
               {p.source === 'auto' ? `自动 ${p.confidence}%` : '手动关联'}
             </Badge>
+            {(p.policyBadges || []).map((pb) => (
+              <Badge key={pb} tone="ok">{pb}</Badge>
+            ))}
             <button
               type="button"
               disabled={busy}
@@ -134,7 +161,7 @@ export const ProfileMergedPeersStrip: React.FC<{
           </span>
         ))}
       </div>
-      <span className="text-[10.5px] text-muted">若旧新 IP 同时活跃将自动秒拆</span>
+      <span className="text-[10.5px] text-muted">若旧新 IP 同时活跃将自动秒拆并撤销跟随策略</span>
     </div>
   );
 };

@@ -615,3 +615,26 @@ func (e *Enforcer) SetDeviceOverseasAccess(ctx context.Context, rawDeviceIP stri
 	}
 	return res, nil
 }
+
+// SyncDirectDevicesLive 仅同步当前 DirectDevices 列表至 sing-box 运行态并断开变更设备存量连接，不重复写入 YAML 配置。
+func (e *Enforcer) SyncDirectDevicesLive(ctx context.Context, changedIPs []string) (bool, int, error) {
+	if e == nil || e.cfg == nil {
+		return false, 0, nil
+	}
+	ctx = cmp.Or(ctx, context.Background())
+	applied, err := e.syncSingBoxWith(ctx, "direct-dev", true, func(raw string) (string, error) {
+		return singbox.SyncDirectDevicesInConfigJSON(raw, e.cfg.Audit.DirectDevices)
+	})
+	if err != nil {
+		return applied, 0, err
+	}
+	killed := 0
+	for _, rawIP := range changedIPs {
+		normIP, vErr := ValidateLANDeviceIP(rawIP)
+		if vErr != nil {
+			continue
+		}
+		killed += e.killConnectionsMatching(ctx, normIP, func(_, _ string) bool { return true })
+	}
+	return applied, killed, nil
+}

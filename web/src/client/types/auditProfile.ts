@@ -321,6 +321,7 @@ export interface AuditDeviceMergedPeer {
   source: 'auto' | 'manual' | string;
   confidence: number;
   reasons: string[];
+  policyBadges?: string[];
   linkedAt?: string;
 }
 
@@ -338,6 +339,8 @@ export interface AuditDeviceDriftSuggestion {
 export interface AuditProfileMergeConfig {
   enabled: boolean;
   autoThreshold: number;
+  policyFollow?: boolean;
+  policyThreshold?: number;
 }
 
 export interface AuditDeviceProfile {

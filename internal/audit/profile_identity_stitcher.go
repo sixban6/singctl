@@ -30,6 +30,7 @@ type DeviceMergedPeer struct {
 	Source       string   `json:"source"` // auto | manual
 	Confidence   int      `json:"confidence"`
 	Reasons      []string `json:"reasons"`
+	PolicyBadges []string `json:"policyBadges"`
 	LinkedAt     string   `json:"linkedAt,omitempty"`
 }
 
@@ -45,19 +46,22 @@ type DeviceDriftSuggestion struct {
 	SharedRareDomains []string `json:"sharedRareDomains"`
 }
 
-// ProfileMergeSettings 描述全屋视角当前生效的跨 IP 自动合并策略。
+// ProfileMergeSettings 描述全屋视角当前生效的跨 IP 自动合并与策略跟随策略。
 type ProfileMergeSettings struct {
-	Enabled       bool `json:"enabled"`
-	AutoThreshold int  `json:"autoThreshold"`
+	Enabled         bool `json:"enabled"`
+	AutoThreshold   int  `json:"autoThreshold"`
+	PolicyFollow    bool `json:"policyFollow"`
+	PolicyThreshold int  `json:"policyThreshold"`
 }
 
 type profileIdentityLink struct {
-	PrimaryIP    string   `json:"p"`
-	AliasIP      string   `json:"a"`
-	Source       string   `json:"s"` // auto | manual
-	Confidence   int      `json:"c,omitempty"`
-	Reasons      []string `json:"r,omitempty"`
-	LinkedAtUnix int64    `json:"ts,omitempty"`
+	PrimaryIP    string                `json:"p"`
+	AliasIP      string                `json:"a"`
+	Source       string                `json:"s"` // auto | manual
+	Confidence   int                   `json:"c,omitempty"`
+	Reasons      []string              `json:"r,omitempty"`
+	LinkedAtUnix int64                 `json:"ts,omitempty"`
+	PolicyGrants []IdentityPolicyGrant `json:"pg,omitempty"`
 }
 
 type profileIdentityExclusion struct {
@@ -742,11 +746,20 @@ func hasOverlapBetweenClusters(c1IPs, c2IPs []string, features map[string]*drift
 func (c *Collector) resolveIdentityClustersLocked(env *profileBuildEnv) *identityResolutionPlan {
 	mergeEnabled := true
 	threshold := config.DefaultProfileMergeThreshold
+	policyFollow := true
+	policyThreshold := config.DefaultProfilePolicyThreshold
 	if env.cfg != nil {
 		mergeEnabled = env.cfg.Audit.ProfileMerge.IsEnabled()
 		threshold = env.cfg.Audit.ProfileMerge.EffectiveAutoThreshold()
+		policyFollow = env.cfg.Audit.ProfileMerge.IsPolicyFollowEnabled()
+		policyThreshold = env.cfg.Audit.ProfileMerge.EffectivePolicyThreshold()
 	}
-	settings := ProfileMergeSettings{Enabled: mergeEnabled, AutoThreshold: threshold}
+	settings := ProfileMergeSettings{
+		Enabled:         mergeEnabled,
+		AutoThreshold:   threshold,
+		PolicyFollow:    policyFollow,
+		PolicyThreshold: policyThreshold,
+	}
 	if c.cachedIdentityPlan != nil && c.cachedIdentityPlan.settings == settings {
 		return c.cachedIdentityPlan
 	}
@@ -772,14 +785,16 @@ func (c *Collector) resolveIdentityClustersLocked(env *profileBuildEnv) *identit
 				continue
 			}
 			if !activeIPSet[a] && !activeIPSet[b] && lk.LinkedAtUnix > 0 && lk.LinkedAtUnix < staleCutoff {
+				enqueuePolicyRevocations(&hist.PendingPolicyRevocations, lk.PolicyGrants, "stale_expired", nowUnix)
 				mutated = true
 				continue
 			}
-			// 并发冲突检测：若 auto 合并连边的两端同时在线或 24h 前台重叠 >= 2 分钟，自动拆除并永久拉入排除表
+			// 并发冲突检测：若 auto 合并连边的两端同时在线或 24h 前台重叠 >= 2 分钟，自动拆除并永久拉入排除表，同时入队可逆策略撤销
 			if lk.Source == "auto" {
 				fa, fb := features[a], features[b]
 				if fa != nil && fb != nil && ((fa.onlineNow && fb.onlineNow) || countBitsetOverlap(&fa.fgUnion, &fb.fgUnion) >= 2) {
 					upsertIdentityExclusion(&hist.IdentityExclusions, a, b, "concurrent_active", nowUnix)
+					enqueuePolicyRevocations(&hist.PendingPolicyRevocations, lk.PolicyGrants, "concurrent_active", nowUnix)
 					mutated = true
 					continue
 				}

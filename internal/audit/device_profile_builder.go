@@ -227,11 +227,12 @@ type dailyProfileSnapshot struct {
 }
 
 type persistedProfileHistory struct {
-	SchemaVersion      int                              `json:"schemaVersion,omitempty"`
-	UpdatedUnix        int64                            `json:"updatedUnix,omitempty"`
-	Days               map[string]*dailyProfileSnapshot `json:"days,omitempty"`
-	IdentityLinks      []profileIdentityLink            `json:"identityLinks,omitempty"`
-	IdentityExclusions []profileIdentityExclusion       `json:"identityExclusions,omitempty"`
+	SchemaVersion            int                              `json:"schemaVersion,omitempty"`
+	UpdatedUnix              int64                            `json:"updatedUnix,omitempty"`
+	Days                     map[string]*dailyProfileSnapshot `json:"days,omitempty"`
+	IdentityLinks            []profileIdentityLink            `json:"identityLinks,omitempty"`
+	IdentityExclusions       []profileIdentityExclusion       `json:"identityExclusions,omitempty"`
+	PendingPolicyRevocations []IdentityPolicyRevocation       `json:"pendingPolicyRevocations,omitempty"`
 }
 
 func normalizeProfileRange(rng DeviceProfileRange) DeviceProfileRange {

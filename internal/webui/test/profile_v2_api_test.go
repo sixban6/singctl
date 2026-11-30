@@ -124,21 +124,38 @@ func TestProfileV2_APIsOverviewCatalogAndClear(t *testing.T) {
 	profCleared := doJSON[audit.DeviceProfileReport](t, srv, http.MethodGet, "/api/audit/device-profile?ip=192.168.1.50&range=24h", nil, tk)
 	chk(t, profCleared.TotalForegroundMinutes == 0 && len(profCleared.TopApps) == 0, profCleared)
 
-	// 6. 跨 IP 漂移合并配置、手动合并与拆分接口契约
+	// 6. 跨 IP 漂移合并配置、手动合并与拆分接口契约（含策略自动跟随与可逆自动撤销）
 	mustCode(t, srv, http.MethodPost, "/api/audit/profiles/merge-config", `{"enabled":true,"autoThreshold":50}`, http.StatusBadRequest, tk)
 	mustCode(t, srv, http.MethodPost, "/api/audit/profiles/merge-config", `{"enabled":true,"autoThreshold":100}`, http.StatusBadRequest, tk)
-	mcRes := doMap(t, srv, http.MethodPost, "/api/audit/profiles/merge-config", `{"enabled":true,"autoThreshold":93}`, tk)
-	chk(t, mcRes["ok"] == true, mcRes)
+	mustCode(t, srv, http.MethodPost, "/api/audit/profiles/merge-config", `{"enabled":true,"autoThreshold":93,"policyThreshold":50}`, http.StatusBadRequest, tk)
+	mcRes := doMap(t, srv, http.MethodPost, "/api/audit/profiles/merge-config", `{"enabled":true,"autoThreshold":93,"policyFollow":false}`, tk)
+	chk(t, mcRes["ok"] == true && mcRes["policyFollow"] == false, mcRes)
 	testkit.AssertPerm0600(t, cfgPath)
 	ovMC := doJSON[audit.HouseProfileOverview](t, srv, http.MethodGet, "/api/audit/profiles/overview?range=24h", nil, tk)
-	chk(t, ovMC.MergeConfig.Enabled && ovMC.MergeConfig.AutoThreshold == 93, ovMC.MergeConfig)
+	chk(t, ovMC.MergeConfig.Enabled && ovMC.MergeConfig.AutoThreshold == 93 && !ovMC.MergeConfig.PolicyFollow, ovMC.MergeConfig)
+
+	// 重新开启 policyFollow=true，配置中已有 .1.51 的 allowlist 与 direct_devices，手动合并 .50 <-> .51 应立即继承 .50 并热重载
+	mcOn := doMap(t, srv, http.MethodPost, "/api/audit/profiles/merge-config", `{"enabled":true,"autoThreshold":93,"policyFollow":true}`, tk)
+	chk(t, mcOn["ok"] == true && mcOn["policyFollow"] == true, mcOn)
+	preCfg := loadCfg(t, cfgPath)
+	preCfg.Audit.DirectDevices = []string{"192.168.1.51"}
+	preCfg.Tailscale.P2PAssist = config.TailscaleP2PAssistConfig{
+		Enabled: true, RoleMode: "gateway",
+		LocalRules: []config.TailscaleLocalSubnetRule{{CIDR: "192.168.1.0/24", Scope: config.TailscaleScopeAllowlist, Devices: []string{"192.168.1.51"}}},
+	}
+	testkit.AssertNoErr(t, config.Save(cfgPath, preCfg))
 
 	mustCode(t, srv, http.MethodPost, "/api/audit/profiles/merge", `{"primaryIp":"bad-ip","aliasIp":"192.168.1.51"}`, http.StatusBadRequest, tk)
 	mustCode(t, srv, http.MethodPost, "/api/audit/profiles/merge", `{"primaryIp":"192.168.1.51","aliasIp":"192.168.1.51"}`, http.StatusBadRequest, tk)
 	mgRes := doMap(t, srv, http.MethodPost, "/api/audit/profiles/merge", `{"primaryIp":"192.168.1.51","aliasIp":"192.168.1.50"}`, tk)
-	chk(t, mgRes["ok"] == true, mgRes)
+	chk(t, mgRes["ok"] == true && mgRes["policySummary"] != "", mgRes)
+	afterMergeCfg := loadCfg(t, cfgPath)
+	chk(t, slices.Contains(afterMergeCfg.Tailscale.P2PAssist.LocalRules[0].Devices, "192.168.1.50") && afterMergeCfg.Audit.IsDeviceDirect("192.168.1.50"), "manual merge must inherit allowlist & direct_devices", afterMergeCfg.Tailscale.P2PAssist.LocalRules, afterMergeCfg.Audit.DirectDevices)
 
 	mustCode(t, srv, http.MethodPost, "/api/audit/profiles/split", `{"ipA":"bad"}`, http.StatusBadRequest, tk)
 	spRes := doMap(t, srv, http.MethodPost, "/api/audit/profiles/split", `{"ipA":"192.168.1.51","ipB":"192.168.1.50"}`, tk)
-	chk(t, spRes["ok"] == true, spRes)
+	chk(t, spRes["ok"] == true && spRes["policySummary"] != "", spRes)
+	afterSplitCfg := loadCfg(t, cfgPath)
+	chk(t, !slices.Contains(afterSplitCfg.Tailscale.P2PAssist.LocalRules[0].Devices, "192.168.1.50") && slices.Contains(afterSplitCfg.Tailscale.P2PAssist.LocalRules[0].Devices, "192.168.1.51"), "split must revoke .50 while keeping .51", afterSplitCfg.Tailscale.P2PAssist.LocalRules)
+	chk(t, !afterSplitCfg.Audit.IsDeviceDirect("192.168.1.50") && afterSplitCfg.Audit.IsDeviceDirect("192.168.1.51"), "split must revoke .50 from direct_devices while keeping .51", afterSplitCfg.Audit.DirectDevices)
 }

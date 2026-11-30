@@ -76,6 +76,8 @@ type DaemonOptions struct {
 	EmbeddedService                                                         func(ctx context.Context, cfgStore *config.Store) error
 	LowMemoryMode                                                           *bool
 	P2PController                                                           *tailscale.P2PAssistController
+	AuditCollector                                                          *audit.Collector
+	DriftPolicyDeps                                                         *DriftPolicyDeps
 	DNSDeps                                                                 *localdns.EngineDeps
 	NotifyDispatcher                                                        *notify.Dispatcher
 	NotifyDeps                                                              notify.DispatcherDeps
@@ -97,13 +99,15 @@ type Daemon struct {
 	logFile                                                                                                  *os.File
 	reloading, ruleSetRefreshing, subSyncRunning, subSyncFailed, failoverRunning, sideGuardRunning           atomic.Bool
 	auditSampling, throttleReconciling, p2pReconciling, p2pLastActive, homeDomainReconciling, dnsTickRunning atomic.Bool
-	watchdogUnhealthy, webuiUnhealthy, webuiRecoveredPending                                                 atomic.Bool
+	driftPolicySyncing, watchdogUnhealthy, webuiUnhealthy, webuiRecoveredPending                             atomic.Bool
 	reloadCh                                                                                                 chan struct{}
-	lastRuleSetFailedAt, lastSubSyncCheckAt                                                                  time.Time
+	lastRuleSetFailedAt, lastSubSyncCheckAt, lastDriftPolicySyncAt                                           time.Time
+	driftPolicyMu, driftSyncRunMu                                                                            sync.Mutex
 	subSyncCheckTimeout                                                                                      time.Duration
 	failover                                                                                                 *GroupFailoverState
 	sideRouterGuard                                                                                          *SideRouterFailoverGuard
 	auditCollector                                                                                           *audit.Collector
+	driftPolicyDeps                                                                                          *DriftPolicyDeps
 	p2pCtrl                                                                                                  *tailscale.P2PAssistController
 	homeDomainWorker                                                                                         *HomeDomainWorker
 	embeddedService                                                                                          func(ctx context.Context, cfgStore *config.Store) error
@@ -208,6 +212,10 @@ func NewDaemonWithOptions(cfg *config.Config, opts DaemonOptions) *Daemon {
 			pidRemover = func() error { return RemovePidFileAt(pidPath) }
 		}
 	}
+	audCollector := opts.AuditCollector
+	if audCollector == nil {
+		audCollector = audit.NewCollectorWithOptions(cfg, audit.CollectorOptions{LowMemory: &lowMem})
+	}
 	d := &Daemon{
 		cfgStore: cfgStore, configPath: opts.ConfigPath, version: cmp.Or(strings.TrimSpace(opts.Version), "dev"),
 		limiter: NewRestartLimiterFromState(cfg.Watchdog.MaxRestarts), ctx: ctx, cancel: cancel,
@@ -218,7 +226,8 @@ func NewDaemonWithOptions(cfg *config.Config, opts DaemonOptions) *Daemon {
 				stateStore.AppendEvent(WatchdogEventRecord{Action: action, Healthy: healthy, Summary: summary})
 			},
 		}),
-		auditCollector:    audit.NewCollectorWithOptions(cfg, audit.CollectorOptions{LowMemory: &lowMem}),
+		auditCollector:    audCollector,
+		driftPolicyDeps:   opts.DriftPolicyDeps,
 		p2pCtrl:           p2pCtrl,
 		logPathOverride:   strings.TrimSpace(opts.Paths.LogFile),
 		webLogOverride:    strings.TrimSpace(opts.Paths.WebLogFile),
@@ -669,6 +678,7 @@ func (d *Daemon) monitorLoop() error {
 			d.maybePatrolGroupFailoverAsync()
 			d.maybeReconcileTailscaleP2PAsync(true)
 			d.maybeReconcileAuditThrottlesAsync(true)
+			d.maybeSyncDriftPoliciesAsync(true)
 			if !d.skipSignalSetup && d.homeDomainWorker != nil {
 				d.runAsyncBounded(&d.homeDomainReconciling, 12*time.Second, func(ctx context.Context) { _ = d.homeDomainWorker.Reconcile(ctx, d.currentConfig()) })
 			}
@@ -677,6 +687,7 @@ func (d *Daemon) monitorLoop() error {
 			d.recordHealthResult(NewMonitor(d.currentConfig()).CheckHealth())
 			d.maybeReconcileTailscaleP2PAsync(true)
 			d.maybeReconcileAuditThrottlesAsync(true)
+			d.maybeSyncDriftPoliciesAsync(true)
 		case <-p2pAssistTicker.C:
 			d.maybeReconcileTailscaleP2PAsync(false)
 			syncOptTickers(d.currentConfig())

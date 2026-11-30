@@ -260,27 +260,44 @@ func TestSaveAST_LowMemoryIndentationAndToggles(t *testing.T) {
 	if !pmZero.Audit.ProfileMerge.IsEnabled() ||
 		pmZero.Audit.ProfileMerge.EffectiveAutoThreshold() != config.DefaultProfileMergeThreshold ||
 		config.DefaultProfileMergeThreshold != 88 ||
+		!pmZero.Audit.ProfileMerge.IsPolicyFollowEnabled() ||
+		pmZero.Audit.ProfileMerge.EffectivePolicyThreshold() != config.DefaultProfilePolicyThreshold ||
+		config.DefaultProfilePolicyThreshold != 90 ||
 		!pmZero.Audit.ProfileMerge.IsEmpty() {
 		t.Fatal("ProfileMerge default values mismatch")
 	}
-	pmLow := config.AuditProfileMergeConfig{AutoThreshold: 40}
-	pmHigh := config.AuditProfileMergeConfig{AutoThreshold: 120}
+	pmLow := config.AuditProfileMergeConfig{AutoThreshold: 40, PolicyThreshold: 40}
+	pmHigh := config.AuditProfileMergeConfig{AutoThreshold: 120, PolicyThreshold: 120}
 	if pmLow.EffectiveAutoThreshold() != config.MinProfileMergeThreshold ||
-		pmHigh.EffectiveAutoThreshold() != config.MaxProfileMergeThreshold {
+		pmHigh.EffectiveAutoThreshold() != config.MaxProfileMergeThreshold ||
+		pmLow.EffectivePolicyThreshold() != config.MinProfilePolicyThreshold ||
+		pmHigh.EffectivePolicyThreshold() != config.MaxProfilePolicyThreshold {
 		t.Fatal("ProfileMerge clamping failed")
 	}
 	pmZero.Audit.ProfileMerge.SetEnabled(false)
 	pmZero.Audit.ProfileMerge.AutoThreshold = 93
+	pmZero.Audit.ProfileMerge.SetPolicyFollow(false)
+	pmZero.Audit.ProfileMerge.PolicyThreshold = 94
 	pmClone := pmZero.Clone()
 	pmClone.Audit.ProfileMerge.SetEnabled(true)
-	if pmZero.Audit.ProfileMerge.IsEnabled() || !pmClone.Audit.ProfileMerge.IsEnabled() || pmZero.Audit.ProfileMerge.IsEmpty() {
+	pmClone.Audit.ProfileMerge.SetPolicyFollow(true)
+	if pmZero.Audit.ProfileMerge.IsEnabled() || !pmClone.Audit.ProfileMerge.IsEnabled() ||
+		pmZero.Audit.ProfileMerge.IsPolicyFollowEnabled() || !pmClone.Audit.ProfileMerge.IsPolicyFollowEnabled() ||
+		pmZero.Audit.ProfileMerge.IsEmpty() {
 		t.Fatal("ProfileMerge Clone failed")
 	}
 	pmPath := filepath.Join(t.TempDir(), "pm-rt.yaml")
 	pmSaved := saveAndReload0600(t, pmPath, &pmZero)
 	if pmSaved.Audit.ProfileMerge.IsEnabled() || pmSaved.Audit.ProfileMerge.EffectiveAutoThreshold() != 93 ||
+		pmSaved.Audit.ProfileMerge.IsPolicyFollowEnabled() || pmSaved.Audit.ProfileMerge.EffectivePolicyThreshold() != 94 ||
 		!strings.Contains(readFileStr(t, pmPath), "profile_merge:") {
 		t.Fatal("Save/Load lost Audit.ProfileMerge")
+	}
+	// Resetting PolicyFollow back to true while keeping AutoThreshold=93 must prune stale policy_follow: false from YAML
+	pmSaved.Audit.ProfileMerge.SetPolicyFollow(true)
+	pmReEnabled := saveAndReload0600(t, pmPath, pmSaved)
+	if !pmReEnabled.Audit.ProfileMerge.IsPolicyFollowEnabled() || strings.Contains(readFileStr(t, pmPath), "policy_follow: false") {
+		t.Fatal("resetting policy_follow=true left stale policy_follow: false in YAML")
 	}
 	pmSaved.Audit.ProfileMerge = config.AuditProfileMergeConfig{}
 	pmCleared := saveAndReload0600(t, pmPath, pmSaved)

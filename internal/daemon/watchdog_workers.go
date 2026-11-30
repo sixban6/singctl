@@ -174,6 +174,7 @@ func (d *Daemon) maybeSampleDeviceAuditAsync() {
 		collector.UpdateConfig(cfg)
 		if collector.SampleActiveConnections(ctx) {
 			d.maybeObserveAuditAlerts(ctx, cfg, collector)
+			d.maybeSyncDriftPoliciesAsync(false)
 		}
 	})
 }

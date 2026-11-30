@@ -185,10 +185,10 @@ export const AuditPage: React.FC<{ active?: boolean; status?: ClientStatusRespon
     finally { setMergeBusy(false); }
   };
 
-  const handleUpdateMergeConfig = async (enabled: boolean, autoThreshold: number) => {
+  const handleUpdateMergeConfig = async (enabled: boolean, autoThreshold: number, policyFollow: boolean) => {
     setMergeBusy(true);
     try {
-      const res = await auditApi.saveAuditProfileMergeConfig(enabled, autoThreshold);
+      const res = await auditApi.saveAuditProfileMergeConfig(enabled, autoThreshold, policyFollow);
       success(res.message || '漂移合档策略已更新');
       invalidateDeviceProfileCache();
       setProfileRefreshSeq((n) => n + 1);
@@ -235,7 +235,7 @@ export const AuditPage: React.FC<{ active?: boolean; status?: ClientStatusRespon
           mergeBusy={mergeBusy}
           onMergeDrift={(sg) => void handleMergeDrift(sg)}
           onDismissDrift={(sg) => void handleDismissDrift(sg)}
-          onUpdateMergeConfig={(en, th) => void handleUpdateMergeConfig(en, th)} />
+          onUpdateMergeConfig={(en, th, pf) => void handleUpdateMergeConfig(en, th, pf)} />
       ) : (
         <>
           <AuditDevicesAndBanners report={ctrl.report} loading={ctrl.loading} selectedDevice={ctrl.selectedDevice} onSelectDevice={selectDevice}

@@ -115,14 +115,19 @@ type AuditThrottleRule struct {
 	CreatedAt string `yaml:"created_at,omitempty" json:"createdAt,omitempty"`
 }
 const (
-	DefaultProfileMergeThreshold = 88
-	MinProfileMergeThreshold     = 75
-	MaxProfileMergeThreshold     = 98
+	DefaultProfileMergeThreshold  = 88
+	MinProfileMergeThreshold      = 75
+	MaxProfileMergeThreshold      = 98
+	DefaultProfilePolicyThreshold = 90
+	MinProfilePolicyThreshold     = 85
+	MaxProfilePolicyThreshold     = 98
 )
 
 type AuditProfileMergeConfig struct {
-	Enabled       *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
-	AutoThreshold int   `yaml:"auto_threshold,omitempty" json:"autoThreshold,omitempty"`
+	Enabled         *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	AutoThreshold   int   `yaml:"auto_threshold,omitempty" json:"autoThreshold,omitempty"`
+	PolicyFollow    *bool `yaml:"policy_follow,omitempty" json:"policyFollow,omitempty"`
+	PolicyThreshold int   `yaml:"policy_threshold,omitempty" json:"policyThreshold,omitempty"`
 }
 
 func (m AuditProfileMergeConfig) IsEnabled() bool         { return boolPtrOrTrue(m.Enabled) }
@@ -133,7 +138,21 @@ func (m AuditProfileMergeConfig) EffectiveAutoThreshold() int {
 	}
 	return min(MaxProfileMergeThreshold, max(MinProfileMergeThreshold, m.AutoThreshold))
 }
-func (m AuditProfileMergeConfig) IsEmpty() bool { return m.Enabled == nil && m.AutoThreshold == 0 }
+func (m AuditProfileMergeConfig) IsPolicyFollowEnabled() bool {
+	return boolPtrOrTrue(m.PolicyFollow)
+}
+func (m *AuditProfileMergeConfig) SetPolicyFollow(enabled bool) {
+	setDefaultTrueBoolPtr(&m.PolicyFollow, enabled)
+}
+func (m AuditProfileMergeConfig) EffectivePolicyThreshold() int {
+	if m.PolicyThreshold == 0 {
+		return DefaultProfilePolicyThreshold
+	}
+	return min(MaxProfilePolicyThreshold, max(MinProfilePolicyThreshold, m.PolicyThreshold))
+}
+func (m AuditProfileMergeConfig) IsEmpty() bool {
+	return m.Enabled == nil && m.AutoThreshold == 0 && m.PolicyFollow == nil && m.PolicyThreshold == 0
+}
 
 type AuditConfig struct {
 	Whitelist     []string                `yaml:"whitelist,omitempty" json:"whitelist,omitempty"`

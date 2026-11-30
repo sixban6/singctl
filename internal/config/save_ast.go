@@ -40,7 +40,7 @@ var defaultSaveCleanupRules = []ASTSubtreeCleanupRule{
 			"ai": func(*Config) bool { return true }, "whitelist": func(c *Config) bool { return len(c.Audit.Whitelist) == 0 },
 			"throttles": func(c *Config) bool { return len(c.Audit.Throttles) == 0 }, "pcdn_block": func(c *Config) bool { return c.Audit.PCDNBlock == nil },
 			"direct_devices": func(c *Config) bool { return len(c.Audit.DirectDevices) == 0 },
-			"profile_merge":  func(c *Config) bool { return c.Audit.ProfileMerge.IsEmpty() },
+			"profile_merge":  func(*Config) bool { return true },
 		}),
 		DropParentWhenEmpty: func(cfg *Config) bool { return cfg.Audit.IsEmpty() }},
 	{Name: "firewall_stale_children", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "firewall",

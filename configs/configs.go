@@ -101,6 +101,8 @@ watchdog:                                      # (可选) 看门狗守护进程�
 #   profile_merge:                              # (可选) 跨 IP 漂移可逆自动合并引擎（应对 iOS/Android 随机 MAC 轮换）
 #     enabled: true                             # 默认开启
 #     auto_threshold: 88                        # 自动合并置信度阈值 (75~98, 默认 88%; 70%~(阈值-1) 进入人工确认推荐)
+#     policy_follow: true                       # 高置信度合并时自动跟随继承同网段 Tailscale 白/黑名单与禁出海策略（冲突/拆分时自动撤销）
+#     policy_threshold: 90                      # 策略自动跟随置信度门槛 (85~98, 默认 90%)
 #   whitelist:                                  # 信任放行域名后缀或 IP/CIDR 白名单
 #     - "sync.example.com"
 #   throttles:                                  # 单目标上行限速防爆列表 (不断网封顶)

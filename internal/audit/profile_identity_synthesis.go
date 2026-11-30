@@ -146,6 +146,7 @@ func finalizeIdentityClusterPlan(
 				Source:       cmp.Or(meta.Source, "manual"),
 				Confidence:   meta.Confidence,
 				Reasons:      nonNilStrings(meta.Reasons),
+				PolicyBadges: nonNilStrings(PolicyGrantLabels(meta.PolicyGrants)),
 			}
 			if meta.LinkedAtUnix > 0 {
 				peer.LinkedAt = time.Unix(meta.LinkedAtUnix, 0).In(loc).Format("2006-01-02 15:04")
@@ -485,6 +486,7 @@ func (c *Collector) MergeDeviceIdentities(primaryIP, aliasIP string) error {
 				Confidence:   100,
 				Reasons:      []string{"用户手动确认关联"},
 				LinkedAtUnix: now.Unix(),
+				PolicyGrants: slices.Clone(hist.IdentityLinks[i].PolicyGrants),
 			}
 			replaced = true
 			break
@@ -507,6 +509,7 @@ func (c *Collector) MergeDeviceIdentities(primaryIP, aliasIP string) error {
 	c.profileSeq++
 	c.cachedIdentityPlan = nil
 	c.cachedHistDigest = nil
+	c.lastProfileEnvStatMono = time.Time{}
 	clear(c.profileReportCache)
 	clear(c.houseOverviewCache)
 	c.flushProfileHistoryLocked(now)
@@ -542,6 +545,7 @@ func (c *Collector) SplitDeviceIdentities(ipA, ipB string) bool {
 		for _, lk := range hist.IdentityLinks {
 			if lk.PrimaryIP == aIP || lk.AliasIP == aIP {
 				upsertIdentityExclusion(&hist.IdentityExclusions, lk.PrimaryIP, lk.AliasIP, "manual_split", now.Unix())
+				enqueuePolicyRevocations(&hist.PendingPolicyRevocations, lk.PolicyGrants, "manual_split", now.Unix())
 				changed = true
 				continue
 			}
@@ -552,7 +556,11 @@ func (c *Collector) SplitDeviceIdentities(ipA, ipB string) bool {
 		targetKey := linkKey(aIP, bIP)
 		prevLen := len(hist.IdentityLinks)
 		hist.IdentityLinks = slices.DeleteFunc(hist.IdentityLinks, func(lk profileIdentityLink) bool {
-			return linkKey(lk.PrimaryIP, lk.AliasIP) == targetKey
+			if linkKey(lk.PrimaryIP, lk.AliasIP) == targetKey {
+				enqueuePolicyRevocations(&hist.PendingPolicyRevocations, lk.PolicyGrants, "manual_split", now.Unix())
+				return true
+			}
+			return false
 		})
 		if len(hist.IdentityLinks) != prevLen {
 			changed = true
@@ -566,6 +574,7 @@ func (c *Collector) SplitDeviceIdentities(ipA, ipB string) bool {
 		c.profileSeq++
 		c.cachedIdentityPlan = nil
 		c.cachedHistDigest = nil
+		c.lastProfileEnvStatMono = time.Time{}
 		clear(c.profileReportCache)
 		clear(c.houseOverviewCache)
 		c.flushProfileHistoryLocked(now)

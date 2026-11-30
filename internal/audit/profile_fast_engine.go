@@ -568,7 +568,7 @@ func profileCfgFingerprint(cfg *config.Config) string {
 		b.WriteString(ip)
 	}
 	if !cfg.Audit.ProfileMerge.IsEmpty() {
-		fmt.Fprintf(&b, "|pm=%v:%d", cfg.Audit.ProfileMerge.IsEnabled(), cfg.Audit.ProfileMerge.EffectiveAutoThreshold())
+		fmt.Fprintf(&b, "|pm=%v:%d:%v:%d", cfg.Audit.ProfileMerge.IsEnabled(), cfg.Audit.ProfileMerge.EffectiveAutoThreshold(), cfg.Audit.ProfileMerge.IsPolicyFollowEnabled(), cfg.Audit.ProfileMerge.EffectivePolicyThreshold())
 	}
 	return b.String()
 }

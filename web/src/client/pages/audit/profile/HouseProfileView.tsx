@@ -36,7 +36,7 @@ export const HouseProfileView: React.FC<{
   mergeBusy?: boolean;
   onMergeDrift?: (s: AuditDeviceDriftSuggestion) => void;
   onDismissDrift?: (s: AuditDeviceDriftSuggestion) => void;
-  onUpdateMergeConfig?: (enabled: boolean, autoThreshold: number) => void;
+  onUpdateMergeConfig?: (enabled: boolean, autoThreshold: number, policyFollow: boolean) => void;
 }> = ({
   overview, loading, errorMsg, range, onRangeChange, onRefresh, onOpenDevice, onClassifyDomain, onOpenCatalog,
   mergeBusy, onMergeDrift, onDismissDrift, onUpdateMergeConfig,

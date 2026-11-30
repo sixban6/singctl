@@ -532,7 +532,7 @@ func (s *Server) handleAuditProfilesOverviewGet(r *http.Request) (any, error) {
 	return s.activeAuditCollector(cfg).BuildHouseProfileOverview(r.Context(), cfg, rng), nil
 }
 
-func (s *Server) handleAuditProfileMergePost(_ *http.Request, req struct {
+func (s *Server) handleAuditProfileMergePost(r *http.Request, req struct {
 	PrimaryIP string `json:"primaryIp"`
 	AliasIP   string `json:"aliasIp"`
 }) (any, error) {
@@ -541,10 +541,21 @@ func (s *Server) handleAuditProfileMergePost(_ *http.Request, req struct {
 		return nil, httpx.BadRequest(err.Error())
 	}
 	s.invalidateAuditCache()
-	return map[string]any{"ok": true, "primaryIp": strings.TrimSpace(req.PrimaryIP), "aliasIp": strings.TrimSpace(req.AliasIP), "message": "已合并两台设备的行为画像与历史趋势"}, nil
+	policySummary := s.syncDriftPoliciesAfterAction(r.Context())
+	msg := "已合并两台设备的行为画像与历史趋势"
+	if policySummary != "" {
+		msg += "；" + policySummary
+	}
+	return map[string]any{
+		"ok":            true,
+		"primaryIp":     strings.TrimSpace(req.PrimaryIP),
+		"aliasIp":       strings.TrimSpace(req.AliasIP),
+		"policySummary": policySummary,
+		"message":       msg,
+	}, nil
 }
 
-func (s *Server) handleAuditProfileSplitPost(_ *http.Request, req struct {
+func (s *Server) handleAuditProfileSplitPost(r *http.Request, req struct {
 	IPA string `json:"ipA"`
 	IPB string `json:"ipB,omitempty"`
 }) (any, error) {
@@ -561,28 +572,52 @@ func (s *Server) handleAuditProfileSplitPost(_ *http.Request, req struct {
 	cfg := s.readConfigOrEmpty()
 	ok := s.activeAuditCollector(cfg).SplitDeviceIdentities(req.IPA, req.IPB)
 	s.invalidateAuditCache()
-	return map[string]any{"ok": ok, "message": "已拆开设备关联并加入防重复合并保护"}, nil
+	policySummary := s.syncDriftPoliciesAfterAction(r.Context())
+	msg := "已拆开设备关联并加入防重复合并保护"
+	if policySummary != "" {
+		msg += "；" + policySummary
+	}
+	return map[string]any{"ok": ok, "policySummary": policySummary, "message": msg}, nil
 }
 
-func (s *Server) handleAuditProfileMergeConfigPost(_ *http.Request, req struct {
-	Enabled       bool `json:"enabled"`
-	AutoThreshold int  `json:"autoThreshold"`
+func (s *Server) handleAuditProfileMergeConfigPost(r *http.Request, req struct {
+	Enabled         bool  `json:"enabled"`
+	AutoThreshold   int   `json:"autoThreshold"`
+	PolicyFollow    *bool `json:"policyFollow,omitempty"`
+	PolicyThreshold *int  `json:"policyThreshold,omitempty"`
 }) (any, error) {
 	if req.AutoThreshold != 0 && (req.AutoThreshold < config.MinProfileMergeThreshold || req.AutoThreshold > config.MaxProfileMergeThreshold) {
 		return nil, httpx.BadRequest(fmt.Sprintf("自动合并置信度阈值需在 %d%% ~ %d%% 之间", config.MinProfileMergeThreshold, config.MaxProfileMergeThreshold))
 	}
+	if req.PolicyThreshold != nil && *req.PolicyThreshold != 0 && (*req.PolicyThreshold < config.MinProfilePolicyThreshold || *req.PolicyThreshold > config.MaxProfilePolicyThreshold) {
+		return nil, httpx.BadRequest(fmt.Sprintf("策略自动跟随置信度门槛需在 %d%% ~ %d%% 之间", config.MinProfilePolicyThreshold, config.MaxProfilePolicyThreshold))
+	}
 	cfg := s.readConfigOrEmpty().Clone()
 	cfg.Audit.ProfileMerge.SetEnabled(req.Enabled)
 	cfg.Audit.ProfileMerge.AutoThreshold = req.AutoThreshold
+	if req.PolicyFollow != nil {
+		cfg.Audit.ProfileMerge.SetPolicyFollow(*req.PolicyFollow)
+	}
+	if req.PolicyThreshold != nil {
+		cfg.Audit.ProfileMerge.PolicyThreshold = *req.PolicyThreshold
+	}
 	if err := s.saveConfig(cfg); err != nil {
 		return nil, err
 	}
 	s.invalidateAuditCache()
+	policySummary := s.syncDriftPoliciesAfterAction(r.Context())
+	msg := "跨 IP 自动合并策略已更新"
+	if policySummary != "" {
+		msg += "；" + policySummary
+	}
 	return map[string]any{
-		"ok":            true,
-		"enabled":       cfg.Audit.ProfileMerge.IsEnabled(),
-		"autoThreshold": cfg.Audit.ProfileMerge.EffectiveAutoThreshold(),
-		"message":       "跨 IP 自动合并策略已更新",
+		"ok":              true,
+		"enabled":         cfg.Audit.ProfileMerge.IsEnabled(),
+		"autoThreshold":   cfg.Audit.ProfileMerge.EffectiveAutoThreshold(),
+		"policyFollow":    cfg.Audit.ProfileMerge.IsPolicyFollowEnabled(),
+		"policyThreshold": cfg.Audit.ProfileMerge.EffectivePolicyThreshold(),
+		"policySummary":   policySummary,
+		"message":         msg,
 	}, nil
 }
 
