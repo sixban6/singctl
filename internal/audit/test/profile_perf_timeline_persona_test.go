@@ -506,3 +506,89 @@ func BenchmarkProfile_BuildHouseOverview_40Devs1200Flows_Cold(b *testing.B) {
 		}
 	}
 }
+
+func TestProfileCircadian_LastInteractionNotTruncatedAndUsesLatestEnd(t *testing.T) {
+	t.Parallel()
+	tz := time.FixedZone("CST", 8*3600)
+	dayBase := time.Date(2026, 11, 30, 0, 0, 0, 0, tz)
+
+	// Subcase 1: 碎片会话总数 > 130 条（跨早间 07:05 与晚间 19:40），验证 today / 24h / 7d 末次交互绝不在第 120 条被截断
+	nowFn1, setNow1, _ := newTestClock(dayBase.Add(7 * time.Hour))
+	srv1, setConns1, _ := newMockClashServer(t, "")
+	c1, dir1 := newTestCollector(t, &config.Config{}, []string{srv1.URL}, "")
+	c1.SetProfileHistoryPathForTest(filepath.Join(dir1, "hist1.json"), 256<<10)
+	c1.SetLeaseFilesForTest(nil, filepath.Join(dir1, "no-arp"), filepath.Join(dir1, "no-hosts"))
+	c1.SetNowFuncForTest(nowFn1)
+
+	hosts1 := []string{"v26-dy.douyinvod.com", "www.xiaohongshu.com"}
+	for step := range 68 {
+		minOfDay := 7*60 + 5 + step*4 // 07:05 .. 11:33，每步 2 个 App 碎片块 = 136 块
+		ts := dayBase.Add(time.Duration(minOfDay)*time.Minute + 5*time.Second)
+		conns := make([]mockConn, 0, len(hosts1))
+		for hi, h := range hosts1 {
+			conns = append(conns, sMC(fmt.Sprintf("s1-%d-%d", step, hi), "192.168.1.147", "203.0.113.50", h, 16*1024, 180*1024, ts))
+		}
+		setNow1(ts)
+		setConns1(conns)
+		chk(t, c1.SampleActiveConnections(t.Context()), "sub1 sample step", step)
+	}
+	// 晚间 19:40 末次交互
+	emitProfileMinutes(t, setNow1, setConns1, c1, dayBase, 19*60+40, 1, "192.168.1.147", "www.toutiao.com", false, 12*1024, 150*1024)
+	setNow1(dayBase.Add(19*time.Hour + 42*time.Minute))
+
+	for _, rng := range []audit.DeviceProfileRange{audit.ProfileRangeToday, audit.ProfileRange24h, audit.ProfileRange7d} {
+		rep := c1.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.147", rng)
+		chk(t, rep.Circadian.WakeTime == "07:05", rng, "wakeTime mismatch", rep.Circadian.WakeTime)
+		chk(t, rep.Circadian.SleepTime == "19:41", rng, "sleepTime must not be truncated at 120 blocks", rep.Circadian.SleepTime)
+		chk(t, len(rep.SessionsTimeline) > 120 && rep.SessionsTimeline[len(rep.SessionsTimeline)-1].EndLabel == "19:41", rng, "timeline truncated", len(rep.SessionsTimeline))
+	}
+
+	// Subcase 2: 长会话重叠时应按“结束时间最晚”判定末次交互（抖音 18:00-19:30 > QQ 18:15-18:16）
+	nowFn2, setNow2, _ := newTestClock(dayBase.Add(18 * time.Hour))
+	srv2, setConns2, _ := newMockClashServer(t, "")
+	c2, dir2 := newTestCollector(t, &config.Config{}, []string{srv2.URL}, "")
+	c2.SetProfileHistoryPathForTest(filepath.Join(dir2, "hist2.json"), 256<<10)
+	c2.SetLeaseFilesForTest(nil, filepath.Join(dir2, "no-arp"), filepath.Join(dir2, "no-hosts"))
+	c2.SetNowFuncForTest(nowFn2)
+
+	for m := 18 * 60; m <= 19*60+30; m++ {
+		ts := dayBase.Add(time.Duration(m)*time.Minute + 5*time.Second)
+		conns := []mockConn{sMC(fmt.Sprintf("dy-%d", m), "192.168.1.148", "203.0.113.50", "v26-dy.douyinvod.com", 12*1024, 200*1024, ts)}
+		if m >= 18*60+15 && m <= 18*60+16 {
+			conns = append(conns, sMC(fmt.Sprintf("qq-%d", m), "192.168.1.148", "203.0.113.51", "api.qq.com", 8*1024, 60*1024, ts))
+		}
+		setNow2(ts)
+		setConns2(conns)
+		chk(t, c2.SampleActiveConnections(t.Context()), "sub2 overlap sample", m)
+	}
+	rep2 := c2.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.148", audit.ProfileRangeToday)
+	chk(t, rep2.Circadian.SleepTime == "19:31" && rep2.Circadian.BedtimeApp == "抖音", "must pick latest END time session", rep2.Circadian.SleepTime, rep2.Circadian.BedtimeApp)
+
+	// Subcase 3: 极端 > 400 条会话块时，SessionsTimeline 保留尾部最新 360 条，WakeTime 仍由全量 todayBounds 给出早间首条
+	nowFn3, setNow3, _ := newTestClock(dayBase.Add(6 * time.Hour))
+	srv3, setConns3, _ := newMockClashServer(t, "")
+	c3, dir3 := newTestCollector(t, &config.Config{}, []string{srv3.URL}, "")
+	c3.SetProfileHistoryPathForTest(filepath.Join(dir3, "hist3.json"), 256<<10)
+	c3.SetLeaseFilesForTest(nil, filepath.Join(dir3, "no-arp"), filepath.Join(dir3, "no-hosts"))
+	c3.SetNowFuncForTest(nowFn3)
+
+	fiveApps := []string{"v26-dy.douyinvod.com", "www.xiaohongshu.com", "www.toutiao.com", "api.qq.com", "api.bilibili.com"}
+	for step := range 85 {
+		minOfDay := 6*60 + step*4 // 06:00 .. 11:36，每步 5 App = 425 块
+		ts := dayBase.Add(time.Duration(minOfDay)*time.Minute + 5*time.Second)
+		conns := make([]mockConn, 0, len(fiveApps))
+		for hi, h := range fiveApps {
+			conns = append(conns, sMC(fmt.Sprintf("s3-%d-%d", step, hi), "192.168.1.149", "203.0.113.50", h, 16*1024, 180*1024, ts))
+		}
+		setNow3(ts)
+		setConns3(conns)
+		chk(t, c3.SampleActiveConnections(t.Context()), "sub3 sample step", step)
+	}
+	emitProfileMinutes(t, setNow3, setConns3, c3, dayBase, 21*60+10, 2, "192.168.1.149", "www.iqiyi.com", false, 16*1024, 240*1024)
+	setNow3(dayBase.Add(21*time.Hour + 15*time.Minute))
+
+	rep3 := c3.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.149", audit.ProfileRange24h)
+	chk(t, len(rep3.SessionsTimeline) == 360, "extreme session count must retain latest 360 blocks", len(rep3.SessionsTimeline))
+	chk(t, rep3.SessionsTimeline[len(rep3.SessionsTimeline)-1].EndLabel == "21:12", "tail block must be evening session", rep3.SessionsTimeline[len(rep3.SessionsTimeline)-1])
+	chk(t, rep3.Circadian.WakeTime == "06:00" && rep3.Circadian.SleepTime == "21:12", "untruncated todayBounds must preserve true first & last interaction", rep3.Circadian.WakeTime, rep3.Circadian.SleepTime)
+}

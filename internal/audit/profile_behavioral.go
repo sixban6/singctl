@@ -420,18 +420,23 @@ func computeCircadianAndDrift(rep *DeviceProfileReport, digest *deviceHistDigest
 	var wakeTime, sleepTime, wakeApp, bedtimeApp string
 	var estSleepHours float64
 
-	if len(rep.SessionsTimeline) > 0 {
-		firstSess := rep.SessionsTimeline[0]
-		lastSess := rep.SessionsTimeline[len(rep.SessionsTimeline)-1]
-		wakeTime = firstSess.StartLabel
-		wakeApp = firstSess.AppName
-		sleepTime = lastSess.EndLabel
-		bedtimeApp = lastSess.AppName
-	} else if rep.todayBounds.has {
+	if rep.todayBounds.has {
 		wakeTime = clockHHMM[rep.todayBounds.firstMin]
 		wakeApp = rep.todayBounds.firstApp
 		sleepTime = clockHHMM[rep.todayBounds.lastEndMod]
 		bedtimeApp = rep.todayBounds.lastApp
+	} else if len(rep.SessionsTimeline) > 0 {
+		firstSess := rep.SessionsTimeline[0]
+		lastSess := rep.SessionsTimeline[0]
+		for _, sess := range rep.SessionsTimeline[1:] {
+			if sess.EndMin > lastSess.EndMin || (sess.EndMin == lastSess.EndMin && sess.AppName > lastSess.AppName) {
+				lastSess = sess
+			}
+		}
+		wakeTime = firstSess.StartLabel
+		wakeApp = firstSess.AppName
+		sleepTime = lastSess.EndLabel
+		bedtimeApp = lastSess.AppName
 	}
 
 	// 在 24h 小时活跃向量上查找最长连续 0 活跃区间，估算主睡眠窗口

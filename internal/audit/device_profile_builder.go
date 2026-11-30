@@ -296,9 +296,9 @@ func (c *Collector) buildDeviceProfileInternalLocked(env *profileBuildEnv, devic
 	var todayBlocks []DeviceSessionBlock
 	if rng == ProfileRange7d {
 		populateProfileFrom7dFast(rep, env, devProf, normIP, mac)
-		if !summaryOnly && devProf != nil {
+		if devProf != nil {
 			for _, app := range devProf.Apps {
-				todayBlocks = append(todayBlocks, extractTodaySessionBlocksOnly(app, env.todayStartMin, env.curMin, env.tzOffMin, env.useFastTZ, env.loc)...)
+				todayBlocks = append(todayBlocks, extractTodaySessionBlocksOnly(app, env.todayStartMin, env.curMin, env.tzOffMin, env.useFastTZ, env.loc, &rep.todayBounds, !summaryOnly)...)
 			}
 		}
 	} else {
@@ -976,10 +976,7 @@ func finalizeProfileMetricsFast(
 	}
 
 	if len(todayBlocks) > 0 {
-		slices.SortFunc(todayBlocks, func(a, b DeviceSessionBlock) int {
-			return cmp.Or(cmp.Compare(a.StartMin, b.StartMin), cmp.Compare(b.DurationMin, a.DurationMin), cmp.Compare(a.AppName, b.AppName))
-		})
-		rep.SessionsTimeline = todayBlocks[:min(120, len(todayBlocks))]
+		rep.SessionsTimeline = trimSessionsTimeline(todayBlocks)
 	}
 
 	rep.Fingerprint = InferDeviceFingerprint(rep.DeviceName, rep.DeviceMAC, rep.DeviceRole, rep.TopApps, rep.SystemApps)

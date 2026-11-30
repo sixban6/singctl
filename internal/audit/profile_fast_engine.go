@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -320,13 +321,44 @@ type appScanResult struct {
 	todayLabels []string
 }
 
+const maxSessionsTimelineBlocks = 360
+
 type todayWindowBounds struct {
 	has        bool
 	firstMin   int
 	firstApp   string
-	lastStart  int
+	lastEndMin int64
 	lastEndMod int
 	lastApp    string
+}
+
+func (b *todayWindowBounds) record(sMod, eMod int, eMin int64, appName string) {
+	if b == nil {
+		return
+	}
+	if !b.has || sMod < b.firstMin || (sMod == b.firstMin && appName < b.firstApp) {
+		b.firstMin = sMod
+		b.firstApp = appName
+	}
+	if !b.has || eMin > b.lastEndMin || (eMin == b.lastEndMin && appName > b.lastApp) {
+		b.lastEndMin = eMin
+		b.lastEndMod = eMod
+		b.lastApp = appName
+	}
+	b.has = true
+}
+
+func trimSessionsTimeline(blocks []DeviceSessionBlock) []DeviceSessionBlock {
+	if len(blocks) == 0 {
+		return nil
+	}
+	slices.SortFunc(blocks, func(a, b DeviceSessionBlock) int {
+		return cmp.Or(cmp.Compare(a.StartMin, b.StartMin), cmp.Compare(b.DurationMin, a.DurationMin), cmp.Compare(a.AppName, b.AppName))
+	})
+	if len(blocks) > maxSessionsTimelineBlocks {
+		return blocks[len(blocks)-maxSessionsTimelineBlocks:]
+	}
+	return blocks
 }
 
 // scanAppWindowSinglePass 在单次字级位图遍历中同时计算窗口统计、前景并集、今日会话块与 Markov 转移栈状态。
@@ -371,18 +403,7 @@ func scanAppWindowSinglePass(
 		sMod := localMinOfDayFast(sMin, tzOffMin, useFastTZ, loc)
 		eMod := localMinOfDayFast(eMin+1, tzOffMin, useFastTZ, loc)
 		dur := max(activeCount, int(eMin-sMin+1))
-		if bounds != nil {
-			if !bounds.has || sMod < bounds.firstMin || (sMod == bounds.firstMin && app.AppName < bounds.firstApp) {
-				bounds.firstMin = sMod
-				bounds.firstApp = app.AppName
-			}
-			if !bounds.has || sMod > bounds.lastStart || (sMod == bounds.lastStart && app.AppName > bounds.lastApp) {
-				bounds.lastStart = sMod
-				bounds.lastEndMod = eMod
-				bounds.lastApp = app.AppName
-			}
-			bounds.has = true
-		}
+		bounds.record(sMod, eMod, eMin, app.AppName)
 		if needTodayBlocks && outBlocks != nil {
 			*outBlocks = append(*outBlocks, DeviceSessionBlock{
 				AppName:       app.AppName,
@@ -468,7 +489,7 @@ func scanAppWindowSinglePass(
 	return res
 }
 
-func extractTodaySessionBlocksOnly(app *persistedAppBitset, todayStartMin, curMin int64, tzOffMin int, useFastTZ bool, loc *time.Location) []DeviceSessionBlock {
+func extractTodaySessionBlocksOnly(app *persistedAppBitset, todayStartMin, curMin int64, tzOffMin int, useFastTZ bool, loc *time.Location, bounds *todayWindowBounds, needBlocks bool) []DeviceSessionBlock {
 	if app == nil || app.EpochMinute == 0 || app.IsInfra {
 		return nil
 	}
@@ -481,10 +502,17 @@ func extractTodaySessionBlocksOnly(app *persistedAppBitset, todayStartMin, curMi
 	var sStart, prev int64
 	active := 0
 	has := false
-	catLabel := CategoryDisplayLabel(app.Category)
+	catLabel := ""
+	if needBlocks {
+		catLabel = CategoryDisplayLabel(app.Category)
+	}
 	emit := func(sMin, eMin int64, activeCount int) {
 		sMod := localMinOfDayFast(sMin, tzOffMin, useFastTZ, loc)
 		eMod := localMinOfDayFast(eMin+1, tzOffMin, useFastTZ, loc)
+		bounds.record(sMod, eMod, eMin, app.AppName)
+		if !needBlocks {
+			return
+		}
 		dur := max(activeCount, int(eMin-sMin+1))
 		blocks = append(blocks, DeviceSessionBlock{
 			AppName:       app.AppName,
