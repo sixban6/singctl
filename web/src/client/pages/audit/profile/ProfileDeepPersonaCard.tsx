@@ -1,5 +1,5 @@
 import React from 'react';
-import { Briefcase, Compass, Fingerprint, Heart, ShieldCheck, Sparkles, User, Users } from 'lucide-react';
+import { ArrowRight, Brain, Briefcase, Compass, Fingerprint, Heart, ShieldCheck, Sparkles, User, Users } from 'lucide-react';
 import { Badge } from '../../../../ui';
 import { AuditDeepPersonaProfile, AuditProfileTraitInference } from '../../../types';
 
@@ -54,11 +54,15 @@ const TraitTile: React.FC<{
   </div>
 );
 
-export const ProfileDeepPersonaCard: React.FC<{ persona?: AuditDeepPersonaProfile }> = ({ persona }) => {
+export const ProfileDeepPersonaCard: React.FC<{
+  persona?: AuditDeepPersonaProfile;
+  onOpenPsycheTab?: () => void;
+}> = ({ persona, onOpenPsycheTab }) => {
   if (!persona) return null;
   const qMeta = QUALITY_META[persona.dataQuality] || QUALITY_META.low;
   const ocean = persona.personality?.bigFive;
   const socio = persona.socioeconomic;
+  const psy = persona.psychodynamics;
 
   return (
     <div className="rounded-xl bg-surface2/45 border border-subtle p-3 sm:p-3.5 space-y-3 min-w-0">
@@ -84,8 +88,50 @@ export const ProfileDeepPersonaCard: React.FC<{ persona?: AuditDeepPersonaProfil
         </div>
       )}
 
-      {/* 5 格人口学与社会角色矩阵 */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+      {/* 三大顶级深层心理学流派浓缩速览（精神分析 / 荣格 / 阿德勒） */}
+      {psy && (
+        <div className="rounded-lg bg-surface1/80 border border-violet-500/30 p-2.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-primary flex items-center gap-1.5">
+              <Brain className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+              深层人格性格速览（精神分析 · 荣格 · 阿德勒）
+            </span>
+            {onOpenPsycheTab && (
+              <button type="button" onClick={onOpenPsycheTab}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:text-primary transition-colors cursor-pointer">
+                <span>深度剖析</span>
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 text-[10.5px]">
+            <div className="rounded-md bg-surface2/70 border border-subtle/50 px-2 py-1.5 min-w-0">
+              <div className="text-rose-300 font-medium">精神分析 · 动力</div>
+              <div className="text-primary font-semibold truncate mt-0.5" title={psy.psychoanalysis.structuralType}>
+                {psy.psychoanalysis.structuralType.split('（')[0]}
+              </div>
+              <div className="text-[10px] text-muted truncate">本我 {psy.psychoanalysis.idDrive} / 自我 {psy.psychoanalysis.egoStrength} / 超我 {psy.psychoanalysis.superegoOrder}</div>
+            </div>
+            <div className="rounded-md bg-surface2/70 border border-subtle/50 px-2 py-1.5 min-w-0">
+              <div className="text-violet-300 font-medium">荣格 · 原型与功能</div>
+              <div className="text-primary font-semibold truncate mt-0.5" title={psy.jungian.primaryArchetype}>
+                {psy.jungian.primaryArchetype.split(' (')[0]}
+              </div>
+              <div className="text-[10px] text-muted truncate font-mono">{(psy.jungian.functionStack || []).join(' → ')}</div>
+            </div>
+            <div className="rounded-md bg-surface2/70 border border-subtle/50 px-2 py-1.5 min-w-0">
+              <div className="text-emerald-300 font-medium">阿德勒 · 生活风格</div>
+              <div className="text-primary font-semibold truncate mt-0.5" title={psy.adlerian.lifestyleType}>
+                {psy.adlerian.lifestyleType.split(' (')[0]}
+              </div>
+              <div className="text-[10px] text-muted truncate" title={psy.adlerian.teleologyGoal}>{psy.adlerian.teleologyGoal.split('（')[0]}</div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 人口学与社会角色矩阵（双栏自适应 720px 右侧抽屉） */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
         <TraitTile title="性别倾向（概率估算）" icon={<User className="w-3 h-3 text-sky-400" />} trait={persona.gender} />
         <TraitTile title="年龄代际评估" icon={<Users className="w-3 h-3 text-emerald-400" />} trait={persona.ageBracket} />
         <TraitTile title="职业与社会角色" icon={<Briefcase className="w-3 h-3 text-amber-400" />} trait={persona.occupation} />
@@ -99,7 +145,7 @@ export const ProfileDeepPersonaCard: React.FC<{ persona?: AuditDeepPersonaProfil
           </div>
         </div>
 
-        <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2.5 space-y-2 sm:col-span-2 lg:col-span-2 min-w-0">
+        <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2.5 space-y-2 sm:col-span-2 min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] text-muted">
             <span className="flex items-center gap-1"><ShieldCheck className="w-3 h-3 text-emerald-400 shrink-0" /> 数字素养 · 生态消费层级与跨境视野</span>
             <Badge tone="accent">{socio?.tier || '大众主流'}</Badge>

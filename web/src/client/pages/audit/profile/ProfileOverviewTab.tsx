@@ -15,7 +15,8 @@ export const ProfileOverviewTab: React.FC<{
   aiError: string | null;
   onTriggerAI: (force: boolean) => void;
   onExecuteSuggestion: (s: AuditDeviceProfileSuggestion) => void;
-}> = ({ profile, aiSummary, aiLoading, aiError, onTriggerAI, onExecuteSuggestion }) => {
+  onOpenPsycheTab?: () => void;
+}> = ({ profile, aiSummary, aiLoading, aiError, onTriggerAI, onExecuteSuggestion, onOpenPsycheTab }) => {
   const { circadian, attention, baselineDrift, liveNow } = profile;
   const rangeLabel = profile.range === 'today' ? '今日累计' : profile.range === '7d' ? '过去 7 天合计' : '过去 24h 去重';
   const deltaStr = baselineDrift?.trend !== 'insufficient' && baselineDrift?.baselineAvgMinutes > 0
@@ -70,7 +71,7 @@ export const ProfileOverviewTab: React.FC<{
       )}
 
       {/* 全方位人口学、社会角色与人格侧写档案 */}
-      <ProfileDeepPersonaCard persona={profile.deepPersona} />
+      <ProfileDeepPersonaCard persona={profile.deepPersona} onOpenPsycheTab={onOpenPsycheTab} />
 
       {/* 行为标签条 */}
       <div className="rounded-xl bg-surface2/45 border border-subtle p-3 flex flex-wrap items-center gap-1.5">

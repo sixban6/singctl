@@ -63,10 +63,13 @@ func TestProfileV2_APIsOverviewCatalogAndClear(t *testing.T) {
 	})
 	tk := srv.SessionToken()
 
-	// 1. 单设备 today/24h/7d 档案含 FBI 侧写字段
+	// 1. 单设备 today/24h/7d 档案含 FBI 侧写与三维人格（精神分析/荣格/阿德勒）字段
 	for _, rng := range []string{"today", "24h", "7d"} {
 		prof := doJSON[audit.DeviceProfileReport](t, srv, http.MethodGet, "/api/audit/device-profile?ip=192.168.1.50&range="+rng, nil, tk)
+		psy := prof.DeepPersona.Psychodynamics
+		taskSum := psy.Adlerian.LifeTasks.WorkTaskPct + psy.Adlerian.LifeTasks.SocialTaskPct + psy.Adlerian.LifeTasks.LifeTaskPct
 		chk(t, prof.Codename != "" && prof.Fingerprint.Vendor == "Apple" && len(prof.LiveNow) >= 1 && len(prof.SessionsTimeline) >= 1, rng, prof)
+		chk(t, psy.CoreTemperament != "" && len(psy.Jungian.FunctionScores) == 8 && psy.Psychoanalysis.StructuralType != "" && taskSum == 100, rng, psy)
 	}
 
 	// 2. 结构化 AI 侧写（含 force）

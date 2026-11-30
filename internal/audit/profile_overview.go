@@ -45,6 +45,9 @@ type HouseDeviceProfileCard struct {
 	GenderLabel        string             `json:"genderLabel,omitempty"`
 	Occupation         string             `json:"occupation,omitempty"`
 	PersonalityType    string             `json:"personalityType,omitempty"`
+	JungArchetype      string             `json:"jungArchetype,omitempty"`
+	AdlerLifestyle     string             `json:"adlerLifestyle,omitempty"`
+	CoreTemperament    string             `json:"coreTemperament,omitempty"`
 	FamilyRole         string             `json:"familyRole,omitempty"`
 	TechSavviness      int                `json:"techSavviness,omitempty"`
 }
@@ -274,6 +277,11 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 			PersonalityType:    rep.DeepPersona.Personality.MBTITendency,
 			FamilyRole:         rep.DeepPersona.FamilyRole,
 			TechSavviness:      rep.DeepPersona.Socioeconomic.TechSavviness,
+		}
+		if rep.DeepPersona.DataQuality != "insufficient" && rep.DeepPersona.DataQuality != "non_human" {
+			card.JungArchetype = rep.DeepPersona.Psychodynamics.Jungian.PrimaryArchetype
+			card.AdlerLifestyle = rep.DeepPersona.Psychodynamics.Adlerian.LifestyleType
+			card.CoreTemperament = rep.DeepPersona.Psychodynamics.CoreTemperament
 		}
 		pairs = append(pairs, builtPair{card: card, rep: rep})
 

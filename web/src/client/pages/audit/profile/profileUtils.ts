@@ -118,6 +118,18 @@ export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditD
       lines.push(`- **核心兴趣**：${dp.interests.map((it) => `${it.topic}(${it.score})`).join('、')}`);
     }
     if (dp.behaviorDossier) lines.push(`- **综合结论**：${dp.behaviorDossier}`);
+    if (dp.psychodynamics) {
+      const psy = dp.psychodynamics;
+      lines.push(
+        '',
+        '### 三大流派深度人格与性格分析（精神分析 · 荣格 · 阿德勒）',
+        `- **核心性格底色**：${psy.coreTemperament}`,
+        `- **精神分析（弗洛伊德 & 客体关系）**：${psy.psychoanalysis.structuralType}（本我 ${psy.psychoanalysis.idDrive} / 自我 ${psy.psychoanalysis.egoStrength} / 超我 ${psy.psychoanalysis.superegoOrder}）· 防御机制：${psy.psychoanalysis.defenseMechanism} · 依恋模式：${psy.psychoanalysis.attachmentStyle}`,
+        `- **荣格分析心理学**：${psy.jungian.primaryArchetype} · ${psy.jungian.attitude} · 认知功能栈 ${(psy.jungian.functionStack || []).join(' → ')}（自性化整合度 ${psy.jungian.individuationScore}/100）· 面具：${psy.jungian.personaMask} · 阴影补偿：${psy.jungian.shadowAspect}`,
+        `- **阿德勒个体心理学**：${psy.adlerian.lifestyleType} · 目的论：${psy.adlerian.teleologyGoal} · 共同体感觉 ${psy.adlerian.socialInterest} / 精进追求 ${psy.adlerian.masteryStriving} / 课题勇气 ${psy.adlerian.autonomyCourage} · 三大人生课题（工作 ${psy.adlerian.lifeTasks.workTaskPct}% / 社交 ${psy.adlerian.lifeTasks.socialTaskPct}% / 生活 ${psy.adlerian.lifeTasks.lifeTaskPct}%）`,
+      );
+      if (psy.synthesisSummary) lines.push(`- **三流派交叉综述**：${psy.synthesisSummary}`);
+    }
   }
   if (ai?.summary) {
     lines.push('', '## 二、AI 行为侧写总结', ai.summary);

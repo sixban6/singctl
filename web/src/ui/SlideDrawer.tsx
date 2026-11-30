@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 
 export type DrawerSize = 'md' | 'lg' | 'xl';
-const SIZE_MAX_WIDTH: Record<DrawerSize, string> = { md: 'max-w-[520px]', lg: 'max-w-[700px]', xl: 'max-w-[900px]' };
+const SIZE_MAX_WIDTH: Record<DrawerSize, string> = { md: 'max-w-[520px]', lg: 'max-w-[720px]', xl: 'max-w-[860px]' };
 
 export interface SlideDrawerProps {
   open: boolean; onClose: () => void; title: React.ReactNode; subtitle?: React.ReactNode;
@@ -23,7 +23,7 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({ open, onClose, title, 
   if (!open) return null;
   return createPortal(
     <div className="fixed inset-0 z-50 flex justify-end bg-slate-950/75 backdrop-blur-sm animate-sc-in" onClick={onClose} role="dialog" aria-modal="true">
-      <div className={`w-full max-w-full ${SIZE_MAX_WIDTH[size]} h-[100dvh] max-h-[100dvh] overflow-hidden bg-slate-900/95 backdrop-blur-xl sm:border-l border-slate-800 shadow-2xl flex flex-col`} onClick={(e) => e.stopPropagation()}>
+      <div className={`w-full min-w-0 ${SIZE_MAX_WIDTH[size]} h-[100dvh] max-h-[100dvh] overflow-hidden bg-slate-900/95 backdrop-blur-xl sm:border-l border-slate-800 shadow-2xl flex flex-col`} onClick={(e) => e.stopPropagation()}>
         <div className="drawer-header-safe border-b border-slate-800/80 shrink-0">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0 flex-1">

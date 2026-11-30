@@ -17,13 +17,14 @@ import { AuditSelectedDevice } from './auditFlowModel';
 import { formatDeviceRoleLabel, isProtectedBootstrapTarget } from './auditHelpers';
 import { ProfileAppGovernanceTab } from './profile/ProfileAppGovernanceTab';
 import { ProfileOverviewTab } from './profile/ProfileOverviewTab';
+import { ProfilePsycheTab } from './profile/ProfilePsycheTab';
 import { ProfileShadowTab } from './profile/ProfileShadowTab';
 import { ProfileTimelineCharts } from './profile/ProfileTimelineCharts';
 import {
   buildProfileMarkdownReport, getCachedDeviceProfile, invalidateDeviceProfileCache, setCachedDeviceProfile,
 } from './profile/profileUtils';
 
-type ProfileTabKey = 'overview' | 'timeline' | 'apps' | 'shadow';
+type ProfileTabKey = 'overview' | 'psyche' | 'timeline' | 'apps' | 'shadow';
 
 export const AuditDeviceProfileDrawer: React.FC<{
   device: AuditDeviceSummary | null;
@@ -208,7 +209,7 @@ export const AuditDeviceProfileDrawer: React.FC<{
 
   return (
     <>
-      <SlideDrawer open={Boolean(device)} onClose={onClose} size="xl"
+      <SlideDrawer open={Boolean(device)} onClose={onClose} size="lg"
         title={
           <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-wrap">
             <Laptop className="w-4 h-4 text-accent shrink-0" />
@@ -296,6 +297,7 @@ export const AuditDeviceProfileDrawer: React.FC<{
               <SegmentedTabs<ProfileTabKey> value={activeTab} onChange={setActiveTab} className="w-full sm:w-auto"
                 items={[
                   { key: 'overview', label: '总览侧写' },
+                  { key: 'psyche', label: '人格性格' },
                   { key: 'timeline', label: '时间轴' },
                   { key: 'apps', label: `应用 (${profile.topApps.length})` },
                   { key: 'shadow', label: `暗流${(profile.shadow.highRiskFlows + profile.shadow.suspiciousFlows) > 0 ? ' !' : ''}` },
@@ -304,8 +306,11 @@ export const AuditDeviceProfileDrawer: React.FC<{
 
             {activeTab === 'overview' && (
               <ProfileOverviewTab profile={profile} aiSummary={aiSummary} aiLoading={aiLoading} aiError={aiError}
-                onTriggerAI={(f) => void triggerAI(f)} onExecuteSuggestion={handleExecuteSuggestion} />
+                onTriggerAI={(f) => void triggerAI(f)} onExecuteSuggestion={handleExecuteSuggestion}
+                onOpenPsycheTab={() => setActiveTab('psyche')} />
             )}
+
+            {activeTab === 'psyche' && <ProfilePsycheTab profile={profile} />}
 
             {activeTab === 'timeline' && (
               <ProfileTimelineCharts

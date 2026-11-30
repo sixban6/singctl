@@ -114,12 +114,13 @@ export const HouseProfileView: React.FC<{
                           <div className="text-[10.5px] font-mono text-muted mt-0.5">
                             {d.deviceIp}{d.codename ? ` · ${d.codename}` : ''}
                           </div>
-                          {(d.ageBracket || d.occupation || d.genderLabel || d.personalityType) && (
+                          {(d.ageBracket || d.occupation || d.genderLabel || d.personalityType || d.jungArchetype) && (
                             <div className="flex items-center gap-1 flex-wrap mt-1">
                               {d.ageBracket && <Badge tone="accent">{d.ageBracket}</Badge>}
                               {d.genderLabel && d.genderLabel !== '样本不足' && <Badge tone="neutral">{d.genderLabel}</Badge>}
                               {d.occupation && <Badge tone="neutral">{d.occupation}</Badge>}
                               {d.personalityType && <Badge tone="ok">{d.personalityType}</Badge>}
+                              {d.jungArchetype && <Badge tone="accent">{d.jungArchetype.split(' (')[0]}</Badge>}
                             </div>
                           )}
                         </div>

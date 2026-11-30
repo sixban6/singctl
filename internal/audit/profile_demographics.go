@@ -64,8 +64,9 @@ type DeepPersonaProfile struct {
 	Occupation      ProfileTraitInference `json:"occupation"`
 	FamilyRole      string                `json:"familyRole"`
 	LifeStage       string                `json:"lifeStage"`
-	Personality     PersonalityProfile    `json:"personality"`
-	Socioeconomic   SocioeconomicProfile  `json:"socioeconomic"`
+	Personality     PersonalityProfile        `json:"personality"`
+	Psychodynamics  PsychodynamicTriadProfile `json:"psychodynamics"`
+	Socioeconomic   SocioeconomicProfile      `json:"socioeconomic"`
 	Interests       []InterestAffinity    `json:"interests,omitempty"`
 	BehaviorDossier string                `json:"behaviorDossier"`
 }
@@ -183,6 +184,7 @@ func computeDeepPersonaProfile(rep *DeviceProfileReport) {
 		Socioeconomic: socio,
 		Interests:     interests,
 	}
+	dp.Psychodynamics = inferPsychodynamicTriad(rep, &dp, maxConf)
 	dp.BehaviorDossier = synthesizeBehaviorDossier(rep, &dp)
 	rep.DeepPersona = dp
 }
@@ -227,7 +229,8 @@ func buildNonHumanPersona(rep *DeviceProfileReport) DeepPersonaProfile {
 		Occupation:  ProfileTraitInference{Label: "智能家居 / 基础设施", SubLabel: cmp.Or(rep.Fingerprint.FormFactor, "IoT 节点"), Confidence: 92, Evidence: []string{cmp.Or(rep.Fingerprint.OSFamily, "Embedded")}},
 		FamilyRole:  "家庭基础设施节点",
 		LifeStage:   "无人值守自动运行态",
-		Personality: PersonalityProfile{MBTITendency: "SYS · 自动化节点", Archetype: "静默硬件", Summary: "该终端仅承担物联网连接、监控或基础网络职责，不对应具体个人使用习惯。", BigFive: BigFiveScores{Stability: 95, Conscientiousness: 95}, Confidence: 90},
+		Personality:    PersonalityProfile{MBTITendency: "SYS · 自动化节点", Archetype: "静默硬件", Summary: "该终端仅承担物联网连接、监控或基础网络职责，不对应具体个人使用习惯。", BigFive: BigFiveScores{Stability: 95, Conscientiousness: 95}, Confidence: 90},
+		Psychodynamics: buildNonHumanPsychodynamics(rep),
 		Socioeconomic: SocioeconomicProfile{
 			Tier:            inferTierFromVendor(rep, 0.1),
 			TechSavviness:   25,

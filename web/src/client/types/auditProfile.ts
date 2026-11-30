@@ -207,6 +207,70 @@ export interface AuditPersonalityProfile {
   evidence?: string[];
 }
 
+export interface AuditPsychoanalyticProfile {
+  structuralType: string;
+  idDrive: number;
+  egoStrength: number;
+  superegoOrder: number;
+  defenseMechanism: string;
+  defenseLevel: string;
+  attachmentStyle: string;
+  libidoFocus: string;
+  insight: string;
+  confidence: number;
+  evidence?: string[];
+}
+
+export interface AuditJungFunctionScore {
+  code: string;
+  label: string;
+  score: number;
+}
+
+export interface AuditJungianProfile {
+  attitude: string;
+  dominantFunction: string;
+  auxiliaryFunction: string;
+  inferiorFunction: string;
+  functionStack: string[];
+  functionScores: AuditJungFunctionScore[];
+  primaryArchetype: string;
+  secondaryArchetype: string;
+  personaMask: string;
+  shadowAspect: string;
+  individuationScore: number;
+  insight: string;
+  confidence: number;
+  evidence?: string[];
+}
+
+export interface AuditAdlerLifeTaskSplit {
+  workTaskPct: number;
+  socialTaskPct: number;
+  lifeTaskPct: number;
+}
+
+export interface AuditAdlerianProfile {
+  teleologyGoal: string;
+  lifestyleType: string;
+  superiorityDrive: string;
+  socialInterest: number;
+  masteryStriving: number;
+  autonomyCourage: number;
+  lifeTasks: AuditAdlerLifeTaskSplit;
+  insight: string;
+  confidence: number;
+  evidence?: string[];
+}
+
+export interface AuditPsychodynamicTriadProfile {
+  coreTemperament: string;
+  synthesisSummary: string;
+  psychoanalysis: AuditPsychoanalyticProfile;
+  jungian: AuditJungianProfile;
+  adlerian: AuditAdlerianProfile;
+}
+
 export interface AuditInterestAffinity {
   topic: string;
   score: number;
@@ -232,6 +296,7 @@ export interface AuditDeepPersonaProfile {
   familyRole: string;
   lifeStage: string;
   personality: AuditPersonalityProfile;
+  psychodynamics?: AuditPsychodynamicTriadProfile;
   socioeconomic: AuditSocioeconomicProfile;
   interests?: AuditInterestAffinity[];
   behaviorDossier: string;
@@ -337,6 +402,9 @@ export interface AuditHouseDeviceProfileCard {
   genderLabel?: string;
   occupation?: string;
   personalityType?: string;
+  jungArchetype?: string;
+  adlerLifestyle?: string;
+  coreTemperament?: string;
   familyRole?: string;
   techSavviness?: number;
 }
