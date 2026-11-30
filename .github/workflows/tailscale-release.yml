@@ -66,8 +66,8 @@ jobs:
           HAS_SUMS=false
           while IFS= read -r asset; do
             case "${asset}" in
-              "tailscale_${VERSION}_amd64.tgz") HAS_AMD64=true ;;
-              "tailscale_${VERSION}_arm64.tgz") HAS_ARM64=true ;;
+              "tailscale_${VERSION}_amd64.tar.xz") HAS_AMD64=true ;;
+              "tailscale_${VERSION}_arm64.tar.xz") HAS_ARM64=true ;;
               "checksums.txt") HAS_SUMS=true ;;
             esac
           done <<< "${EXISTING_ASSETS}"
@@ -86,6 +86,10 @@ jobs:
             echo "should_build=true"
             echo "version=${VERSION}"
           } >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout SingCtl Repository
+        if: steps.gate.outputs.should_build == 'true'
+        uses: actions/checkout@v7
 
       - name: Clone Official Tailscale Source
         if: steps.gate.outputs.should_build == 'true'
@@ -120,8 +124,8 @@ jobs:
           VERSION_LONG="${VERSION_LONG:-${TS_VERSION}}"
           echo "Embedded version: short=${VERSION_SHORT}, long=${VERSION_LONG}"
 
-          # 与当前 tailscale 源码支持的 feature list 取交集，避免未来版本重构 tag 名称导致编译中断
-          DESIRED_FEATURES="cli,osrouter,netstack,gro,iptables,sdnotify,advertiseroutes,advertiseexitnode,useroutes,useexitnode,nattraversal,portmapper,listenrawdisco,ipnbus,debug,bakedroots,cachenetmap,dns,dnsresolvecache,health,routecheck,useproxy,unixsocketidentity,tundevstats,linkspeed"
+          # 与当前 tailscale 源码支持的 feature list 取交集（省略 netstack/gro/iptables/portmapper/dns/bakedroots 等，由源码裁剪保留纯内核 TUN TCP/UDP GRO 并剥离 gVisor 与内置防火墙）
+          DESIRED_FEATURES="cli,osrouter,sdnotify,advertiseroutes,advertiseexitnode,useroutes,useexitnode,nattraversal,listenrawdisco,ipnbus,debug,cachenetmap,health"
           AVAILABLE_LIST=$(go run ./cmd/featuretags -list | awk -F: '{gsub(/^[ \t]+|[ \t]+$/, "", $1); if ($1 != "") print $1}')
           KEEP_FEATURES=""
           OLD_IFS="$IFS"
@@ -144,20 +148,63 @@ jobs:
           echo "Keep features: ${KEEP_FEATURES}"
           echo "Resolved build tags: ${TAGS}"
 
+          echo "==> 执行 Tailscale 源码深度裁剪 (scripts/prune-tailscale-lite.sh)..."
+          chmod +x ../scripts/prune-tailscale-lite.sh ../scripts/build-tiny-go-linker.py
+          ../scripts/prune-tailscale-lite.sh .
+
+          echo "==> 禁止依赖回归门禁检查 (Forbidden Dependency Gate)..."
+          ALL_DEPS=$(CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go list -tags="${TAGS}" -deps ./cmd/tailscaled)
+          for forbidden in \
+            "gvisor.dev/gvisor" \
+            "github.com/huin/goupnp" \
+            "net/http/pprof" \
+            "runtime/pprof" \
+            "github.com/google/nftables" \
+            "github.com/coreos/go-iptables"; do
+            if printf '%s\n' "${ALL_DEPS}" | awk -v p="${forbidden}" '$0 == p || index($0, p "/") == 1 { f=1; exit 0 } END { exit !f }'; then
+              echo "::error::Forbidden heavy dependency leaked into tailscale-lite: ${forbidden}"
+              exit 1
+            fi
+          done
+          echo "  ✅ 零 gVisor / UPnP / pprof / 内置 netfilter 冗余依赖残留！"
+
+          echo "==> 构建 .gopclntab 瘦身 Go 链接器封装 (scripts/build-tiny-go-linker.py)..."
+          TOOLEXEC=$("../scripts/build-tiny-go-linker.py" . /tmp/ts-tiny-linker)
+          echo "  toolexec: ${TOOLEXEC}"
+
           for ARCH in amd64 arm64; do
             PKG_DIR="tailscale_${TS_VERSION}_${ARCH}"
             PKG_PATH="${ABS_DIST}/${PKG_DIR}"
             mkdir -p "${PKG_PATH}"
 
-            echo "==> 编译 linux/${ARCH} 无加壳精简合体二进制..."
+            echo "==> 编译 linux/${ARCH} 无 UPX 深度裁剪合体二进制..."
             CGO_ENABLED=0 GOOS=linux GOARCH="${ARCH}" go build \
+              -toolexec="${TOOLEXEC}" \
               -tags="${TAGS}" \
               -trimpath \
-              -ldflags="-s -w -X tailscale.com/version.longStamp=${VERSION_LONG} -X tailscale.com/version.shortStamp=${VERSION_SHORT}" \
+              -gcflags="all=-l" \
+              -gcflags="crypto/...=-l=4" \
+              -gcflags="golang.org/x/crypto/...=-l=4" \
+              -gcflags="github.com/tailscale/wireguard-go/...=-l=4" \
+              -gcflags="tailscale.com/wgengine/magicsock/...=-l=4" \
+              -ldflags="-s -w -X tailscale.com/version.longStamp=${VERSION_LONG} -X tailscale.com/version.shortStamp=${VERSION_SHORT} -buildid=" \
               -o "${PKG_PATH}/tailscaled" \
               ./cmd/tailscaled
             chmod 0755 "${PKG_PATH}/tailscaled"
             ln -s tailscaled "${PKG_PATH}/tailscale"
+
+            ELF_BYTES=$(stat -c%s "${PKG_PATH}/tailscaled")
+            ELF_MIB=$(awk "BEGIN { printf \"%.2f\", ${ELF_BYTES}/1048576 }")
+            echo "  [体积统计] linux/${ARCH} 解压 ELF 体积: ${ELF_MIB} MiB (${ELF_BYTES} bytes)"
+
+            if [ "${ARCH}" = "amd64" ] && [ "${ELF_BYTES}" -gt 14155776 ]; then
+              echo "::error::linux/amd64 ELF size ${ELF_BYTES} exceeds 13.5 MiB (14155776 bytes) limit!"
+              exit 1
+            fi
+            if [ "${ARCH}" = "arm64" ] && [ "${ELF_BYTES}" -gt 12897484 ]; then
+              echo "::error::linux/arm64 ELF size ${ELF_BYTES} exceeds 12.3 MiB (12897484 bytes) limit!"
+              exit 1
+            fi
 
             if [ "${ARCH}" = "amd64" ]; then
               echo "==> Runner 真机冒烟验证 amd64 合体二进制与 symlink CLI 分发..."
@@ -169,15 +216,44 @@ jobs:
                 echo "::error::Smoke version mismatch! expected '${TS_VERSION}', got daemon='${TSD_VER}' cli='${TS_VER}'"
                 exit 1
               fi
+
+              UP_HELP=$("${PKG_PATH}/tailscale" up --help 2>&1 || true)
+              if ! printf '%s\n' "${UP_HELP}" | grep -q 'netfilter-mode' || ! printf '%s\n' "${UP_HELP}" | grep -q 'advertise-routes'; then
+                echo "::error::tailscale up --help missing expected gateway flags (netfilter-mode / advertise-routes)"
+                exit 1
+              fi
+
+              DEBUG_HELP=$("${PKG_PATH}/tailscale" debug --help 2>&1 || true)
+              if ! printf '%s\n' "${DEBUG_HELP}" | grep -q 'prefs' || ! printf '%s\n' "${DEBUG_HELP}" | grep -q 'netmap'; then
+                echo "::error::tailscale debug --help missing required prefs/netmap subcommands"
+                exit 1
+              fi
+              echo "  ✅ tailscaled/tailscale 版本、up 网关参数与 debug prefs/netmap 冒烟验证全部通过！"
             fi
 
-            GZIP=-9 tar -C "${ABS_DIST}" -czf "${ABS_DIST}/${PKG_DIR}.tgz" "${PKG_DIR}"
+            XZ_OPT="--lzma2=preset=9e,dict=8MiB" tar -C "${ABS_DIST}" -cJf "${ABS_DIST}/${PKG_DIR}.tar.xz" "${PKG_DIR}"
+            XZ_BYTES=$(stat -c%s "${ABS_DIST}/${PKG_DIR}.tar.xz")
+            XZ_MIB=$(awk "BEGIN { printf \"%.2f\", ${XZ_BYTES}/1048576 }")
+            echo "  [体积统计] linux/${ARCH} .tar.xz 压缩包体积: ${XZ_MIB} MiB (${XZ_BYTES} bytes)"
+
+            if [ "${ARCH}" = "amd64" ] && [ "${XZ_BYTES}" -gt 3984588 ]; then
+              echo "::error::linux/amd64 .tar.xz size ${XZ_BYTES} exceeds 3.8 MiB (3984588 bytes) limit!"
+              exit 1
+            fi
+            if [ "${ARCH}" = "arm64" ] && [ "${XZ_BYTES}" -gt 3460300 ]; then
+              echo "::error::linux/arm64 .tar.xz size ${XZ_BYTES} exceeds 3.3 MiB (3460300 bytes) limit!"
+              exit 1
+            fi
+
+            echo "${ELF_MIB} MiB (${ELF_BYTES} bytes) / .tar.xz ${XZ_MIB} MiB" > "${ABS_DIST}/${PKG_DIR}.elfsize"
             rm -rf "${PKG_PATH}"
           done
 
+          rm -rf /tmp/ts-tiny-linker
+
           cd "${ABS_DIST}"
-          sha256sum "tailscale_${TS_VERSION}_amd64.tgz" "tailscale_${TS_VERSION}_arm64.tgz" > checksums.txt
-          ls -lh
+          sha256sum "tailscale_${TS_VERSION}_amd64.tar.xz" "tailscale_${TS_VERSION}_arm64.tar.xz" > checksums.txt
+          ls -lh *.tar.xz checksums.txt
           cat checksums.txt
 
       - name: Publish Atomic Rolling Release (tailscale-latest)
@@ -188,12 +264,15 @@ jobs:
         run: |
           set -euo pipefail
 
+          AMD64_SIZE=$(cat "dist/tailscale_${TS_VERSION}_amd64.elfsize" 2>/dev/null || echo "N/A")
+          ARM64_SIZE=$(cat "dist/tailscale_${TS_VERSION}_arm64.elfsize" 2>/dev/null || echo "N/A")
+
           cat > /tmp/tailscale-notes.md <<EOF
-          ## Tailscale 官方源码精简合体离线包 v${TS_VERSION}
+          ## Tailscale 官方源码深度精简合体离线包 v${TS_VERSION}
 
           - **上游版本**: [tailscale/tailscale v${TS_VERSION}](https://github.com/tailscale/tailscale/releases/tag/v${TS_VERSION})
-          - **覆盖架构**: \`linux/amd64\`、\`linux/arm64\`
-          - **构建工艺**: 官方同版源码 \`featuretags --min\` 裁剪桌面冗余组件 + \`ts_include_cli\` 单二进制合体（\`tailscale -> tailscaled\` 软链接），仅 \`-trimpath -s -w\` 剥离符号表，**未 UPX 加壳**，显著节省 Flash 空间并降低小内存路由器/VPS 匿名内存驻留（已保留 \`sdnotify\` / \`netstack\` / \`gro\` / \`iptables\` / 子网路由 / Exit Node 能力）
+          - **覆盖架构**: \`linux/amd64\`（ELF: \`${AMD64_SIZE}\`）、\`linux/arm64\`（ELF: \`${ARM64_SIZE}\`）
+          - **构建工艺**: 官方同版源码 \`featuretags --min\` + \`scripts/prune-tailscale-lite.sh\` 深度裁剪 + \`ts_include_cli\` 单二进制合体（\`tailscale -> tailscaled\` 软链接）；彻底移除 gVisor 用户态 \`netstack\`、内置 \`nftables/iptables\`（由 SingCtl 统一接管防火墙）、\`UPnP/pprof\` 与冗余 CLI 子命令，**完整保留 Linux 内核 \`/dev/net/tun\` 与内核 TUN TCP/UDP GRO、子网路由、Exit Node、DISCO/NAT 穿透、\`sdnotify\` 及 \`debug prefs/netmap\`**；采用控制面 \`-gcflags="all=-l"\` + 加密/WireGuard/magicsock 热路径 \`-l=4\` 与 \`.gopclntab\` 链接器瘦身（**未 UPX 加壳**，保留 Linux 内核 \`RssFile\` 代码页按需映射），并使用 \`dict=8MiB\` 单滤镜 LZMA2 流式 \`.tar.xz\` 归档（路由器零 \`/tmp\` 流式解压仅占 \`<=8 MiB\` 内存）
           - **发布通道**: 独立固定 \`prerelease\` 通道（\`--latest=false\`），绝不影响 \`singctl\` 主程序 \`/releases/latest\`
 
           ### SHA256 Checksums
@@ -202,8 +281,8 @@ jobs:
           \`\`\`
           EOF
 
-          PKG_AMD64="dist/tailscale_${TS_VERSION}_amd64.tgz"
-          PKG_ARM64="dist/tailscale_${TS_VERSION}_arm64.tgz"
+          PKG_AMD64="dist/tailscale_${TS_VERSION}_amd64.tar.xz"
+          PKG_ARM64="dist/tailscale_${TS_VERSION}_arm64.tar.xz"
           PKG_SUMS="dist/checksums.txt"
 
           if gh release view tailscale-latest -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
@@ -219,9 +298,9 @@ jobs:
               --notes-file /tmp/tailscale-notes.md \
               -R "${GITHUB_REPOSITORY}"
 
-            OLD_ASSETS=$(gh release view tailscale-latest -R "${GITHUB_REPOSITORY}" --json assets -q '.assets[].name' | grep -E '^tailscale_.*\.tgz$' || true)
+            OLD_ASSETS=$(gh release view tailscale-latest -R "${GITHUB_REPOSITORY}" --json assets -q '.assets[].name' | grep -E '^tailscale_.*\.(tgz|tar\.xz)$' || true)
             for old_asset in ${OLD_ASSETS}; do
-              if [ "${old_asset}" != "tailscale_${TS_VERSION}_amd64.tgz" ] && [ "${old_asset}" != "tailscale_${TS_VERSION}_arm64.tgz" ]; then
+              if [ "${old_asset}" != "tailscale_${TS_VERSION}_amd64.tar.xz" ] && [ "${old_asset}" != "tailscale_${TS_VERSION}_arm64.tar.xz" ]; then
                 echo "  - 清理旧版资产: ${old_asset}"
                 gh release delete-asset tailscale-latest "${old_asset}" -R "${GITHUB_REPOSITORY}" --yes || true
               fi
@@ -237,3 +316,4 @@ jobs:
               "${PKG_AMD64}" "${PKG_ARM64}" "${PKG_SUMS}" \
               -R "${GITHUB_REPOSITORY}"
           fi
+          rm -f /tmp/tailscale-notes.md

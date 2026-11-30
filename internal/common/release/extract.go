@@ -4,6 +4,8 @@ package release
 import (
 	"archive/tar"
 	"archive/zip"
+	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -14,9 +16,13 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/ulikunitz/xz"
 )
 
 const DefaultMaxBinaryBytes int64 = 256 << 20
+
+var xzMagicHeader = []byte{0xfd, '7', 'z', 'X', 'Z', 0x00}
 
 func Extract(archive, destDir string) error {
 	if err := os.MkdirAll(destDir, 0755); err != nil {
@@ -25,7 +31,8 @@ func Extract(archive, destDir string) error {
 	switch lower := strings.ToLower(archive); {
 	case strings.HasSuffix(lower, ".zip"):
 		return extractZip(archive, destDir)
-	case strings.HasSuffix(lower, ".tar.gz"), strings.HasSuffix(lower, ".tgz"):
+	case strings.HasSuffix(lower, ".tar.xz"), strings.HasSuffix(lower, ".txz"),
+		strings.HasSuffix(lower, ".tar.gz"), strings.HasSuffix(lower, ".tgz"):
 		return extractTar(archive, destDir, true)
 	case strings.HasSuffix(lower, ".tar"):
 		return extractTar(archive, destDir, false)
@@ -87,16 +94,30 @@ func WalkTarGzStream(r io.Reader, fn func(hdr *tar.Header, body io.Reader) error
 	return walkTarStream(r, true, fn)
 }
 
-func walkTarStream(r io.Reader, gzipped bool, fn func(hdr *tar.Header, body io.Reader) error) error {
+func walkTarStream(r io.Reader, compressed bool, fn func(hdr *tar.Header, body io.Reader) error) error {
 	src := r
 	var gz *gzip.Reader
-	if gzipped {
-		var err error
-		if gz, err = gzip.NewReader(r); err != nil {
-			return fmt.Errorf("open gzip stream: %w", err)
+	if compressed {
+		br := bufio.NewReader(r)
+		magic2, err := br.Peek(2)
+		if err != nil {
+			return fmt.Errorf("open compressed archive stream: %w", err)
 		}
-		defer gz.Close()
-		src = gz
+		if magic2[0] == 0x1f && magic2[1] == 0x8b {
+			if gz, err = gzip.NewReader(br); err != nil {
+				return fmt.Errorf("open gzip stream: %w", err)
+			}
+			defer gz.Close()
+			src = gz
+		} else if magic6, peekErr := br.Peek(len(xzMagicHeader)); peekErr == nil && bytes.Equal(magic6, xzMagicHeader) {
+			xr, xErr := xz.NewReader(br)
+			if xErr != nil {
+				return fmt.Errorf("open xz stream: %w", xErr)
+			}
+			src = xr
+		} else {
+			return fmt.Errorf("open compressed archive stream: unsupported magic header")
+		}
 	}
 	for tr := tar.NewReader(src); ; {
 		hdr, err := tr.Next()

@@ -29,11 +29,8 @@ fi
 
 cd "${SRC_DIR}"
 
-echo "==> [1/10] Pruning cmd/sing-box to pure-stdlib minimal client CLI..."
-find cmd/sing-box -maxdepth 1 -name '*.go' \
-  ! -name 'cmd_run_userns_linux.go' \
-  ! -name 'cmd_run_userns_other.go' \
-  -delete
+echo "==> [1/12] Pruning cmd/sing-box to pure-stdlib minimal client CLI..."
+find cmd/sing-box -maxdepth 1 -name '*.go' -delete
 
 cat > cmd/sing-box/main.go <<'EOF'
 package main
@@ -58,7 +55,6 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box"
-	"github.com/sagernet/sing-box/common/netns"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/deprecated"
 	"github.com/sagernet/sing-box/include"
@@ -101,7 +97,7 @@ func main() {
 	case "version":
 		printVersion()
 	case "netns-holder":
-		netns.Hold()
+		return
 	case "check":
 		preRun()
 		if err := check(); err != nil {
@@ -375,9 +371,8 @@ func create(options option.Options) (*box.Box, context.CancelFunc, error) {
 	}
 	ctx, cancel := context.WithCancel(service.ExtendContext(globalCtx))
 	instance, err := box.New(box.Options{
-		Context:                    ctx,
-		Options:                    options,
-		NetworkNamespaceHolderArgs: []string{"/proc/self/exe", "netns-holder"},
+		Context: ctx,
+		Options: options,
 	})
 	if err != nil {
 		cancel()
@@ -412,9 +407,6 @@ func run() error {
 	}
 	options, err := mergeOptionsList(optionsList)
 	if err != nil {
-		return err
-	}
-	if err := runInUserNamespaceIfNeeded(options, optionsList); err != nil {
 		return err
 	}
 	osSignals := make(chan os.Signal, 1)
@@ -465,7 +457,7 @@ func closeMonitor(ctx context.Context) {
 }
 EOF
 
-echo "==> [2/10] Pruning include/ registries to client-gateway protocols + noop API service..."
+echo "==> [2/12] Pruning include/ registries to 5 client proxy protocols + local adapters + noop API service..."
 cat > include/registry.go <<'EOF'
 package include
 
@@ -497,7 +489,6 @@ import (
 	"github.com/sagernet/sing-box/protocol/socks"
 	"github.com/sagernet/sing-box/protocol/trojan"
 	"github.com/sagernet/sing-box/protocol/vless"
-	"github.com/sagernet/sing-box/protocol/vmess"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -526,7 +517,6 @@ func OutboundRegistry() *outbound.Registry {
 	socks.RegisterOutbound(registry)
 	http.RegisterOutbound(registry)
 	shadowsocks.RegisterOutbound(registry)
-	vmess.RegisterOutbound(registry)
 	trojan.RegisterOutbound(registry)
 	vless.RegisterOutbound(registry)
 	anytls.RegisterOutbound(registry)
@@ -554,7 +544,6 @@ func DNSTransportRegistry() *dns.TransportRegistry {
 func ServiceRegistry() *service.Registry {
 	registry := service.NewRegistry()
 	registerNoopAPIService(registry)
-	registerOOMKillerService(registry)
 	return registry
 }
 
@@ -588,22 +577,16 @@ import (
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/adapter/service"
 	"github.com/sagernet/sing-box/dns"
-	"github.com/sagernet/sing-box/dns/transport/quic"
 	"github.com/sagernet/sing-box/protocol/hysteria2"
-	"github.com/sagernet/sing-box/protocol/tuic"
 )
 
 func registerQUICInbounds(registry *inbound.Registry) {}
 
 func registerQUICOutbounds(registry *outbound.Registry) {
-	tuic.RegisterOutbound(registry)
 	hysteria2.RegisterOutbound(registry)
 }
 
-func registerQUICTransports(registry *dns.TransportRegistry) {
-	quic.RegisterTransport(registry)
-	quic.RegisterHTTP3Transport(registry)
-}
+func registerQUICTransports(registry *dns.TransportRegistry) {}
 
 func registerQUICServices(registry *service.Registry) {}
 EOF
@@ -647,7 +630,7 @@ func registerNoopAPIService(registry *service.Registry) {
 }
 EOF
 
-echo "==> [3/10] Deleting server-side inbound/realm files in client protocol packages..."
+echo "==> [3/12] Deleting server-side inbound/realm files & pruning hysteria2 realm client..."
 rm -f protocol/hysteria2/inbound.go protocol/hysteria2/realm.go protocol/hysteria2/realm_server.go
 rm -f protocol/tuic/inbound.go
 rm -f protocol/vless/inbound.go
@@ -656,13 +639,62 @@ rm -f protocol/trojan/inbound.go
 rm -f protocol/anytls/inbound.go
 rm -f protocol/shadowsocks/inbound.go protocol/shadowsocks/inbound_multi.go protocol/shadowsocks/inbound_relay.go
 
-echo "==> [4/10] Stubbing desktop D-Bus, neighbor resolver & process searcher..."
+python3 - <<'PY'
+import re
+
+p = "protocol/hysteria2/outbound.go"
+with open(p, "r", encoding="utf-8") as f:
+    s = f.read()
+
+# Strip options.Realm handling block if present.
+m = re.search(r"([ \t]*)if\s+options\.Realm\s*!=\s*nil\s*\{", s)
+if m:
+    indent = m.group(1)
+    start = m.start()
+    brace_pos = s.index("{", m.start())
+    depth = 0
+    end = brace_pos
+    for i in range(brace_pos, len(s)):
+        if s[i] == "{":
+            depth += 1
+        elif s[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    assert depth == 0, f"unbalanced braces in options.Realm block in {p}"
+    repl = f'{indent}if options.Realm != nil {{\n{indent}\treturn nil, E.New("hysteria2 realm is not included in sing-box-lite")\n{indent}}}'
+    s = s[:start] + repl + s[end:]
+
+# Also strip realm field usage if any realm import was present.
+s = s.replace('\t"github.com/sagernet/sing-quic/hysteria2/realm"\n', '')
+s = s.replace('\tvar realmOptions *realm.Options\n', '')
+s = s.replace('\t\tRealmOptions: realmOptions,\n', '')
+
+# Prune any imports that became unused after removing realm block.
+for pkg_line, ident in [
+    ('\t"net/http"\n', r'\bhttp\.'),
+    ('\t"net/netip"\n', r'\bnetip\.'),
+    ('\t"github.com/sagernet/sing/common"\n', r'\bcommon\.'),
+    ('\t"github.com/sagernet/sing/service"\n', r'\bservice\.'),
+]:
+    if pkg_line in s:
+        body = s.split("\n)\n", 1)[-1]
+        if not re.search(ident, body):
+            s = s.replace(pkg_line, '')
+
+with open(p, "w", encoding="utf-8") as f:
+    f.write(s)
+PY
+
+echo "==> [4/12] Stubbing desktop D-Bus, neighbor resolver, netns & process searcher..."
 rm -f common/settings/proxy_linux.go common/settings/wifi_linux*.go
 rm -f dns/transport/local/local_resolved_linux.go
 rm -f route/neighbor_resolver_linux.go route/neighbor_table_linux.go \
   route/neighbor_resolver_hostname.go route/neighbor_resolver_lease.go \
   route/neighbor_resolver_parse.go route/neighbor_resolver_platform.go
 rm -f common/process/searcher_linux.go common/process/socket_diag_linux.go common/process/socket_diag_linux_test.go
+rm -f common/netns/manager_linux.go common/netns/manager_test.go
 
 python3 - <<'PY'
 import re
@@ -680,6 +712,7 @@ for p in [
     "common/settings/wifi_stub.go",
     "dns/transport/local/local_resolved_stub.go",
     "common/process/searcher_stub.go",
+    "common/netns/manager_stub.go",
 ]:
     set_linux_build_tag(p)
 PY
@@ -705,7 +738,7 @@ func newPlatformNeighborResolver(_ logger.ContextLogger, _ adapter.PlatformInter
 }
 EOF
 
-echo "==> [5/10] Stubbing dns/transport/mdns..."
+echo "==> [5/12] Stubbing dns/transport/mdns..."
 find dns/transport/mdns -maxdepth 1 -name '*.go' -delete
 cat > dns/transport/mdns/mdns.go <<'EOF'
 package mdns
@@ -748,18 +781,117 @@ with open(p, "w", encoding="utf-8") as f:
     f.write(s)
 PY
 
-echo "==> [6/10] Removing unused sing-snell import in common/urltest/urltest.go..."
+echo "==> [6/12] Stubbing common/mux (yamux/smux), v2ray QUIC & cleaning sing-snell/sing-mux refs..."
+cat > common/mux/client.go <<'EOF'
+package mux
+
+import (
+	"context"
+	"net"
+
+	"github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+)
+
+type Client struct{}
+
+func NewClientWithOptions(_ N.Dialer, _ logger.Logger, options option.OutboundMultiplexOptions) (*Client, error) {
+	if !options.Enabled {
+		return nil, nil
+	}
+	return nil, E.New("multiplex is not included in sing-box-lite")
+}
+
+func (c *Client) DialContext(_ context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
+	return nil, E.New("multiplex is not included in sing-box-lite")
+}
+
+func (c *Client) ListenPacket(_ context.Context, _ M.Socksaddr) (net.PacketConn, error) {
+	return nil, E.New("multiplex is not included in sing-box-lite")
+}
+
+func (c *Client) Reset()                      {}
+func (c *Client) Close() error                { return nil }
+func (c *Client) SetKeepIdleConnections(bool) {}
+func (c *Client) CloseIdleConnections()       {}
+EOF
+
+cat > common/mux/router.go <<'EOF'
+package mux
+
+import (
+	"context"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
+)
+
+func NewRouterWithOptions(router adapter.ConnectionRouterEx, _ logger.ContextLogger, options option.InboundMultiplexOptions) (adapter.ConnectionRouterEx, error) {
+	if !options.Enabled {
+		return router, nil
+	}
+	return nil, E.New("multiplex is not included in sing-box-lite")
+}
+
+func ContextWithKeepSession(ctx context.Context) context.Context {
+	return ctx
+}
+EOF
+
+if [ -f transport/v2ray/quic.go ]; then
+cat > transport/v2ray/quic.go <<'EOF'
+package v2ray
+
+import (
+	"context"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/tls"
+	"github.com/sagernet/sing-box/option"
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+)
+
+func NewQUICServer(_ context.Context, _ logger.ContextLogger, _ option.V2RayQUICOptions, _ tls.ServerConfig, _ adapter.V2RayServerTransportHandler) (adapter.V2RayServerTransport, error) {
+	return nil, E.New("v2ray QUIC transport is not included in sing-box-lite")
+}
+
+func NewQUICClient(_ context.Context, _ N.Dialer, _ M.Socksaddr, _ option.V2RayQUICOptions, _ tls.Config) (adapter.V2RayClientTransport, error) {
+	return nil, E.New("v2ray QUIC transport is not included in sing-box-lite")
+}
+EOF
+fi
+
 python3 - <<'PY'
 p = "common/urltest/urltest.go"
 with open(p, "r", encoding="utf-8") as f:
     s = f.read()
 s = s.replace('\t"github.com/sagernet/sing-snell"\n', '')
+s = s.replace('\t"github.com/sagernet/sing-mux"\n', '')
 s = s.replace('\t\twarmContext = snell.ContextWithKeepSession(warmContext)\n', '')
+s = s.replace('\t\twarmContext = mux.ContextWithKeepSession(warmContext)\n', '')
+with open(p, "w", encoding="utf-8") as f:
+    f.write(s)
+
+p = "route/route.go"
+with open(p, "r", encoding="utf-8") as f:
+    s = f.read()
+s = s.replace('\t"github.com/sagernet/sing-mux"\n', '')
+s = s.replace('\t"github.com/sagernet/sing-vmess"\n', '')
+s = s.replace("case mux.Destination.Fqdn:", 'case "sp.mux.sing-box.arpa":')
+s = s.replace("case vmess.MuxDestination.Fqdn:", 'case "v1.mux.cool":')
 with open(p, "w", encoding="utf-8") as f:
     f.write(s)
 PY
 
-echo "==> [7/10] Stubbing pprof debug HTTP server & powerreport..."
+echo "==> [7/12] Stubbing pprof debug HTTP server & powerreport..."
 cat > debug_http.go <<'EOF'
 package box
 
@@ -821,7 +953,7 @@ func (r *Recorder) TrafficCounter(TrafficKind, string) *TrafficCounter { return 
 func (r *Recorder) Touch(Direction, int, *Attribution)                {}
 EOF
 
-echo "==> [8/10] Replacing go-chi/render with stdlib JSON shim & pruning clashapi external UI zip..."
+echo "==> [8/12] Replacing go-chi/render with stdlib JSON shim & pruning clashapi external UI zip..."
 cat > experimental/clashapi/render_lite.go <<'EOF'
 package clashapi
 
@@ -905,7 +1037,7 @@ package clashapi
 func (s *Server) checkAndDownloadExternalUI() {}
 EOF
 
-echo "==> [9/10] Stubbing experimental/locale to minimal English-only..."
+echo "==> [9/12] Stubbing experimental/locale to minimal English-only..."
 rm -f experimental/locale/locale_*.go
 cat > experimental/locale/locale.go <<'EOF'
 package locale
@@ -950,7 +1082,7 @@ func FromContext(_ context.Context) *Locale                                   { 
 func Set(_ string) bool                                                       { return true }
 EOF
 
-echo "==> [10/10] Stubbing server-side TLS & kTLS..."
+echo "==> [10/12] Stubbing server-side TLS & kTLS..."
 cat > common/tls/ktls.go <<'EOF'
 package tls
 
@@ -1037,4 +1169,147 @@ func ServerHandshake(ctx context.Context, conn net.Conn, config ServerConfig) (C
 }
 EOF
 
+echo "==> [11/12] Creating local .vendor-lite overrides (sing-quic, utls, fswatch, sing-tun)..."
+vendor_copy_mod() {
+  local mod="$1"
+  local dst="$2"
+  local dir
+  dir=$(go list -m -f '{{.Dir}}' "${mod}" 2>/dev/null || true)
+  if [ -z "${dir}" ] || [ ! -d "${dir}" ]; then
+    go mod download "${mod}"
+    dir=$(go list -m -f '{{.Dir}}' "${mod}")
+  fi
+  if [ -z "${dir}" ] || [ ! -d "${dir}" ]; then
+    echo "error: unable to locate module ${mod} in GOMODCACHE" >&2
+    exit 1
+  fi
+  rm -rf "${dst}"
+  mkdir -p "$(dirname "${dst}")"
+  cp -a "${dir}" "${dst}"
+  chmod -R u+w "${dst}"
+  go mod edit -replace="${mod}=./${dst}"
+}
+
+# 1) sing-quic: replace ONLY hysteria2/realm/portmap.go to eliminate UPnP/NAT-PMP/gopacket/xml.
+vendor_copy_mod "github.com/sagernet/sing-quic" ".vendor-lite/sing-quic"
+if [ -f ".vendor-lite/sing-quic/hysteria2/realm/portmap.go" ]; then
+cat > .vendor-lite/sing-quic/hysteria2/realm/portmap.go <<'EOF'
+package realm
+
+import (
+	"context"
+	"net/netip"
+	"time"
+
+	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
+)
+
+type PortMappingOptions struct {
+	LocalPort      uint16
+	ExternalPort   uint16
+	Lifetime       time.Duration
+	Logger         logger.Logger
+	InterfaceName  string
+	LocalAddress   netip.Addr
+	GatewayAddress netip.Addr
+}
+
+type PortMapper struct{}
+
+func NewPortMapper(_ context.Context, _ logger.Logger, _ uint16, _ PortMappingOptions) (*PortMapper, error) {
+	return nil, E.New("UPnP/NAT-PMP port mapping is omitted in sing-box-lite")
+}
+
+func (m *PortMapper) ExternalAddr() netip.AddrPort  { return netip.AddrPort{} }
+func (m *PortMapper) Renew(_ context.Context) error { return nil }
+func (m *PortMapper) KeepAlive(_ <-chan struct{})   {}
+func (m *PortMapper) Close() error                  { return nil }
+EOF
+fi
+
+# 2) utls: strip Zstd certificate decompression (klauspost/compress/zstd) while keeping Brotli & Zlib.
+UTLS_MOD=$(go list -m all | awk '$1 ~ /\/utls$/ {print $1; exit}')
+if [ -z "${UTLS_MOD}" ]; then
+  UTLS_MOD="github.com/sagernet/utls"
+fi
+vendor_copy_mod "${UTLS_MOD}" ".vendor-lite/utls"
+python3 - <<'PY'
+import re
+
+p = ".vendor-lite/utls/u_handshake_client.go"
+with open(p, "r", encoding="utf-8") as f:
+    s = f.read()
+
+assert '"github.com/klauspost/compress/zstd"' in s, f"missing zstd import in {p}"
+s = s.replace('\t"github.com/klauspost/compress/zstd"\n', '')
+
+marker = "case CertCompressionZstd:"
+assert marker in s, f"missing {marker!r} in {p}"
+idx = s.index(marker)
+# Find the next case/default at the same switch indentation or closing brace.
+line_start = s.rfind("\n", 0, idx) + 1
+indent = s[line_start:idx]
+next_m = re.search(rf"\n{re.escape(indent)}(?:case |default:|\}})", s[idx + len(marker):])
+assert next_m is not None, f"could not find end of CertCompressionZstd case in {p}"
+end_idx = idx + len(marker) + next_m.start()
+
+replacement = (
+    "case CertCompressionZstd:\n"
+    f"{indent}\tc.sendAlert(alertBadCertificate)\n"
+    f'{indent}\treturn nil, errors.New("tls: zstd certificate decompression is omitted in sing-box-lite")'
+)
+s = s[:idx] + replacement + s[end_idx:]
+
+with open(p, "w", encoding="utf-8") as f:
+    f.write(s)
+PY
+
+# 3) fswatch: replace watcher.go with zero-dependency no-op (drops fsnotify).
+vendor_copy_mod "github.com/sagernet/fswatch" ".vendor-lite/fswatch"
+cat > .vendor-lite/fswatch/watcher.go <<'EOF'
+package fswatch
+
+import (
+	"time"
+
+	"github.com/sagernet/sing/common/logger"
+)
+
+const DefaultWaitTimeout = 100 * time.Millisecond
+
+type Options struct {
+	Path        []string
+	Direct      bool
+	Callback    func(path string)
+	WaitTimeout time.Duration
+	Logger      logger.Logger
+}
+
+type Watcher struct{}
+
+func NewWatcher(_ Options) (*Watcher, error) {
+	return &Watcher{}, nil
+}
+
+func (w *Watcher) Start() error { return nil }
+func (w *Watcher) Close() error { return nil }
+EOF
+
+# 4) sing-tun: drop auto-redirect nftables/iptables & nfqueue while keeping UDPTun/InterfaceMonitor.
+vendor_copy_mod "github.com/sagernet/sing-tun" ".vendor-lite/sing-tun"
+rm -f .vendor-lite/sing-tun/redirect_*.go .vendor-lite/sing-tun/nfqueue_*.go
+cat > .vendor-lite/sing-tun/redirect_stub_lite.go <<'EOF'
+package tun
+
+import E "github.com/sagernet/sing/common/exceptions"
+
+const redirectRouteRulePriority = 9001
+
+func NewAutoRedirect(_ AutoRedirectOptions) (AutoRedirect, error) {
+	return nil, E.New("tun auto_redirect is omitted in sing-box-lite")
+}
+EOF
+
+echo "==> [12/12] Verified all sing-box-lite source & .vendor-lite patches"
 echo "✅ Pruned sing-box source tree at ${SRC_DIR}"

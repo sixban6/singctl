@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,8 +16,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ulikunitz/xz"
 	"singctl/internal/common/release"
 )
+
+type tarFixtureEntry struct {
+	Name, Linkname, Body string
+	Typeflag             byte
+}
 
 func makeTarGzArchive(t *testing.T, entries map[string]string) []byte {
 	t.Helper()
@@ -29,6 +36,41 @@ func makeTarGzArchive(t *testing.T, entries map[string]string) []byte {
 	}
 	_ = tw.Close()
 	_ = gw.Close()
+	return buf.Bytes()
+}
+
+func makeTarXzArchive(t *testing.T, entries []tarFixtureEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	xw, err := xz.NewWriter(&buf)
+	if err != nil {
+		t.Fatalf("xz.NewWriter: %v", err)
+	}
+	tw := tar.NewWriter(xw)
+	for _, e := range entries {
+		tf := e.Typeflag
+		if tf == 0 {
+			tf = tar.TypeReg
+		}
+		hdr := &tar.Header{Name: e.Name, Typeflag: tf, Mode: 0o755, Linkname: e.Linkname}
+		if tf == tar.TypeReg {
+			hdr.Size = int64(len(e.Body))
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("tar WriteHeader(%s): %v", e.Name, err)
+		}
+		if tf == tar.TypeReg && len(e.Body) > 0 {
+			if _, err := tw.Write([]byte(e.Body)); err != nil {
+				t.Fatalf("tar Write(%s): %v", e.Name, err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar Close: %v", err)
+	}
+	if err := xw.Close(); err != nil {
+		t.Fatalf("xz Close: %v", err)
+	}
 	return buf.Bytes()
 }
 
@@ -92,5 +134,71 @@ func TestRelease_TrustAnchorMirrorExtractAndValidation(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(destBin); string(got) != "binary-payload-12345" {
 		t.Fatalf("got=%q", got)
+	}
+}
+
+func TestRelease_TarXzStreamAndExtract(t *testing.T) {
+	xzArchive := makeTarXzArchive(t, []tarFixtureEntry{
+		{Name: "pkg/README.md", Body: "readme"},
+		{Name: "pkg/sing-box", Body: "xz-binary-payload-987654321"},
+		{Name: "pkg/tailscaled", Body: "ts-daemon-payload"},
+		{Name: "pkg/tailscale", Typeflag: tar.TypeSymlink, Linkname: "tailscaled"},
+	})
+	evilXz := makeTarXzArchive(t, []tarFixtureEntry{
+		{Name: "../../outside/evil", Body: "pwned"},
+	})
+
+	dir := t.TempDir()
+	destBin := filepath.Join(dir, "bin", "sing-box")
+	if err := release.ExtractBinaryStream(bytes.NewReader(xzArchive), "sing-box", destBin, 1024*1024); err != nil {
+		t.Fatalf("ExtractBinaryStream(.tar.xz): %v", err)
+	}
+	if got, err := os.ReadFile(destBin); err != nil || string(got) != "xz-binary-payload-987654321" {
+		t.Fatalf("extracted binary mismatch: got=%q err=%v", string(got), err)
+	}
+	if err := release.ExtractBinaryStream(bytes.NewReader(xzArchive), "sing-box", filepath.Join(dir, "too-big"), 8); err == nil {
+		t.Fatal("expected maxBytes limit error on .tar.xz stream")
+	}
+	if err := release.ExtractBinaryStream(bytes.NewReader(evilXz), "evil", filepath.Join(dir, "escape"), 1024); err == nil {
+		t.Fatal("expected Zip-Slip error on .tar.xz stream")
+	}
+	if err := release.ExtractBinaryStream(bytes.NewReader([]byte("not-a-valid-archive-stream")), "sing-box", filepath.Join(dir, "bad"), 1024); err == nil {
+		t.Fatal("expected unsupported magic header error on invalid stream")
+	}
+
+	var sawDaemon, sawSymlink bool
+	if err := release.WalkTarGzStream(bytes.NewReader(xzArchive), func(hdr *tar.Header, _ io.Reader) error {
+		switch filepath.Base(hdr.Name) {
+		case "tailscaled":
+			sawDaemon = true
+		case "tailscale":
+			sawSymlink = hdr.Typeflag == tar.TypeSymlink && hdr.Linkname == "tailscaled"
+		}
+		return nil
+	}); err != nil || !sawDaemon || !sawSymlink {
+		t.Fatalf("WalkTarGzStream(.tar.xz): err=%v sawDaemon=%v sawSymlink=%v", err, sawDaemon, sawSymlink)
+	}
+
+	for _, ext := range []string{".tar.xz", ".txz"} {
+		arcFile := filepath.Join(dir, "bundle"+ext)
+		outDir := filepath.Join(dir, "extracted-"+strings.TrimPrefix(ext, "."))
+		if err := os.WriteFile(arcFile, xzArchive, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := release.Extract(arcFile, outDir); err != nil {
+			t.Fatalf("Extract(%s): %v", ext, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(outDir, "pkg", "sing-box")); err != nil || string(got) != "xz-binary-payload-987654321" {
+			t.Fatalf("Extract(%s) file mismatch: got=%q err=%v", ext, string(got), err)
+		}
+		if lnk, err := os.Readlink(filepath.Join(outDir, "pkg", "tailscale")); err != nil || lnk != "tailscaled" {
+			t.Fatalf("Extract(%s) symlink mismatch: lnk=%q err=%v", ext, lnk, err)
+		}
+	}
+
+	evilFile := filepath.Join(dir, "evil.tar.xz")
+	_ = os.WriteFile(evilFile, evilXz, 0o600)
+	if err := release.Extract(evilFile, filepath.Join(dir, "evil-out")); err == nil {
+		t.Fatal("expected Zip-Slip error in Extract(.tar.xz)")
 	}
 }

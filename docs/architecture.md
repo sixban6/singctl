@@ -33,7 +33,7 @@
 
 - **`execx` & `proc`**：统一有界超时与 `WaitDelay` 子进程执行器、分离进程组属性、硬链接 PID 锁，以及基于 `syscall.Fstat` 校验 `S_IFIFO` 的安全就绪管道握手 `NotifyReadyPipe`（杜绝误关非 FIFO 文件描述符）。
 - **`fsx` & `sysinfo`**：随机临时文件 `WriteAtomic0600`、带离线预检与失败自动回滚的事务化落盘 `CommitVerified`、`AsyncSnapshotWriter`，以及 `IsOpenWrt` / `Statfs` / `MemInfo` / 本地 POSIX 时区校准。
-- **`release` & `netx`**：唯一信任锚直连 GitHub Release API + 镜像加速下载 + SHA256 强制校验 + 防 Zip-Slip 流式提取 `ExtractBinaryStream`；纯网卡/ECS 子网/DNS 解析与可注入公网 IP / GeoTag 探针。
+- **`release` & `netx`**：唯一信任锚直连 GitHub Release API + 镜像加速下载 + SHA256 强制校验 + 防 Zip-Slip 零 `/tmp` 流式提取 `ExtractBinaryStream`（原生魔数自动识别 `.tar.xz`/`.txz` 单滤镜 LZMA2 与 `.tar.gz`/`.tgz`）；纯网卡/ECS 子网/DNS 解析与可注入公网 IP / GeoTag 探针。
 - **`httpx`、`swrcache`、`cryptobak`、`redact`**：零反射泛型 HTTP Handler 与强制默认 `MaxBytesReader` 安全 JSON 解码、sync.Pool Gzip、泛型有界单飞缓存 `Bounded[T]`、PBKDF2+AES-256-GCM 灾备加密信封及零依赖订阅 URL 脱敏。
 
 ### 2.2 极薄宿主契约、声明式注册表与三阶段生命周期
@@ -72,7 +72,9 @@
    - WebUI `IdleScavenger` 在连续 `3 分钟` 无请求后单次执行 `GC + FreeOSMemory` 归还物理内存且持续静默零重复唤醒；`audit.Collector` 收紧至 `256` 条风险感知有界流环（高危/可疑 PCDN 流永不误淘汰）并放宽邻居表刷新周期。
 4. **`-tags lite` 小闪存精简发版矩阵与 `singbox-lite-latest` 滚动通道**：
    - 通过 `snapshot_lite.go` 与 `embed_lite.go` 剔除内嵌规则集快照与服务端 WebUI 静态资源，官方 GitHub Release 同步产出 `singctl-linux-{amd64,arm64}-lite.tar.gz`，`install.sh` 与 `updater` 自动识别匹配；
-   - 独立滚动 Prerelease 通道 `singbox-lite-latest`（`singbox-lite-release.yml` + `scripts/prune-singbox-lite.sh`）基于官方同版源码以 `with_quic,with_utls,with_clash_api` 深度裁剪服务端与桌面冗余依赖，并采用选择性热路径内联（`-gcflags="all=-l"` + 加密/转发包 `-l=4`）产出约 `17.7–19.4 MiB` 原生无 UPX 精简版 `sing-box`，低内存或小闪存（`< 120 MiB`）网关执行 `sb install/update` 时零配置自动流式 SHA256 验签直写安装（0 MB `/tmp` 归档落盘，未就绪时平滑回退 `SagerNet/sing-box`）。
+   - 独立滚动 Prerelease 通道 `singbox-lite-latest`（`singbox-lite-release.yml` + `scripts/prune-singbox-lite.sh` + `scripts/build-tiny-go-linker.py`）与 `tailscale-latest`（`tailscale-release.yml` + `scripts/prune-tailscale-lite.sh`）基于官方同版源码深度裁剪：
+     - `sing-box-lite` 保留 `with_quic,with_utls,with_clash_api`、TProxy/Mixed/Redirect/SOCKS/HTTP 及 5 大核心代理协议（VLESS Reality + uTLS、Hysteria2、Trojan、Shadowsocks/SS-2022、AnyTLS），移除 TUN 自动重定向/nfqueue/netns、VMess/TUIC、UPnP/gopacket、uTLS Zstd、`fswatch`/`sing-mux` 等冗余依赖，配合热路径 `-l=4` 选择性内联与 `.gopclntab` 链接器瘦身产出约 `14.2–15.6 MiB` 原生无 UPX ELF 与约 `3.4–4.0 MiB` `dict=8MiB` 单滤镜 LZMA2 流式 `.tar.xz` 包；
+     - `tailscale-latest` 移除 gVisor 用户态 `netstack`、内置 `nftables/iptables`（由 SingCtl 接管）、UPnP 与 `pprof`，完整保留 Linux 内核 `/dev/net/tun` + 内核 TUN TCP/UDP GRO 与 `debug prefs/netmap`，产出约 `10.9–12.1 MiB` 原生无 UPX 合体 ELF 与约 `2.8–3.3 MiB` `.tar.xz` 包；低内存或小闪存（`< 120 MiB`）网关自动优先拉取 `.tar.xz`（兼容回退 `.tar.gz`/`.tgz`）执行 0 MB `/tmp` 流式 SHA256 验签直写安装。
 
 ---
 

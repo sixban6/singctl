@@ -64,11 +64,12 @@ func SelectSingBoxLiteAsset(assets []releasepkg.Asset, goarch string) *releasepk
 	if archNorm != "amd64" && archNorm != "arm64" {
 		return nil
 	}
-	suffix := "-linux-" + archNorm + "-lite.tar.gz"
-	for i := range assets {
-		if lower := strings.ToLower(strings.TrimSpace(assets[i].Name)); strings.HasPrefix(lower, "sing-box-") && strings.HasSuffix(lower, suffix) {
-			if _, err := ParseSingBoxLiteAssetVersion(assets[i].Name); err == nil {
-				return &assets[i]
+	for _, suffix := range []string{"-linux-" + archNorm + "-lite.tar.xz", "-linux-" + archNorm + "-lite.tar.gz"} {
+		for i := range assets {
+			if lower := strings.ToLower(strings.TrimSpace(assets[i].Name)); strings.HasPrefix(lower, "sing-box-") && strings.HasSuffix(lower, suffix) {
+				if _, err := ParseSingBoxLiteAssetVersion(assets[i].Name); err == nil {
+					return &assets[i]
+				}
 			}
 		}
 	}
@@ -81,7 +82,7 @@ func ParseSingBoxLiteAssetVersion(assetName string) (string, error) {
 		return "", fmt.Errorf("invalid sing-box-lite asset prefix: %q", assetName)
 	}
 	suffixLen := 0
-	for _, sfx := range []string{"-linux-amd64-lite.tar.gz", "-linux-arm64-lite.tar.gz"} {
+	for _, sfx := range []string{"-linux-amd64-lite.tar.xz", "-linux-arm64-lite.tar.xz", "-linux-amd64-lite.tar.gz", "-linux-arm64-lite.tar.gz"} {
 		if strings.HasSuffix(lower, sfx) {
 			suffixLen = len(sfx)
 			break
@@ -163,7 +164,7 @@ func (sb *SingBox) shouldStreamDirectToTarget(targetPath string, asset *releasep
 		return false
 	}
 	lower := strings.ToLower(strings.TrimSpace(asset.Name))
-	if !strings.HasSuffix(lower, ".tar.gz") && !strings.HasSuffix(lower, ".tgz") {
+	if !strings.HasSuffix(lower, ".tar.xz") && !strings.HasSuffix(lower, ".txz") && !strings.HasSuffix(lower, ".tar.gz") && !strings.HasSuffix(lower, ".tgz") {
 		return false
 	}
 	if forceStream || sb.config.EffectiveLowMemory(sb.effectiveTotalRAMBytes()) {

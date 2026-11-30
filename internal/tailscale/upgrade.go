@@ -179,9 +179,14 @@ func readLogTail(path string, maxBytes int64) string {
 	}
 	return strings.TrimSpace(string(b))
 }
+func isTarXzArchiveName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasSuffix(lower, ".tar.xz") || strings.HasSuffix(lower, ".txz")
+}
 func SelectTailscaleAssetForArch(assetName, arch string) bool {
 	name, arch := strings.ToLower(strings.TrimSpace(assetName)), strings.ToLower(strings.TrimSpace(arch))
-	if arch == "" || !strings.Contains(name, "tailscale") || (!strings.HasSuffix(name, ".tgz") && !strings.HasSuffix(name, ".tar.gz")) {
+	if arch == "" || !strings.Contains(name, "tailscale") ||
+		(!strings.HasSuffix(name, ".tar.xz") && !strings.HasSuffix(name, ".txz") && !strings.HasSuffix(name, ".tgz") && !strings.HasSuffix(name, ".tar.gz")) {
 		return false
 	}
 	return strings.Contains(name, "_"+arch+".") || strings.Contains(name, "_"+arch+"_") || strings.Contains(name, "-"+arch+".") || strings.Contains(name, "-"+arch+"-")
@@ -222,9 +227,14 @@ func resolveTailscaleReleaseAsset(ctx context.Context, client *releasepkg.Client
 	}
 	var matched *releasepkg.Asset
 	if arch != "" {
-		for i := range info.Assets {
-			if SelectTailscaleAssetForArch(info.Assets[i].Name, arch) {
-				matched = &info.Assets[i]
+		for _, wantXZ := range []bool{true, false} {
+			for i := range info.Assets {
+				if SelectTailscaleAssetForArch(info.Assets[i].Name, arch) && isTarXzArchiveName(info.Assets[i].Name) == wantXZ {
+					matched = &info.Assets[i]
+					break
+				}
+			}
+			if matched != nil {
 				break
 			}
 		}
@@ -308,7 +318,11 @@ func (t *Tailscale) PreflightUpgrade(ctx context.Context, opts UpgradeOptions) (
 	}
 	est := max(matched.Size*5/2, 48<<20)
 	if isMinimal {
-		est = max(matched.Size*11/4, 16<<20)
+		if isTarXzArchiveName(matched.Name) {
+			est = max(matched.Size*9/2, 16<<20)
+		} else {
+			est = max(matched.Size*11/4, 16<<20)
+		}
 	}
 	pre.EstimatedInstallBytes, pre.RequiredFreeBytes = est, est+upgradeFlashSafetyMarginBytes
 	if flashErr != nil {

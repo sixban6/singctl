@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ulikunitz/xz"
 	"singctl/internal/config"
 )
 
@@ -121,6 +122,22 @@ func buildSingBoxTarGz(t *testing.T, entryPath, content string) ([]byte, string)
 	}
 	_ = tw.Close()
 	_ = gw.Close()
+	sum := sha256.Sum256(buf.Bytes())
+	return buf.Bytes(), hex.EncodeToString(sum[:])
+}
+func buildSingBoxTarXz(t *testing.T, entryPath, content string) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	xw, err := xz.NewWriter(&buf)
+	ok(t, err)
+	tw := tar.NewWriter(xw)
+	for _, f := range [][2]string{{entryPath, content}, {"LICENSE", "GPL-3.0\n"}} {
+		ok(t, tw.WriteHeader(&tar.Header{Name: f[0], Typeflag: tar.TypeReg, Mode: 0o755, Size: int64(len(f[1]))}))
+		_, err = tw.Write([]byte(f[1]))
+		ok(t, err)
+	}
+	ok(t, tw.Close())
+	ok(t, xw.Close())
 	sum := sha256.Sum256(buf.Bytes())
 	return buf.Bytes(), hex.EncodeToString(sum[:])
 }

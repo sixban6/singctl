@@ -1,4 +1,4 @@
-// 文件职责：守卫 sing-box-lite 客户端网关源码裁剪脚本与发布工作流门禁（无 UPX、保留全客户端协议与热路径内联、禁止重型依赖回归及体积上限门禁）。
+// 文件职责：守卫 sing-box-lite、tailscale 精简版源码裁剪脚本、Go 链接器瘦身工具与发布工作流门禁（无 UPX、5 协议收敛、零 gvisor 内核 TUN、.tar.xz 8MiB 字典流式归档、禁止重型依赖回归及体积上限门禁）。
 package test
 
 import (
@@ -9,6 +9,64 @@ import (
 	"strings"
 	"testing"
 )
+
+var forbiddenUPXCmdRe = regexp.MustCompile(`(?im)(^|[[:space:];|&])(upx[[:space:]]+(-|\"|\$)|apt-get[^\n]*\bupx\b|apt[^\n]*install[^\n]*\bupx\b)`)
+
+func TestTinyGoLinkerBuilderGuard(t *testing.T) {
+	root := repoRootDir(t)
+	scriptPath := filepath.Join(root, "scripts", "build-tiny-go-linker.py")
+
+	info, err := os.Stat(scriptPath)
+	if err != nil {
+		t.Fatalf("missing %s: %v", scriptPath, err)
+	}
+	if info.Mode()&0o111 == 0 {
+		t.Fatalf("%s must have executable permission bits, got mode %v", scriptPath, info.Mode())
+	}
+
+	syntaxCmd := exec.CommandContext(t.Context(), "python3", "-B", "-m", "py_compile", scriptPath)
+	syntaxCmd.Env = append(os.Environ(), "PYTHONPYCACHEPREFIX="+t.TempDir())
+	if out, err := syntaxCmd.CombinedOutput(); err != nil {
+		t.Fatalf("python3 -m py_compile %s failed: %v\n%s", scriptPath, err, string(out))
+	}
+
+	raw, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", scriptPath, err)
+	}
+	text := string(raw)
+	for _, tok := range []string{
+		"canonicalTinyFuncName",
+		`"runtime.gopanic"`,
+		`"runtime.X"`,
+		`"runtime.x"`,
+		`"reflect.x"`,
+		"-V=full",
+		"toolexec.sh",
+	} {
+		if !strings.Contains(text, tok) {
+			t.Errorf("scripts/build-tiny-go-linker.py missing required token %q", tok)
+		}
+	}
+
+	tmp := t.TempDir()
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "missing_args", args: nil},
+		{name: "missing_out_dir", args: []string{tmp}},
+		{name: "nonexistent_src", args: []string{filepath.Join(tmp, "no-such-dir"), filepath.Join(tmp, "out")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), "python3", append([]string{"-B", scriptPath}, tc.args...)...)
+			cmd.Env = append(os.Environ(), "PYTHONPYCACHEPREFIX="+tmp)
+			if out, err := cmd.CombinedOutput(); err == nil {
+				t.Fatalf("expected non-zero exit for %s, succeeded with:\n%s", tc.name, string(out))
+			}
+		})
+	}
+}
 
 func TestSingBoxLitePruneScriptAndWorkflowGuards(t *testing.T) {
 	root := repoRootDir(t)
@@ -41,23 +99,37 @@ func TestSingBoxLitePruneScriptAndWorkflowGuards(t *testing.T) {
 		"http.RegisterInbound",
 		"direct.RegisterInbound",
 		"vless.RegisterOutbound",
-		"vmess.RegisterOutbound",
 		"trojan.RegisterOutbound",
 		"shadowsocks.RegisterOutbound",
 		"anytls.RegisterOutbound",
 		"hysteria2.RegisterOutbound",
-		"tuic.RegisterOutbound",
 		"group.RegisterSelector",
 		"group.RegisterURLTest",
 		"noopAPIService",
 		"C.TypeAPI",
 		"reality-keypair",
-		"netns-holder",
 		"render_lite.go",
+		".vendor-lite/sing-quic",
+		".vendor-lite/utls",
+		".vendor-lite/fswatch",
+		".vendor-lite/sing-tun",
 	}
 	for _, tok := range requiredScriptTokens {
 		if !strings.Contains(scriptText, tok) {
 			t.Errorf("scripts/prune-singbox-lite.sh missing required token %q", tok)
+		}
+	}
+
+	forbiddenScriptTokens := []string{
+		"vmess.RegisterOutbound",
+		"tuic.RegisterOutbound",
+		"registerOOMKillerService",
+		"quic.RegisterTransport",
+		"quic.RegisterHTTP3Transport",
+	}
+	for _, tok := range forbiddenScriptTokens {
+		if strings.Contains(scriptText, tok) {
+			t.Errorf("scripts/prune-singbox-lite.sh must NOT register removed component %q", tok)
 		}
 	}
 
@@ -68,19 +140,24 @@ func TestSingBoxLitePruneScriptAndWorkflowGuards(t *testing.T) {
 	}
 	wfText := string(wfRaw)
 
-	upxCmdRe := regexp.MustCompile(`(?im)(^|[[:space:];|&])(upx[[:space:]]+(-|\"|\$)|apt-get[^\n]*\bupx\b|apt[^\n]*install[^\n]*\bupx\b)`)
-	if m := upxCmdRe.FindString(wfText); m != "" {
+	if m := forbiddenUPXCmdRe.FindString(wfText); m != "" {
 		t.Errorf("singbox-lite-release.yml must NOT invoke UPX compression, matched %q", m)
+	}
+	if strings.Contains(wfText, "--x86") || strings.Contains(wfText, "--arm64") {
+		t.Errorf("singbox-lite-release.yml must NOT enable XZ BCJ filters (--x86/--arm64) incompatible with pure-Go ulikunitz/xz")
 	}
 
 	requiredWorkflowTokens := []string{
 		"scripts/prune-singbox-lite.sh",
+		"scripts/build-tiny-go-linker.py",
+		`-toolexec=`,
 		`-gcflags="all=-l"`,
 		`crypto/...=-l=4`,
 		`github.com/sagernet/quic-go/...=-l=4`,
 		`github.com/sagernet/sing/common/bufio=-l=4`,
 		`github.com/sagernet/sing-shadowsocks2/...=-l=4`,
-		`github.com/sagernet/sing-vmess/...=-l=4`,
+		`XZ_OPT="--lzma2=preset=9e,dict=8MiB"`,
+		"-lite.tar.xz",
 		"google.golang.org/grpc",
 		"google.golang.org/protobuf",
 		"github.com/godbus/dbus/v5",
@@ -89,6 +166,12 @@ func TestSingBoxLitePruneScriptAndWorkflowGuards(t *testing.T) {
 		"net/http/pprof",
 		"runtime/pprof",
 		"archive/zip",
+		"github.com/huin/goupnp",
+		"github.com/klauspost/compress",
+		"github.com/fsnotify/fsnotify",
+		"github.com/sagernet/nftables",
+		"github.com/florianl/go-nfqueue",
+		"github.com/hashicorp/yamux",
 		"ELF_BYTES",
 		"TestSingBoxRealConfigMatrixCompat",
 		"/proxies",
@@ -101,12 +184,118 @@ func TestSingBoxLitePruneScriptAndWorkflowGuards(t *testing.T) {
 		}
 	}
 
-	// Verify ELF size gate mentions both amd64 and arm64 limits.
-	if !regexp.MustCompile(`(?s)amd64.*22020096|22020096.*amd64`).MatchString(wfText) {
-		t.Errorf("singbox-lite-release.yml missing amd64 hard ELF size gate (22020096 bytes)")
+	// Verify tightened ELF size gates for both amd64 (16.5 MiB) and arm64 (15.0 MiB).
+	if !regexp.MustCompile(`(?s)amd64.*17301504|17301504.*amd64`).MatchString(wfText) {
+		t.Errorf("singbox-lite-release.yml missing amd64 hard ELF size gate (17301504 bytes)")
 	}
-	if !regexp.MustCompile(`(?s)arm64.*20447232|20447232.*arm64`).MatchString(wfText) {
-		t.Errorf("singbox-lite-release.yml missing arm64 hard ELF size gate (20447232 bytes)")
+	if !regexp.MustCompile(`(?s)arm64.*15728640|15728640.*arm64`).MatchString(wfText) {
+		t.Errorf("singbox-lite-release.yml missing arm64 hard ELF size gate (15728640 bytes)")
+	}
+}
+
+func TestTailscaleLitePruneScriptAndWorkflowGuards(t *testing.T) {
+	root := repoRootDir(t)
+	scriptPath := filepath.Join(root, "scripts", "prune-tailscale-lite.sh")
+
+	info, err := os.Stat(scriptPath)
+	if err != nil {
+		t.Fatalf("missing %s: %v", scriptPath, err)
+	}
+	if info.Mode()&0o111 == 0 {
+		t.Fatalf("%s must have executable permission bits, got mode %v", scriptPath, info.Mode())
+	}
+
+	syntaxCmd := exec.CommandContext(t.Context(), "bash", "-n", scriptPath)
+	if out, err := syntaxCmd.CombinedOutput(); err != nil {
+		t.Fatalf("bash -n %s failed: %v\n%s", scriptPath, err, string(out))
+	}
+
+	scriptRaw, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", scriptPath, err)
+	}
+	scriptText := string(scriptRaw)
+	for _, tok := range []string{
+		"wgengine/netstack/gro",
+		"net/tstun/wrap_linux.go",
+		"probeTCPGRO",
+		"util/linuxfw/netfilter_stub.go",
+		"type NetfilterRunner = *FakeNetfilterRunner",
+		"cmd/tailscale/cli/debug_lite.go",
+		"current-netmap",
+	} {
+		if !strings.Contains(scriptText, tok) {
+			t.Errorf("scripts/prune-tailscale-lite.sh missing required token %q", tok)
+		}
+	}
+
+	emptyDir := t.TempDir()
+	canary := filepath.Join(emptyDir, "canary.txt")
+	if err := os.WriteFile(canary, []byte("keep-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "missing_arg", args: nil},
+		{name: "nonexistent_dir", args: []string{filepath.Join(emptyDir, "missing")}},
+		{name: "not_tailscale_repo", args: []string{emptyDir}},
+	} {
+		t.Run("ts_invalid_"+tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), scriptPath, tc.args...)
+			if out, err := cmd.CombinedOutput(); err == nil {
+				t.Fatalf("expected non-zero exit for %s, succeeded with:\n%s", tc.name, string(out))
+			}
+		})
+	}
+	if got, err := os.ReadFile(canary); err != nil || string(got) != "keep-me" {
+		t.Fatalf("canary file modified: err=%v got=%q", err, string(got))
+	}
+
+	wfPath := filepath.Join(root, ".github", "workflows", "tailscale-release.yml")
+	wfRaw, err := os.ReadFile(wfPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", wfPath, err)
+	}
+	wfText := string(wfRaw)
+
+	if m := forbiddenUPXCmdRe.FindString(wfText); m != "" {
+		t.Errorf("tailscale-release.yml must NOT invoke UPX compression, matched %q", m)
+	}
+	if strings.Contains(wfText, "--x86") || strings.Contains(wfText, "--arm64") {
+		t.Errorf("tailscale-release.yml must NOT enable XZ BCJ filters (--x86/--arm64)")
+	}
+
+	for _, tok := range []string{
+		"scripts/prune-tailscale-lite.sh",
+		"scripts/build-tiny-go-linker.py",
+		`-toolexec=`,
+		`-gcflags="all=-l"`,
+		`crypto/...=-l=4`,
+		`golang.org/x/crypto/...=-l=4`,
+		`github.com/tailscale/wireguard-go/...=-l=4`,
+		`tailscale.com/wgengine/magicsock/...=-l=4`,
+		`XZ_OPT="--lzma2=preset=9e,dict=8MiB"`,
+		".tar.xz",
+		"gvisor.dev/gvisor",
+		"github.com/huin/goupnp",
+		"net/http/pprof",
+		"runtime/pprof",
+		"github.com/google/nftables",
+		"github.com/coreos/go-iptables",
+		"ELF_BYTES",
+	} {
+		if !strings.Contains(wfText, tok) {
+			t.Errorf("tailscale-release.yml missing required token %q", tok)
+		}
+	}
+
+	if !regexp.MustCompile(`(?s)amd64.*14155776|14155776.*amd64`).MatchString(wfText) {
+		t.Errorf("tailscale-release.yml missing amd64 hard ELF size gate (14155776 bytes)")
+	}
+	if !regexp.MustCompile(`(?s)arm64.*12897484|12897484.*arm64`).MatchString(wfText) {
+		t.Errorf("tailscale-release.yml missing arm64 hard ELF size gate (12897484 bytes)")
 	}
 }
 

@@ -20,7 +20,7 @@
 使用 Tailscale 官方二进制，功能最完整，**优先选择此模式**。
 
 > **📦 安装包来源说明**：singctl 直接从本仓库独立发布的 [`tailscale-latest`](https://github.com/sixban6/singctl/releases/tag/tailscale-latest) Prerelease 通道拉取预编译产物（每 12 小时巡检官方稳定版，仅在上游发布新版时触发按需编译）：
-> - **AMD64 / ARM64 双架构统一精简合体包**（`tailscale_<ver>_amd64.tgz`、`tailscale_<ver>_arm64.tgz`）：基于同版本 Tailscale 官方源码使用 `featuretags --min` 裁剪桌面冗余模块并启用 `ts_include_cli` 合体构建（`tailscale -> tailscaled` 软链接，仅 `-trimpath -s -w` 剥离符号表，**未 UPX 加壳**），同时保留 `sdnotify`、`netstack`、`gro`、子网路由与 Exit Node 能力，兼顾极小体积与 VPS/OpenWrt 低匿名内存驻留；
+> - **AMD64 / ARM64 双架构深度精简合体包**（优先拉取 `dict=8MiB` 单滤镜 LZMA2 流式归档 `tailscale_<ver>_amd64.tar.xz` / `tailscale_<ver>_arm64.tar.xz`，兼容回退 `.tgz`）：基于同版本 Tailscale 官方源码使用 `featuretags --min` 与 `scripts/prune-tailscale-lite.sh` 深度裁剪并启用 `ts_include_cli` 合体构建（`tailscale -> tailscaled` 软链接），移除 gVisor 用户态 `netstack`、内置 `nftables/iptables`（防火墙由 SingCtl 统一接管）、`UPnP`/`pprof` 与冗余 CLI 子命令，**完整保留 Linux 内核 `/dev/net/tun`、内核 TUN TCP/UDP GRO、子网路由、Exit Node、DISCO/NAT 穿透、`sdnotify` 及 `debug prefs/netmap`**；结合热路径选择性内联与 `.gopclntab` 链接器瘦身（**未 UPX 加壳**），将解压 ELF 压缩至约 `12.1 MiB` (amd64) / `10.9 MiB` (arm64)、下载包降至约 `3.3 MiB` / `2.8 MiB`，同时保持低匿名内存驻留；
 > - 发布附带官方 GitHub SHA256 digest 与 `checksums.txt` 双重强校验（当首次发布尚未就绪时可自动平滑回退旧渠道）。
 
 默认情况下无需配置 `tailscale` 字段，只有在需要授权密钥（`auth_key`）时才配置：

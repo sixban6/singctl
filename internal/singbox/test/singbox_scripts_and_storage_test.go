@@ -496,3 +496,78 @@ func TestSingBoxLite_PolicyAssetsInstallAnd404Fallback(t *testing.T) {
 	eU3 := mkSB().Update()
 	chk(t, string(b) == "upstream-1.14.5" && eU1 == nil && eU2 == nil && eU3 == nil && dlHits.Load() == 1, "404 fallback/update")
 }
+
+func TestSingBoxLite_TarXzPreferenceAndStreamInstall(t *testing.T) {
+	mixedAssets := []releasepkg.Asset{
+		{Name: "checksums.txt"},
+		{Name: "sing-box-1.14.6-linux-amd64-lite.tar.gz"},
+		{Name: "sing-box-1.14.6-linux-amd64-lite.tar.xz"},
+		{Name: "sing-box-1.14.6-linux-arm64-lite.tar.gz"},
+		{Name: "sing-box-1.14.6-linux-arm64-lite.tar.xz"},
+	}
+	if got := singbox.SelectSingBoxLiteAsset(mixedAssets, "amd64"); got == nil || got.Name != "sing-box-1.14.6-linux-amd64-lite.tar.xz" {
+		t.Fatalf("expected .tar.xz preferred for amd64, got %+v", got)
+	}
+	if got := singbox.SelectSingBoxLiteAsset(mixedAssets, "arm64"); got == nil || got.Name != "sing-box-1.14.6-linux-arm64-lite.tar.xz" {
+		t.Fatalf("expected .tar.xz preferred for arm64, got %+v", got)
+	}
+	gzOnly := []releasepkg.Asset{{Name: "sing-box-1.14.6-linux-amd64-lite.tar.gz"}}
+	if got := singbox.SelectSingBoxLiteAsset(gzOnly, "amd64"); got == nil || got.Name != "sing-box-1.14.6-linux-amd64-lite.tar.gz" {
+		t.Fatalf("expected .tar.gz fallback, got %+v", got)
+	}
+
+	for nm, want := range map[string]string{
+		"sing-box-1.14.6-linux-amd64-lite.tar.xz":     "1.14.6",
+		"sing-box-1.15.0-rc.1-linux-arm64-lite.tar.xz": "1.15.0-rc.1",
+	} {
+		got, err := singbox.ParseSingBoxLiteAssetVersion(nm)
+		chk(t, err == nil && got == want, "ParseVersion(%s)=%q,%v want %q", nm, got, err, want)
+	}
+	for _, bad := range []string{
+		"sing-box-1.14.6-linux-amd64.tar.xz",
+		"sing-box-../1.14.6-linux-amd64-lite.tar.xz",
+		"sing-box-1.14.6;id-linux-arm64-lite.tar.xz",
+	} {
+		if _, err := singbox.ParseSingBoxLiteAssetVersion(bad); err == nil {
+			t.Fatalf("expected ParseSingBoxLiteAssetVersion(%q) to fail", bad)
+		}
+	}
+
+	xzArc, xzSHA := buildSingBoxTarXz(t, "sing-box-1.14.6-linux-arm64-lite/sing-box", "sing-box-xz-v1.14.6")
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/" + constant.GitHubRepo + "/releases/tags/" + constant.SingBoxLiteReleaseTag:
+			_ = json.NewEncoder(w).Encode(releasepkg.Info{
+				TagName: constant.SingBoxLiteReleaseTag,
+				Assets: []releasepkg.Asset{
+					{Name: "sing-box-1.14.6-linux-arm64-lite.tar.gz", Size: 9999, BrowserDownloadURL: srvURL + "/dl/old.tar.gz"},
+					{Name: "sing-box-1.14.6-linux-arm64-lite.tar.xz", Size: int64(len(xzArc)), Digest: "sha256:" + xzSHA, BrowserDownloadURL: srvURL + "/dl/lite.tar.xz"},
+				},
+			})
+		case "/dl/lite.tar.xz":
+			_, _ = w.Write(xzArc)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	root := t.TempDir()
+	targetBin := filepath.Join(root, "usr", "bin", "sing-box")
+	isLite, directFirst := true, true
+	const mib = 1024 * 1024
+	sb := singbox.NewWithDeps(&config.Config{}, singbox.InstallDeps{
+		GOOS: "linux", GOARCH: "arm64", IsLiteBinary: &isLite,
+		ReadTotalRAMBytes: func() uint64 { return 256 * mib },
+		StatDiskSpace:     func(string) (sysinfo.DiskSpace, error) { return sysinfo.DiskSpace{AvailBytes: 40 * mib}, nil },
+		Getenv:            func(string) string { return "" },
+		TargetPath:        targetBin, TempDir: filepath.Join(root, "tmp"),
+		CurrentVersionFn:  func() (string, error) { return "1.14.4", nil },
+		APIBase: srv.URL, DLBase: srv.URL, HTTPClient: srv.Client(), DirectFirst: &directFirst,
+	})
+	ok(t, sb.Install())
+	got, err := os.ReadFile(targetBin)
+	chk(t, err == nil && string(got) == "sing-box-xz-v1.14.6", "xz stream install mismatch: got=%q err=%v", string(got), err)
+}

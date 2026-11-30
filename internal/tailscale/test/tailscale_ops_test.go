@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ulikunitz/xz"
 	releasepkg "singctl/internal/common/release"
 	"singctl/internal/config"
 	"singctl/internal/constant"
@@ -493,5 +494,123 @@ func TestTunRepair_And_UpgradePreflightAndStage(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(badDir, tailscale.StagedTailscaledName), []byte(fmt.Sprintf(fakeCombinedBinaryScript, "1.104.7", "1.104.7")), 0755)
 	if ver, err := tailscale.VerifyStagedBinaries(t.Context(), badDir, true); err != nil || ver != "1.104.7" {
 		t.Fatalf("VerifyStagedBinaries: %q %v", ver, err)
+	}
+}
+
+func buildTestTarXz(t *testing.T, entries []testTarEntry) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	xw, err := xz.NewWriter(&buf)
+	testkit.AssertNoErr(t, err)
+	tw := tar.NewWriter(xw)
+	for _, e := range entries {
+		mode, tf := e.Mode, e.Typeflag
+		if mode == 0 {
+			mode = 0o755
+		}
+		if tf == 0 {
+			tf = tar.TypeReg
+		}
+		hdr := &tar.Header{Name: e.Name, Typeflag: tf, Mode: mode, Linkname: e.Linkname}
+		if tf == tar.TypeReg {
+			hdr.Size = int64(len(e.Body))
+		}
+		testkit.AssertNoErr(t, tw.WriteHeader(hdr))
+		if len(e.Body) > 0 && tf == tar.TypeReg {
+			if _, err := tw.Write(e.Body); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	testkit.AssertNoErr(t, tw.Close())
+	testkit.AssertNoErr(t, xw.Close())
+	sum := sha256.Sum256(buf.Bytes())
+	return buf.Bytes(), hex.EncodeToString(sum[:])
+}
+
+func TestTailscale_TarXzPreferencePreflightAndStreamStage(t *testing.T) {
+	for _, tc := range []struct {
+		name, arch string
+		want       bool
+	}{
+		{"tailscale_1.104.7_amd64.tar.xz", "amd64", true},
+		{"tailscale_1.104.7_arm64.txz", "arm64", true},
+		{"tailscale_1.104.7_arm64.tar.xz", "amd64", false},
+		{"tailscale_1.104.7_amd64.tgz", "amd64", true},
+		{"tailscale_1.104.7_amd64.zip", "amd64", false},
+	} {
+		if got := tailscale.SelectTailscaleAssetForArch(tc.name, tc.arch); got != tc.want {
+			t.Fatalf("SelectTailscaleAssetForArch(%q, %q) = %v, want %v", tc.name, tc.arch, got, tc.want)
+		}
+	}
+
+	xzComb, xzSum := buildTestTarXz(t, []testTarEntry{
+		{Name: "tailscale_1.104.7_amd64/tailscaled", Body: []byte("ts-xz-combined-elf")},
+		{Name: "tailscale_1.104.7_amd64/tailscale", Typeflag: tar.TypeSymlink, Linkname: "tailscaled", Mode: 0o777},
+	})
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/" + constant.GitHubRepo + "/releases/tags/tailscale-latest":
+			_ = json.NewEncoder(w).Encode(releasepkg.Info{
+				TagName: "tailscale-latest",
+				Assets: []releasepkg.Asset{
+					{Name: "tailscale_1.104.7_amd64.tgz", Size: 7 << 20, Digest: "sha256:" + strings.Repeat("b", 64), BrowserDownloadURL: srvURL + "/old.tgz"},
+					{Name: "tailscale_1.104.7_amd64.tar.xz", Size: 3400 * 1024, Digest: "sha256:" + xzSum, BrowserDownloadURL: srvURL + "/new.tar.xz"},
+				},
+			})
+		case "/new.tar.xz":
+			_, _ = w.Write(xzComb)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	dir := t.TempDir()
+	sbin, initF := filepath.Join(dir, "sbin"), filepath.Join(dir, "init")
+	_ = os.MkdirAll(sbin, 0o755)
+	_ = os.WriteFile(filepath.Join(sbin, "tailscaled"), []byte(fmt.Sprintf(fakeCombinedBinaryScript, "1.100.0", "1.100.0")), 0o755)
+	_ = os.Symlink("tailscaled", filepath.Join(sbin, "tailscale"))
+	_ = os.WriteFile(initF, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+
+	relCli := &releasepkg.Client{APIBase: srv.URL, DLBase: srv.URL, HTTP: srv.Client(), DirectFirst: true}
+	ts := tailscale.New("", &config.TailscaleConfig{})
+	paths := tailscale.UpgradePaths{InstallDir: sbin, InitScript: initF, StateFile: filepath.Join(dir, "state"), LogFile: filepath.Join(dir, "log"), LockFile: filepath.Join(dir, "lock"), SocketPath: filepath.Join(dir, "s.sock")}
+
+	// 3400 KiB .tar.xz -> est = max(3400KiB*9/2, 16MiB) = 16MiB, required = 20MiB.
+	preLow, err := ts.PreflightUpgrade(t.Context(), tailscale.UpgradeOptions{
+		Paths: paths, ArchOverride: "amd64", InitSystemOverride: "procd",
+		LinuxCheck: func() bool { return true }, ReleaseClient: relCli,
+		StatfsFn:  func(string) (uint64, error) { return 12 << 20, nil },
+		MemInfoFn: func() (uint64, uint64) { return 64 << 20, 0 },
+	})
+	testkit.AssertNoErr(t, err)
+	if preLow.AssetName != "tailscale_1.104.7_amd64.tar.xz" || preLow.CanProceed || len(preLow.BlockedReasons) == 0 {
+		t.Fatalf("expected .tar.xz selected and 12MiB flash blocked, got %+v", preLow)
+	}
+
+	preBig, err := ts.PreflightUpgrade(t.Context(), tailscale.UpgradeOptions{
+		Paths: paths, ArchOverride: "amd64", InitSystemOverride: "procd",
+		LinuxCheck: func() bool { return true }, ReleaseClient: relCli,
+		StatfsFn:  func(string) (uint64, error) { return 32 << 20, nil },
+		MemInfoFn: func() (uint64, uint64) { return 64 << 20, 0 },
+	})
+	testkit.AssertNoErr(t, err)
+	if preBig.AssetName != "tailscale_1.104.7_amd64.tar.xz" || !preBig.CanProceed || preBig.RequiredFreeBytes < (20<<20) {
+		t.Fatalf("expected .tar.xz preflight pass with >=20MiB required, got %+v", preBig)
+	}
+
+	stageDir := t.TempDir()
+	comb, shaOK, viaMir, err := tailscale.StreamStageTailscaleArchive(t.Context(), relCli, releasepkg.Asset{
+		Name: "tailscale_1.104.7_amd64.tar.xz", BrowserDownloadURL: srv.URL + "/new.tar.xz",
+		Size: int64(len(xzComb)), Digest: "sha256:" + xzSum,
+	}, stageDir)
+	if err != nil || !comb || !shaOK || viaMir {
+		t.Fatalf("StreamStageTailscaleArchive(.tar.xz): comb=%v shaOK=%v viaMir=%v err=%v", comb, shaOK, viaMir, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(stageDir, tailscale.StagedTailscaledName)); err != nil || string(got) != "ts-xz-combined-elf" {
+		t.Fatalf("staged .tar.xz payload mismatch: got=%q err=%v", string(got), err)
 	}
 }
