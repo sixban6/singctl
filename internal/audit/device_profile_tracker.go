@@ -40,8 +40,10 @@ func (c *Collector) SetProfileHistoryPathForTest(path string, maxBytes int) {
 	if maxBytes > 0 {
 		c.profileHistoryMaxBytes = maxBytes
 	}
-	c.cachedHistory, c.cachedHistoryFp, c.historyDirty = nil, "", false
+	c.cachedHistory, c.cachedHistoryFp, c.cachedHistoryBytes, c.historyDirty = nil, "", 0, false
 	c.historyDirtyNewMins, c.lastHistorySavedUnix, c.lastHistoryDate = 0, 0, ""
+	c.lastProfileEnvStatMono, c.cachedHistDigest = time.Time{}, nil
+	c.profileSeq++
 }
 
 func (c *Collector) FlushProfileHistory() {
@@ -81,40 +83,51 @@ func advanceBitsetEpoch(epoch *int64, bits *[profileBitsetWords]uint64, targetMi
 	*epoch = targetMin
 }
 
-func advanceHourRing(hourEpoch *int64, targetMin int64, clearSlot func(slot int)) {
-	curHour := targetMin / 60
+func localHourEpoch(t time.Time) int64 {
+	_, off := t.Zone()
+	return (t.Unix() + int64(off)) / 3600
+}
+
+func advanceHourRing(hourEpoch *int64, curLocalHour int64, clearSlot func(slot int)) {
 	if *hourEpoch == 0 {
-		*hourEpoch = curHour
+		*hourEpoch = curLocalHour
 		return
 	}
-	if curHour <= *hourEpoch {
+	if curLocalHour == *hourEpoch {
 		return
 	}
-	if curHour-*hourEpoch >= 24 {
+	if curLocalHour < *hourEpoch {
+		for s := range 24 {
+			clearSlot(s)
+		}
+		*hourEpoch = curLocalHour
+		return
+	}
+	if curLocalHour-*hourEpoch >= 24 {
 		for s := range 24 {
 			clearSlot(s)
 		}
 	} else {
-		for h := *hourEpoch + 1; h <= curHour; h++ {
+		for h := *hourEpoch + 1; h <= curLocalHour; h++ {
 			clearSlot(((int(h) % 24) + 24) % 24)
 		}
 	}
-	*hourEpoch = curHour
+	*hourEpoch = curLocalHour
 }
 
-func advanceAppHourBuckets(app *persistedAppBitset, targetMin int64) {
-	advanceHourRing(&app.HourEpoch, targetMin, func(s int) {
+func advanceAppHourBuckets(app *persistedAppBitset, curLocalHour int64) {
+	advanceHourRing(&app.HourEpoch, curLocalHour, func(s int) {
 		app.HourlyUpBytes[s], app.HourlyDownBytes[s] = 0, 0
 		app.HourlyProxyBytes[s], app.HourlyDirectBytes[s] = 0, 0
 		app.HourlyBgMins[s] = 0
 	})
 }
 
-func advanceDeviceHourBuckets(dev *persistedDeviceProfile, targetMin int64) {
+func advanceDeviceHourBuckets(dev *persistedDeviceProfile, targetMin, curLocalHour int64) {
 	if dev.EpochMinute == 0 {
 		dev.EpochMinute = targetMin
 	}
-	advanceHourRing(&dev.HourEpoch, targetMin, func(s int) {
+	advanceHourRing(&dev.HourEpoch, curLocalHour, func(s int) {
 		dev.HourlyActiveMins[s], dev.HourlyKB[s] = 0, 0
 		dev.HourlyProxyBytes[s], dev.HourlyDirectBytes[s] = 0, 0
 		dev.HourlyShadowUpBytes[s], dev.HourlyShadowDownBytes[s] = 0, 0
@@ -148,11 +161,15 @@ func evaluateForegroundGate(cat AppCategory, isInfra bool, up, down int64, newCo
 
 func (c *Collector) loadProfileHistoryLocked(now time.Time) *persistedProfileHistory {
 	path := c.profileHistoryPath
+	var fp string
+	var sz int
 	if path != "" {
-		fp := auditFileFingerprint(path)
+		fp, sz = auditFileFingerprintWithSize(path)
 		if c.cachedHistory != nil && c.cachedHistoryFp == fp {
+			c.cachedHistoryBytes = sz
 			if pruneExpiredProfileDays(c.cachedHistory, now) {
 				c.historyDirty = true
+				c.profileSeq++
 			}
 			return c.cachedHistory
 		}
@@ -177,7 +194,11 @@ func (c *Collector) loadProfileHistoryLocked(now time.Time) *persistedProfileHis
 		}
 	}
 	pruneExpiredProfileDays(hist, now)
-	c.cachedHistory, c.cachedHistoryFp = hist, auditFileFingerprint(path)
+	if path != "" {
+		fp, sz = auditFileFingerprintWithSize(path)
+	}
+	c.cachedHistory, c.cachedHistoryFp, c.cachedHistoryBytes = hist, fp, sz
+	c.profileSeq++
 	return hist
 }
 
@@ -400,7 +421,7 @@ func (c *Collector) recordProfileSamplesLocked(state *persistedAuditState, sampl
 	if state == nil || len(samples) == 0 {
 		return false
 	}
-	nowUnix, curMin, todayStr, hour := now.Unix(), now.Unix()/60, now.Format("2006-01-02"), now.Hour()
+	nowUnix, curMin, curLocalHour, todayStr, hour := now.Unix(), now.Unix()/60, localHourEpoch(now), now.Format("2006-01-02"), now.Hour()
 	minOfDay := int16(hour*60 + now.Minute())
 	hist := c.loadProfileHistoryLocked(now)
 	if c.lastHistoryDate != "" && c.lastHistoryDate != todayStr {
@@ -420,7 +441,7 @@ func (c *Collector) recordProfileSamplesLocked(state *persistedAuditState, sampl
 
 	for _, s := range samples {
 		devKey, devProf := getOrCreateDeviceProfileLocked(state, s.DeviceIP, s.DeviceName, s.DeviceMAC, devDir, nowUnix)
-		advanceDeviceHourBuckets(devProf, curMin)
+		advanceDeviceHourBuckets(devProf, curMin, curLocalHour)
 		_, histDev := getOrCreateDailyDeviceLocked(todaySnap, s.DeviceIP, devProf.DeviceName, devProf.DeviceMAC, devProf.DeviceRole)
 
 		totalDelta := s.DeltaUp + s.DeltaDown
@@ -467,7 +488,7 @@ func (c *Collector) recordProfileSamplesLocked(state *persistedAuditState, sampl
 		}
 		appEntry.Category, appEntry.IsInfra = cat.Category, cat.IsInfra
 		advanceBitsetEpoch(&appEntry.EpochMinute, &appEntry.Bits, curMin)
-		advanceAppHourBuckets(appEntry, curMin)
+		advanceAppHourBuckets(appEntry, curLocalHour)
 
 		if appEntry.curBucketMin != curMin {
 			appEntry.curBucketMin, appEntry.curUpBytes, appEntry.curDownBytes, appEntry.curNewConns, appEntry.curMinCV = curMin, 0, 0, 0, 0
@@ -651,15 +672,17 @@ func (c *Collector) flushProfileHistoryLocked(now time.Time) {
 	for _, snap := range hist.Days {
 		trimDailySnapshot(snap, maxDevs, maxApps)
 	}
-	payload := marshalCappedProfileHistory(hist, now.Format("2006-01-02"), cmp.Or(c.profileHistoryMaxBytes, 128<<10))
+	payload := marshalCappedProfileHistory(hist, now.Format("2006-01-02"), cmp.Or(c.profileHistoryMaxBytes, DefaultProfileHistoryMaxBytes))
 	if len(payload) == 0 {
 		return
 	}
 	if dir := filepath.Dir(c.profileHistoryPath); os.MkdirAll(dir, 0755) == nil {
 		_ = fsx.WriteAtomic0600(c.profileHistoryPath, payload)
 	}
-	c.cachedHistory, c.cachedHistoryFp = hist, auditFileFingerprint(c.profileHistoryPath)
+	fp, sz := auditFileFingerprintWithSize(c.profileHistoryPath)
+	c.cachedHistory, c.cachedHistoryFp, c.cachedHistoryBytes = hist, fp, cmp.Or(sz, len(payload))
 	c.historyDirty, c.historyDirtyNewMins, c.lastHistorySavedUnix = false, 0, now.Unix()
+	c.profileSeq++
 }
 
 func trimTopKMap[V comparable](m map[string]V, limit int, cmpDesc func(kA string, vA V, kB string, vB V) int) (map[string]V, bool) {
@@ -746,7 +769,7 @@ func marshalCappedProfileHistory(hist *persistedProfileHistory, todayStr string,
 	if err != nil || maxBytes <= 0 || len(encoded) <= maxBytes {
 		return encoded
 	}
-	for range 256 {
+	for range 512 {
 		if len(encoded) <= maxBytes || !evictOneProfileItem(hist, todayStr) {
 			break
 		}
@@ -829,9 +852,10 @@ func (c *Collector) ReclassifyProfiles() int {
 				}
 			}
 			dstApp.DownloadBytes += bytesVal
-			curHour := ((int(now.Unix()/3600) % 24) + 24) % 24
+			curHour := now.Hour()
+			curLocalHour := localHourEpoch(now)
 			if dstApp.HourEpoch == 0 {
-				dstApp.HourEpoch = now.Unix() / 3600
+				dstApp.HourEpoch = curLocalHour
 			}
 			dstApp.HourlyDownBytes[curHour] += bytesVal
 			recordAppTargetBytes(&dstApp.TargetBytes, target, bytesVal)
@@ -850,6 +874,7 @@ func (c *Collector) ReclassifyProfiles() int {
 	}
 	if reclassified > 0 {
 		c.stateDirty = true
+		c.profileSeq++
 		c.saveStateLocked(state, nil, now)
 	}
 	return reclassified
@@ -878,6 +903,7 @@ func (c *Collector) ClearDeviceProfile(deviceIP string) bool {
 		}
 		if removed {
 			c.stateDirty = true
+			c.profileSeq++
 			c.saveStateLocked(state, nil, now)
 		}
 	}
@@ -897,6 +923,9 @@ func (c *Collector) ClearDeviceProfile(deviceIP string) bool {
 		if histRemoved {
 			removed = true
 			c.historyDirty = true
+			c.cachedHistDigest = nil
+			c.lastProfileEnvStatMono = time.Time{}
+			c.profileSeq++
 			c.flushProfileHistoryLocked(now)
 		}
 	}

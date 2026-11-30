@@ -102,64 +102,42 @@ func clampPsycheScore(v float64) int {
 	return min(96, max(12, int(math.Round(v))))
 }
 
-func collectPsycheSignals(rep *DeviceProfileReport) psycheSignals {
+func collectPsycheSignals(rep *DeviceProfileReport, matched []matchedAppSignal) psycheSignals {
 	var sig psycheSignals
 	if rep == nil {
 		return sig
 	}
-	for _, a := range rep.TopApps {
-		if a.AppName == "" || a.AppName == defaultUnclassifiedWebsiteApp {
-			continue
-		}
-		w := float64(a.ForegroundMinutes)
-		if w <= 0 {
-			w = min(4.0, float64(a.UploadBytes+a.DownloadBytes)/(256*1024))
-		}
+	for _, m := range matched {
+		w := m.weight
 		if w <= 0 {
 			continue
 		}
 		sig.total += w
-		low := strings.ToLower(a.AppName)
-		matched := false
-		matchAny := func(kws ...string) bool {
-			for _, kw := range kws {
-				if strings.Contains(low, kw) {
-					return true
-				}
-			}
-			return false
+		bucket := psycheBucketNone
+		if m.rule != nil {
+			bucket = m.rule.psycheBucket
 		}
-		switch {
-		case matchAny("github", "cursor", "docker", "stackoverflow", "openai", "chatgpt", "claude", "anthropic", "gemini", "grok", "magpie", "exa", "sourcehut", "models.dev"):
+		switch bucket {
+		case psycheBucketDevAI:
 			sig.devAI += w
-			matched = true
-		case matchAny("飞书", "钉钉", "notion", "obsidian", "onedrive", "microsoft", "tradingview", "富途", "crypto", "加密", "paypal", "银行", "boss", "携程", "蔚来", "滴滴"):
+		case psycheBucketWorkFin:
 			sig.workFin += w
-			matched = true
-		case matchAny("抖音", "tiktok", "快手"):
+		case psycheBucketShortVideo:
 			sig.shortVideo += w
-			matched = true
-		case matchAny("steam", "playstation", "nintendo", "王者", "腾讯游戏", "米哈游", "supercell"):
-			sig.gaming += w
-			matched = true
-		case matchAny("小红书", "spotify", "apple music", "网易云", "qq音乐", "instagram"):
-			sig.aestheticLife += w
-			matched = true
-		case matchAny("淘宝", "天猫", "拼多多", "美团", "阿里健康", "home assistant", "小米", "涂鸦"):
-			sig.homeCare += w
-			matched = true
-		case matchAny("微信", "qq", "微博", "telegram", "discord", "twitter", "x (", "reddit"):
-			sig.socialIM += w
-			matched = true
-		case matchAny("知乎", "今日头条"):
-			sig.deepRead += w
-			matched = true
-		case matchAny("哔哩哔哩", "bilibili", "youtube", "twitch", "netflix", "disney", "hbo", "prime video", "爱奇艺", "腾讯视频", "优酷"):
+		case psycheBucketLongMedia:
 			sig.longMedia += w
-			matched = true
-		}
-		if !matched {
-			switch a.Category {
+		case psycheBucketGaming:
+			sig.gaming += w
+		case psycheBucketSocialIM:
+			sig.socialIM += w
+		case psycheBucketAestheticLife:
+			sig.aestheticLife += w
+		case psycheBucketHomeCare:
+			sig.homeCare += w
+		case psycheBucketDeepRead:
+			sig.deepRead += w
+		default:
+			switch m.category {
 			case AppCategoryAIDev:
 				sig.devAI += w
 			case AppCategoryGaming:
@@ -178,37 +156,39 @@ func collectPsycheSignals(rep *DeviceProfileReport) psycheSignals {
 		}
 	}
 
-	dayCats := make(map[AppCategory]int)
-	nightCats := make(map[AppCategory]int)
-	for _, s := range rep.SessionsTimeline {
-		dur := max(1, s.DurationMin)
-		isNight := s.Hour >= 21 || s.Hour <= 5
-		if isNight {
-			sig.nightTotalMin += dur
-			nightCats[s.Category] += dur
-			if s.Category == AppCategoryVideo || s.Category == AppCategoryGaming || s.Category == AppCategoryMusic {
-				sig.nightFunMin += dur
-			}
-		} else {
-			dayCats[s.Category] += dur
-			if s.Category == AppCategoryAIDev || strings.Contains(strings.ToLower(s.AppName), "飞书") ||
-				strings.Contains(strings.ToLower(s.AppName), "notion") || strings.Contains(strings.ToLower(s.AppName), "钉钉") {
-				sig.dayWorkMin += dur
-			}
-		}
-	}
-	topCat := func(m map[AppCategory]int) AppCategory {
-		var best AppCategory
-		bestMin := 0
-		for cat, mins := range m {
-			if mins > bestMin || (mins == bestMin && string(cat) < string(best)) {
-				best, bestMin = cat, mins
+	if len(rep.SessionsTimeline) > 0 {
+		dayCats := make(map[AppCategory]int, 6)
+		nightCats := make(map[AppCategory]int, 6)
+		for _, s := range rep.SessionsTimeline {
+			dur := max(1, s.DurationMin)
+			isNight := s.Hour >= 21 || s.Hour <= 5
+			if isNight {
+				sig.nightTotalMin += dur
+				nightCats[s.Category] += dur
+				if s.Category == AppCategoryVideo || s.Category == AppCategoryGaming || s.Category == AppCategoryMusic {
+					sig.nightFunMin += dur
+				}
+			} else {
+				dayCats[s.Category] += dur
+				if s.Category == AppCategoryAIDev || strings.Contains(s.AppName, "飞书") ||
+					strings.Contains(s.AppName, "钉钉") || strings.Contains(strings.ToLower(s.AppName), "notion") {
+					sig.dayWorkMin += dur
+				}
 			}
 		}
-		return best
+		topCat := func(m map[AppCategory]int) AppCategory {
+			var best AppCategory
+			bestMin := 0
+			for cat, mins := range m {
+				if mins > bestMin || (mins == bestMin && string(cat) < string(best)) {
+					best, bestMin = cat, mins
+				}
+			}
+			return best
+		}
+		sig.dayDominant = topCat(dayCats)
+		sig.nightDominant = topCat(nightCats)
 	}
-	sig.dayDominant = topCat(dayCats)
-	sig.nightDominant = topCat(nightCats)
 	if len(rep.HabitTransitions) > 0 {
 		sig.topHabitPct = rep.HabitTransitions[0].ProbabilityPct
 	}
@@ -279,14 +259,14 @@ func buildNonHumanPsychodynamics(rep *DeviceProfileReport) PsychodynamicTriadPro
 	}
 }
 
-func inferPsychodynamicTriad(rep *DeviceProfileReport, dp *DeepPersonaProfile, maxConf int) PsychodynamicTriadProfile {
+func inferPsychodynamicTriad(rep *DeviceProfileReport, dp *DeepPersonaProfile, matched []matchedAppSignal, maxConf int) PsychodynamicTriadProfile {
 	if rep == nil || dp == nil {
 		return PsychodynamicTriadProfile{}
 	}
 	if dp.DataQuality == "non_human" {
 		return buildNonHumanPsychodynamics(rep)
 	}
-	sig := collectPsycheSignals(rep)
+	sig := collectPsycheSignals(rep, matched)
 	psyConf := min(maxConf, max(20, maxConf-6))
 	if dp.DataQuality == "insufficient" {
 		psyConf = min(30, maxConf)
@@ -300,22 +280,24 @@ func inferPsychodynamicTriad(rep *DeviceProfileReport, dp *DeepPersonaProfile, m
 
 	coreTemp := synthesizeCoreTemperament(dp, &freud, &jung, &adler)
 	var summary string
-	switch dp.DataQuality {
-	case "insufficient":
-		summary = fmt.Sprintf("当前有效前台交互样本较少，三大流派暂以弱先验观察为主：精神分析初显「%s」，荣格原型偏向「%s」，阿德勒生活风格倾向「%s」。待连续积累 30 分钟以上交互后画像将更精准（基于网络交互节律与偏好向量的心理学模型映射，非临床心理诊断）。",
-			freud.StructuralType, jung.PrimaryArchetype, adler.LifestyleType)
-	case "multi_user":
-		summary = fmt.Sprintf("下级路由 NAT 汇总流量呈现家庭/子网群体氛围：整体动力属「%s」，群体原型靠近「%s」，阿德勒集体倾向为「%s」（基于多端聚合行为的心理学模型映射，非临床心理诊断）。",
-			freud.StructuralType, jung.PrimaryArchetype, adler.LifestyleType)
-	default:
-		summary = fmt.Sprintf("综合三大深层心理学框架交叉印证：精神分析层面呈「%s」（主导防御：%s）；荣格分析心理学指向「%s」（主导认知 %s）；阿德勒个体心理学显示核心目的论聚焦「%s」，属「%s」（基于网络交互节律与偏好向量的心理学模型映射，非临床心理诊断）。",
-			freud.StructuralType,
-			strings.Split(freud.DefenseMechanism, " · ")[0],
-			jung.PrimaryArchetype,
-			strings.Split(jung.DominantFunction, "（")[0],
-			adler.TeleologyGoal,
-			adler.LifestyleType,
-		)
+	if !rep.summaryOnly {
+		switch dp.DataQuality {
+		case "insufficient":
+			summary = fmt.Sprintf("当前有效前台交互样本较少，三大流派暂以弱先验观察为主：精神分析初显「%s」，荣格原型偏向「%s」，阿德勒生活风格倾向「%s」。待连续积累 30 分钟以上交互后画像将更精准（基于网络交互节律与偏好向量的心理学模型映射，非临床心理诊断）。",
+				freud.StructuralType, jung.PrimaryArchetype, adler.LifestyleType)
+		case "multi_user":
+			summary = fmt.Sprintf("下级路由 NAT 汇总流量呈现家庭/子网群体氛围：整体动力属「%s」，群体原型靠近「%s」，阿德勒集体倾向为「%s」（基于多端聚合行为的心理学模型映射，非临床心理诊断）。",
+				freud.StructuralType, jung.PrimaryArchetype, adler.LifestyleType)
+		default:
+			summary = fmt.Sprintf("综合三大深层心理学框架交叉印证：精神分析层面呈「%s」（主导防御：%s）；荣格分析心理学指向「%s」（主导认知 %s）；阿德勒个体心理学显示核心目的论聚焦「%s」，属「%s」（基于网络交互节律与偏好向量的心理学模型映射，非临床心理诊断）。",
+				freud.StructuralType,
+				strings.Split(freud.DefenseMechanism, " · ")[0],
+				jung.PrimaryArchetype,
+				strings.Split(jung.DominantFunction, "（")[0],
+				adler.TeleologyGoal,
+				adler.LifestyleType,
+			)
+		}
 	}
 
 	return PsychodynamicTriadProfile{
@@ -413,6 +395,15 @@ func inferPsychoanalyticProfile(rep *DeviceProfileReport, dp *DeepPersonaProfile
 		libido = "人际关系网络与社群互动认同"
 	}
 
+	if rep.summaryOnly {
+		return PsychoanalyticProfile{
+			StructuralType: structural,
+			IdDrive:        idScore,
+			EgoStrength:    egoScore,
+			SuperegoOrder:  supScore,
+			Confidence:     conf,
+		}
+	}
 	insight := fmt.Sprintf("三元动力配比呈 本我 %d / 自我 %d / 超我 %d。心理能量主要投注于「%s」，面临压力或疲劳时倾向启动「%s」，在数字客体关系中体现为「%s」。",
 		idScore, egoScore, supScore, libido, strings.Split(defense, " · ")[0], strings.Split(attachment, " · ")[0])
 
@@ -485,24 +476,39 @@ func inferJungianProfile(rep *DeviceProfileReport, dp *DeepPersonaProfile, sig p
 	reg := float64(rep.Circadian.RegularityScore)
 	proxy := rep.ProxySharePct
 
-	raw := map[string]float64{
-		"Ti": 38 + rDev*48 + rRead*18 + (focus-50)*0.40 - rSocial*12,
-		"Te": 38 + rWork*46 + rDev*18 + float64(bf.Conscientiousness-50)*0.42 + rHome*8,
-		"Ni": 36 + rDev*36 + rRead*20 + (focus-50)*0.35 + float64(bf.Openness-50)*0.40 - min(12, rep.Attention.SwitchingPerHour*0.5),
-		"Ne": 36 + min(26, proxy*0.32) + float64(bf.Openness-50)*0.42 + min(14, float64(rep.ActiveAppCount)*1.4) + min(12, float64(len(rep.BaselineDrift.NewApps))*5),
-		"Si": 38 + (reg-45)*0.50 + rHome*34 + min(16, sig.topHabitPct*0.22) - min(16, float64(rep.Circadian.NightMinutes)*0.4),
-		"Se": 36 + (rGame+rShort)*44 + rMedia*18 + float64(bf.Extraversion-45)*0.30 + min(14, rep.Attention.SwitchingPerHour*0.45),
-		"Fi": 38 + rAesth*46 + rMedia*16 + float64(bf.Agreeableness-48)*0.35 + float64(55-bf.Extraversion)*0.22,
-		"Fe": 36 + rSocial*44 + rHome*28 + float64(bf.Extraversion-45)*0.35 + float64(bf.Agreeableness-48)*0.38,
+	const (
+		jfTi = 0
+		jfTe = 1
+		jfNi = 2
+		jfNe = 3
+		jfSi = 4
+		jfSe = 5
+		jfFi = 6
+		jfFe = 7
+	)
+	raw := [8]float64{
+		jfTi: 38 + rDev*48 + rRead*18 + (focus-50)*0.40 - rSocial*12,
+		jfTe: 38 + rWork*46 + rDev*18 + float64(bf.Conscientiousness-50)*0.42 + rHome*8,
+		jfNi: 36 + rDev*36 + rRead*20 + (focus-50)*0.35 + float64(bf.Openness-50)*0.40 - min(12, rep.Attention.SwitchingPerHour*0.5),
+		jfNe: 36 + min(26, proxy*0.32) + float64(bf.Openness-50)*0.42 + min(14, float64(rep.ActiveAppCount)*1.4) + min(12, float64(len(rep.BaselineDrift.NewApps))*5),
+		jfSi: 38 + (reg-45)*0.50 + rHome*34 + min(16, sig.topHabitPct*0.22) - min(16, float64(rep.Circadian.NightMinutes)*0.4),
+		jfSe: 36 + (rGame+rShort)*44 + rMedia*18 + float64(bf.Extraversion-45)*0.30 + min(14, rep.Attention.SwitchingPerHour*0.45),
+		jfFi: 38 + rAesth*46 + rMedia*16 + float64(bf.Agreeableness-48)*0.35 + float64(55-bf.Extraversion)*0.22,
+		jfFe: 36 + rSocial*44 + rHome*28 + float64(bf.Extraversion-45)*0.35 + float64(bf.Agreeableness-48)*0.38,
 	}
 
-	scores := make([]JungFunctionScore, 0, 8)
-	scoreMap := make(map[string]int, 8)
+	var scores []JungFunctionScore
+	if !rep.summaryOnly {
+		scores = make([]JungFunctionScore, 8)
+	}
+	var scoreArr [8]int
 	var iSum, eSum int
-	for _, m := range jungFunctions {
-		sc := clampPsycheScore(raw[m.code])
-		scores = append(scores, JungFunctionScore{Code: m.code, Label: m.label, Score: sc})
-		scoreMap[m.code] = sc
+	for idx, m := range jungFunctions {
+		sc := clampPsycheScore(raw[idx])
+		if scores != nil {
+			scores[idx] = JungFunctionScore{Code: m.code, Label: m.label, Score: sc}
+		}
+		scoreArr[idx] = sc
 		if m.introvert {
 			iSum += sc
 		} else {
@@ -511,25 +517,34 @@ func inferJungianProfile(rep *DeviceProfileReport, dp *DeepPersonaProfile, sig p
 	}
 
 	// 1. 选出主导功能 (Dominant)
-	domMeta := jungFunctions[0]
-	for _, m := range jungFunctions[1:] {
-		if scoreMap[m.code] > scoreMap[domMeta.code] {
-			domMeta = m
+	domIdx := 0
+	for idx := 1; idx < 8; idx++ {
+		if scoreArr[idx] > scoreArr[domIdx] {
+			domIdx = idx
 		}
 	}
+	domMeta := jungFunctions[domIdx]
 	// 2. 按经典荣格动力学选出异态互补轴辅助功能 (Auxiliary: opposite attitude & opposite J/P axis)
-	var auxMeta jungFuncMeta
+	auxIdx := 0
 	auxBest := -1
-	for _, m := range jungFunctions {
+	for idx, m := range jungFunctions {
 		if m.introvert != domMeta.introvert && m.judging != domMeta.judging {
-			if scoreMap[m.code] > auxBest {
-				auxBest = scoreMap[m.code]
-				auxMeta = m
+			if scoreArr[idx] > auxBest {
+				auxBest = scoreArr[idx]
+				auxIdx = idx
 			}
 		}
 	}
+	auxMeta := jungFunctions[auxIdx]
 	tertMeta := jungMetaByCode(auxMeta.opposite)
 	infMeta := jungMetaByCode(domMeta.opposite)
+	infIdx := 0
+	for idx, m := range jungFunctions {
+		if m.code == infMeta.code {
+			infIdx = idx
+			break
+		}
+	}
 	stack := []string{domMeta.code, auxMeta.code, tertMeta.code, infMeta.code}
 
 	attitude := "双倾平衡型 (Ambiversion)"
@@ -543,29 +558,32 @@ func inferJungianProfile(rep *DeviceProfileReport, dp *DeepPersonaProfile, sig p
 		name  string
 		score float64
 	}
-	archs := []archCand{
-		{"创造者 / 建筑师 (The Creator)", rDev*65 + float64(scoreMap["Ti"])*0.45 + float64(bf.Openness)*0.30},
-		{"智者 (The Sage)", rDev*42 + rRead*48 + float64(scoreMap["Ni"]+scoreMap["Ti"])*0.32},
+	archs := [10]archCand{
+		{"创造者 / 建筑师 (The Creator)", rDev*65 + float64(scoreArr[jfTi])*0.45 + float64(bf.Openness)*0.30},
+		{"智者 (The Sage)", rDev*42 + rRead*48 + float64(scoreArr[jfNi]+scoreArr[jfTi])*0.32},
 		{"魔术师 / 极客炼金师 (The Magician)", rDev*45 + min(30, proxy*0.35) + float64(dp.Socioeconomic.TechSavviness)*0.40},
-		{"探索者 (The Explorer)", min(38, proxy*0.42) + float64(scoreMap["Ne"])*0.50 + rMedia*22},
-		{"掌舵者 (The Ruler)", rWork*62 + float64(scoreMap["Te"])*0.48 + float64(bf.Conscientiousness)*0.25},
-		{"守护者 (The Caregiver)", rHome*58 + rSocial*28 + float64(scoreMap["Si"]+scoreMap["Fe"])*0.35},
-		{"竞技英雄 (The Hero)", rGame*72 + float64(scoreMap["Se"])*0.40 + float64(scoreMap["Ti"])*0.18},
-		{"生活审美家 (The Lover)", rAesth*68 + rMedia*24 + float64(scoreMap["Fi"])*0.45},
-		{"乐天派 (The Jester)", rShort*68 + rSocial*22 + float64(scoreMap["Se"])*0.42},
-		{"归属常人 (The Everyman)", 44 + rSocial*28 + rHome*24 + float64(scoreMap["Fe"]+scoreMap["Si"])*0.18},
+		{"探索者 (The Explorer)", min(38, proxy*0.42) + float64(scoreArr[jfNe])*0.50 + rMedia*22},
+		{"掌舵者 (The Ruler)", rWork*62 + float64(scoreArr[jfTe])*0.48 + float64(bf.Conscientiousness)*0.25},
+		{"守护者 (The Caregiver)", rHome*58 + rSocial*28 + float64(scoreArr[jfSi]+scoreArr[jfFe])*0.35},
+		{"竞技英雄 (The Hero)", rGame*72 + float64(scoreArr[jfSe])*0.40 + float64(scoreArr[jfTi])*0.18},
+		{"生活审美家 (The Lover)", rAesth*68 + rMedia*24 + float64(scoreArr[jfFi])*0.45},
+		{"乐天派 (The Jester)", rShort*68 + rSocial*22 + float64(scoreArr[jfSe])*0.42},
+		{"归属常人 (The Everyman)", 44 + rSocial*28 + rHome*24 + float64(scoreArr[jfFe]+scoreArr[jfSi])*0.18},
 	}
-	slices.SortFunc(archs, func(a, b archCand) int {
+	slices.SortFunc(archs[:], func(a, b archCand) int {
 		return cmp.Or(cmp.Compare(b.score, a.score), cmp.Compare(a.name, b.name))
 	})
 	primaryArch := archs[0].name
 	secondaryArch := archs[1].name
+	if rep.summaryOnly {
+		return JungianProfile{PrimaryArchetype: primaryArch, SecondaryArchetype: secondaryArch, Attitude: attitude, Confidence: conf}
+	}
 
 	personaMask := describeJungPersona(sig.dayDominant, dp.Occupation.Label, domMeta.code)
 	shadowAspect := describeJungShadow(rep, sig, infMeta)
 
 	individuation := clampPsycheScore(34 + float64(bf.Stability)*0.25 + float64(rep.Circadian.RegularityScore)*0.22 +
-		float64(rep.Attention.FocusScore)*0.20 + float64(scoreMap[infMeta.code])*0.18 - min(18, float64(rep.Circadian.NightMinutes)*0.45))
+		float64(rep.Attention.FocusScore)*0.20 + float64(scoreArr[infIdx])*0.18 - min(18, float64(rep.Circadian.NightMinutes)*0.45))
 
 	insight := fmt.Sprintf("认知态度偏「%s」，功能栈按 %s 运转，主导原型契合「%s」。日间外显「%s」，而劣势功能 %s 与夜间节律折射出「%s」。",
 		attitude, strings.Join(stack, " → "), primaryArch, personaMask, infMeta.code, shadowAspect)
@@ -711,6 +729,15 @@ func inferAdlerianProfile(rep *DeviceProfileReport, dp *DeepPersonaProfile, sig 
 		lifestyle = "低耗退守 · 缓冲型风格 (Safe-Harbor Buffering)"
 	}
 
+	if rep.summaryOnly {
+		return AdlerianProfile{
+			LifestyleType:   lifestyle,
+			SocialInterest:  socialInterest,
+			MasteryStriving: masteryStriving,
+			AutonomyCourage: autonomyCourage,
+			Confidence:      conf,
+		}
+	}
 	insight := fmt.Sprintf("依阿德勒目的论视角，近期用网轨迹服务于「%s」。生活风格属「%s」，三大人生课题能量分配为 工作求知 %d%% / 社交共同体 %d%% / 生活安顿 %d%%。",
 		strings.Split(teleology, "（")[0], strings.Split(lifestyle, " (")[0], tasks.WorkTaskPct, tasks.SocialTaskPct, tasks.LifeTaskPct)
 

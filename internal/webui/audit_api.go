@@ -79,17 +79,21 @@ func (s *Server) collectDefaultAuditReport(ctx context.Context) (*audit.Report, 
 	return s.activeAuditCollector(cfg).CollectWithConfig(ctx, cfg, audit.CollectOptions{Limit: -1, SortBy: "active"}), nil
 }
 
-func (s *Server) collectDefaultProfileOverview(ctx context.Context) (*audit.HouseProfileOverview, error) {
-	cfg := s.readConfigOrEmpty()
-	return s.activeAuditCollector(cfg).BuildHouseProfileOverview(ctx, cfg, audit.ProfileRange24h), nil
+func (s *Server) makeProfileOverviewLoader(rng audit.DeviceProfileRange) func(context.Context) (*audit.HouseProfileOverview, error) {
+	return func(ctx context.Context) (*audit.HouseProfileOverview, error) {
+		cfg := s.readConfigOrEmpty()
+		return s.activeAuditCollector(cfg).BuildHouseProfileOverview(ctx, cfg, rng), nil
+	}
 }
 
 func (s *Server) invalidateAuditCache() {
 	if s.auditCache != nil {
 		s.auditCache.Invalidate()
 	}
-	if s.profileOverviewCache != nil {
-		s.profileOverviewCache.Invalidate()
+	for _, cache := range s.profileOverviewCaches {
+		if cache != nil {
+			cache.Invalidate()
+		}
 	}
 }
 
@@ -516,9 +520,11 @@ func (s *Server) handleAuditProfilesOverviewGet(r *http.Request) (any, error) {
 	}
 	q := r.URL.Query()
 	rng := parseProfileRange(q.Get("range"))
-	if rng == audit.ProfileRange24h && q.Get("fresh") != "1" && s.profileOverviewCache != nil {
-		if cached, err := s.profileOverviewCache.Get(r.Context()); err == nil && cached != nil {
-			return cached, nil
+	if q.Get("fresh") != "1" {
+		if cache := s.profileOverviewCaches[rng]; cache != nil {
+			if cached, err := cache.Get(r.Context()); err == nil && cached != nil {
+				return cached, nil
+			}
 		}
 	}
 	cfg := s.readConfigOrEmpty()

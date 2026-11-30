@@ -55,15 +55,27 @@ export const fmtLiveBps = (bps?: number): string => {
 const PROFILE_CACHE_TTL_MS = 12_000;
 const profileMemCache = new Map<string, { ts: number; data: AuditDeviceProfile }>();
 
+export function localDateKey(d = new Date()): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function isSameProfileDay(data: AuditDeviceProfile): boolean {
+  const genDate = (data.generatedAt || '').slice(0, 10);
+  return !genDate || genDate === localDateKey();
+}
+
 export function getCachedDeviceProfile(ip: string, range: AuditDeviceProfileRange): AuditDeviceProfile | null {
   const key = `${ip}|${range}`;
   const hit = profileMemCache.get(key);
-  if (hit && Date.now() - hit.ts < PROFILE_CACHE_TTL_MS) return hit.data;
+  if (hit && Date.now() - hit.ts < PROFILE_CACHE_TTL_MS && isSameProfileDay(hit.data)) return hit.data;
   try {
     const raw = sessionStorage.getItem(`sc_prof_${key}`);
     if (raw) {
       const parsed = JSON.parse(raw) as { ts: number; data: AuditDeviceProfile };
-      if (parsed?.data && Date.now() - parsed.ts < 60_000) return parsed.data;
+      if (parsed?.data && Date.now() - parsed.ts < 60_000 && isSameProfileDay(parsed.data)) return parsed.data;
     }
   } catch { /* ignore */ }
   return null;
@@ -110,10 +122,14 @@ export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditD
     lines.push(
       '',
       '## 全方位人口学与人格侧写',
+      `- **综合置信度**：${dp.confidenceOverall ?? 0}%${dp.historicalDaysUsed ? `（已融合近 ${dp.historicalDaysUsed} 天历史基线，等效 ${dp.effectiveMinutes ?? prof.totalForegroundMinutes} 分钟）` : ''}`,
       `- **性别 / 年龄**：${dp.gender?.label || '—'}（置信 ${dp.gender?.confidence ?? 0}%）· ${dp.ageBracket?.label || '—'}（置信 ${dp.ageBracket?.confidence ?? 0}%）`,
       `- **职业 / 家庭**：${dp.occupation?.label || '—'}（置信 ${dp.occupation?.confidence ?? 0}%）· ${dp.familyRole || '—'} · ${dp.lifeStage || '—'}`,
       `- **人格与素养**：${dp.personality?.mbtiTendency || '—'} · ${dp.socioeconomic?.tier || '—'} · 技术深度 ${dp.socioeconomic?.techSavviness ?? 0}/100`,
     );
+    if (dp.keyTakeaways?.length) {
+      lines.push('- **核心画像速读**：', ...dp.keyTakeaways.map((t) => `  - ${t}`));
+    }
     if (dp.interests?.length) {
       lines.push(`- **核心兴趣**：${dp.interests.map((it) => `${it.topic}(${it.score})`).join('、')}`);
     }

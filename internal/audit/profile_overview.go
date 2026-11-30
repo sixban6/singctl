@@ -165,11 +165,14 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.currentTimeLocked()
-	if cfg == nil {
-		cfg = c.cfg
-	}
 	rng = normalizeProfileRange(rng)
-	state, hist := c.loadStateLocked(now.Unix()), c.loadProfileHistoryLocked(now)
+	env := c.prepareProfileBuildEnvLocked(cfg, now)
+	if c.houseOverviewCache != nil {
+		if cached := c.houseOverviewCache[rng]; cached != nil {
+			return cached
+		}
+	}
+	state, hist := env.state, env.hist
 	ov := &HouseProfileOverview{
 		Range:              rng,
 		GeneratedAt:        now.Format("2006-01-02 15:04:05"),
@@ -183,8 +186,9 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 
 	candIPs := collectCandidateDeviceIPs(state, hist)
 	type builtPair struct {
-		card HouseDeviceProfileCard
-		rep  *DeviceProfileReport
+		card     HouseDeviceProfileCard
+		rep      *DeviceProfileReport
+		simHours [24]int
 	}
 	pairs := make([]builtPair, 0, len(candIPs))
 	appAgg := make(map[string]*HouseAppDistribution)
@@ -196,9 +200,10 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 		devLabels []string
 	})
 	var proxyWeightedSum, totalTraffic int64
+	rollingStartMin := max(int64(0), env.curMin-(profileDayMinutes-1))
 
 	for _, ip := range candIPs {
-		rep := c.buildDeviceProfileLocked(cfg, ip, rng, now)
+		rep := c.buildDeviceProfileInternalLocked(env, ip, rng, true)
 		if rep == nil {
 			continue
 		}
@@ -221,9 +226,17 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 		}
 
 		var spark [24]int
+		sparkTotal := 0
 		for _, h := range rep.HourlyTimeline {
 			if h.Hour >= 0 && h.Hour < 24 {
 				spark[h.Hour] = h.ForegroundMinutes
+				sparkTotal += h.ForegroundMinutes
+			}
+		}
+		simHours := spark
+		if rng == ProfileRange24h && sparkTotal < 15 && state != nil {
+			if devProf := findPersistedDeviceProfile(state.Profiles, rep.DeviceIP, rep.DeviceMAC); devProf != nil {
+				simHours = compute24hRollingHourVector(devProf, rollingStartMin, env.curMin, env.tzOffMin, env.useFastTZ, env.loc)
 			}
 		}
 		var gMins, vMins int
@@ -283,7 +296,7 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 			card.AdlerLifestyle = rep.DeepPersona.Psychodynamics.Adlerian.LifestyleType
 			card.CoreTemperament = rep.DeepPersona.Psychodynamics.CoreTemperament
 		}
-		pairs = append(pairs, builtPair{card: card, rep: rep})
+		pairs = append(pairs, builtPair{card: card, rep: rep, simHours: simHours})
 
 		for _, a := range rep.TopApps {
 			if a.AppName == defaultUnclassifiedWebsiteApp {
@@ -405,18 +418,18 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 		if pa.rep.IsNatSubRouter || pa.card.ForegroundMinutes < 15 {
 			continue
 		}
+		appSetA := make(map[string]bool, len(pa.rep.TopApps))
+		for _, a := range pa.rep.TopApps {
+			if a.AppName != defaultUnclassifiedWebsiteApp {
+				appSetA[a.AppName] = true
+			}
+		}
 		for j := i + 1; j < len(pairs); j++ {
 			pb := pairs[j]
 			if pb.rep.IsNatSubRouter || pb.card.ForegroundMinutes < 15 {
 				continue
 			}
-			timeSim := cosineSim24(pa.card.HourlySparkline, pb.card.HourlySparkline)
-			appSetA := make(map[string]bool, len(pa.rep.TopApps))
-			for _, a := range pa.rep.TopApps {
-				if a.AppName != defaultUnclassifiedWebsiteApp {
-					appSetA[a.AppName] = true
-				}
-			}
+			timeSim := cosineSim24(pa.simHours, pb.simHours)
 			var shared []string
 			unionCount := len(appSetA)
 			for _, b := range pb.rep.TopApps {
@@ -458,6 +471,10 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 	if len(ov.CoOccurrences) > 6 {
 		ov.CoOccurrences = ov.CoOccurrences[:6]
 	}
+	if c.houseOverviewCache == nil {
+		c.houseOverviewCache = make(map[DeviceProfileRange]*HouseProfileOverview, 3)
+	}
+	c.houseOverviewCache[rng] = ov
 	return ov
 }
 

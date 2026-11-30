@@ -5,6 +5,7 @@ import {
   AuditDeviceProfile, AuditDeviceProfileAISummary, AuditDeviceProfileSuggestion,
 } from '../../../types';
 import { ProfileDeepPersonaCard } from './ProfileDeepPersonaCard';
+import type { PsycheSchoolFocus } from './ProfilePsycheTab';
 import { ProfileRadarChart } from './ProfileRadarChart';
 import { CATEGORY_COLORS, fmtLiveBps, formatDwellMinutes } from './profileUtils';
 
@@ -15,8 +16,9 @@ export const ProfileOverviewTab: React.FC<{
   aiError: string | null;
   onTriggerAI: (force: boolean) => void;
   onExecuteSuggestion: (s: AuditDeviceProfileSuggestion) => void;
-  onOpenPsycheTab?: () => void;
-}> = ({ profile, aiSummary, aiLoading, aiError, onTriggerAI, onExecuteSuggestion, onOpenPsycheTab }) => {
+  onOpenPsycheTab?: (focus?: PsycheSchoolFocus) => void;
+  onSelectAppName?: (appName: string) => void;
+}> = ({ profile, aiSummary, aiLoading, aiError, onTriggerAI, onExecuteSuggestion, onOpenPsycheTab, onSelectAppName }) => {
   const { circadian, attention, baselineDrift, liveNow } = profile;
   const rangeLabel = profile.range === 'today' ? '今日累计' : profile.range === '7d' ? '过去 7 天合计' : '过去 24h 去重';
   const deltaStr = baselineDrift?.trend !== 'insufficient' && baselineDrift?.baselineAvgMinutes > 0
@@ -71,7 +73,12 @@ export const ProfileOverviewTab: React.FC<{
       )}
 
       {/* 全方位人口学、社会角色与人格侧写档案 */}
-      <ProfileDeepPersonaCard persona={profile.deepPersona} onOpenPsycheTab={onOpenPsycheTab} />
+      <ProfileDeepPersonaCard
+        persona={profile.deepPersona}
+        onOpenPsycheTab={onOpenPsycheTab}
+        onSelectAppName={onSelectAppName}
+        onExecuteSuggestion={onExecuteSuggestion}
+      />
 
       {/* 行为标签条 */}
       <div className="rounded-xl bg-surface2/45 border border-subtle p-3 flex flex-wrap items-center gap-1.5">

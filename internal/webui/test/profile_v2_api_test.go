@@ -63,14 +63,29 @@ func TestProfileV2_APIsOverviewCatalogAndClear(t *testing.T) {
 	})
 	tk := srv.SessionToken()
 
-	// 1. 单设备 today/24h/7d 档案含 FBI 侧写与三维人格（精神分析/荣格/阿德勒）字段
+	// 1. 单设备 today/24h/7d 档案含 FBI 侧写、三维人格（精神分析/荣格/阿德勒）与增强人口学字段
 	for _, rng := range []string{"today", "24h", "7d"} {
 		prof := doJSON[audit.DeviceProfileReport](t, srv, http.MethodGet, "/api/audit/device-profile?ip=192.168.1.50&range="+rng, nil, tk)
 		psy := prof.DeepPersona.Psychodynamics
 		taskSum := psy.Adlerian.LifeTasks.WorkTaskPct + psy.Adlerian.LifeTasks.SocialTaskPct + psy.Adlerian.LifeTasks.LifeTaskPct
 		chk(t, prof.Codename != "" && prof.Fingerprint.Vendor == "Apple" && len(prof.LiveNow) >= 1 && len(prof.SessionsTimeline) >= 1, rng, prof)
 		chk(t, psy.CoreTemperament != "" && len(psy.Jungian.FunctionScores) == 8 && psy.Psychoanalysis.StructuralType != "" && taskSum == 100, rng, psy)
+		chk(t, prof.DeepPersona.ConfidenceOverall > 0 && len(prof.DeepPersona.KeyTakeaways) >= 1, rng, prof.DeepPersona)
 	}
+
+	// 1b. 默认采集器 7 天历史存储上限翻倍为 256KB
+	defCol := audit.NewCollectorWithOptions(&config.Config{}, audit.CollectorOptions{LowMemory: new(false), MemTotalBytes: 2 << 30})
+	defCol.SetEndpointsForTest([]string{clashSrv.URL}, "", filepath.Join(dir, "def-state.json"))
+	defCol.SetLeaseFilesForTest([]string{leasePath}, filepath.Join(dir, "no-arp"), filepath.Join(dir, "no-hosts"))
+	defCol.SetNowFuncForTest(func() time.Time { return now })
+	defSrv := newUI(t, func(o *webui.Options) {
+		o.ConfigPath = cfgPath
+		o.Password = "profile-def-secret"
+		o.AuditCollector = defCol
+		o.AppCatalogStoreForTest = store
+	})
+	defProf := doJSON[audit.DeviceProfileReport](t, defSrv, http.MethodGet, "/api/audit/device-profile?ip=192.168.1.50&range=24h", nil, defSrv.SessionToken())
+	chk(t, defProf.Storage.MaxHistoryBytes == 256<<10, "default API maxHistoryBytes must be 256KB", defProf.Storage)
 
 	// 2. 结构化 AI 侧写（含 force）
 	ai1 := doJSON[audit.DeviceProfileAISummary](t, srv, http.MethodPost, "/api/audit/device-profile/ai", `{"deviceIp":"192.168.1.50","range":"24h"}`, tk)
@@ -78,10 +93,12 @@ func TestProfileV2_APIsOverviewCatalogAndClear(t *testing.T) {
 	aiForce := doJSON[audit.DeviceProfileAISummary](t, srv, http.MethodPost, "/api/audit/device-profile/ai", `{"deviceIp":"192.168.1.50","range":"24h","force":true}`, tk)
 	chk(t, ai1.OK && !ai1.Cached && ai2.Cached && !aiForce.Cached && len(ai1.Highlights) >= 1 && len(ai1.Suggestions) >= 1, ai1, ai2, aiForce)
 
-	// 3. 全屋全景概览
-	ov := doJSON[audit.HouseProfileOverview](t, srv, http.MethodGet, "/api/audit/profiles/overview?range=24h", nil, tk)
-	chk(t, ov.ActiveDeviceCount >= 2 && ov.OnlineDeviceCount >= 2 && len(ov.Devices) >= 2 && len(ov.HourlyMatrix) >= 2 && len(ov.UnknownDomains) >= 1, ov)
-	chk(t, slices.ContainsFunc(ov.UnknownDomains, func(d audit.HouseUnknownDomain) bool { return d.Domain == "portal.mycloud.example.com" }), ov.UnknownDomains)
+	// 3. 全屋全景概览（today / 24h / 7d 三周期缓存与数据一致性）
+	for _, ovRng := range []string{"today", "24h", "7d"} {
+		ov := doJSON[audit.HouseProfileOverview](t, srv, http.MethodGet, "/api/audit/profiles/overview?range="+ovRng, nil, tk)
+		chk(t, ov.ActiveDeviceCount >= 2 && ov.OnlineDeviceCount >= 2 && len(ov.Devices) >= 2 && len(ov.HourlyMatrix) >= 2 && len(ov.UnknownDomains) >= 1, ovRng, ov)
+		chk(t, slices.ContainsFunc(ov.UnknownDomains, func(d audit.HouseUnknownDomain) bool { return d.Domain == "portal.mycloud.example.com" }), ovRng, ov.UnknownDomains)
+	}
 
 	// 4. 应用词典可视化查询、校验拦截、热写入重分类与删除
 	catView := doJSON[audit.AppCatalogView](t, srv, http.MethodGet, "/api/audit/app-catalog", nil, tk)

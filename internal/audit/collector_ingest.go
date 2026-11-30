@@ -460,6 +460,9 @@ func ingestSingleConnection(
 	if isNewConn {
 		recordNewConnArrival(entry, connStart, nowUnix, isNight, deltaUp)
 	}
+	if mutated {
+		entry.mutGen++
+	}
 	hasSample := deltaUp > 0 || deltaDown > 0 || isNewConn
 	if !hasSample {
 		return key, mutated, profileConnDelta{}, false, connStart, startLabel, entry.Chains, entry.Rule

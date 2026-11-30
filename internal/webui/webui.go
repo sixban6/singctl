@@ -150,7 +150,7 @@ type Server struct {
 	iosCacheKey, iosCacheVal   string
 	statusCache                *swrcache.Bounded[map[string]any]
 	auditCache                 *swrcache.Bounded[*audit.Report]
-	profileOverviewCache       *swrcache.Bounded[*audit.HouseProfileOverview]
+	profileOverviewCaches      map[audit.DeviceProfileRange]*swrcache.Bounded[*audit.HouseProfileOverview]
 	wifiCache                  *swrcache.Bounded[*wifiopt.Overview]
 	hostCapCache               *swrcache.Bounded[HostCapabilities]
 	cfgMu                      sync.Mutex
@@ -237,7 +237,11 @@ func New(opts Options) *Server {
 		return s.collectStatusSnapshot(ctx), nil
 	})
 	s.auditCache = swrcache.NewBounded(1500*time.Millisecond, 3500*time.Millisecond, s.collectDefaultAuditReport)
-	s.profileOverviewCache = swrcache.NewBounded(3*time.Second, 3500*time.Millisecond, s.collectDefaultProfileOverview)
+	s.profileOverviewCaches = map[audit.DeviceProfileRange]*swrcache.Bounded[*audit.HouseProfileOverview]{
+		audit.ProfileRangeToday: swrcache.NewBounded(3*time.Second, 3500*time.Millisecond, s.makeProfileOverviewLoader(audit.ProfileRangeToday)),
+		audit.ProfileRange24h:   swrcache.NewBounded(3*time.Second, 3500*time.Millisecond, s.makeProfileOverviewLoader(audit.ProfileRange24h)),
+		audit.ProfileRange7d:    swrcache.NewBounded(3*time.Second, 3500*time.Millisecond, s.makeProfileOverviewLoader(audit.ProfileRange7d)),
+	}
 	s.wifiCache = swrcache.NewBounded(3*time.Second, 2500*time.Millisecond, s.wifiOverviewLoader)
 	s.hostCapCache = swrcache.NewBounded(60*time.Second, 2*time.Second, func(ctx context.Context) (HostCapabilities, error) {
 		return s.probeHostCapabilities(ctx, false), nil
@@ -497,6 +501,11 @@ func (s *Server) invalidateStatusCache() {
 	for _, inv := range []interface{ Invalidate() }{s.statusCache, s.auditCache, s.hostCapCache} {
 		if inv != nil {
 			inv.Invalidate()
+		}
+	}
+	for _, cache := range s.profileOverviewCaches {
+		if cache != nil {
+			cache.Invalidate()
 		}
 	}
 }

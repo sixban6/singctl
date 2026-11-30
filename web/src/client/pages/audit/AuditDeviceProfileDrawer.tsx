@@ -17,11 +17,11 @@ import { AuditSelectedDevice } from './auditFlowModel';
 import { formatDeviceRoleLabel, isProtectedBootstrapTarget } from './auditHelpers';
 import { ProfileAppGovernanceTab } from './profile/ProfileAppGovernanceTab';
 import { ProfileOverviewTab } from './profile/ProfileOverviewTab';
-import { ProfilePsycheTab } from './profile/ProfilePsycheTab';
+import { ProfilePsycheTab, PsycheSchoolFocus } from './profile/ProfilePsycheTab';
 import { ProfileShadowTab } from './profile/ProfileShadowTab';
 import { ProfileTimelineCharts } from './profile/ProfileTimelineCharts';
 import {
-  buildProfileMarkdownReport, getCachedDeviceProfile, invalidateDeviceProfileCache, setCachedDeviceProfile,
+  buildProfileMarkdownReport, getCachedDeviceProfile, invalidateDeviceProfileCache, localDateKey, setCachedDeviceProfile,
 } from './profile/profileUtils';
 
 type ProfileTabKey = 'overview' | 'psyche' | 'timeline' | 'apps' | 'shadow';
@@ -50,6 +50,7 @@ export const AuditDeviceProfileDrawer: React.FC<{
   const { success, error, toast } = useToast();
   const [range, setRange] = useState<AuditDeviceProfileRange>('24h');
   const [activeTab, setActiveTab] = useState<ProfileTabKey>('overview');
+  const [psycheFocus, setPsycheFocus] = useState<PsycheSchoolFocus>('all');
   const [profile, setProfile] = useState<AuditDeviceProfile | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -81,14 +82,29 @@ export const AuditDeviceProfileDrawer: React.FC<{
   useEffect(() => {
     if (!device?.deviceIp) {
       setProfile(null); setErrorMsg(null); setAiSummary(null); setAiError(null);
-      setSelectedHour(null); setExpandedAppName(null);
+      setSelectedHour(null); setExpandedAppName(null); setPsycheFocus('all');
       return;
     }
-    setAiSummary(null); setAiError(null); setSelectedHour(null); setExpandedAppName(null);
+    setAiSummary(null); setAiError(null); setSelectedHour(null); setExpandedAppName(null); setPsycheFocus('all');
     const ac = new AbortController();
     void loadProfile(device.deviceIp, range, ac.signal, refreshSignal > 0);
     return () => ac.abort();
   }, [device?.deviceIp, range, refreshSignal, loadProfile]);
+
+  useEffect(() => {
+    if (!device?.deviceIp) return;
+    let lastDay = localDateKey();
+    const timer = window.setInterval(() => {
+      const curDay = localDateKey();
+      if (curDay !== lastDay) {
+        lastDay = curDay;
+        invalidateDeviceProfileCache();
+        setSelectedHour(null);
+        void loadProfile(device.deviceIp, range, undefined, true);
+      }
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [device?.deviceIp, range, loadProfile]);
 
   const currentIdx = useMemo(() => {
     if (!device?.deviceIp || !devicesList.length) return -1;
@@ -125,6 +141,11 @@ export const AuditDeviceProfileDrawer: React.FC<{
   const handleExecuteSuggestion = (sg: AuditDeviceProfileSuggestion) => {
     if (sg.action === 'classify_domain' && sg.target && onClassifyDomain) return onClassifyDomain(sg.target);
     if (sg.action === 'inspect_shadow') return setActiveTab('shadow');
+    if (sg.action === 'inspect_timeline') return setActiveTab('timeline');
+    if (sg.action === 'open_psyche') {
+      setPsycheFocus('all');
+      return setActiveTab('psyche');
+    }
     if ((sg.action === 'route_app' || sg.action === 'block_app') && sg.appName) {
       setExpandedAppName(sg.appName);
       setActiveTab('apps');
@@ -257,9 +278,10 @@ export const AuditDeviceProfileDrawer: React.FC<{
         ) : undefined}
         footer={device && selectedPayload ? (
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 w-full">
-            <span className="hidden sm:flex text-[11px] text-muted items-center gap-1.5">
+            <span className="hidden sm:flex text-[11px] text-muted items-center gap-1.5"
+              title={profile?.storage ? `已使用 ${Math.min(100, Math.round((profile.storage.historyBytes / Math.max(1, profile.storage.maxHistoryBytes)) * 100))}% 历史配额，超限时按天自动淘汰` : undefined}>
               <HardDrive className="w-3.5 h-3.5 shrink-0" />
-              {profile?.storage ? `7天历史：${profile.storage.historyDays}/${profile.storage.retentionDays}天 · ${fmtBytes(profile.storage.historyBytes)} / ${fmtBytes(profile.storage.maxHistoryBytes)}` : '基于 1 分钟前景位图聚合'}
+              {profile?.storage ? `7天历史：${profile.storage.historyDays}/${profile.storage.retentionDays}天 · ${fmtBytes(profile.storage.historyBytes)} / ${fmtBytes(profile.storage.maxHistoryBytes)} (${Math.min(100, Math.round((profile.storage.historyBytes / Math.max(1, profile.storage.maxHistoryBytes)) * 100))}%)` : '基于 1 分钟前景位图聚合'}
             </span>
             <div className="grid grid-cols-4 sm:flex sm:items-center gap-1.5 sm:gap-2 w-full sm:w-auto">
               {profile && (
@@ -307,14 +329,18 @@ export const AuditDeviceProfileDrawer: React.FC<{
             {activeTab === 'overview' && (
               <ProfileOverviewTab profile={profile} aiSummary={aiSummary} aiLoading={aiLoading} aiError={aiError}
                 onTriggerAI={(f) => void triggerAI(f)} onExecuteSuggestion={handleExecuteSuggestion}
-                onOpenPsycheTab={() => setActiveTab('psyche')} />
+                onOpenPsycheTab={(focus) => { setPsycheFocus(focus || 'all'); setActiveTab('psyche'); }}
+                onSelectAppName={(name) => { setExpandedAppName(name); setActiveTab('apps'); }} />
             )}
 
-            {activeTab === 'psyche' && <ProfilePsycheTab profile={profile} />}
+            {activeTab === 'psyche' && (
+              <ProfilePsycheTab profile={profile} focusSchool={psycheFocus} onFocusSchoolChange={setPsycheFocus} />
+            )}
 
             {activeTab === 'timeline' && (
               <ProfileTimelineCharts
-                range={profile.range} hourlyTimeline={profile.hourlyTimeline} sessionsTimeline={profile.sessionsTimeline}
+                range={profile.range} generatedAt={profile.generatedAt}
+                hourlyTimeline={profile.hourlyTimeline} sessionsTimeline={profile.sessionsTimeline}
                 dailyTrend={profile.dailyTrend} dailyAppBreakdown={profile.dailyAppBreakdown}
                 habitTransitions={profile.habitTransitions} peakHourLabel={profile.peakHourLabel}
                 selectedHour={selectedHour} onSelectHour={(h) => setSelectedHour(h)}
@@ -345,7 +371,7 @@ export const AuditDeviceProfileDrawer: React.FC<{
 
             <div className="sm:hidden text-[11px] text-muted flex items-center gap-1.5 pt-1 border-t border-subtle/40">
               <HardDrive className="w-3.5 h-3.5 shrink-0" />
-              <span>{profile?.storage ? `7天历史：${profile.storage.historyDays}/${profile.storage.retentionDays}天 · ${fmtBytes(profile.storage.historyBytes)} / ${fmtBytes(profile.storage.maxHistoryBytes)}` : '基于 1 分钟前景位图聚合'}</span>
+              <span>{profile?.storage ? `7天历史：${profile.storage.historyDays}/${profile.storage.retentionDays}天 · ${fmtBytes(profile.storage.historyBytes)} / ${fmtBytes(profile.storage.maxHistoryBytes)} (${Math.min(100, Math.round((profile.storage.historyBytes / Math.max(1, profile.storage.maxHistoryBytes)) * 100))}%)` : '基于 1 分钟前景位图聚合'}</span>
             </div>
           </div>
         )}

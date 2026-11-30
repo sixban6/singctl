@@ -290,6 +290,9 @@ export interface AuditSocioeconomicProfile {
 export interface AuditDeepPersonaProfile {
   dataQuality: 'high' | 'medium' | 'low' | 'insufficient' | 'non_human' | 'multi_user' | string;
   sampleNote: string;
+  confidenceOverall?: number;
+  effectiveMinutes?: number;
+  historicalDaysUsed?: number;
   gender: AuditProfileTraitInference;
   ageBracket: AuditProfileTraitInference;
   occupation: AuditProfileTraitInference;
@@ -299,6 +302,8 @@ export interface AuditDeepPersonaProfile {
   psychodynamics?: AuditPsychodynamicTriadProfile;
   socioeconomic: AuditSocioeconomicProfile;
   interests?: AuditInterestAffinity[];
+  keyTakeaways?: string[];
+  careSuggestions?: AuditDeviceProfileSuggestion[];
   behaviorDossier: string;
 }
 
@@ -350,7 +355,7 @@ export interface AuditDeviceProfile {
 
 export interface AuditDeviceProfileSuggestion {
   id: string;
-  action: 'route_app' | 'block_app' | 'classify_domain' | 'limit_device' | 'inspect_shadow' | string;
+  action: 'route_app' | 'block_app' | 'classify_domain' | 'limit_device' | 'inspect_shadow' | 'inspect_timeline' | 'open_psyche' | string;
   title: string;
   detail: string;
   target?: string;

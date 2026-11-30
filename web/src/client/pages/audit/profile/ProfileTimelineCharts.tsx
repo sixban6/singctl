@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Activity, ArrowRight, Clock, GitBranch, Layers } from 'lucide-react';
 import { Badge, formatBytes as fmtBytes } from '../../../../ui';
 import {
@@ -6,8 +6,28 @@ import {
 } from '../../../types';
 import { CATEGORY_COLORS, CATEGORY_HEX, formatDwellMinutes } from './profileUtils';
 
+function parseClockSnapshot(generatedAt?: string): { minOfDay: number; hour: number; dateBadge: string } {
+  if (generatedAt && generatedAt.length >= 16) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})/.exec(generatedAt.trim());
+    if (m) {
+      const h = Number(m[4]);
+      const min = Number(m[5]);
+      if (Number.isFinite(h) && Number.isFinite(min) && h >= 0 && h < 24 && min >= 0 && min < 60) {
+        return { minOfDay: h * 60 + min, hour: h, dateBadge: `${m[2]}-${m[3]}` };
+      }
+    }
+  }
+  const d = new Date();
+  return {
+    minOfDay: d.getHours() * 60 + d.getMinutes(),
+    hour: d.getHours(),
+    dateBadge: `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`,
+  };
+}
+
 export const ProfileTimelineCharts: React.FC<{
   range: string;
+  generatedAt?: string;
   hourlyTimeline: AuditDeviceHourStat[];
   sessionsTimeline: AuditDeviceSessionBlock[];
   dailyTrend: AuditDeviceDayStat[];
@@ -18,11 +38,18 @@ export const ProfileTimelineCharts: React.FC<{
   onSelectHour: (hour: number | null) => void;
   onSelectAppName?: (appName: string) => void;
 }> = ({
-  range, hourlyTimeline, sessionsTimeline, dailyTrend, dailyAppBreakdown,
+  range, generatedAt, hourlyTimeline, sessionsTimeline, dailyTrend, dailyAppBreakdown,
   habitTransitions, peakHourLabel, selectedHour, onSelectHour, onSelectAppName,
 }) => {
   const [hoveredBlock, setHoveredBlock] = useState<AuditDeviceSessionBlock | null>(null);
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
+  const [nowClock, setNowClock] = useState(() => parseClockSnapshot(generatedAt));
+
+  useEffect(() => {
+    setNowClock(parseClockSnapshot(generatedAt));
+    const timer = window.setInterval(() => setNowClock(parseClockSnapshot()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [generatedAt]);
 
   const hourlyMaxMins = useMemo(() => Math.max(1, ...hourlyTimeline.map((h) => h.foregroundMinutes)), [hourlyTimeline]);
   const dailyMaxMins = useMemo(() => Math.max(1, ...dailyTrend.map((d) => d.foregroundMinutes)), [dailyTrend]);
@@ -31,11 +58,6 @@ export const ProfileTimelineCharts: React.FC<{
     if (!activeDays.length) return 0;
     return Math.round(activeDays.reduce((acc, d) => acc + d.foregroundMinutes, 0) / activeDays.length);
   }, [dailyTrend]);
-
-  const nowMinOfDay = useMemo(() => {
-    const d = new Date();
-    return d.getHours() * 60 + d.getMinutes();
-  }, []);
 
   const topLaneApps = useMemo(() => {
     const counts = new Map<string, { dur: number; cat: string }>();
@@ -54,16 +76,21 @@ export const ProfileTimelineCharts: React.FC<{
     return dailyAppBreakdown[selectedDay] || [];
   }, [selectedDay, dailyAppBreakdown]);
 
+  const nowLeftPct = Math.max(0, Math.min(100, (nowClock.minOfDay / 1440) * 100));
+
   return (
     <div className="space-y-4">
-      {/* 24h 1分钟级行为甘特泳道 */}
+      {/* 当日 24h 1分钟级行为甘特泳道（跨零点重置为全新一天） */}
       {range !== '7d' && (
         <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
-              <Layers className="w-3.5 h-3.5 text-accent" />
-              24h 行为时间轴（1 分钟位图还原 · 点击片段或小时柱联动过滤）
-            </span>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
+                <Layers className="w-3.5 h-3.5 text-accent" />
+                今日 24 小时行为时间轴（00:00–24:00 · 跨零点焕新）
+              </span>
+              <Badge tone="neutral">今日 {nowClock.dateBadge}</Badge>
+            </div>
             {selectedHour !== null && (
               <button type="button" onClick={() => onSelectHour(null)} className="text-[11px] text-accent hover:underline cursor-pointer">
                 已筛选 {String(selectedHour).padStart(2, '0')}:00 时段 · 点此恢复全部
@@ -72,7 +99,9 @@ export const ProfileTimelineCharts: React.FC<{
           </div>
 
           {!sessionsTimeline.length ? (
-            <p className="text-xs text-muted py-3 text-center">当前窗口暂无连续前台会话时间轴记录</p>
+            <p className="text-xs text-muted py-3 text-center">
+              今日（{nowClock.dateBadge} 00:00 起）暂无连续前台会话记录，跨过零点已自动开启全新一天时间轴
+            </p>
           ) : (
             <div className="space-y-1.5">
               {topLaneApps.map((lane) => {
@@ -87,9 +116,14 @@ export const ProfileTimelineCharts: React.FC<{
                       {/* 凌晨 01-05 阴影区 */}
                       <div className="absolute inset-y-0 bg-amber-500/8 border-x border-amber-500/15 pointer-events-none"
                         style={{ left: `${(60 / 1440) * 100}%`, width: `${(300 / 1440) * 100}%` }} />
+                      {/* 今日未到时段阴影遮罩 */}
+                      {nowLeftPct < 100 && (
+                        <div className="absolute inset-y-0 right-0 bg-slate-950/35 pointer-events-none"
+                          style={{ left: `${nowLeftPct}%` }} title="今日未到时段" />
+                      )}
                       {/* 当前时刻线 */}
-                      <div className="absolute inset-y-0 w-px bg-rose-400/70 pointer-events-none z-10"
-                        style={{ left: `${(nowMinOfDay / 1440) * 100}%` }} />
+                      <div className="absolute inset-y-0 w-px bg-rose-400/80 pointer-events-none z-10"
+                        style={{ left: `${nowLeftPct}%` }} />
                       {blocks.map((b, idx) => {
                         const leftPct = Math.max(0, Math.min(99, (b.startMin / 1440) * 100));
                         const widthPct = Math.max(0.8, Math.min(100 - leftPct, (b.durationMin / 1440) * 100));
@@ -124,12 +158,12 @@ export const ProfileTimelineCharts: React.FC<{
         </div>
       )}
 
-      {/* 24 小时分时柱图（支持点击选时段） */}
+      {/* 当日 24 小时分时柱图（未到时段低对比虚化，支持点击选时段） */}
       <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
             <Clock className="w-3.5 h-3.5 text-accent" />
-            {range === '7d' ? '7 天累计分时作息热力' : '24 小时分时活跃分布'}
+            {range === '7d' ? '7 天累计分时作息热力' : `今日 24 小时分时活跃分布（${nowClock.dateBadge} · 00:00–24:00）`}
           </span>
           <div className="flex items-center gap-2 text-[11px] text-muted">
             {peakHourLabel && <span>高峰：{peakHourLabel}</span>}
@@ -140,16 +174,26 @@ export const ProfileTimelineCharts: React.FC<{
         </div>
         <div className="grid grid-cols-[repeat(24,minmax(0,1fr))] gap-[2px] sm:gap-1 items-end h-20 pt-1">
           {hourlyTimeline.map((h) => {
+            const isFuture = range !== '7d' && h.hour > nowClock.hour && h.foregroundMinutes === 0;
             const hPct = h.foregroundMinutes > 0 ? Math.max(12, Math.round((h.foregroundMinutes / hourlyMaxMins) * 100)) : 6;
             const active = selectedHour === h.hour;
             const isNight = h.hour >= 1 && h.hour <= 5;
+            const hh = String(h.hour).padStart(2, '0');
             return (
-              <button key={h.hour} type="button"
-                onClick={() => onSelectHour(active ? null : h.hour)}
-                title={`${String(h.hour).padStart(2, '0')}:00 · 前台 ${h.foregroundMinutes} 分钟${h.bytes > 0 ? ` · 流量 ${fmtBytes(h.bytes)}` : ''}`}
-                className={`flex flex-col items-center justify-end h-full group cursor-pointer rounded-t-sm ${active ? 'ring-1 ring-accent bg-accent/15' : ''}`}>
+              <button key={h.hour} type="button" disabled={isFuture}
+                onClick={() => !isFuture && onSelectHour(active ? null : h.hour)}
+                title={isFuture
+                  ? `${hh}:00 · 今日未到时段`
+                  : `${hh}:00 · 前台 ${h.foregroundMinutes} 分钟${h.bytes > 0 ? ` · 流量 ${fmtBytes(h.bytes)}` : ''}`}
+                className={`flex flex-col items-center justify-end h-full group rounded-t-sm ${
+                  isFuture ? 'opacity-35 cursor-default' : 'cursor-pointer'
+                } ${active ? 'ring-1 ring-accent bg-accent/15' : ''}`}>
                 <div className={`w-full rounded-t-sm transition-all ${
-                  h.foregroundMinutes === 0 ? 'bg-surface2' : isNight ? 'bg-amber-400/80 group-hover:bg-amber-300' : 'bg-sky-400/75 group-hover:bg-sky-300'
+                  isFuture
+                    ? 'bg-surface2/60 border border-dashed border-subtle/50'
+                    : h.foregroundMinutes === 0
+                      ? 'bg-surface2'
+                      : isNight ? 'bg-amber-400/80 group-hover:bg-amber-300' : 'bg-sky-400/75 group-hover:bg-sky-300'
                 }`} style={{ height: `${hPct}%` }} />
               </button>
             );

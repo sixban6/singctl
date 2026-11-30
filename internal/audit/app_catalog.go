@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -133,6 +134,7 @@ type compiledAppCatalog struct {
 	suffixToApp map[string]string
 	aliases     map[string]string
 	appMeta     map[string]appCategoryMeta
+	appSuffixes map[string][]string
 }
 
 func newEmptyCompiledCatalog() *compiledAppCatalog {
@@ -140,6 +142,7 @@ func newEmptyCompiledCatalog() *compiledAppCatalog {
 		suffixToApp: make(map[string]string),
 		aliases:     make(map[string]string),
 		appMeta:     make(map[string]appCategoryMeta),
+		appSuffixes: make(map[string][]string),
 	}
 }
 
@@ -274,6 +277,14 @@ func compileAppCatalog(base, override *AppCatalogFile) *compiledAppCatalog {
 		applyCatalogLayer(out, base)
 	}
 	applyCatalogLayer(out, override)
+	for suffix, app := range out.suffixToApp {
+		key := strings.ToLower(app)
+		out.appSuffixes[key] = append(out.appSuffixes[key], suffix)
+	}
+	for k, list := range out.appSuffixes {
+		slices.Sort(list)
+		out.appSuffixes[k] = list
+	}
 	return out
 }
 
@@ -293,6 +304,7 @@ type AppCatalogStore struct {
 	nowFn        func() time.Time
 
 	snap              atomic.Pointer[compiledAppCatalog]
+	version           atomic.Uint64
 	lastCheckUnixNano atomic.Int64
 
 	mu           sync.Mutex
@@ -332,10 +344,20 @@ func NewAppCatalogStore(overridePath string, opts ...AppCatalogOption) *AppCatal
 		s.baseSnap = compileAppCatalog(baseFile, nil)
 	}
 	s.snap.Store(s.baseSnap)
+	s.version.Store(1)
 	if s.overridePath != "" {
 		_, _ = s.ReloadIfChanged(true)
 	}
 	return s
+}
+
+// Version 返回当前词典原子快照的单调递增版本号（用于零成本画像缓存失效判定）。
+func (s *AppCatalogStore) Version() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.maybeRefresh()
+	return s.version.Load()
 }
 
 func (s *AppCatalogStore) maybeRefresh() {
@@ -356,6 +378,7 @@ func (s *AppCatalogStore) resetOverride() bool {
 	had := s.hasOverride
 	if s.hasOverride || s.hasStat || s.lastErr != nil {
 		s.snap.Store(s.baseSnap)
+		s.version.Add(1)
 		s.overrideFile = nil
 		s.hasOverride, s.hasStat, s.modTime, s.size, s.lastErr = false, false, time.Time{}, 0, nil
 	}
@@ -407,6 +430,7 @@ func (s *AppCatalogStore) ReloadIfChanged(force bool) (bool, error) {
 	}
 
 	s.snap.Store(compileAppCatalog(s.baseFile, overrideFile))
+	s.version.Add(1)
 	s.overrideFile = overrideFile
 	s.recordOverrideStat(fi, nil)
 	s.hasOverride = true

@@ -7,7 +7,6 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"time"
 )
 
 // DeviceTargetStat 描述应用内或未知黑洞内具体域名的聚合流量统计。
@@ -224,148 +223,122 @@ func evaluatePersonaTags(rep *DeviceProfileReport) {
 	}
 }
 
-func extractSessionBlocksAndSequence(app *persistedAppBitset, windowStartMin, curMin int64, loc *time.Location) ([]DeviceSessionBlock, []string) {
-	if app == nil || app.EpochMinute == 0 || app.IsInfra {
-		return nil, nil
+func fillScratchFromDeviceProfile(devProf *persistedDeviceProfile, windowStartMin, curMin int64, scratch *behavioralWindowScratch) {
+	if devProf == nil || len(devProf.Apps) == 0 {
+		return
 	}
-	startMin := max(int64(0), windowStartMin)
-	endMin := min(curMin, app.EpochMinute)
-	if endMin < startMin {
-		return nil, nil
-	}
-	var mins []int64
-	for m := startMin; m <= endMin; m++ {
-		if hasBit(app.Bits, m) {
-			mins = append(mins, m)
+	apps := make([]*persistedAppBitset, 0, len(devProf.Apps))
+	for _, app := range devProf.Apps {
+		if app != nil && !app.IsInfra && app.EpochMinute >= windowStartMin {
+			apps = append(apps, app)
 		}
 	}
-	if len(mins) == 0 {
-		return nil, nil
+	if len(apps) == 0 {
+		return
 	}
-	blocks := make([]DeviceSessionBlock, 0, 8)
-	labels := make([]string, 0, 8)
-	emit := func(sMin, eMin int64, activeCount int) {
-		st := time.Unix(sMin*60, 0).In(loc)
-		et := time.Unix((eMin+1)*60, 0).In(loc)
-		dur := max(activeCount, int(eMin-sMin+1))
-		startLabel := st.Format("15:04")
-		endLabel := et.Format("15:04")
-		blocks = append(blocks, DeviceSessionBlock{
-			AppName:       app.AppName,
-			Category:      app.Category,
-			CategoryLabel: CategoryDisplayLabel(app.Category),
-			StartMin:      st.Hour()*60 + st.Minute(),
-			EndMin:        st.Hour()*60 + st.Minute() + dur,
-			StartLabel:    startLabel,
-			EndLabel:      endLabel,
-			DurationMin:   dur,
-			Hour:          st.Hour(),
+	slices.SortFunc(apps, func(a, b *persistedAppBitset) int {
+		return cmp.Compare(a.AppName, b.AppName)
+	})
+	scratch.windowStartMin = windowStartMin
+	scratch.windowLen = int(min(int64(profileDayMinutes), curMin-windowStartMin+1))
+	scratch.appNames = make([]string, len(apps))
+	for i, app := range apps {
+		scratch.appNames[i] = app.AppName
+		idx := uint8(min(255, i))
+		endMin := min(curMin, app.EpochMinute)
+		forEachActiveBitInRange(&app.Bits, windowStartMin, endMin, func(m int64) {
+			if off := int(m - windowStartMin); off >= 0 && off < profileDayMinutes {
+				if scratch.minCount[off] == 0 {
+					scratch.firstApp[off] = idx
+				}
+				if scratch.minCount[off] < 255 {
+					scratch.minCount[off]++
+				}
+				scratch.hasData = true
+			}
 		})
-		labels = append(labels, fmt.Sprintf("%s–%s (%dm)", startLabel, endLabel, dur))
 	}
-
-	sStart, prev, active := mins[0], mins[0], 1
-	for _, m := range mins[1:] {
-		if m-prev <= sessionMergeGapMinutes {
-			active++
-			prev = m
-			continue
-		}
-		emit(sStart, prev, active)
-		sStart, prev, active = m, m, 1
-	}
-	emit(sStart, prev, active)
-	return blocks, labels
 }
 
 func computeBehavioralInsights(
 	rep *DeviceProfileReport,
+	env *profileBuildEnv,
 	devProf *persistedDeviceProfile,
-	hist *persistedProfileHistory,
+	scratch *behavioralWindowScratch,
 	ip, mac string,
-	windowStartMin, curMin int64,
-	now time.Time,
-	loc *time.Location,
+	windowStartMin int64,
 ) {
-	// 1. 构建 1 分钟全局时间线用于计算 Markov 习惯转移链 & 多任务切换熵
-	type minEvent struct {
-		min  int64
-		apps []string
+	// 1. 复用单次位图扫描产出的零分配栈数组统计多任务占比与 Markov 习惯转移链
+	if scratch == nil || (!scratch.hasData && rep.Range == ProfileRange7d && devProf != nil) {
+		var localScratch behavioralWindowScratch
+		fillScratchFromDeviceProfile(devProf, windowStartMin, env.curMin, &localScratch)
+		scratch = &localScratch
 	}
-	minuteApps := make(map[int64][]string)
-	if devProf != nil {
-		startMin := max(int64(0), windowStartMin)
-		for _, app := range devProf.Apps {
-			if app == nil || app.IsInfra {
+
+	activeMinsCount := 0
+	multiTaskMins := 0
+	switchCount := 0
+	var transCount map[uint16]int
+	var fromTotals map[uint8]int
+	prevAppIdx := -1
+	prevOff := -1
+
+	if scratch.hasData && len(scratch.appNames) > 0 {
+		limit := min(profileDayMinutes, max(0, scratch.windowLen))
+		wantTransitions := !rep.summaryOnly
+		for off := range limit {
+			cnt := scratch.minCount[off]
+			if cnt == 0 {
 				continue
 			}
-			endMin := min(curMin, app.EpochMinute)
-			for m := startMin; m <= endMin; m++ {
-				if hasBit(app.Bits, m) {
-					minuteApps[m] = append(minuteApps[m], app.AppName)
+			activeMinsCount++
+			if cnt > 1 {
+				multiTaskMins++
+			}
+			curIdx := int(scratch.firstApp[off])
+			if prevAppIdx >= 0 && curIdx != prevAppIdx {
+				if wantTransitions && off-prevOff <= 5 {
+					if transCount == nil {
+						transCount = make(map[uint16]int, 16)
+						fromTotals = make(map[uint8]int, 8)
+					}
+					pairKey := (uint16(prevAppIdx) << 8) | uint16(curIdx)
+					transCount[pairKey]++
+					fromTotals[uint8(prevAppIdx)]++
 				}
+				switchCount++
 			}
+			prevAppIdx, prevOff = curIdx, off
 		}
 	}
 
-	sortedMins := make([]int64, 0, len(minuteApps))
-	for m := range minuteApps {
-		sortedMins = append(sortedMins, m)
-	}
-	slices.Sort(sortedMins)
-
-	multiTaskMins := 0
-	for _, m := range sortedMins {
-		if len(minuteApps[m]) > 1 {
-			multiTaskMins++
-		}
-	}
-
-	// Markov 转移统计：在 <= 5 分钟间隙内从 App A 切换到 App B (A != B)
-	transCount := make(map[string]map[string]int)
-	fromTotals := make(map[string]int)
-	switchCount := 0
-	var prevApp string
-	var prevMin int64
-	for _, m := range sortedMins {
-		apps := minuteApps[m]
-		slices.Sort(apps)
-		curApp := apps[0]
-		if prevApp != "" && curApp != prevApp && m-prevMin <= 5 {
-			if transCount[prevApp] == nil {
-				transCount[prevApp] = make(map[string]int)
-			}
-			transCount[prevApp][curApp]++
-			fromTotals[prevApp]++
-			switchCount++
-		} else if prevApp != "" && curApp != prevApp {
-			switchCount++
-		}
-		prevApp, prevMin = curApp, m
-	}
-
-	transitions := make([]DeviceHabitTransition, 0, 8)
-	for fromApp, targets := range transCount {
-		tot := max(1, fromTotals[fromApp])
-		for toApp, cnt := range targets {
+	if len(transCount) > 0 {
+		transitions := make([]DeviceHabitTransition, 0, min(8, len(transCount)))
+		for pairKey, cnt := range transCount {
 			if cnt <= 0 {
 				continue
 			}
+			fromIdx := uint8(pairKey >> 8)
+			toIdx := uint8(pairKey & 0xff)
+			if int(fromIdx) >= len(scratch.appNames) || int(toIdx) >= len(scratch.appNames) {
+				continue
+			}
+			tot := max(1, fromTotals[fromIdx])
 			transitions = append(transitions, DeviceHabitTransition{
-				FromApp:        fromApp,
-				ToApp:          toApp,
+				FromApp:        scratch.appNames[fromIdx],
+				ToApp:          scratch.appNames[toIdx],
 				Count:          cnt,
 				ProbabilityPct: math.Round((float64(cnt)/float64(tot))*1000) / 10,
 			})
 		}
+		slices.SortFunc(transitions, func(a, b DeviceHabitTransition) int {
+			return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(b.ProbabilityPct, a.ProbabilityPct), cmp.Compare(a.FromApp, b.FromApp))
+		})
+		if len(transitions) > 6 {
+			transitions = transitions[:6]
+		}
+		rep.HabitTransitions = transitions
 	}
-	slices.SortFunc(transitions, func(a, b DeviceHabitTransition) int {
-		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(b.ProbabilityPct, a.ProbabilityPct), cmp.Compare(a.FromApp, b.FromApp))
-	})
-	if len(transitions) > 6 {
-		transitions = transitions[:6]
-	}
-	rep.HabitTransitions = transitions
 
 	// 2. 注意力与专注度评估
 	totalSess, shortSess := 0, 0
@@ -380,8 +353,8 @@ func computeBehavioralInsights(
 		shortPct = math.Round((float64(shortSess)/float64(totalSess))*1000) / 10
 	}
 	multiPct := 0.0
-	if len(sortedMins) > 0 {
-		multiPct = math.Round((float64(multiTaskMins)/float64(len(sortedMins)))*1000) / 10
+	if activeMinsCount > 0 {
+		multiPct = math.Round((float64(multiTaskMins)/float64(activeMinsCount))*1000) / 10
 	}
 	hoursActive := max(1.0, float64(max(1, rep.TotalForegroundMinutes))/60.0)
 	switchPerHr := math.Round((float64(switchCount)/hoursActive)*10) / 10
@@ -414,11 +387,12 @@ func computeBehavioralInsights(
 	}
 
 	// 3. 生物钟、睡眠推算与工作日 vs 周末分析
-	computeCircadianAndDrift(rep, sortedMins, hist, ip, mac, now, loc)
+	digest := env.lookupDeviceHistDigest(ip, mac)
+	computeCircadianAndDrift(rep, digest)
 
-	// 4. 六维雷达、综合侧写代号与全方位人口学/人格深度侧写
+	// 4. 六维雷达、综合侧写代号与全方位人口学/人格深度侧写（支持 7 日历史基线融合）
 	computeRadarAndCodename(rep)
-	computeDeepPersonaProfile(rep)
+	computeDeepPersonaProfile(rep, digest)
 }
 
 func cosineSim24(a, b [24]int) float64 {
@@ -435,14 +409,7 @@ func cosineSim24(a, b [24]int) float64 {
 	return dot / (math.Sqrt(na) * math.Sqrt(nb))
 }
 
-func computeCircadianAndDrift(
-	rep *DeviceProfileReport,
-	sortedMins []int64,
-	hist *persistedProfileHistory,
-	ip, mac string,
-	now time.Time,
-	loc *time.Location,
-) {
+func computeCircadianAndDrift(rep *DeviceProfileReport, digest *deviceHistDigest) {
 	nightMin := 0
 	for _, h := range rep.HourlyTimeline {
 		if h.Hour >= 1 && h.Hour <= 5 {
@@ -460,6 +427,11 @@ func computeCircadianAndDrift(
 		wakeApp = firstSess.AppName
 		sleepTime = lastSess.EndLabel
 		bedtimeApp = lastSess.AppName
+	} else if rep.todayBounds.has {
+		wakeTime = clockHHMM[rep.todayBounds.firstMin]
+		wakeApp = rep.todayBounds.firstApp
+		sleepTime = clockHHMM[rep.todayBounds.lastEndMod]
+		bedtimeApp = rep.todayBounds.lastApp
 	}
 
 	// 在 24h 小时活跃向量上查找最长连续 0 活跃区间，估算主睡眠窗口
@@ -484,85 +456,47 @@ func computeCircadianAndDrift(
 	if bestZeroLen >= 4 && bestZeroLen < 24 {
 		estSleepHours = float64(bestZeroLen)
 		if wakeTime == "" {
-			wakeTime = fmt.Sprintf("%02d:00", bestZeroEnd)
+			wakeTime = clockHHMM[bestZeroEnd*60]
 			sleepStart := ((bestZeroEnd - bestZeroLen) % 24 + 24) % 24
-			sleepTime = fmt.Sprintf("%02d:00", sleepStart)
+			sleepTime = clockHHMM[sleepStart*60]
 		}
 	}
 
-	// 读取 7 天历史计算：历史基线、工作日/周末对比、作息规律度、新出现 App
-	todayStr := now.Format("2006-01-02")
-	var pastDaysMins []int
-	var weekdayMins, weekdayCnt, weekendMins, weekendCnt int
-	var pastVectors [][24]int
-	historicalApps := make(map[string]bool)
 	var todayRollup *dailyDeviceRollup
-
-	if hist != nil {
-		for dStr, snap := range hist.Days {
-			if snap == nil {
-				continue
-			}
-			dr := findDailyDeviceRollup(snap.Devices, ip, mac)
-			if dr == nil {
-				continue
-			}
-			if dStr == todayStr {
-				todayRollup = dr
-				if wakeApp == "" && dr.FirstApp != "" {
-					wakeApp = dr.FirstApp
-				}
-				if bedtimeApp == "" && dr.LastApp != "" {
-					bedtimeApp = dr.LastApp
-				}
-				if wakeTime == "" && dr.FirstFgMin > 0 {
-					m := int(dr.FirstFgMin - 1)
-					wakeTime = fmt.Sprintf("%02d:%02d", m/60, m%60)
-				}
-				if sleepTime == "" && dr.LastFgMinOfDay > 0 {
-					m := int(dr.LastFgMinOfDay - 1)
-					sleepTime = fmt.Sprintf("%02d:%02d", m/60, m%60)
-				}
-				continue
-			}
-			if dr.FgMins > 0 {
-				pastDaysMins = append(pastDaysMins, dr.FgMins)
-			}
-			if parsedDay, err := time.ParseInLocation("2006-01-02", dStr, loc); err == nil {
-				if wd := parsedDay.Weekday(); wd == time.Saturday || wd == time.Sunday {
-					weekendMins += dr.FgMins
-					weekendCnt++
-				} else {
-					weekdayMins += dr.FgMins
-					weekdayCnt++
-				}
-			}
-			var vec [24]int
-			for h := range 24 {
-				vec[h] = int(dr.HourlyActiveMins[h])
-			}
-			pastVectors = append(pastVectors, vec)
-			for appName, appRoll := range dr.Apps {
-				if appRoll != nil && (appRoll.FgMins > 0 || appRoll.UploadBytes+appRoll.DownloadBytes > 0) {
-					historicalApps[appName] = true
-				}
-			}
-		}
-	}
-
+	var historicalApps map[string]bool
+	pastDaysCount, baselineAvg, pastVectorsCnt, pastNightTotal := 0, 0, 0, 0
 	regularity := 65
-	if len(pastVectors) >= 2 {
-		var simSum float64
-		var pairs int
-		for i := 0; i < len(pastVectors); i++ {
-			for j := i + 1; j < len(pastVectors); j++ {
-				simSum += cosineSim24(pastVectors[i], pastVectors[j])
-				pairs++
-			}
+	wdAvg, weAvg := 0, 0
+	weShift := 0.0
+
+	if digest != nil {
+		todayRollup = digest.todayRollup
+		historicalApps = digest.historicalApps
+		pastDaysCount = digest.pastDaysCount
+		baselineAvg = digest.baselineAvgMins
+		pastVectorsCnt = digest.pastVectorsCnt
+		pastNightTotal = digest.pastNightTotal
+		wdAvg, weAvg, weShift = digest.weekdayAvg, digest.weekendAvg, digest.weekendShiftPct
+		if digest.regularityScore > 0 {
+			regularity = digest.regularityScore
+		} else if nightMin >= 20 {
+			regularity = 42
 		}
-		if pairs > 0 {
-			avgSim := simSum / float64(pairs)
-			regularity = int(math.Round(max(20.0, min(98.0, avgSim*100))))
+		if todayRollup != nil {
+			if wakeApp == "" && todayRollup.FirstApp != "" {
+				wakeApp = todayRollup.FirstApp
+			}
+			if bedtimeApp == "" && todayRollup.LastApp != "" {
+				bedtimeApp = todayRollup.LastApp
+			}
+			if wakeTime == "" && todayRollup.FirstFgMin > 0 {
+				m := int(todayRollup.FirstFgMin - 1)
+				wakeTime = clockHHMM[min(profileDayMinutes-1, max(0, m))]
+			}
+			if sleepTime == "" && todayRollup.LastFgMinOfDay > 0 {
+				m := int(todayRollup.LastFgMinOfDay - 1)
+				sleepTime = clockHHMM[min(profileDayMinutes-1, max(0, m))]
+			}
 		}
 	} else if nightMin >= 20 {
 		regularity = 42
@@ -575,18 +509,6 @@ func computeCircadianAndDrift(
 		routineLabel = "作息高度规律"
 	} else if regularity < 50 {
 		routineLabel = "作息波动较大"
-	}
-
-	wdAvg, weAvg := 0, 0
-	if weekdayCnt > 0 {
-		wdAvg = weekdayMins / weekdayCnt
-	}
-	if weekendCnt > 0 {
-		weAvg = weekendMins / weekendCnt
-	}
-	weShift := 0.0
-	if wdAvg > 0 && weekendCnt > 0 {
-		weShift = math.Round((float64(weAvg-wdAvg)/float64(wdAvg))*1000) / 10
 	}
 
 	rep.Circadian = DeviceCircadianProfile{
@@ -605,51 +527,41 @@ func computeCircadianAndDrift(
 
 	// 计算基线偏移与首次现身新应用
 	drift := DeviceBaselineDrift{Trend: "insufficient", Anomalies: []DeviceBehaviorAnomaly{}}
-	if len(pastDaysMins) > 0 {
-		sum := 0
-		for _, m := range pastDaysMins {
-			sum += m
-		}
-		avg := max(1, int(math.Round(float64(sum)/float64(len(pastDaysMins)))))
-		drift.BaselineAvgMinutes = avg
+	if pastDaysCount > 0 && baselineAvg > 0 {
+		drift.BaselineAvgMinutes = baselineAvg
 		cmpMins := rep.TotalForegroundMinutes
 		if rep.Range == ProfileRange7d {
-			cmpMins = max(1, rep.TotalForegroundMinutes/max(1, len(pastDaysMins)+1))
+			cmpMins = max(1, rep.TotalForegroundMinutes/max(1, pastDaysCount+1))
 			if todayRollup != nil && todayRollup.FgMins > 0 {
 				cmpMins = todayRollup.FgMins
 			}
 		}
-		deltaPct := math.Round(((float64(cmpMins-avg))/float64(avg))*1000) / 10
+		deltaPct := math.Round(((float64(cmpMins-baselineAvg))/float64(baselineAvg))*1000) / 10
 		drift.DeltaPct = deltaPct
 		switch {
-		case deltaPct >= 40 && cmpMins-avg >= 15:
+		case deltaPct >= 40 && cmpMins-baselineAvg >= 15:
 			drift.Trend = "surge"
-			topDriver := ""
-			if len(rep.TopApps) > 0 {
-				topDriver = "（主要由 " + rep.TopApps[0].AppName + " 驱动）"
+			if !rep.summaryOnly {
+				topDriver := ""
+				if len(rep.TopApps) > 0 {
+					topDriver = "（主要由 " + rep.TopApps[0].AppName + " 驱动）"
+				}
+				drift.Anomalies = append(drift.Anomalies, DeviceBehaviorAnomaly{
+					ID:       "usage_surge",
+					Severity: "warn",
+					Title:    fmt.Sprintf("活跃时长较 7 日均值暴增 +%.0f%%", deltaPct),
+					Detail:   fmt.Sprintf("当前 %d 分钟，显著高于历史日均 %d 分钟%s", cmpMins, baselineAvg, topDriver),
+					Metric:   fmt.Sprintf("+%.0f%%", deltaPct),
+				})
 			}
-			drift.Anomalies = append(drift.Anomalies, DeviceBehaviorAnomaly{
-				ID:       "usage_surge",
-				Severity: "warn",
-				Title:    fmt.Sprintf("活跃时长较 7 日均值暴增 +%.0f%%", deltaPct),
-				Detail:   fmt.Sprintf("当前 %d 分钟，显著高于历史日均 %d 分钟%s", cmpMins, avg, topDriver),
-				Metric:   fmt.Sprintf("+%.0f%%", deltaPct),
-			})
-		case deltaPct <= -40 && avg-cmpMins >= 15:
+		case deltaPct <= -40 && baselineAvg-cmpMins >= 15:
 			drift.Trend = "drop"
 		default:
 			drift.Trend = "steady"
 		}
 	}
 
-	// 历史从未在凌晨活跃，而今天/当前周期凌晨活跃
-	pastNightTotal := 0
-	for _, vec := range pastVectors {
-		for h := 1; h <= 5; h++ {
-			pastNightTotal += vec[h]
-		}
-	}
-	if nightMin >= 5 && len(pastVectors) >= 2 && pastNightTotal == 0 {
+	if !rep.summaryOnly && nightMin >= 5 && pastVectorsCnt >= 2 && pastNightTotal == 0 {
 		drift.Anomalies = append(drift.Anomalies, DeviceBehaviorAnomaly{
 			ID:       "atypical_night_activity",
 			Severity: "high",
@@ -668,7 +580,7 @@ func computeCircadianAndDrift(
 					drift.NewApps = append(drift.NewApps, a.AppName)
 				}
 			}
-			if a.AppName == defaultUnclassifiedWebsiteApp {
+			if !rep.summaryOnly && a.AppName == defaultUnclassifiedWebsiteApp {
 				for _, t := range a.Targets {
 					if len(drift.NewDomains) < 8 {
 						drift.NewDomains = append(drift.NewDomains, t.Target)
@@ -676,7 +588,7 @@ func computeCircadianAndDrift(
 				}
 			}
 		}
-		if len(drift.NewApps) > 0 {
+		if !rep.summaryOnly && len(drift.NewApps) > 0 {
 			drift.Anomalies = append(drift.Anomalies, DeviceBehaviorAnomaly{
 				ID:       "first_seen_apps",
 				Severity: "info",
@@ -686,7 +598,6 @@ func computeCircadianAndDrift(
 			})
 		}
 	}
-	_ = sortedMins
 	rep.BaselineDrift = drift
 }
 

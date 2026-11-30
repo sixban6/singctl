@@ -48,13 +48,16 @@ func (s *AppCatalogStore) OverridePath() string {
 	return s.overridePath
 }
 
-// LookupAppSuffixes 返回当前词典快照中属于指定应用（或其别名）的所有域名后缀列表。
+// LookupAppSuffixes 返回当前词典快照中属于指定应用（或其别名）的所有域名后缀列表（O(1) 预排序索引）。
 func (s *AppCatalogStore) LookupAppSuffixes(appName string) []string {
 	if s == nil {
 		return nil
 	}
 	s.maybeRefresh()
-	snap := s.snap.Load()
+	return s.lookupAppSuffixesSnap(s.snap.Load(), appName)
+}
+
+func (s *AppCatalogStore) lookupAppSuffixesSnap(snap *compiledAppCatalog, appName string) []string {
 	if snap == nil {
 		return nil
 	}
@@ -65,14 +68,11 @@ func (s *AppCatalogStore) LookupAppSuffixes(appName string) []string {
 	if canonical, ok := snap.aliases[target]; ok {
 		target = canonical
 	}
-	var out []string
-	for suffix, app := range snap.suffixToApp {
-		if strings.EqualFold(app, target) {
-			out = append(out, suffix)
-		}
+	list := snap.appSuffixes[strings.ToLower(target)]
+	if len(list) == 0 {
+		return nil
 	}
-	slices.Sort(out)
-	return out
+	return slices.Clone(list)
 }
 
 // ExportCatalogView 导出当前词典统计、全部自定义覆写条目及非底座内置应用名列表。

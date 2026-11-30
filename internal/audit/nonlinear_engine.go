@@ -708,3 +708,89 @@ func (e *NonlinearEngine) EvaluateFlow(flow *FlowRecord) {
 
 	finalizeAxisAndThreatState(e, flow, rawSec, rawPriv, trusted, aiDamped, reasons)
 }
+
+// EvaluateFlowFast 是面向画像聚合热路径的零 Map/零 Reasons 分配轻量评分实现，输出与 EvaluateFlow 严格等价的 Threat、PCDNKind 与分值。
+func (e *NonlinearEngine) EvaluateFlowFast(flow *FlowRecord) {
+	if flow == nil {
+		return
+	}
+	if flow.PCDNSwarm != nil && flow.PCDNSwarm.Suspicious {
+		flow.PCDNKind = "swarm"
+	} else {
+		flow.PCDNKind = ""
+	}
+	denom := float64(flow.DownloadBytes) + 65536.0
+	flow.UploadRatio = math.Round((float64(flow.UploadBytes)/denom)*100) / 100
+	flow.AvgUploadBps = math.Round(avgUploadBytesPerSec(flow)*10) / 10
+	if !flow.IsDirectIP && flow.Target != "" {
+		flow.DomainEntropy = math.Round(shannonEntropyPrimaryLabel(flow.Target)*100) / 100
+	}
+	if flow.DeviceRole == "" {
+		flow.DeviceRole = InferDeviceRole(flow.DeviceName)
+	}
+
+	var secBase, privBase float64
+	for _, det := range e.detectors {
+		s, _ := det.Evaluate(flow)
+		if s <= 0 {
+			continue
+		}
+		w := projectDetectorAxes(det, flow)
+		secBase += s * w.Security
+		privBase += s * w.Privacy
+	}
+	if privExtra, _ := evaluatePrivacyAxisExtras(flow); privExtra > 0 {
+		privBase += privExtra
+	}
+
+	isUploadDominant := flow.UploadBytes >= 256*1024 && flow.UploadRatio >= 1.8 && !isSlowLongSpanTelemetry(flow)
+	isNonStdPort := flow.DestPort > 0 && flow.DestPort != 80 && flow.DestPort != 443 && flow.DestPort != 53 && flow.DestPort != 123
+	isPeriodicBeacon := flow.ConnCount >= 6 && flow.IntervalCV > 0 && flow.IntervalCV < 0.30
+
+	secInteraction, privInteraction := 1.0, 1.0
+	if flow.IsDirectIP && isNonStdPort && isUploadDominant {
+		isUDP := strings.EqualFold(flow.Network, "udp")
+		hasSwarm := flow.PCDNSwarm != nil && flow.PCDNSwarm.Suspicious
+		switch {
+		case isUDP && isKnownIoTOrVoIPUDPPort(flow.DestPort) && flow.UploadBytes < 20*1024*1024 && !hasSwarm:
+		case isUDP && isKnownGameUDPPort(flow.DestPort) && flow.UploadBytes < 20*1024*1024 && !hasSwarm:
+			secInteraction *= 1.15
+		default:
+			secInteraction *= 1.75
+		}
+	}
+	if flow.NightHits > 0 && (isUploadDominant || isPeriodicBeacon) {
+		secInteraction *= 1.30
+		privInteraction *= 1.45
+	}
+	if flow.DeviceRole == "iot" && (isUploadDominant || isPeriodicBeacon) {
+		secInteraction *= 1.35
+		privInteraction *= 1.35
+	}
+	if flow.DomainEntropy >= 3.65 && (effectiveConnCountPerHour(flow) >= 10 || isUploadDominant) {
+		secInteraction *= 1.35
+	}
+
+	trustDamping := 1.0
+	if e.IsTrusted(flow.Target) || strings.EqualFold(flow.Outbound, "block") {
+		trustDamping = 0.08
+	}
+
+	rawSec := secBase * secInteraction * trustDamping
+	rawPriv := privBase * privInteraction * trustDamping
+	flow.SecurityScore = mapRawToSigmoidScore(rawSec, 36.0, 16.0)
+	flow.PrivacyScore = mapRawToSigmoidScore(rawPriv, 32.0, 15.0)
+	hiAxis := float64(max(flow.SecurityScore, flow.PrivacyScore))
+	loAxis := float64(min(flow.SecurityScore, flow.PrivacyScore))
+	flow.RiskScore = int(math.Round(min(100.0, hiAxis+0.25*loAxis)))
+	switch {
+	case flow.RiskScore >= 80:
+		flow.Threat = ThreatHighRisk
+	case flow.RiskScore >= 60:
+		flow.Threat = ThreatSuspicious
+	case flow.RiskScore >= 35:
+		flow.Threat = ThreatNotice
+	default:
+		flow.Threat = ThreatNormal
+	}
+}

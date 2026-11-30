@@ -34,6 +34,9 @@ const (
 	UltraLowMemDeviceRefreshInterval    = 3 * time.Minute
 	LowMemIPv6NeighRefreshInterval      = 3 * time.Minute
 	UltraLowMemIPv6NeighRefreshInterval = 5 * time.Minute
+	DefaultProfileHistoryMaxBytes       = 256 << 10
+	LowMemProfileHistoryMaxBytes        = 128 << 10
+	UltraLowMemProfileHistoryMaxBytes   = 96 << 10
 	auditReadPathSaveDebounceSec        = 30
 )
 
@@ -58,7 +61,7 @@ type Collector struct {
 	mu                                                                 sync.Mutex
 	cfg                                                                *config.Config
 	statePath, secret, clashCfgFp, profileHistoryPath                  string
-	cachedStateFp, cachedEngineFp, cachedLeaseFp                       string
+	cachedStateFp, cachedEngineFp, cachedLeaseFp, cachedArpFp          string
 	cachedHistoryFp, lastHistoryDate                                   string
 	arpFile, hostsFile, odhcpdHostsFile, tzFile, uciSystemFile         string
 	endpoints, leaseFiles                                              []string
@@ -69,8 +72,9 @@ type Collector struct {
 	ptrLookupFunc                                                      func(ctx context.Context, ip string) (string, error)
 	rtnlClient                                                         rtnl.Client
 	cachedState                                                        *persistedAuditState
-	lastSavedUnix, lastHistorySavedUnix                                int64
+	lastSavedUnix, lastHistorySavedUnix, earliestFlowExpiryUnix        int64
 	lastPollAt, selfIPsFetchedAt, lanDevsFetchedAt, ipv6NeighFetchedAt time.Time
+	cachedIPv6Stamp                                                    time.Time
 	connRateCursors                                                    map[string]connRateCursor
 	flowLiveRates                                                      map[string]flowLiveRate
 	flowActiveDetails                                                  map[string][]ActiveConnDetail
@@ -81,9 +85,17 @@ type Collector struct {
 	ptrCache                                                           map[string]ptrCacheEntry
 	maxTrackedFlows, maxConnCursors, profileHistoryMaxBytes            int
 	maxProfileDevices, maxAppsPerDevice, historyDirtyNewMins           int
+	cachedHistoryBytes                                                 int
 	deviceRefreshInterval, ipv6RefreshInterval, selfIPsRefreshInterval time.Duration
 	cachedHistory                                                      *persistedProfileHistory
 	catalogStore                                                       *AppCatalogStore
+	profileSeq                                                         uint64
+	lastProfileEnvStatMono                                             time.Time
+	cachedFlowIndex                                                    *profileFlowIndex
+	cachedHistDigest                                                   *profileHistDigest
+	profileCacheStamp                                                  profileCacheStamp
+	profileReportCache                                                 map[profileCacheKey]*DeviceProfileReport
+	houseOverviewCache                                                 map[DeviceProfileRange]*HouseProfileOverview
 }
 
 func IsLowMemoryAuditMemInfo(mi sysinfo.MemInfo) bool {
@@ -139,11 +151,11 @@ type collectorMemTier struct {
 func (c *Collector) applyCollectorOptionsLocked(opts CollectorOptions, lowMem, ultraLowMem bool) {
 	c.lowMemory = lowMem
 	tier := collectorMemTier{
-		DefaultMaxTrackedFlows, maxTrackedConnDeltas, 64, 24, 128, 0, 15 * time.Second, 30 * time.Second}
+		DefaultMaxTrackedFlows, maxTrackedConnDeltas, 64, 24, DefaultProfileHistoryMaxBytes >> 10, 0, 15 * time.Second, 30 * time.Second}
 	if ultraLowMem && lowMem {
-		tier = collectorMemTier{UltraLowMemMaxTrackedFlows, UltraLowMemMaxTrackedConnCursors, 16, 10, 48, UltraLowMemDeviceRefreshInterval, UltraLowMemIPv6NeighRefreshInterval, 5 * time.Minute}
+		tier = collectorMemTier{UltraLowMemMaxTrackedFlows, UltraLowMemMaxTrackedConnCursors, 16, 10, UltraLowMemProfileHistoryMaxBytes >> 10, UltraLowMemDeviceRefreshInterval, UltraLowMemIPv6NeighRefreshInterval, 5 * time.Minute}
 	} else if lowMem {
-		tier = collectorMemTier{LowMemMaxTrackedFlows, LowMemMaxTrackedConnCursors, 24, 12, 64, LowMemDeviceRefreshInterval, LowMemIPv6NeighRefreshInterval, 3 * time.Minute}
+		tier = collectorMemTier{LowMemMaxTrackedFlows, LowMemMaxTrackedConnCursors, 24, 12, LowMemProfileHistoryMaxBytes >> 10, LowMemDeviceRefreshInterval, LowMemIPv6NeighRefreshInterval, 3 * time.Minute}
 	}
 	c.maxTrackedFlows, c.maxConnCursors = cmp.Or(opts.MaxTrackedFlows, tier.flows), tier.cursors
 	c.deviceRefreshInterval, c.ipv6RefreshInterval = cmp.Or(opts.DeviceRefreshMinInterval, tier.devInt), cmp.Or(opts.IPv6NeighRefreshInterval, tier.v6Int)
@@ -164,8 +176,10 @@ func (c *Collector) SetEndpointsForTest(endpoints []string, secret, statePath st
 	if statePath != "" {
 		c.statePath, c.cachedState, c.cachedStateFp = statePath, nil, ""
 		c.lastPollAt, c.connRateCursors, c.flowLiveRates, c.flowActiveDetails = time.Time{}, nil, nil, nil
-		c.profileHistoryPath, c.cachedHistory, c.cachedHistoryFp = statePath+".profile-history.json", nil, ""
-		c.historyDirty, c.historyDirtyNewMins, c.lastHistorySavedUnix, c.lastHistoryDate = false, 0, 0, ""
+		c.profileHistoryPath, c.cachedHistory, c.cachedHistoryFp, c.cachedHistoryBytes = statePath+".profile-history.json", nil, "", 0
+		c.historyDirty, c.historyDirtyNewMins, c.lastHistorySavedUnix, c.lastHistoryDate, c.earliestFlowExpiryUnix = false, 0, 0, "", 0
+		c.lastProfileEnvStatMono, c.cachedHistDigest = time.Time{}, nil
+		c.profileSeq++
 		ResetAICacheForTest(statePath + ".ai-cache.json")
 	}
 }
@@ -173,7 +187,10 @@ func (c *Collector) SetLeaseFilesForTest(leaseFiles []string, arpFile, hostsFile
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.leaseFiles, c.arpFile, c.hostsFile, c.odhcpdHostsFile = leaseFiles, arpFile, hostsFile, ""
-	c.cachedLeaseDevs, c.cachedLeaseFp, c.cachedMergedLANDevs, c.lanDevsFetchedAt = nil, "", nil, time.Time{}
+	c.cachedLeaseDevs, c.cachedLeaseFp, c.cachedArpFp, c.cachedMergedLANDevs, c.lanDevsFetchedAt = nil, "", "", nil, time.Time{}
+	c.cachedIPv6Stamp = time.Time{}
+	c.lastProfileEnvStatMono = time.Time{}
+	c.profileSeq++
 }
 func (c *Collector) SetNowFuncForTest(fn func() time.Time) {
 	c.mu.Lock()
@@ -186,6 +203,7 @@ func (c *Collector) SetAppCatalogStoreForTest(store *AppCatalogStore) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.catalogStore = store
+	c.profileSeq++
 }
 func (c *Collector) effectiveCatalogStoreLocked() *AppCatalogStore {
 	if c != nil && c.catalogStore != nil {
@@ -197,6 +215,9 @@ func (c *Collector) SetPTRLookupFuncForTest(fn func(ctx context.Context, ip stri
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.ptrLookupFunc, c.ptrCache, c.cachedMergedLANDevs, c.lanDevsFetchedAt = fn, nil, nil, time.Time{}
+	c.cachedArpFp, c.cachedIPv6Stamp = "", time.Time{}
+	c.lastProfileEnvStatMono = time.Time{}
+	c.profileSeq++
 }
 func (c *Collector) IsLowMemoryMode() bool {
 	c.mu.Lock()
@@ -207,6 +228,11 @@ func (c *Collector) MaxTrackedFlows() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.effectiveMaxFlowsLocked()
+}
+func (c *Collector) ProfileHistoryMaxBytes() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return cmp.Or(c.profileHistoryMaxBytes, DefaultProfileHistoryMaxBytes)
 }
 func (c *Collector) effectiveMaxFlowsLocked() int {
 	return cmp.Or(c.maxTrackedFlows, DefaultMaxTrackedFlows)
@@ -231,6 +257,7 @@ func (c *Collector) UpdateConfig(cfg *config.Config) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.cfg = cfg
+	c.profileSeq++
 	c.syncClashEndpointsLocked()
 }
 func (c *Collector) CollectWithConfig(ctx context.Context, cfg *config.Config, opts CollectOptions) *Report {
@@ -324,6 +351,8 @@ func (c *Collector) sampleActiveLocked(ctx context.Context, now time.Time, persi
 	if err != nil || connsResp == nil {
 		if purgeBlockedFlows(state, selfIPs, devDirectory, engine) {
 			c.stateDirty = true
+			c.profileSeq++
+			c.earliestFlowExpiryUnix = computeEarliestFlowExpiry(state.Flows)
 			if c.statePath != "" {
 				c.saveStateLocked(state, activeByKey, now)
 			}
@@ -335,6 +364,8 @@ func (c *Collector) sampleActiveLocked(ctx context.Context, now time.Time, persi
 	boundsTrimmed := c.enforceBoundsLocked(state, activeByKey, devDirectory, selfIPs, engine, now.Unix())
 	if ingested || blockTrimmed || boundsTrimmed {
 		c.stateDirty = true
+		c.profileSeq++
+		c.earliestFlowExpiryUnix = computeEarliestFlowExpiry(state.Flows)
 	}
 	missing := c.statePath != "" && (c.cachedStateFp == "" || strings.HasSuffix(c.cachedStateFp, "|missing"))
 	needSave := (missing && len(state.Flows) > 0) || blockTrimmed ||

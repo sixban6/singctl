@@ -52,14 +52,19 @@ func FormatFriendlyDeviceName(cfg *config.Config, ipStr, macStr, fallback string
 	return display + " (" + fqdn + ")"
 }
 func auditFileFingerprint(path string) string {
+	fp, _ := auditFileFingerprintWithSize(path)
+	return fp
+}
+func auditFileFingerprintWithSize(path string) (string, int) {
 	if strings.TrimSpace(path) == "" {
-		return ""
+		return "", 0
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return path + "|missing"
+		return path + "|missing", 0
 	}
-	return fmt.Sprintf("%s|%d|%d", path, info.ModTime().UnixNano(), info.Size())
+	sz := info.Size()
+	return fmt.Sprintf("%s|%d|%d", path, info.ModTime().UnixNano(), sz), int(sz)
 }
 func ParseIPv6Neighbors(raw string) map[string]string {
 	out := make(map[string]string)
@@ -96,11 +101,26 @@ func (c *Collector) resolveLANDevicesLocked() map[string]lanDeviceInfo {
 		return c.cachedMergedLANDevs
 	}
 	var fpBuilder strings.Builder
-	for _, p := range append([]string{
-		c.hostsFile, c.odhcpdHostsFile}, c.leaseFiles...) {
-		fpBuilder.WriteString(";" + auditFileFingerprint(p))
+	for _, p := range []string{c.hostsFile, c.odhcpdHostsFile} {
+		if p != "" {
+			fpBuilder.WriteByte(';')
+			fpBuilder.WriteString(auditFileFingerprint(p))
+		}
+	}
+	for _, p := range c.leaseFiles {
+		if p != "" {
+			fpBuilder.WriteByte(';')
+			fpBuilder.WriteString(auditFileFingerprint(p))
+		}
 	}
 	leaseFp := fpBuilder.String()
+	arpFp := auditFileFingerprint(c.arpFile)
+	ipv6TTL := cmp.Or(c.ipv6RefreshInterval, 15*time.Second)
+	needIPv6Refresh := (c.ipv6NeighCmdFunc != nil || c.rtnlClient != nil || (!c.customEndpoints && runtime.GOOS == "linux")) &&
+		(c.ipv6NeighCache == nil || c.ipv6NeighFetchedAt.IsZero() || now.Sub(c.ipv6NeighFetchedAt) < 0 || now.Sub(c.ipv6NeighFetchedAt) >= ipv6TTL)
+	if !needIPv6Refresh && c.cachedMergedLANDevs != nil && c.cachedLeaseFp == leaseFp && c.cachedArpFp == arpFp && c.cachedIPv6Stamp.Equal(c.ipv6NeighFetchedAt) {
+		return c.cachedMergedLANDevs
+	}
 	var base map[string]lanDeviceInfo
 	if c.cachedLeaseDevs != nil && c.cachedLeaseFp == leaseFp {
 		base = maps.Clone(c.cachedLeaseDevs)
@@ -141,9 +161,7 @@ func (c *Collector) resolveLANDevicesLocked() map[string]lanDeviceInfo {
 			}
 		}
 	})
-	ipv6TTL := cmp.Or(c.ipv6RefreshInterval, 15*time.Second)
-	if (c.ipv6NeighCmdFunc != nil || c.rtnlClient != nil || (!c.customEndpoints && runtime.GOOS == "linux")) &&
-		(c.ipv6NeighCache == nil || c.ipv6NeighFetchedAt.IsZero() || now.Sub(c.ipv6NeighFetchedAt) < 0 || now.Sub(c.ipv6NeighFetchedAt) >= ipv6TTL) {
+	if needIPv6Refresh {
 		if c.ipv6NeighCmdFunc != nil {
 			if out, err := c.ipv6NeighCmdFunc(); err == nil {
 				c.ipv6NeighCache, c.ipv6NeighFetchedAt = ParseIPv6Neighbors(string(out)), now
@@ -206,6 +224,7 @@ func (c *Collector) resolveLANDevicesLocked() map[string]lanDeviceInfo {
 		}
 	}
 	c.cachedMergedLANDevs, c.lanDevsFetchedAt = base, now
+	c.cachedArpFp, c.cachedIPv6Stamp = arpFp, c.ipv6NeighFetchedAt
 	return base
 }
 func collectLocalInterfaceIPs() map[string]bool {
@@ -294,6 +313,7 @@ func (c *Collector) enrichSideRouterPTRDevicesLocked(ctx context.Context, devDir
 	}
 	var needLookup []string
 	seen := make(map[string]struct{}, len(candidateIPs))
+	mutatedDir := false
 	for _, rawIP := range candidateIPs {
 		ipStr := normalizeSourceDeviceIP(rawIP, selfIPs, devDir)
 		if ipStr == "" || ipStr == "127.0.0.1" || ipStr == "::1" || selfIPs[ipStr] {
@@ -320,6 +340,7 @@ func (c *Collector) enrichSideRouterPTRDevicesLocked(ctx context.Context, devDir
 				if info.Name == "" || info.Name == canonIP {
 					info.Name = cached.name
 					devDir[canonIP] = info
+					mutatedDir = true
 				}
 			}
 			continue
@@ -329,7 +350,10 @@ func (c *Collector) enrichSideRouterPTRDevicesLocked(ctx context.Context, devDir
 		}
 	}
 	if len(needLookup) == 0 {
-		c.cachedMergedLANDevs = maps.Clone(devDir)
+		if mutatedDir {
+			c.cachedMergedLANDevs = maps.Clone(devDir)
+			c.profileSeq++
+		}
 		return
 	}
 	lookupFn := c.ptrLookupFunc

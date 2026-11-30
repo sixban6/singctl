@@ -1,7 +1,7 @@
-import React, { useMemo, useState } from 'react';
-import { Activity, Clock, Cpu, Flame, Laptop, Link2, Moon, RefreshCw, ShieldAlert, Tag, Users } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Activity, Clock, Cpu, Flame, Laptop, Link2, Moon, RefreshCw, Search, ShieldAlert, Tag, Users, X } from 'lucide-react';
 import {
-  Badge, Button, CardSkeleton, ErrorRetryBanner, InfoBanner, SectionCard, SegmentedTabs, StatTile, formatBytes as fmtBytes,
+  Badge, Button, CardSkeleton, ErrorRetryBanner, FIELD_CLS, InfoBanner, SectionCard, SegmentedTabs, StatTile, formatBytes as fmtBytes,
 } from '../../../../ui';
 import {
   AuditDeviceProfileRange, AuditHouseDeviceProfileCard, AuditHouseProfileOverview,
@@ -9,6 +9,18 @@ import {
 import { CATEGORY_COLORS, fmtLiveBps, formatDwellMinutes } from './profileUtils';
 
 type HouseSortMode = 'duration' | 'bytes' | 'gaming' | 'video' | 'risk';
+
+function parseOverviewHour(generatedAt?: string): { hour: number; dateBadge: string } {
+  if (generatedAt && generatedAt.length >= 16) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):/.exec(generatedAt.trim());
+    if (m) {
+      const h = Number(m[4]);
+      if (Number.isFinite(h) && h >= 0 && h < 24) return { hour: h, dateBadge: `${m[2]}-${m[3]}` };
+    }
+  }
+  const d = new Date();
+  return { hour: d.getHours(), dateBadge: `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` };
+}
 
 export const HouseProfileView: React.FC<{
   overview: AuditHouseProfileOverview | null;
@@ -24,18 +36,35 @@ export const HouseProfileView: React.FC<{
   overview, loading, errorMsg, range, onRangeChange, onRefresh, onOpenDevice, onClassifyDomain, onOpenCatalog,
 }) => {
   const [sortBy, setSortBy] = useState<HouseSortMode>('duration');
+  const [searchTerm, setSearchTerm] = useState('');
   const [expandedApp, setExpandedApp] = useState<string | null>(null);
+  const [clockInfo, setClockInfo] = useState(() => parseOverviewHour(overview?.generatedAt));
+
+  useEffect(() => {
+    setClockInfo(parseOverviewHour(overview?.generatedAt));
+    const t = window.setInterval(() => setClockInfo(parseOverviewHour()), 30_000);
+    return () => window.clearInterval(t);
+  }, [overview?.generatedAt]);
 
   const sortedDevices = useMemo(() => {
-    const list = [...(overview?.devices || [])];
-    return list.sort((a, b) => {
+    const q = searchTerm.trim().toLowerCase();
+    const list = (overview?.devices || []).filter((d) => {
+      if (!q) return true;
+      const haystack = [
+        d.deviceName, d.deviceIp, d.vendor, d.codename, d.occupation, d.ageBracket,
+        d.personalityType, d.jungArchetype, d.familyRole,
+        ...(d.topApps || []).map((a) => a.appName),
+      ].filter(Boolean).join(' ').toLowerCase();
+      return haystack.includes(q);
+    });
+    return [...list].sort((a, b) => {
       if (sortBy === 'bytes') return (b.uploadBytes + b.downloadBytes) - (a.uploadBytes + a.downloadBytes);
       if (sortBy === 'gaming') return b.gamingMinutes !== a.gamingMinutes ? b.gamingMinutes - a.gamingMinutes : b.foregroundMinutes - a.foregroundMinutes;
       if (sortBy === 'video') return b.videoMinutes !== a.videoMinutes ? b.videoMinutes - a.videoMinutes : b.foregroundMinutes - a.foregroundMinutes;
       if (sortBy === 'risk') return b.maxRiskScore !== a.maxRiskScore ? b.maxRiskScore - a.maxRiskScore : b.highRiskCount - a.highRiskCount;
       return b.onlineNow !== a.onlineNow ? (b.onlineNow ? 1 : -1) : b.foregroundMinutes - a.foregroundMinutes;
     });
-  }, [overview?.devices, sortBy]);
+  }, [overview?.devices, sortBy, searchTerm]);
 
   const maxMatrixMin = useMemo(() => {
     let m = 1;
@@ -87,16 +116,32 @@ export const HouseProfileView: React.FC<{
           )}
 
           {/* 设备侧写排行卡 */}
-          <SectionCard title="全屋终端侧写排行" subtitle="点击任意设备卡片立即打开 FBI 行为侧写档案" icon={<Laptop className="w-4 h-4" />}
+          <SectionCard title="全屋终端侧写排行" subtitle="支持按设备名 / 职业 / MBTI / 原型 / 应用快速筛选 · 点击打开侧写档案" icon={<Laptop className="w-4 h-4" />}
             actions={
-              <SegmentedTabs<HouseSortMode> value={sortBy} onChange={setSortBy} className="w-full sm:w-auto"
-                items={[
-                  { key: 'duration', label: '时长' }, { key: 'bytes', label: '流量' },
-                  { key: 'gaming', label: '游戏' }, { key: 'video', label: '影音' }, { key: 'risk', label: '风险' },
-                ]} />
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                <div className="relative flex-1 sm:w-48">
+                  <Search className="w-3.5 h-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input type="text" value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)}
+                    placeholder="搜设备/职业/MBTI/应用..."
+                    className={`${FIELD_CLS} !py-1 !pl-8 !pr-7 !text-xs !rounded-lg`} />
+                  {searchTerm && (
+                    <button type="button" onClick={() => setSearchTerm('')} aria-label="清除搜索"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-muted hover:text-primary cursor-pointer">
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+                <SegmentedTabs<HouseSortMode> value={sortBy} onChange={setSortBy} className="w-full sm:w-auto"
+                  items={[
+                    { key: 'duration', label: '时长' }, { key: 'bytes', label: '流量' },
+                    { key: 'gaming', label: '游戏' }, { key: 'video', label: '影音' }, { key: 'risk', label: '风险' },
+                  ]} />
+              </div>
             }>
             {!sortedDevices.length ? (
-              <p className="text-xs text-muted py-6 text-center">当前周期暂未采集到活跃终端画像</p>
+              <p className="text-xs text-muted py-6 text-center">
+                {searchTerm.trim() ? `未找到匹配「${searchTerm.trim()}」的终端画像` : '当前周期暂未采集到活跃终端画像'}
+              </p>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {sortedDevices.map((d) => {
@@ -176,9 +221,12 @@ export const HouseProfileView: React.FC<{
             )}
           </SectionCard>
 
-          {/* 全屋 24h 群体作息热力矩阵 */}
+          {/* 全屋当日 24h 群体作息热力矩阵 */}
           {overview.hourlyMatrix.length > 0 && (
-            <SectionCard title="全屋 24h 群体作息热力矩阵" subtitle="颜色越深表示该小时交互越密集 · 凌晨 01–05 为琥珀警示色 · 点击设备定位档案" icon={<Clock className="w-4 h-4" />} collapsible defaultOpen>
+            <SectionCard
+              title={range === '7d' ? '全屋 7 天累计分时作息热力矩阵' : `全屋今日 24h 群体作息热力矩阵（${clockInfo.dateBadge} · 00:00–24:00）`}
+              subtitle={range === '7d' ? '7 天各小时累计活跃密度 · 凌晨 01–05 为琥珀警示色 · 点击设备定位档案' : '严格展示当日 00:00–24:00（跨零点自动重置为全新一天）· 凌晨 01–05 为琥珀警示色'}
+              icon={<Clock className="w-4 h-4" />} collapsible defaultOpen>
               <div className="space-y-1.5 overflow-x-auto">
                 <div className="min-w-[560px] space-y-1">
                   <div className="flex items-center gap-2 text-[10px] font-mono text-muted">
@@ -195,12 +243,15 @@ export const HouseProfileView: React.FC<{
                       </button>
                       <div className="flex-1 grid grid-cols-[repeat(24,minmax(0,1fr))] gap-0.5">
                         {row.hours.map((mins, h) => {
+                          const isFuture = range !== '7d' && h > clockInfo.hour && mins <= 0;
                           const alpha = mins <= 0 ? 0 : Math.min(0.95, 0.2 + (mins / maxMatrixMin) * 0.75);
                           const isNight = h >= 1 && h <= 5;
-                          const bg = mins <= 0 ? 'rgba(51,65,85,0.28)' : isNight ? `rgba(251,191,36,${alpha.toFixed(2)})` : `rgba(56,189,248,${alpha.toFixed(2)})`;
+                          const bg = isFuture
+                            ? 'rgba(30,41,59,0.22)'
+                            : mins <= 0 ? 'rgba(51,65,85,0.28)' : isNight ? `rgba(251,191,36,${alpha.toFixed(2)})` : `rgba(56,189,248,${alpha.toFixed(2)})`;
                           return (
-                            <div key={h} title={`${row.deviceName} · ${String(h).padStart(2, '0')}:00 活跃 ${mins} 分钟`}
-                              className="h-4 rounded-[3px] transition-colors" style={{ backgroundColor: bg }} />
+                            <div key={h} title={isFuture ? `${row.deviceName} · ${String(h).padStart(2, '0')}:00 · 今日未到时段` : `${row.deviceName} · ${String(h).padStart(2, '0')}:00 活跃 ${mins} 分钟`}
+                              className={`h-4 rounded-[3px] transition-colors ${isFuture ? 'opacity-45' : ''}`} style={{ backgroundColor: bg }} />
                           );
                         })}
                       </div>

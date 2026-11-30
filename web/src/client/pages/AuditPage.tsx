@@ -16,7 +16,7 @@ import { AuditSelectedDevice } from './audit/auditFlowModel';
 import { getFlowCacheKey } from './audit/auditHelpers';
 import { AppCatalogModal } from './audit/profile/AppCatalogModal';
 import { HouseProfileView } from './audit/profile/HouseProfileView';
-import { invalidateDeviceProfileCache } from './audit/profile/profileUtils';
+import { invalidateDeviceProfileCache, localDateKey } from './audit/profile/profileUtils';
 import { useAuditActions, useAuditRouteRules } from './audit/useAuditActions';
 import { useAuditAICache, useAuditViewportPrefetch } from './audit/useAuditAIPrefetch';
 import { useAuditFlowsController } from './audit/useAuditFlowsController';
@@ -78,6 +78,20 @@ export const AuditPage: React.FC<{ active?: boolean; status?: ClientStatusRespon
 
   useEffect(() => {
     if (active && mainView === 'house') void loadHouseOverview(houseRange, false);
+  }, [active, mainView, houseRange, loadHouseOverview]);
+
+  useEffect(() => {
+    if (!active || mainView !== 'house') return;
+    let lastDay = localDateKey();
+    const timer = window.setInterval(() => {
+      const curDay = localDateKey();
+      if (curDay !== lastDay) {
+        lastDay = curDay;
+        invalidateDeviceProfileCache();
+        void loadHouseOverview(houseRange, true);
+      }
+    }, 30_000);
+    return () => window.clearInterval(timer);
   }, [active, mainView, houseRange, loadHouseOverview]);
 
   const mergedPendingTargets = useMemo(() => {

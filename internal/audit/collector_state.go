@@ -59,6 +59,16 @@ type persistedFlowEntry struct {
 	LastSeenUnix  int64    `json:"lastSeenUnix"`
 	NightHits     int      `json:"nightHits"`
 	ArrivalsUnix  []int64  `json:"arrivalsUnix,omitempty"`
+
+	mutGen          uint64      `json:"-"`
+	evalGen         uint64      `json:"-"`
+	evalEngineFp    string      `json:"-"`
+	evalDevRole     string      `json:"-"`
+	cachedThreat    ThreatLevel `json:"-"`
+	cachedPCDNKind  string      `json:"-"`
+	cachedSecScore  int         `json:"-"`
+	cachedPrivScore int         `json:"-"`
+	cachedRiskScore int         `json:"-"`
 }
 
 type connByteCursor struct {
@@ -87,6 +97,19 @@ func purgeExpiredFlows(flows map[string]*persistedFlowEntry, nowUnix int64) bool
 		return e == nil || (e.LastSeenUnix > 0 && nowUnix-e.LastSeenUnix > flowIdleTTLSeconds)
 	})
 	return len(flows) != before
+}
+
+func computeEarliestFlowExpiry(flows map[string]*persistedFlowEntry) int64 {
+	var earliest int64
+	for _, e := range flows {
+		if e != nil && e.LastSeenUnix > 0 {
+			exp := e.LastSeenUnix + flowIdleTTLSeconds
+			if earliest == 0 || exp < earliest {
+				earliest = exp
+			}
+		}
+	}
+	return earliest
 }
 
 func migrateLegacyStateV2(st *persistedAuditState) {
@@ -127,8 +150,12 @@ func (c *Collector) loadStateLocked(nowUnix int64) *persistedAuditState {
 	if c.statePath != "" {
 		fp := auditFileFingerprint(c.statePath)
 		if c.cachedState != nil && c.cachedStateFp == fp {
-			if purgeExpiredFlows(c.cachedState.Flows, nowUnix) {
-				c.stateDirty = true
+			if nowUnix > 0 && (c.earliestFlowExpiryUnix > 0 && nowUnix > c.earliestFlowExpiryUnix) {
+				if purgeExpiredFlows(c.cachedState.Flows, nowUnix) {
+					c.stateDirty = true
+					c.profileSeq++
+				}
+				c.earliestFlowExpiryUnix = computeEarliestFlowExpiry(c.cachedState.Flows)
 			}
 			return c.cachedState
 		}
@@ -146,6 +173,8 @@ func (c *Collector) loadStateLocked(nowUnix int64) *persistedAuditState {
 	if err != nil {
 		c.cachedState = st
 		c.cachedStateFp = auditFileFingerprint(c.statePath)
+		c.earliestFlowExpiryUnix = 0
+		c.profileSeq++
 		return st
 	}
 	st.SchemaVersion = 0
@@ -162,6 +191,8 @@ func (c *Collector) loadStateLocked(nowUnix int64) *persistedAuditState {
 	purgeExpiredFlows(st.Flows, nowUnix)
 	c.cachedState = st
 	c.cachedStateFp = auditFileFingerprint(c.statePath)
+	c.earliestFlowExpiryUnix = computeEarliestFlowExpiry(st.Flows)
+	c.profileSeq++
 	return st
 }
 
