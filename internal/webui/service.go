@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"singctl/internal/common/fsx"
+	"singctl/internal/common/proc"
 	"singctl/internal/daemon"
 	"singctl/internal/logger"
 	"singctl/internal/platform/servicemgr"
@@ -124,7 +125,7 @@ func BuildWebUnitSpec(exePath, cfgPath, listen string) (servicemgr.UnitSpec, err
 		args = append(args, "--config", cfg)
 	}
 	cmdLine := strings.Join(append(args, "web", "--managed", "-l", normListen), " ")
-	procdBody := fmt.Sprintf("#!/bin/sh /etc/rc.common\n\nSTART=95\nSTOP=10\nUSE_PROCD=1\n\nstart_service() {\n    procd_open_instance \"%s\"\n    procd_set_param command %s\n    procd_set_param respawn 3600 5 0\n    procd_set_param stdout 1\n    procd_set_param stderr 1\n    procd_close_instance\n}\n\nstatus_service() {\n    if ubus call service list '{\"name\":\"%s\"}' 2>/dev/null | grep -q '\"running\":[[:space:]]*true'; then\n        echo \"running\"\n        return 0\n    fi\n    echo \"stopped\"\n    return 3\n}\n", WebServiceName, cmdLine, WebServiceName)
+	procdBody := fmt.Sprintf("#!/bin/sh /etc/rc.common\n\nSTART=95\nSTOP=10\nUSE_PROCD=1\n\nstart_service() {\n    procd_open_instance \"%s\"\n    procd_set_param command %s\n    procd_set_param respawn 3600 5 0\n    procd_set_param limits nofile=\"65536 65536\"\n    procd_set_param stdout 1\n    procd_set_param stderr 1\n    procd_close_instance\n}\n\nstatus_service() {\n    if ubus call service list '{\"name\":\"%s\"}' 2>/dev/null | grep -q '\"running\":[[:space:]]*true'; then\n        echo \"running\"\n        return 0\n    fi\n    echo \"stopped\"\n    return 3\n}\n", WebServiceName, cmdLine, WebServiceName)
 	systemdBody := fmt.Sprintf("[Unit]\nDescription=SingCtl Web Management UI\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart=%s\nRestart=always\nRestartSec=3\nOOMScoreAdjust=-500\nLimitNOFILE=65536\n\n[Install]\nWantedBy=multi-user.target\n", cmdLine)
 	return servicemgr.UnitSpec{
 		Name: WebServiceName, ProcdPath: "/etc/init.d/" + WebServiceName, ProcdBody: procdBody,
@@ -146,6 +147,7 @@ func SetupManagedRuntime(opts Options) (func(), string) {
 	if runtime.GOOS == "linux" {
 		_ = os.WriteFile("/proc/self/oom_score_adj", []byte("-500\n"), 0644)
 	}
+	_, _, _ = proc.RaiseNoFileLimit(proc.DefaultNoFileLimit)
 	managedBy := "service"
 	if k := servicemgr.DetectHost().Kind; k == servicemgr.InitProcd || k == servicemgr.InitSystemd {
 		managedBy = string(k)

@@ -571,3 +571,209 @@ func TestSingBoxLite_TarXzPreferenceAndStreamInstall(t *testing.T) {
 	got, err := os.ReadFile(targetBin)
 	chk(t, err == nil && string(got) == "sing-box-xz-v1.14.6", "xz stream install mismatch: got=%q err=%v", string(got), err)
 }
+
+func TestSingBox_NoFileLimit_OpenWrtAndLinuxScripts(t *testing.T) {
+	t.Parallel()
+
+	// 1. OpenWrt nftables & iptables start scripts must define and invoke setup_singbox_nofile_limit before ujail / sing-box.
+	for _, backend := range []scripts.OpenWrtFirewallBackend{scripts.BackendNFTables, scripts.BackendIPTables} {
+		startScript := scripts.GetOpenWrtStartScript(backend)
+		runShSyntaxCheck(t, "nofile_"+string(backend)+"_start.sh", startScript)
+		hasAll(t, startScript,
+			"setup_singbox_nofile_limit()",
+			"ulimit -n 65536 2>/dev/null || ulimit -n 32768 2>/dev/null || true",
+		)
+		idxPlainFn := strings.Index(startScript, "start_singbox_plain()")
+		idxStartFn := strings.Index(startScript, "start_singbox()")
+		chk(t, idxPlainFn > 0 && idxStartFn > idxPlainFn, "missing start_singbox functions (%s)", backend)
+
+		plainBody := startScript[idxPlainFn:idxStartFn]
+		startBody := startScript[idxStartFn:]
+		chk(t, strings.Contains(plainBody, "setup_singbox_nofile_limit") &&
+			strings.Index(plainBody, "setup_singbox_nofile_limit") < strings.Index(plainBody, "sing-box run"),
+			"start_singbox_plain must raise nofile before sing-box run (%s)", backend)
+		chk(t, strings.Contains(startBody, "setup_singbox_nofile_limit") &&
+			strings.Index(startBody, "setup_singbox_nofile_limit") < strings.Index(startBody, "ujail "),
+			"start_singbox must raise nofile before ujail (%s)", backend)
+	}
+
+	// 2. Linux (Debian & Rocky) start scripts must set LimitNOFILE=65536 in sing-box-temp.service and call setup_singbox_nofile_limit.
+	for _, distro := range []scripts.LinuxScriptDistro{scripts.LinuxDistroDebian, scripts.LinuxDistroRocky} {
+		linuxStart := scripts.GetStartScriptForDistro("linux", distro)
+		runShSyntaxCheck(t, "nofile_"+string(distro)+"_start.sh", linuxStart)
+		hasAll(t, linuxStart,
+			"setup_singbox_nofile_limit()",
+			"ulimit -n 65536 2>/dev/null || ulimit -n 32768 2>/dev/null || true",
+			"LimitNOFILE=65536",
+		)
+		idxStart := strings.Index(linuxStart, "start_singbox()")
+		chk(t, idxStart > 0 && strings.Contains(linuxStart[idxStart:], "setup_singbox_nofile_limit"),
+			"linux start_singbox must invoke setup_singbox_nofile_limit (%s)", distro)
+	}
+
+	// 3. Generated sing-box client service unit specs must carry 65536 limits for both procd and systemd.
+	unitSpec := singbox.BuildSingBoxClientUnitSpec("/usr/bin/sing-box", "/etc/sing-box/config.json", 512<<20)
+	procdUnit, err := servicemgr.RenderProcdBody(unitSpec)
+	ok(t, err)
+	systemdUnit, err := servicemgr.RenderSystemdBody(unitSpec)
+	ok(t, err)
+	hasAll(t, procdUnit, `procd_set_param limits nofile="65536 65536"`)
+	hasAll(t, systemdUnit, "LimitNOFILE=65536")
+
+	// 4. Actual POSIX /bin/sh runtime execution of openwrt_common.sh setup_singbox_nofile_limit (real + mocked ulimit branches).
+	dir := t.TempDir()
+	owLib := filepath.Join(dir, "openwrt_lib.sh")
+	wFile(t, owLib, stripMainInvocation(scripts.GetOpenWrtStartScript(scripts.BackendNFTables)), 0700)
+
+	// 4a. Real /bin/sh execution without mocks must exit 0 cleanly on any host.
+	realOut, realErr := exec.CommandContext(t.Context(), "/bin/sh", "-c", `. "$1"; setup_singbox_nofile_limit; echo "OK"`, "_", owLib).CombinedOutput()
+	chk(t, realErr == nil && strings.Contains(string(realOut), "OK"), "real sh setup_singbox_nofile_limit: err=%v out=%s", realErr, realOut)
+
+	// 4b. Deterministic POSIX sh branch matrix via ulimit shell wrapper.
+	const mockUlimitHeader = `
+ULIMIT_CALLS=""
+ulimit() {
+    case "$1" in
+        -Sn)
+            if [ $# -eq 1 ]; then echo "$MOCK_SOFT"; return 0; fi
+            ULIMIT_CALLS="${ULIMIT_CALLS}Sn:$2;"
+            if [ "${MOCK_FAIL_ALL:-0}" = "1" ]; then return 1; fi
+            if [ "${MOCK_FAIL_MAX:-0}" -gt 0 ] && [ "$2" -gt "$MOCK_FAIL_MAX" ]; then return 1; fi
+            MOCK_SOFT="$2"; return 0 ;;
+        -Hn)
+            echo "$MOCK_HARD"; return 0 ;;
+        -n)
+            if [ $# -eq 1 ]; then echo "$MOCK_SOFT"; return 0; fi
+            ULIMIT_CALLS="${ULIMIT_CALLS}n:$2;"
+            if [ "${MOCK_FAIL_MAX:-0}" -gt 0 ] && [ "$2" -gt "$MOCK_FAIL_MAX" ]; then return 1; fi
+            if [ "${MOCK_FAIL_ALL:-0}" = "1" ]; then return 1; fi
+            MOCK_SOFT="$2"; MOCK_HARD="$2"; return 0 ;;
+    esac
+    return 1
+}
+`
+	for _, tc := range []struct {
+		name, soft, hard, failMax, failAll string
+		wantSoft, wantHard, wantCalls      string
+	}{
+		{"openwrt_root_1024_4096", "1024", "4096", "0", "0", "65536", "65536", "n:65536;"},
+		{"go_child_4095_4096", "4095", "4096", "0", "0", "65536", "65536", "n:65536;"},
+		{"high_hard_low_soft_preserves_hard", "1024", "1048576", "0", "0", "65536", "1048576", "Sn:65536;"},
+		{"kernel_cap_32768_fallback", "1024", "4096", "32768", "0", "32768", "32768", "n:65536;n:32768;"},
+		{"non_root_all_fail_nonfatal", "1024", "4096", "0", "1", "1024", "4096", "n:65536;n:32768;"},
+		{"already_65536_noop", "65536", "65536", "0", "0", "65536", "65536", ""},
+		{"already_1048576_never_lowers", "1048576", "1048576", "0", "0", "1048576", "1048576", ""},
+		{"unlimited_preserved", "unlimited", "unlimited", "0", "0", "unlimited", "unlimited", ""},
+	} {
+		t.Run("sh_"+tc.name, func(t *testing.T) {
+			shCmd := `. "$1"` + "\n" + mockUlimitHeader + "\n" + `setup_singbox_nofile_limit; printf 'SOFT=%s HARD=%s CALLS=%s\n' "$MOCK_SOFT" "$MOCK_HARD" "$ULIMIT_CALLS"`
+			c := exec.CommandContext(t.Context(), "/bin/sh", "-c", shCmd, "_", owLib)
+			c.Env = []string{
+				"PATH=/usr/bin:/bin",
+				"MOCK_SOFT=" + tc.soft,
+				"MOCK_HARD=" + tc.hard,
+				"MOCK_FAIL_MAX=" + tc.failMax,
+				"MOCK_FAIL_ALL=" + tc.failAll,
+			}
+			out, cErr := c.CombinedOutput()
+			want := fmt.Sprintf("SOFT=%s HARD=%s CALLS=%s", tc.wantSoft, tc.wantHard, tc.wantCalls)
+			chk(t, cErr == nil && strings.TrimSpace(string(out)) == want, "got %q (err=%v), want %q", strings.TrimSpace(string(out)), cErr, want)
+		})
+	}
+
+	// 4c. Verify start_singbox raises nofile BEFORE invoking ujail (and start_singbox_plain before sing-box), all writes inside t.TempDir().
+	mockBin := filepath.Join(dir, "mockbin")
+	workDir := filepath.Join(dir, "work")
+	traceFile := filepath.Join(dir, "launch.trace")
+	fakeCfg := filepath.Join(dir, "config.json")
+	wFile(t, fakeCfg, `{"inbounds":[]}`, 0600)
+	writeMockExec(t, mockBin, "ujail", `
+if [ "$1" = "-n" ] && [ "$2" = "sing-box" ]; then
+    echo "UJAIL_LAUNCH soft=${MOCK_NOFILE_EXPORT:-unset} args=$*" >> "$TRACE_FILE"
+    exit 0
+fi
+exit 0
+`)
+	writeMockExec(t, mockBin, "sing-box", `echo "PLAIN_LAUNCH soft=${MOCK_NOFILE_EXPORT:-unset} args=$*" >> "$TRACE_FILE"; exit 0`)
+	shUjail := `. "$1"
+MOCK_SOFT=1024
+MOCK_HARD=4096
+ulimit() {
+    case "$1" in
+        -Sn) echo "$MOCK_SOFT"; return 0 ;;
+        -Hn) echo "$MOCK_HARD"; return 0 ;;
+        -n)
+            [ $# -eq 1 ] && { echo "$MOCK_SOFT"; return 0; }
+            MOCK_SOFT="$2"; MOCK_HARD="$2"
+            export MOCK_NOFILE_EXPORT="$2"
+            echo "ULIMIT_SET=$2" >> "$TRACE_FILE"
+            return 0 ;;
+    esac
+    return 1
+}
+UJAIL_ENSURE_DONE=1
+is_ujail_singbox_running() { return 0; }
+wait_tproxy_ready() { return 0; }
+start_singbox
+wait
+`
+	cUjail := exec.CommandContext(t.Context(), "/bin/sh", "-c", shUjail, "_", owLib)
+	cUjail.Env = []string{
+		"PATH=" + mockBin + ":/usr/bin:/bin",
+		"CONFIG_FILE=" + fakeCfg,
+		"SINGBOX_WORK_DIR=" + workDir,
+		"SINGBOX_WORK_CONFIG=" + filepath.Join(workDir, "config.json"),
+		"SINGBOX_UJAIL_TEST_LOG=" + filepath.Join(dir, "ujail-test.log"),
+		"SINGBOX_BASIC_LOG=" + filepath.Join(dir, "sing-box-basic.log"),
+		"SINGBOX_SIMPLE_LOG=" + filepath.Join(dir, "sing-box-simple.log"),
+		"TRACE_FILE=" + traceFile,
+		"SINGCTL_LOW_MEMORY=0",
+	}
+	outU, errU := cUjail.CombinedOutput()
+	traceBytes, _ := os.ReadFile(traceFile)
+	trace := string(traceBytes)
+	chk(t, errU == nil && strings.Contains(trace, "ULIMIT_SET=65536") && strings.Contains(trace, "UJAIL_LAUNCH soft=65536") &&
+		strings.Index(trace, "ULIMIT_SET=65536") < strings.Index(trace, "UJAIL_LAUNCH soft=65536"),
+		"ujail trace order failed: err=%v out=%s trace=%q", errU, outU, trace)
+
+	// 4d. Also verify start_singbox_plain raises nofile before launching sing-box directly.
+	plainTrace := filepath.Join(dir, "plain.trace")
+	shPlain := `. "$1"
+MOCK_SOFT=1024
+MOCK_HARD=4096
+ulimit() {
+    case "$1" in
+        -Sn) echo "$MOCK_SOFT"; return 0 ;;
+        -Hn) echo "$MOCK_HARD"; return 0 ;;
+        -n)
+            [ $# -eq 1 ] && { echo "$MOCK_SOFT"; return 0; }
+            MOCK_SOFT="$2"; MOCK_HARD="$2"
+            export MOCK_NOFILE_EXPORT="$2"
+            echo "ULIMIT_SET=$2" >> "$TRACE_FILE"
+            return 0 ;;
+    esac
+    return 1
+}
+wait_tproxy_ready() { return 0; }
+start_singbox_plain
+wait
+`
+	cPlain := exec.CommandContext(t.Context(), "/bin/sh", "-c", shPlain, "_", owLib)
+	cPlain.Env = []string{"PATH=" + mockBin + ":/usr/bin:/bin", "CONFIG_FILE=" + fakeCfg, "TRACE_FILE=" + plainTrace}
+	outP, errP := cPlain.CombinedOutput()
+	pTraceBytes, _ := os.ReadFile(plainTrace)
+	pTrace := string(pTraceBytes)
+	chk(t, errP == nil && strings.Contains(pTrace, "ULIMIT_SET=65536") && strings.Contains(pTrace, "PLAIN_LAUNCH soft=65536") &&
+		strings.Index(pTrace, "ULIMIT_SET=65536") < strings.Index(pTrace, "PLAIN_LAUNCH soft=65536"),
+		"plain trace order failed: err=%v out=%s trace=%q", errP, outP, pTrace)
+
+	// 4e. Real /bin/sh runtime execution of linux_start_common.sh setup_singbox_nofile_limit (Debian & Rocky).
+	linuxLib := filepath.Join(dir, "linux_lib.sh")
+	debBody := scripts.GetStartScriptForDistro("linux", scripts.LinuxDistroDebian)
+	debBody = strings.Replace(debBody, `linux_start_main "$@"`, "", 1)
+	wFile(t, linuxLib, debBody, 0700)
+	lCmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", `. "$1"`+"\n"+mockUlimitHeader+"\n"+`setup_singbox_nofile_limit; printf 'SOFT=%s HARD=%s CALLS=%s\n' "$MOCK_SOFT" "$MOCK_HARD" "$ULIMIT_CALLS"`, "_", linuxLib)
+	lCmd.Env = []string{"PATH=/usr/bin:/bin", "MOCK_SOFT=1024", "MOCK_HARD=4096", "MOCK_FAIL_MAX=0", "MOCK_FAIL_ALL=0"}
+	lOut, lErr := lCmd.CombinedOutput()
+	chk(t, lErr == nil && strings.TrimSpace(string(lOut)) == "SOFT=65536 HARD=65536 CALLS=n:65536;", "linux setup_singbox_nofile_limit: err=%v out=%q", lErr, string(lOut))
+}

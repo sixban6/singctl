@@ -93,3 +93,130 @@ func BenchmarkPgrepMatchInProcRoot_CachedHit(b *testing.B) {
 		}
 	}
 }
+
+func TestRaiseNoFileLimit_BoundsFallbackAndRace(t *testing.T) {
+	t.Parallel()
+	errPerm := errors.New("operation not permitted")
+	errGet := errors.New("getrlimit failed")
+
+	type setCall struct{ cur, max uint64 }
+	for _, tc := range []struct {
+		name             string
+		target, fallback uint64
+		initCur, initMax uint64
+		getErr           error
+		failAbove        uint64 // if > 0, fail setLimit whenever max > failAbove || cur > failAbove
+		failAll          bool
+		wantCur, wantMax uint64
+		wantErr          bool
+		wantCalls        []setCall
+	}{
+		{
+			name: "openwrt_root_1024_4096_to_65536", target: 65536, fallback: 32768,
+			initCur: 1024, initMax: 4096, wantCur: 65536, wantMax: 65536,
+			wantCalls: []setCall{{65536, 65536}},
+		},
+		{
+			name: "go_runtime_4095_4096_to_65536", target: 65536, fallback: 32768,
+			initCur: 4095, initMax: 4096, wantCur: 65536, wantMax: 65536,
+			wantCalls: []setCall{{65536, 65536}},
+		},
+		{
+			name: "zero_target_uses_default_65536", target: 0, fallback: 32768,
+			initCur: 1024, initMax: 4096, wantCur: 65536, wantMax: 65536,
+			wantCalls: []setCall{{65536, 65536}},
+		},
+		{
+			name: "already_at_65536_noop", target: 65536, fallback: 32768,
+			initCur: 65536, initMax: 65536, wantCur: 65536, wantMax: 65536,
+		},
+		{
+			name: "already_higher_1048576_never_lowers", target: 65536, fallback: 32768,
+			initCur: 1048576, initMax: 1048576, wantCur: 1048576, wantMax: 1048576,
+		},
+		{
+			name: "high_hard_low_soft_preserves_hard", target: 65536, fallback: 32768,
+			initCur: 1024, initMax: 1048576, wantCur: 65536, wantMax: 1048576,
+			wantCalls: []setCall{{65536, 1048576}},
+		},
+		{
+			name: "go_off_by_one_65535_65536_raises_soft", target: 65536, fallback: 32768,
+			initCur: 65535, initMax: 65536, wantCur: 65536, wantMax: 65536,
+			wantCalls: []setCall{{65536, 65536}},
+		},
+		{
+			name: "kernel_caps_at_32768_fallback_succeeds", target: 65536, fallback: 32768,
+			initCur: 1024, initMax: 4096, failAbove: 32768, wantCur: 32768, wantMax: 32768,
+			wantCalls: []setCall{{65536, 65536}, {32768, 32768}},
+		},
+		{
+			name: "non_root_eperm_raises_soft_to_existing_hard", target: 65536, fallback: 32768,
+			initCur: 1024, initMax: 4096, failAbove: 4096, wantCur: 4096, wantMax: 4096,
+			wantCalls: []setCall{{65536, 65536}, {32768, 32768}, {4096, 4096}},
+		},
+		{
+			name: "all_setrlimit_blocked_returns_current_and_error", target: 65536, fallback: 32768,
+			initCur: 4096, initMax: 4096, failAll: true, wantCur: 4096, wantMax: 4096, wantErr: true,
+			wantCalls: []setCall{{65536, 65536}, {32768, 32768}},
+		},
+		{
+			name: "invalid_fallback_skipped", target: 65536, fallback: 65536,
+			initCur: 4096, initMax: 4096, failAll: true, wantCur: 4096, wantMax: 4096, wantErr: true,
+			wantCalls: []setCall{{65536, 65536}},
+		},
+		{
+			name: "getrlimit_error_propagates", target: 65536, fallback: 32768,
+			getErr: errGet, wantCur: 0, wantMax: 0, wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []setCall
+			gotCur, gotMax, err := proc.RaiseNoFileLimitWith(
+				tc.target, tc.fallback,
+				func() (uint64, uint64, error) { return tc.initCur, tc.initMax, tc.getErr },
+				func(cur, max uint64) error {
+					calls = append(calls, setCall{cur, max})
+					if tc.failAll || (tc.failAbove > 0 && (cur > tc.failAbove || max > tc.failAbove)) {
+						return errPerm
+					}
+					return nil
+				},
+			)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err=%v, wantErr=%v", err, tc.wantErr)
+			}
+			if gotCur != tc.wantCur || gotMax != tc.wantMax {
+				t.Fatalf("got (%d,%d), want (%d,%d)", gotCur, gotMax, tc.wantCur, tc.wantMax)
+			}
+			if len(calls) != len(tc.wantCalls) {
+				t.Fatalf("calls=%v, want %v", calls, tc.wantCalls)
+			}
+			for i := range calls {
+				if calls[i] != tc.wantCalls[i] {
+					t.Fatalf("call[%d]=%v, want %v", i, calls[i], tc.wantCalls[i])
+				}
+			}
+		})
+	}
+
+	// nil callbacks must be safe no-ops
+	c, m, err := proc.RaiseNoFileLimitWith(proc.DefaultNoFileLimit, proc.FallbackNoFileLimit, nil, nil)
+	chk(t, c == 0 && m == 0 && err == nil, "nil callbacks", c, m, err)
+
+	// concurrent race check & platform wrapper safety
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			gc, gm, gerr := proc.RaiseNoFileLimitWith(
+				proc.DefaultNoFileLimit, proc.FallbackNoFileLimit,
+				func() (uint64, uint64, error) { return 1024, 4096, nil },
+				func(uint64, uint64) error { return nil },
+			)
+			if gerr != nil || gc != 65536 || gm != 65536 {
+				t.Errorf("concurrent raise got (%d,%d,%v)", gc, gm, gerr)
+			}
+			_, _, _ = proc.RaiseNoFileLimit(proc.DefaultNoFileLimit)
+		})
+	}
+	wg.Wait()
+}

@@ -37,8 +37,8 @@ const (
 	defaultBootRetryDelay      = 3 * time.Second
 	unsafeAutoStartPathChars   = " \t\r\n\x00;|&$`'\"\\<>(){}*?!"
 
-	procdUnitTemplate = "#!/bin/sh /etc/rc.common\n\nSTART=%d\nUSE_PROCD=1\n\nstart_service() {\n    \"%s\" --config \"%s\" dm boot-init >/dev/null 2>&1 || true\n}\n"
-	systemdUnitTmpl   = "[Unit]\nDescription=SingCtl Boot Autostart and Power-Loss Recovery\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\nExecStart=\"%s\" --config \"%s\" dm boot-init --worker\nRemainAfterExit=yes\n\n[Install]\nWantedBy=multi-user.target\n"
+	procdUnitTemplate = "#!/bin/sh /etc/rc.common\n\nSTART=%d\nUSE_PROCD=1\n\nstart_service() {\n    ulimit -n 65536 2>/dev/null || ulimit -n 32768 2>/dev/null || true\n    \"%s\" --config \"%s\" dm boot-init >/dev/null 2>&1 || true\n}\n"
+	systemdUnitTmpl   = "[Unit]\nDescription=SingCtl Boot Autostart and Power-Loss Recovery\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\nLimitNOFILE=65536\nExecStart=\"%s\" --config \"%s\" dm boot-init --worker\nRemainAfterExit=yes\n\n[Install]\nWantedBy=multi-user.target\n"
 )
 
 // AutoStartStatus 描述路由器开机自启动与掉电恢复的当前受控状态。
@@ -542,6 +542,7 @@ func SpawnDetachedBootInitWorker(exePath, cfgPath, logPath string) error {
 	args = append(args, "dm", "boot-init", "--worker")
 
 	// Intentional detached background subprocess so OpenWrt procd boot does not block on network settle.
+	_, _, _ = proc.RaiseNoFileLimit(proc.DefaultNoFileLimit)
 	cmd := exec.Command(resolvedExe, args...)
 	cmd.Env = os.Environ()
 	proc.SetDetachedAttr(cmd)

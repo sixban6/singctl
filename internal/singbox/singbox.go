@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"singctl/internal/common/fsx"
 	"singctl/internal/common/netx"
+	"singctl/internal/common/proc"
 	releasepkg "singctl/internal/common/release"
 	"singctl/internal/config"
 	"singctl/internal/constant"
@@ -95,6 +96,7 @@ func (sb *SingBox) Start() error {
 		if runtime.GOOS == "linux" && os.Geteuid() == 0 {
 			env = append(env, "SINGCTL_GO_DATAPLANE=1")
 		}
+		_, _, _ = proc.RaiseNoFileLimit(proc.DefaultNoFileLimit)
 		if err := runLifecycleScript("start_singbox", scripts.WriteStartScript, env); err != nil {
 			return fmt.Errorf("start sing-box failed: %w", err)
 		}

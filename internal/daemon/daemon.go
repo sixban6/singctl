@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"singctl/internal/audit"
 	"singctl/internal/common/netx"
+	"singctl/internal/common/proc"
 	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/constant"
@@ -386,6 +387,7 @@ func (d *Daemon) reloadConfigIfChanged(force bool) (bool, *config.Config) {
 
 // Start 启动守护进程。
 func (d *Daemon) Start() error {
+	_, _, _ = proc.RaiseNoFileLimit(proc.DefaultNoFileLimit)
 	if os.Getenv(EnvDaemonized) == "1" {
 		_ = os.Unsetenv(EnvDaemonized)
 		lc := d.BuildForegroundLifecycle()

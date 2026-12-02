@@ -284,7 +284,7 @@ func (r *recordingServiceMgr) Restart(ctx context.Context, n string) error {
 
 func TestWebService_IdleScavenger_Lifecycle_And_Handoff(t *testing.T) {
 	spec, err := webui.BuildWebUnitSpec("/usr/bin/singctl", "/etc/singctl/singctl.yaml", "[::]:8090")
-	chk(t, err == nil && spec.Name == webui.WebServiceName && !strings.Contains(spec.ProcdBody, "SINGCTL_WEB_PASSWORD") && !strings.Contains(spec.SystemdBody, "--password") && strings.Contains(spec.ProcdBody, "procd_open_instance \"singctl-web\"") && strings.Contains(spec.SystemdBody, "OOMScoreAdjust=-500"), err)
+	chk(t, err == nil && spec.Name == webui.WebServiceName && !strings.Contains(spec.ProcdBody, "SINGCTL_WEB_PASSWORD") && !strings.Contains(spec.SystemdBody, "--password") && strings.Contains(spec.ProcdBody, "procd_open_instance \"singctl-web\"") && strings.Contains(spec.ProcdBody, `procd_set_param limits nofile="65536 65536"`) && strings.Contains(spec.SystemdBody, "OOMScoreAdjust=-500") && strings.Contains(spec.SystemdBody, "LimitNOFILE=65536"), err)
 	for _, bad := range [][3]string{{"", "/etc/singctl/singctl.yaml", ":8090"}, {"/usr/bin/singctl;id", "/etc/singctl/singctl.yaml", ":8090"}, {"/usr/bin/singctl", "/etc/singctl/singctl.yaml\nExecStart=/bin/sh", ":8090"}, {"/usr/bin/singctl", "/etc/singctl/`id`.yaml", ":8090"}, {"/usr/bin/singctl", "/etc/singctl/singctl.yaml", ":8090;reboot"}, {"/usr/bin/singctl", "/etc/singctl/singctl.yaml", ":8090\nRestart=no"}, {"/usr/bin/singctl", "/etc/singctl/singctl.yaml", "$(id):8090"}, {"/usr/bin/singctl", "/etc/singctl/singctl.yaml", "not-a-host-port"}} {
 		_, e := webui.BuildWebUnitSpec(bad[0], bad[1], bad[2])
 		chk(t, e != nil, bad)

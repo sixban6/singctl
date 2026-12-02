@@ -270,7 +270,34 @@ setup_singbox_mem_env() {
     [ -n "${GOGC:-}" ] && export GOGC
 }
 
+setup_singbox_nofile_limit() {
+    local cur_soft cur_hard
+    cur_soft=$(ulimit -Sn 2>/dev/null || ulimit -n 2>/dev/null || echo 0)
+    cur_hard=$(ulimit -Hn 2>/dev/null || echo 0)
+    if [ "$cur_soft" = "unlimited" ] && [ "$cur_hard" = "unlimited" ]; then
+        return 0
+    fi
+    case "$cur_soft" in ''|*[!0-9]*) cur_soft=0 ;; esac
+    if [ "$cur_hard" = "unlimited" ]; then
+        if [ "$cur_soft" -ge 65536 ]; then
+            return 0
+        fi
+        ulimit -Sn 65536 2>/dev/null || ulimit -n 65536 2>/dev/null || ulimit -n 32768 2>/dev/null || true
+        return 0
+    fi
+    case "$cur_hard" in ''|*[!0-9]*) cur_hard=0 ;; esac
+    if [ "$cur_soft" -ge 65536 ] && [ "$cur_hard" -ge 65536 ]; then
+        return 0
+    fi
+    if [ "$cur_hard" -ge 65536 ]; then
+        ulimit -Sn 65536 2>/dev/null || ulimit -n 65536 2>/dev/null || ulimit -n 32768 2>/dev/null || true
+        return 0
+    fi
+    ulimit -n 65536 2>/dev/null || ulimit -n 32768 2>/dev/null || true
+}
+
 start_singbox() {
+    setup_singbox_nofile_limit
     setup_singbox_mem_env
     echo_succ "启动 sing-box 服务 ($DISTRO_NAME TProxy模式)..."
     local singbox_bin systemd_env_lines=""
@@ -292,6 +319,7 @@ After=network.target
 Type=simple
 ${systemd_env_lines}ExecStart=$singbox_bin run -c $CONFIG_FILE
 Restart=no
+LimitNOFILE=65536
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE
 NoNewPrivileges=true

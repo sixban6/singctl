@@ -429,6 +429,33 @@ setup_singbox_mem_env() {
     [ -n "${GOGC:-}" ] && export GOGC
 }
 
+# 提升 sing-box（含 ujail 沙盒与普通模式）的 RLIMIT_NOFILE 至 65536（保留既有更高上限，受限内核降级 32768，失败不阻断启动）
+setup_singbox_nofile_limit() {
+    local cur_soft cur_hard
+    cur_soft=$(ulimit -Sn 2>/dev/null || ulimit -n 2>/dev/null || echo 0)
+    cur_hard=$(ulimit -Hn 2>/dev/null || echo 0)
+    if [ "$cur_soft" = "unlimited" ] && [ "$cur_hard" = "unlimited" ]; then
+        return 0
+    fi
+    case "$cur_soft" in ''|*[!0-9]*) cur_soft=0 ;; esac
+    if [ "$cur_hard" = "unlimited" ]; then
+        if [ "$cur_soft" -ge 65536 ]; then
+            return 0
+        fi
+        ulimit -Sn 65536 2>/dev/null || ulimit -n 65536 2>/dev/null || ulimit -n 32768 2>/dev/null || true
+        return 0
+    fi
+    case "$cur_hard" in ''|*[!0-9]*) cur_hard=0 ;; esac
+    if [ "$cur_soft" -ge 65536 ] && [ "$cur_hard" -ge 65536 ]; then
+        return 0
+    fi
+    if [ "$cur_hard" -ge 65536 ]; then
+        ulimit -Sn 65536 2>/dev/null || ulimit -n 65536 2>/dev/null || ulimit -n 32768 2>/dev/null || true
+        return 0
+    fi
+    ulimit -n 65536 2>/dev/null || ulimit -n 32768 2>/dev/null || true
+}
+
 # 低内存模式下将 tmpfs 沙盒日志原地截断限制在 256 KiB (262144 字节) 以内，防止吃光内存盘
 cap_singbox_log_256k() {
     local log_file="$1"
@@ -544,6 +571,7 @@ ensure_openwrt_ujail() {
 }
 
 start_singbox_plain() {
+    setup_singbox_nofile_limit
     sing-box run -c "$CONFIG_FILE" >/dev/null 2>&1 &
     if wait_tproxy_ready; then
         echo_succ "sing-box 启动成功 运行模式--TProxy(普通模式)"
@@ -553,6 +581,7 @@ start_singbox_plain() {
 }
 
 start_singbox() {
+    setup_singbox_nofile_limit
     setup_singbox_mem_env
     if [ -n "${GOMEMLIMIT:-}" ]; then
         echo_succ "已启用低内存自适应护栏: GOMEMLIMIT=${GOMEMLIMIT} GOGC=${GOGC:-100}"
@@ -573,19 +602,24 @@ start_singbox() {
 
     # 准备沙盒环境和配置
     echo_succ "准备沙盒环境..."
-    mkdir -p /tmp/sing-box-work
+    local work_dir="${SINGBOX_WORK_DIR:-/tmp/sing-box-work}"
+    local work_cfg="${SINGBOX_WORK_CONFIG:-/tmp/sing-box-work/config.json}"
+    local ujail_test_log="${SINGBOX_UJAIL_TEST_LOG:-/tmp/ujail-test.log}"
+    local basic_log="${SINGBOX_BASIC_LOG:-/tmp/sing-box-basic.log}"
+    local simple_log="${SINGBOX_SIMPLE_LOG:-/tmp/sing-box-simple.log}"
+    mkdir -p "$work_dir"
 
     # 创建沙盒专用配置，修改状态缓存路径到可写 tmpfs 目录并清理历史外置 UI 残留
-    rm -rf /tmp/sing-box-work/ui /tmp/sing-box-work/dashboard 2>/dev/null || true
+    rm -rf "$work_dir/ui" "$work_dir/dashboard" 2>/dev/null || true
     if [ -f "$CONFIG_FILE" ]; then
         sed -e 's|"/etc/sing-box/cache.db"|"/tmp/sing-box-work/cache.db"|g' \
             -e 's|"/tmp/sing-box-cache.db"|"/tmp/sing-box-work/cache.db"|g' \
-            "$CONFIG_FILE" > /tmp/sing-box-work/config.json
-        chmod 0600 /tmp/sing-box-work/config.json 2>/dev/null || true
+            "$CONFIG_FILE" > "$work_cfg"
+        chmod 0600 "$work_cfg" 2>/dev/null || true
     else
         echo_warn "配置文件不存在，使用原路径"
-        cp "$CONFIG_FILE" /tmp/sing-box-work/config.json 2>/dev/null || true
-        chmod 0600 /tmp/sing-box-work/config.json 2>/dev/null || true
+        cp "$CONFIG_FILE" "$work_cfg" 2>/dev/null || true
+        chmod 0600 "$work_cfg" 2>/dev/null || true
     fi
 
     # 找到 sing-box 的绝对路径
@@ -608,8 +642,8 @@ start_singbox() {
 
     # 1. 探测最基本的 ujail 功能（兼容 OpenWrt 21.02 老版 ujail 2021-03-08 与新版 ujail）
     echo_succ "测试 ujail 基础功能..."
-    if ! ujail -n test-basic -w /tmp -- /bin/echo "test" >/tmp/ujail-test.log 2>&1; then
-        echo_warn "ujail 基础功能异常，查看 /tmp/ujail-test.log"
+    if ! ujail -n test-basic -w /tmp -- /bin/echo "test" >"$ujail_test_log" 2>&1; then
+        echo_warn "ujail 基础功能异常，查看 $ujail_test_log"
         echo_warn "跳过沙盒模式，使用普通模式启动..."
         start_singbox_plain
         return
@@ -636,10 +670,10 @@ start_singbox() {
 
     # 4. 尝试基础沙盒模式（完整证书 + 配置 + 兼容 /proc 挂载）
     echo_succ "尝试基础沙盒模式(证书+配置访问)..."
-    if [ "${SINGCTL_LOW_MEMORY:-0}" = "1" ] && [ -f /tmp/sing-box-basic.log ]; then
-        cap_singbox_log_256k /tmp/sing-box-basic.log
+    if [ "${SINGCTL_LOW_MEMORY:-0}" = "1" ] && [ -f "$basic_log" ]; then
+        cap_singbox_log_256k "$basic_log"
     else
-        : > /tmp/sing-box-basic.log && chmod 0600 /tmp/sing-box-basic.log
+        : > "$basic_log" && chmod 0600 "$basic_log"
     fi
 
     set -- -n sing-box -w /tmp
@@ -667,13 +701,13 @@ start_singbox() {
         [ -n "${GOMEMLIMIT:-}" ] && set -- "$@" "GOMEMLIMIT=${GOMEMLIMIT}"
         [ -n "${GOGC:-}" ] && set -- "$@" "GOGC=${GOGC}"
     fi
-    set -- "$@" "$SINGBOX_EXEC" run -c /tmp/sing-box-work/config.json
-    ujail "$@" >>/tmp/sing-box-basic.log 2>&1 &
+    set -- "$@" "$SINGBOX_EXEC" run -c "$work_cfg"
+    ujail "$@" >>"$basic_log" 2>&1 &
     UJAIL_PID=$!
 
     sleep 1
     if is_ujail_singbox_running && wait_tproxy_ready; then
-        cap_singbox_log_256k /tmp/sing-box-basic.log
+        cap_singbox_log_256k "$basic_log"
         echo_succ "sing-box 启动成功 运行模式--TProxy(基础沙盒)"
         echo_succ "沙盒特性: 进程隔离 + 临时目录访问"
         return
@@ -684,10 +718,10 @@ start_singbox() {
     kill "$UJAIL_PID" 2>/dev/null || true
     pkill -f "ujail.*sing-box" 2>/dev/null || true
 
-    if [ "${SINGCTL_LOW_MEMORY:-0}" = "1" ] && [ -f /tmp/sing-box-simple.log ]; then
-        cap_singbox_log_256k /tmp/sing-box-simple.log
+    if [ "${SINGCTL_LOW_MEMORY:-0}" = "1" ] && [ -f "$simple_log" ]; then
+        cap_singbox_log_256k "$simple_log"
     else
-        : > /tmp/sing-box-simple.log && chmod 0600 /tmp/sing-box-simple.log
+        : > "$simple_log" && chmod 0600 "$simple_log"
     fi
     set -- -n sing-box -w /tmp
     if [ "$UJAIL_HAS_ENV" = "1" ]; then
@@ -705,13 +739,13 @@ start_singbox() {
         [ -n "${GOMEMLIMIT:-}" ] && set -- "$@" "GOMEMLIMIT=${GOMEMLIMIT}"
         [ -n "${GOGC:-}" ] && set -- "$@" "GOGC=${GOGC}"
     fi
-    set -- "$@" "$SINGBOX_EXEC" run -c /tmp/sing-box-work/config.json
-    ujail "$@" >>/tmp/sing-box-simple.log 2>&1 &
+    set -- "$@" "$SINGBOX_EXEC" run -c "$work_cfg"
+    ujail "$@" >>"$simple_log" 2>&1 &
     UJAIL_PID=$!
 
     sleep 1
     if is_ujail_singbox_running && wait_tproxy_ready; then
-        cap_singbox_log_256k /tmp/sing-box-simple.log
+        cap_singbox_log_256k "$simple_log"
         echo_succ "sing-box 启动成功 运行模式--TProxy(最简沙盒)"
         echo_succ "沙盒特性: 基础进程隔离"
         return
@@ -719,7 +753,7 @@ start_singbox() {
 
     # 6. 所有沙盒模式失败，回退到普通模式
     echo_warn "所有沙盒模式失败，回退到普通模式..."
-    echo_warn "查看日志: /tmp/ujail-test.log, /tmp/sing-box-basic.log 和 /tmp/sing-box-simple.log"
+    echo_warn "查看日志: $ujail_test_log, $basic_log 和 $simple_log"
     kill "$UJAIL_PID" 2>/dev/null || true
     pkill -f "ujail.*sing-box" 2>/dev/null || true
 

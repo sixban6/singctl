@@ -304,6 +304,7 @@ func startStandaloneBackground(opts Options) error {
 		}
 		return err
 	}
+	_, _, _ = proc.RaiseNoFileLimit(proc.DefaultNoFileLimit)
 	cmd := exec.Command(os.Args[0], os.Args[1:]...)
 	extraEnv := []string{envWebBackground + "=1", envWebReadyFd + "=" + strconv.Itoa(webReadyFd)}
 	if opts.Password != "" {
