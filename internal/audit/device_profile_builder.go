@@ -36,6 +36,7 @@ type DeviceAppStat struct {
 	LongestSessionMin int                `json:"longestSessionMin"`
 	UploadBytes       int64              `json:"uploadBytes"`
 	DownloadBytes     int64              `json:"downloadBytes"`
+	BytesPerMinMB     float64            `json:"bytesPerMinMb,omitempty"`
 	ProxySharePct     float64            `json:"proxySharePct,omitempty"`
 	PrimaryOutbound   string             `json:"primaryOutbound,omitempty"`
 	PeakPeriod        string             `json:"peakPeriod"`
@@ -124,6 +125,7 @@ type DeviceProfileReport struct {
 	BaselineDrift          DeviceBaselineDrift        `json:"baselineDrift"`
 	Shadow                 DeviceShadowProfile        `json:"shadow"`
 	DeepPersona            DeepPersonaProfile         `json:"deepPersona"`
+	FactualMetrics         *DeviceFactualMetrics      `json:"factualMetrics,omitempty"`
 	Storage                DeviceProfileStorage       `json:"storage"`
 	summaryOnly            bool
 	todayBounds            todayWindowBounds
@@ -162,6 +164,8 @@ type persistedDeviceProfile struct {
 	DeviceRole            string                         `json:"role,omitempty"`
 	EpochMinute           int64                          `json:"em"`
 	HourEpoch             int64                          `json:"he,omitempty"`
+	OnlineEpochMin        int64                          `json:"oe,omitempty"`
+	OnlineBits            [profileBitsetWords]uint64     `json:"ob,omitempty"`
 	HourlyActiveMins      [24]uint8                      `json:"hm"`
 	HourlyKB              [24]uint32                     `json:"hk"`
 	HourlyProxyBytes      [24]int64                      `json:"hpb,omitempty"`
@@ -212,6 +216,8 @@ type dailyDeviceRollup struct {
 	ShadowUpBytes    int64                      `json:"sup,omitempty"`
 	ShadowDownBytes  int64                      `json:"sdn,omitempty"`
 	HourlyActiveMins [24]uint8                  `json:"hm,omitempty"`
+	ActiveQtrMins    string                     `json:"qm,omitempty"`
+	OnlineQtrMask    string                     `json:"oq,omitempty"`
 	HourlyKB         [24]uint32                 `json:"hk,omitempty"`
 	FirstFgMin       int16                      `json:"ff,omitempty"`
 	LastFgMinOfDay   int16                      `json:"lf,omitempty"`

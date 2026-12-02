@@ -172,7 +172,7 @@ func (d *Daemon) maybeSampleDeviceAuditAsync() {
 	}
 	d.runAsyncBounded(&d.auditSampling, 3*time.Second, func(ctx context.Context) {
 		collector.UpdateConfig(cfg)
-		if collector.SampleActiveConnections(ctx) {
+		if collector.SampleActiveConnectionsDebounced(ctx, d.AuditStateSaveInterval()) {
 			d.maybeObserveAuditAlerts(ctx, cfg, collector)
 			d.maybeSyncDriftPoliciesAsync(false)
 		}

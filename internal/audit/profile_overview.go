@@ -47,9 +47,7 @@ type HouseDeviceProfileCard struct {
 	Occupation         string             `json:"occupation,omitempty"`
 	PersonalityType    string             `json:"personalityType,omitempty"`
 	JungArchetype      string             `json:"jungArchetype,omitempty"`
-	AdlerLifestyle     string             `json:"adlerLifestyle,omitempty"`
 	CoreTemperament    string             `json:"coreTemperament,omitempty"`
-	FamilyRole         string             `json:"familyRole,omitempty"`
 	TechSavviness      int                `json:"techSavviness,omitempty"`
 }
 
@@ -122,6 +120,7 @@ type HouseProfileOverview struct {
 	UnknownDomains         []HouseUnknownDomain     `json:"unknownDomains"`
 	DriftSuggestions       []DeviceDriftSuggestion  `json:"driftSuggestions"`
 	MergeConfig            ProfileMergeSettings     `json:"mergeConfig"`
+	Presence               *HousePresenceSummary    `json:"presence,omitempty"`
 }
 
 func collectCandidateDeviceIPs(state *persistedAuditState, hist *persistedProfileHistory, plan *identityResolutionPlan) []string {
@@ -305,16 +304,20 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 			HourlySparkline:    spark,
 			PeakHourLabel:      rep.PeakHourLabel,
 			PersonaTags:        tags3,
-			AgeBracket:         rep.DeepPersona.AgeBracket.Label,
-			GenderLabel:        rep.DeepPersona.Gender.Label,
-			Occupation:         rep.DeepPersona.Occupation.Label,
 			PersonalityType:    rep.DeepPersona.Personality.MBTITendency,
-			FamilyRole:         rep.DeepPersona.FamilyRole,
 			TechSavviness:      rep.DeepPersona.Socioeconomic.TechSavviness,
 		}
 		if rep.DeepPersona.DataQuality != "insufficient" && rep.DeepPersona.DataQuality != "non_human" {
+			if g := rep.DeepPersona.Gender.Label; g == "男" || g == "女" {
+				card.GenderLabel = g
+			}
+			if rep.DeepPersona.AgeBracket.EstimatedAge > 0 {
+				card.AgeBracket = rep.DeepPersona.AgeBracket.Label
+			}
+			if occ := rep.DeepPersona.Occupation.Label; occ != "" && occ != "不适用" && occ != "待判定" {
+				card.Occupation = occ
+			}
 			card.JungArchetype = rep.DeepPersona.Psychodynamics.Jungian.PrimaryArchetype
-			card.AdlerLifestyle = rep.DeepPersona.Psychodynamics.Adlerian.LifestyleType
 			card.CoreTemperament = rep.DeepPersona.Psychodynamics.CoreTemperament
 		}
 		pairs = append(pairs, builtPair{card: card, rep: rep, simHours: simHours})
@@ -379,8 +382,10 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 	if totalTraffic > 0 {
 		ov.ProxySharePct = math.Round((float64(proxyWeightedSum)/float64(totalTraffic))*1000) / 10
 	}
+	presInputs := make([]housePresenceDeviceInput, 0, len(pairs))
 	for i, p := range pairs {
 		ov.Devices = append(ov.Devices, p.card)
+		presInputs = append(presInputs, housePresenceDeviceInput{rep: p.rep})
 		if i < 16 {
 			ov.HourlyMatrix = append(ov.HourlyMatrix, HouseDeviceHourRow{
 				DeviceIP:   p.card.DeviceIP,
@@ -391,6 +396,7 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 			})
 		}
 	}
+	ov.Presence = computeHousePresenceSummary(env, presInputs)
 
 	// 全屋 Top App 分布
 	for _, dist := range appAgg {

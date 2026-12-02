@@ -1,29 +1,53 @@
 import React from 'react';
-import { AlertTriangle, Bot, Brain, Moon, Radio, RefreshCw, Sparkles, Sun, Zap } from 'lucide-react';
+import {
+  AlertTriangle, Bot, Brain, Coffee, Flame, Home, LogOut, Moon, Radio, RefreshCw, Sparkles, Sun, Zap,
+} from 'lucide-react';
 import { Badge, Button, InfoBanner, StatTile, formatBytes as fmtBytes } from '../../../../ui';
 import {
   AuditDeviceProfile, AuditDeviceProfileAISummary, AuditDeviceProfileSuggestion,
 } from '../../../types';
 import { ProfileDeepPersonaCard } from './ProfileDeepPersonaCard';
-import type { PsycheSchoolFocus } from './ProfilePsycheTab';
+import { ProfileFactualMetricsCard } from './ProfileFactualMetricsCard';
 import { ProfileRadarChart } from './ProfileRadarChart';
-import { CATEGORY_COLORS, fmtLiveBps, formatDwellMinutes } from './profileUtils';
+import {
+  CATEGORY_COLORS, fmtLiveBps, formatCircadianSleepSpan, formatDwellMinutes,
+} from './profileUtils';
 
 export const ProfileOverviewTab: React.FC<{
   profile: AuditDeviceProfile;
   aiSummary: AuditDeviceProfileAISummary | null;
   aiLoading: boolean;
   aiError: string | null;
+  isAuditOnlyMode?: boolean;
+  busy?: boolean;
   onTriggerAI: (force: boolean) => void;
   onExecuteSuggestion: (s: AuditDeviceProfileSuggestion) => void;
-  onOpenPsycheTab?: (focus?: PsycheSchoolFocus) => void;
+  onOpenPsycheTab?: () => void;
+  onPinDirectTarget?: (target: string, appName: string) => void;
   onSelectAppName?: (appName: string) => void;
-}> = ({ profile, aiSummary, aiLoading, aiError, onTriggerAI, onExecuteSuggestion, onOpenPsycheTab, onSelectAppName }) => {
-  const { circadian, attention, baselineDrift, liveNow } = profile;
+}> = ({
+  profile, aiSummary, aiLoading, aiError, isAuditOnlyMode = false, busy = false,
+  onTriggerAI, onExecuteSuggestion, onOpenPsycheTab, onPinDirectTarget, onSelectAppName,
+}) => {
+  const { circadian, baselineDrift, liveNow } = profile;
   const rangeLabel = profile.range === 'today' ? '今日累计' : profile.range === '7d' ? '过去 7 天合计' : '过去 24h 去重';
   const deltaStr = baselineDrift?.trend !== 'insufficient' && baselineDrift?.baselineAvgMinutes > 0
     ? `较7日均 ${baselineDrift.deltaPct >= 0 ? '+' : ''}${baselineDrift.deltaPct.toFixed(0)}%`
     : '已自动剥离底座/心跳';
+  const sleepStatus = circadian?.sleepStatus;
+  const hasCompletedSleep = sleepStatus === 'completed' || (!sleepStatus && (circadian?.estSleepHours ?? 0) > 0);
+  const sleepSpan = hasCompletedSleep ? formatCircadianSleepSpan(circadian, profile.range) : '';
+  const hasAvgSleep = (circadian?.avgSleepHours ?? 0) > 0 && (circadian?.sleepSampleNights ?? 0) > 0;
+  const bedtimeDisplay = circadian?.sleepTime
+    ? `${circadian.bedtimeNextDay && !circadian.sleepTime.startsWith('次日') ? '次日 ' : ''}${circadian.sleepTime}`
+    : '—';
+  const awayStatus = circadian?.awayStatus;
+  const awayHoursVal = circadian?.awayHours ?? 0;
+  const awaySampleDays = circadian?.awaySampleDays ?? 0;
+  const postMidnightMins = circadian?.postMidnightMinutes ?? circadian?.nightMinutes ?? 0;
+  const lateNightStreak = circadian?.lateNightStreakDays ?? 0;
+  const stretch = circadian?.longestStretch;
+  const hasStretch = Boolean(stretch && stretch.minutes >= 15);
 
   return (
     <div className="space-y-4">
@@ -72,11 +96,10 @@ export const ProfileOverviewTab: React.FC<{
         </div>
       )}
 
-      {/* 全方位人口学、社会角色与人格侧写档案 */}
+      {/* 人格侧写 */}
       <ProfileDeepPersonaCard
         persona={profile.deepPersona}
         onOpenPsycheTab={onOpenPsycheTab}
-        onSelectAppName={onSelectAppName}
         onExecuteSuggestion={onExecuteSuggestion}
       />
 
@@ -89,7 +112,7 @@ export const ProfileOverviewTab: React.FC<{
         )) : <span className="text-xs text-muted">当前样本较少，暂未形成明显特征标签</span>}
       </div>
 
-      {/* 六维人格雷达 + 生物钟与注意力模型 */}
+      {/* 六维人格雷达 + 作息侧写 */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2">
           <div className="flex items-center justify-between">
@@ -106,34 +129,185 @@ export const ProfileOverviewTab: React.FC<{
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
               <Sun className="w-3.5 h-3.5 text-amber-400" />
-              生物钟作息与注意力侧写
+              作息侧写
             </span>
             <Badge tone={circadian?.nightMinutes >= 15 ? 'warn' : 'ok'}>{circadian?.routineLabel || '平稳'}</Badge>
           </div>
           <div className="grid grid-cols-2 gap-2 text-xs">
+            {/* 1. 首次亮屏 · 起床触发 */}
             <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2">
               <div className="text-[10.5px] text-muted">首次亮屏 · 起床触发</div>
               <div className="font-mono tnum font-semibold text-primary mt-0.5">{circadian?.wakeTime || '—'}</div>
               <div className="text-[11px] text-accent truncate">{circadian?.wakeApp || '暂无样本'}</div>
             </div>
+
+            {/* 2. 末次交互 · 睡前驻留 */}
             <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2">
               <div className="text-[10.5px] text-muted">末次交互 · 睡前驻留</div>
-              <div className="font-mono tnum font-semibold text-primary mt-0.5">{circadian?.sleepTime || '—'}</div>
+              <div className="font-mono tnum font-semibold text-primary mt-0.5">{bedtimeDisplay}</div>
               <div className="text-[11px] text-secondary truncate">{circadian?.bedtimeApp || '暂无样本'}</div>
             </div>
+
+            {/* 3. 离家时间 */}
             <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2">
-              <div className="text-[10.5px] text-muted flex items-center gap-1"><Moon className="w-3 h-3" /> 估算睡眠 & 规律度</div>
-              <div className="font-mono tnum font-semibold text-primary mt-0.5">
-                {circadian?.estSleepHours ? `~${circadian.estSleepHours}h` : '—'} · {circadian?.regularityScore ?? 0}/100
+              <div className="text-[10.5px] text-muted flex items-center gap-1">
+                <LogOut className="w-3 h-3 text-sky-400 shrink-0" /> 离家时间
               </div>
-              <div className="text-[10.5px] text-muted">凌晨活跃 {circadian?.nightMinutes ?? 0}m</div>
+              {(awayStatus === 'returned' || awayStatus === 'away') && circadian?.leaveHomeTime ? (
+                <>
+                  <div className="font-mono tnum font-semibold text-primary mt-0.5">{circadian.leaveHomeTime}</div>
+                  <div className={`text-[10.5px] truncate ${awayStatus === 'away' ? 'text-amber-300' : 'text-secondary'}`}>
+                    {awayStatus === 'away'
+                      ? `当前外出中${awayHoursVal > 0 ? ` · 已离家 ${Number(awayHoursVal).toFixed(1)}h` : ''}`
+                      : profile.range === '7d' && awaySampleDays > 0
+                        ? `近 ${awaySampleDays} 天中位${awayHoursVal > 0 ? ` · 日均外出 ${Number(awayHoursVal).toFixed(1)}h` : ''}`
+                        : awayHoursVal > 0
+                          ? `外出约 ${Number(awayHoursVal).toFixed(1)}h`
+                          : '已离开局域网'}
+                  </div>
+                </>
+              ) : awayStatus === 'at_home' ? (
+                <>
+                  <div className="font-semibold text-emerald-300 mt-0.5">全天在家</div>
+                  <div className="text-[10.5px] text-muted truncate">局域网持续在线</div>
+                </>
+              ) : awayStatus === 'not_applicable' ? (
+                <>
+                  <div className="font-semibold text-secondary mt-0.5">常驻设备</div>
+                  <div className="text-[10.5px] text-muted truncate">固定终端不适用</div>
+                </>
+              ) : (
+                <>
+                  <div className="font-mono tnum font-semibold text-primary mt-0.5">—</div>
+                  <div className="text-[10.5px] text-muted truncate">暂无离家记录</div>
+                </>
+              )}
             </div>
+
+            {/* 4. 回家时间 */}
             <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2">
-              <div className="text-[10.5px] text-muted">专注度 · 切屏节奏</div>
-              <div className="font-mono tnum font-semibold text-primary mt-0.5">{attention?.focusScore ?? 0}/100 · {attention?.styleLabel}</div>
-              <div className="text-[10.5px] text-muted">切屏 {attention?.switchingPerHour ?? 0}/h · 短会话 {attention?.shortSessionPct ?? 0}%</div>
+              <div className="text-[10.5px] text-muted flex items-center gap-1">
+                <Home className="w-3 h-3 text-emerald-400 shrink-0" /> 回家时间
+              </div>
+              {awayStatus === 'returned' && circadian?.returnHomeTime ? (
+                <>
+                  <div className="font-mono tnum font-semibold text-primary mt-0.5">{circadian.returnHomeTime}</div>
+                  <div className="text-[10.5px] text-accent truncate">
+                    {profile.range === '7d' && awaySampleDays > 0 ? `近 ${awaySampleDays} 天中位` : '已返回局域网'}
+                  </div>
+                </>
+              ) : awayStatus === 'away' ? (
+                <>
+                  <div className="font-semibold text-amber-300 mt-0.5">尚未回家</div>
+                  <div className="text-[10.5px] text-amber-200/85 truncate">
+                    已离家 {awayHoursVal > 0 ? `${Number(awayHoursVal).toFixed(1)}h` : '—'}
+                  </div>
+                </>
+              ) : awayStatus === 'at_home' ? (
+                <>
+                  <div className="font-semibold text-emerald-300 mt-0.5">全天在家</div>
+                  <div className="text-[10.5px] text-muted truncate">未检测到外出</div>
+                </>
+              ) : awayStatus === 'not_applicable' ? (
+                <>
+                  <div className="font-semibold text-secondary mt-0.5">常驻设备</div>
+                  <div className="text-[10.5px] text-muted truncate">固定终端不适用</div>
+                </>
+              ) : (
+                <>
+                  <div className="font-mono tnum font-semibold text-primary mt-0.5">—</div>
+                  <div className="text-[10.5px] text-muted truncate">暂无回家记录</div>
+                </>
+              )}
+            </div>
+
+            {/* 5. 睡眠小时（#3 连续熬夜 & 零点后活跃内联） */}
+            <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2 space-y-0.5"
+              title={circadian?.sleepDate ? `睡眠结算日：${circadian.sleepDate}` : undefined}>
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[10.5px] text-muted">
+                <span className="flex items-center gap-1"><Moon className="w-3 h-3 text-violet-400 shrink-0" /> 睡眠小时</span>
+                {lateNightStreak >= 2 && (
+                  <Badge tone="warn">连续 {lateNightStreak} 晚熬夜</Badge>
+                )}
+              </div>
+              {hasCompletedSleep && (circadian?.estSleepHours ?? 0) > 0 ? (
+                <>
+                  <div className="font-mono tnum font-semibold text-primary mt-0.5">
+                    {Number(circadian!.estSleepHours).toFixed(1)} 小时
+                  </div>
+                  {sleepSpan && (
+                    <div className="text-[10.5px] text-accent truncate" title={sleepSpan}>{sleepSpan}</div>
+                  )}
+                  <div className="text-[10px] text-muted truncate font-mono tnum">
+                    {hasAvgSleep
+                      ? `均 ${Number(circadian!.avgSleepHours).toFixed(1)}h(${circadian!.sleepSampleNights}晚) · 零点后 ${postMidnightMins}m`
+                      : `零点后 ${postMidnightMins}m`}
+                  </div>
+                </>
+              ) : sleepStatus === 'pending' ? (
+                <>
+                  <div className="font-semibold text-amber-300 text-[11.5px] mt-0.5">待今晨醒来后统计</div>
+                  {hasAvgSleep && (
+                    <div className="text-[10px] text-secondary truncate font-mono tnum">
+                      近 {circadian!.sleepSampleNights} 晚均值 {Number(circadian!.avgSleepHours).toFixed(1)}h
+                    </div>
+                  )}
+                  <div className="text-[10px] text-muted truncate font-mono tnum">零点后 {postMidnightMins}m</div>
+                </>
+              ) : sleepStatus === 'not_applicable' ? (
+                <>
+                  <div className="font-semibold text-secondary text-[11.5px] mt-0.5">非自然人终端</div>
+                  <div className="text-[10px] text-muted truncate font-mono tnum">零点后 {postMidnightMins}m</div>
+                </>
+              ) : (
+                <>
+                  <div className="font-semibold text-secondary text-[11.5px] mt-0.5">跨夜样本积累中</div>
+                  <div className="text-[10px] text-muted truncate font-mono tnum">零点后 {postMidnightMins}m</div>
+                </>
+              )}
+            </div>
+
+            {/* 6. 最长连续刷屏 (#2) */}
+            <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2 space-y-0.5"
+              title={hasStretch && stretch?.date ? `记录日期：${stretch.date}` : undefined}>
+              <div className="text-[10.5px] text-muted flex items-center gap-1">
+                <Flame className="w-3 h-3 text-orange-400 shrink-0" /> 最长连续刷屏
+              </div>
+              {hasStretch && stretch ? (
+                <>
+                  <div className="font-mono tnum font-semibold text-primary mt-0.5">
+                    {stretch.minutes >= 60 ? `${(stretch.minutes / 60).toFixed(1)}h` : `${stretch.minutes}m`}
+                  </div>
+                  <div className="text-[10.5px] text-secondary truncate" title={`${stretch.startTime}–${stretch.endTime}${stretch.topApp ? ` · ${stretch.topApp}` : ''}`}>
+                    {stretch.startTime}–{stretch.endTime}{stretch.topApp ? ` · ${stretch.topApp}` : ''}
+                  </div>
+                  {profile.range === '7d' && stretch.date && (
+                    <div className="text-[10px] text-muted truncate font-mono tnum">{stretch.date}</div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="font-mono tnum font-semibold text-primary mt-0.5">—</div>
+                  <div className="text-[10.5px] text-muted truncate">无 ≥15m 连续刷屏</div>
+                </>
+              )}
             </div>
           </div>
+
+          {/* #4 午休检测（仅检测到在家午休时显示） */}
+          {circadian?.middayRest?.detected && (
+            <div className="rounded-lg bg-violet-500/10 border border-violet-500/25 px-2.5 py-1.5 text-[11px] text-violet-200 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <Coffee className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+                在家午休
+              </span>
+              <span className="font-mono tnum text-primary">
+                {circadian.middayRest.startTime}–{circadian.middayRest.endTime}
+                {circadian.middayRest.minutes ? ` (${circadian.middayRest.minutes}m)` : ''}
+              </span>
+            </div>
+          )}
+
           {circadian && (circadian.weekdayAvgMin > 0 || circadian.weekendAvgMin > 0) && (
             <div className="rounded-lg bg-surface1/55 px-2.5 py-1.5 text-[11px] text-secondary flex items-center justify-between gap-2">
               <span>工作日均 {circadian.weekdayAvgMin}m vs 周末均 {circadian.weekendAvgMin}m</span>
@@ -169,6 +343,15 @@ export const ProfileOverviewTab: React.FC<{
           </div>
         </div>
       )}
+
+      {/* 实测流量与终端体检（#5 上下行比 / #8 出口实测与误走代理 / #10 耗流vs耗时 / #11 生态 / #12 双栈） */}
+      <ProfileFactualMetricsCard
+        profile={profile}
+        isAuditOnlyMode={isAuditOnlyMode}
+        busy={busy}
+        onPinDirectTarget={onPinDirectTarget}
+        onSelectAppName={onSelectAppName}
+      />
 
       {/* 结构化 AI 行为侧写报告 */}
       <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2.5">

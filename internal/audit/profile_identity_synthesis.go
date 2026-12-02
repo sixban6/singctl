@@ -241,6 +241,7 @@ func synthesizeMergedPersistedProfile(profiles map[string]*persistedDeviceProfil
 	}
 	for _, p := range members {
 		out.UpdatedUnix = max(out.UpdatedUnix, p.UpdatedUnix)
+		mergeDeviceOnlineBits(out, p, targetEpoch)
 		out.ProxyBytes += p.ProxyBytes
 		out.DirectBytes += p.DirectBytes
 		if p.HourEpoch > 0 {
@@ -320,6 +321,17 @@ func mergeDailyRollupsForCluster(dayDevices map[string]*dailyDeviceRollup, cl *i
 			out.HourlyActiveMins[h] = uint8(min(60, int(out.HourlyActiveMins[h])+int(dr.HourlyActiveMins[h])))
 			out.HourlyKB[h] += dr.HourlyKB[h]
 		}
+		if dr.FirstFgMin > 0 && (out.FirstFgMin == 0 || dr.FirstFgMin < out.FirstFgMin) {
+			out.FirstFgMin = dr.FirstFgMin
+			out.FirstApp = cmp.Or(dr.FirstApp, out.FirstApp)
+		}
+		if dr.LastFgMinOfDay > out.LastFgMinOfDay {
+			out.LastFgMinOfDay = dr.LastFgMinOfDay
+			out.LastApp = cmp.Or(dr.LastApp, out.LastApp)
+		}
+		if dr.LastFgMinute > out.LastFgMinute {
+			out.LastFgMinute = dr.LastFgMinute
+		}
 		for appName, srcA := range dr.Apps {
 			if srcA == nil {
 				continue
@@ -351,6 +363,8 @@ func mergeDailyRollupsForCluster(dayDevices map[string]*dailyDeviceRollup, cl *i
 			}
 		}
 	}
+	out.ActiveQtrMins = mergeQtrMinsForCluster(members)
+	out.OnlineQtrMask = mergeOnlineQtrMasksForCluster(members)
 	return out
 }
 

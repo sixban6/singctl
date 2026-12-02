@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Activity, Clock, Cpu, Flame, Laptop, Link2, Moon, RefreshCw, Search, ShieldAlert, Tag, Users, X } from 'lucide-react';
+import { Activity, Clock, Cpu, Flame, Home, Laptop, Link2, Moon, RefreshCw, Search, ShieldAlert, Tag, Users, X } from 'lucide-react';
 import {
   Badge, Button, CardSkeleton, ErrorRetryBanner, FIELD_CLS, InfoBanner, SectionCard, SegmentedTabs, StatTile, formatBytes as fmtBytes,
 } from '../../../../ui';
@@ -58,7 +58,7 @@ export const HouseProfileView: React.FC<{
       if (!q) return true;
       const haystack = [
         d.deviceName, d.deviceIp, d.vendor, d.codename, d.occupation, d.ageBracket,
-        d.personalityType, d.jungArchetype, d.familyRole,
+        d.personalityType, d.jungArchetype,
         ...(d.topApps || []).map((a) => a.appName),
       ].filter(Boolean).join(' ').toLowerCase();
       return haystack.includes(q);
@@ -116,6 +116,67 @@ export const HouseProfileView: React.FC<{
             <StatTile label="全屋累计流量" value={fmtBytes(overview.totalUploadBytes + overview.totalDownloadBytes)} sub={`出海占比 ${Number(overview.proxySharePct || 0).toFixed(0)}%`} />
             <StatTile label="待归类未知域" value={`${overview.unknownDomainCount} 个`} toneClass={overview.unknownDomainCount > 0 ? 'text-amber-300' : 'text-emerald-300'} sub="点击下方立即归类" />
           </div>
+
+          {/* 全屋在/离家状态条（仅便携自然人终端） */}
+          {overview.presence && (overview.presence.portableDevices?.length || 0) > 0 && (
+            <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
+                    <Home className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    全屋在/离家状态
+                  </span>
+                  <Badge tone="ok">在家 {overview.presence.atHomeCount}</Badge>
+                  <Badge tone={overview.presence.awayCount > 0 ? 'warn' : 'neutral'}>外出 {overview.presence.awayCount}</Badge>
+                  {overview.presence.sleepingCount > 0 && (
+                    <Badge tone="accent">睡眠 {overview.presence.sleepingCount}</Badge>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+                  {overview.presence.emptyHouseWindow && (
+                    <Badge tone="neutral">空屋时段 {overview.presence.emptyHouseWindow}</Badge>
+                  )}
+                  {overview.presence.allHomeWindow && (
+                    <Badge tone="accent">全员在家 {overview.presence.allHomeWindow}</Badge>
+                  )}
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {(overview.presence.portableDevices || []).map((dev) => {
+                  const dotCls = dev.status === 'away'
+                    ? 'bg-amber-400'
+                    : dev.status === 'sleeping'
+                      ? 'bg-violet-400'
+                      : 'bg-emerald-400';
+                  const statusLabel = dev.status === 'away'
+                    ? `外出${dev.leaveHomeTime ? ` ${dev.leaveHomeTime}~` : ''}${dev.awayHours ? ` (${Number(dev.awayHours).toFixed(1)}h)` : ''}`
+                    : dev.status === 'returned'
+                      ? `已回家${dev.returnHomeTime ? ` ${dev.returnHomeTime}` : ''}`
+                      : dev.status === 'sleeping'
+                        ? '睡眠中'
+                        : '在家';
+                  return (
+                    <button
+                      key={dev.deviceIp}
+                      type="button"
+                      onClick={() => {
+                        const card = findCardByIP(dev.deviceIp);
+                        if (card) onOpenDevice(card);
+                      }}
+                      title={`${dev.deviceName} (${dev.deviceIp}) · 点击查看设备画像`}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface1/80 hover:bg-surface2 border border-subtle/70 hover:border-accent/50 text-[11px] transition-colors cursor-pointer"
+                    >
+                      <span className={`w-2 h-2 rounded-full shrink-0 ${dotCls}`} />
+                      <span className="font-medium text-primary max-w-[10rem] truncate">{dev.deviceName}</span>
+                      <span className={`font-mono tnum ${dev.status === 'away' ? 'text-amber-300' : dev.status === 'sleeping' ? 'text-violet-300' : 'text-secondary'}`}>
+                        {statusLabel}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {overview.nightActiveDevices && overview.nightActiveDevices.length > 0 && (
             <InfoBanner tone="warn" icon={<Moon className="w-4 h-4 text-amber-400" />}>
@@ -185,7 +246,7 @@ export const HouseProfileView: React.FC<{
                           {(d.ageBracket || d.occupation || d.genderLabel || d.personalityType || d.jungArchetype) && (
                             <div className="flex items-center gap-1 flex-wrap mt-1">
                               {d.ageBracket && <Badge tone="accent">{d.ageBracket}</Badge>}
-                              {d.genderLabel && d.genderLabel !== '样本不足' && <Badge tone="neutral">{d.genderLabel}</Badge>}
+                              {d.genderLabel && d.genderLabel !== '样本不足' && d.genderLabel !== '待判定' && d.genderLabel !== '不适用' && <Badge tone="neutral">{d.genderLabel}</Badge>}
                               {d.occupation && <Badge tone="neutral">{d.occupation}</Badge>}
                               {d.personalityType && <Badge tone="ok">{d.personalityType}</Badge>}
                               {d.jungArchetype && <Badge tone="accent">{d.jungArchetype.split(' (')[0]}</Badge>}

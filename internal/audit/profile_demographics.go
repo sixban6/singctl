@@ -1,4 +1,4 @@
-// 文件职责：基于应用行为向量、生物钟作息、硬件 OUI 与跨网段特征执行多信号概率推理，输出人口学特征、职业角色、大五人格、MBTI 倾向、消费层级与兴趣图谱。
+// 文件职责：基于应用行为向量、跨零点生物钟作息、硬件 OUI 与跨网段特征执行多信号概率推理，输出精简人格侧写（男/女、具体整数年龄、唯一职业、MBTI 倾向、消费层级与兴趣图谱）。
 package audit
 
 import (
@@ -16,28 +16,20 @@ type ProfileCandidate struct {
 }
 
 type ProfileTraitInference struct {
-	Label      string             `json:"label"`
-	SubLabel   string             `json:"subLabel,omitempty"`
-	Confidence int                `json:"confidence"`
-	Evidence   []string           `json:"evidence,omitempty"`
-	Candidates []ProfileCandidate `json:"candidates,omitempty"`
-}
-
-type BigFiveScores struct {
-	Openness          int `json:"openness"`
-	Conscientiousness int `json:"conscientiousness"`
-	Extraversion      int `json:"extraversion"`
-	Agreeableness     int `json:"agreeableness"`
-	Stability         int `json:"stability"`
+	Label        string             `json:"label"`
+	SubLabel     string             `json:"subLabel,omitempty"`
+	EstimatedAge int                `json:"estimatedAge,omitempty"`
+	Confidence   int                `json:"confidence"`
+	Evidence     []string           `json:"evidence,omitempty"`
+	Candidates   []ProfileCandidate `json:"candidates,omitempty"`
 }
 
 type PersonalityProfile struct {
-	MBTITendency string        `json:"mbtiTendency"`
-	Archetype    string        `json:"archetype,omitempty"`
-	Summary      string        `json:"summary"`
-	BigFive      BigFiveScores `json:"bigFive"`
-	Confidence   int           `json:"confidence"`
-	Evidence     []string      `json:"evidence,omitempty"`
+	MBTITendency string   `json:"mbtiTendency"`
+	Archetype    string   `json:"archetype,omitempty"`
+	Summary      string   `json:"summary"`
+	Confidence   int      `json:"confidence"`
+	Evidence     []string `json:"evidence,omitempty"`
 }
 
 type InterestAffinity struct {
@@ -65,7 +57,6 @@ type DeepPersonaProfile struct {
 	Gender             ProfileTraitInference     `json:"gender"`
 	AgeBracket         ProfileTraitInference     `json:"ageBracket"`
 	Occupation         ProfileTraitInference     `json:"occupation"`
-	FamilyRole         string                    `json:"familyRole"`
 	LifeStage          string                    `json:"lifeStage"`
 	Personality        PersonalityProfile        `json:"personality"`
 	Psychodynamics     PsychodynamicTriadProfile `json:"psychodynamics"`
@@ -97,7 +88,7 @@ type appSignalRule struct {
 	tierBoost    float64
 	techBoost    float64
 	interests    []string
-	bigFive      [5]float64 // O, C, E, A, S deltas
+	mbtiAxes     [4]float64 // E(+), N(+), T(+), J(+) deltas
 	psycheBucket uint8
 }
 
@@ -110,27 +101,7 @@ type matchedAppSignal struct {
 }
 
 var (
-	ageBrackets = [6]struct{ label, sub string }{
-		{"13–18 岁 · 青少年", "Z世代中学阶段"},
-		{"18–24 岁 · 高校青年", "Z世代 / 大学生"},
-		{"25–34 岁 · 职场新锐", "千禧一代主力"},
-		{"35–44 岁 · 社会中坚", "职场资深 / 家庭支柱"},
-		{"45–54 岁 · 成熟稳健", "中年务实群体"},
-		{"55+ 岁 · 银发长辈", "中老年 / 退休长辈"},
-	}
-
-	occDescriptions = map[string]string{
-		"软件工程 / AI 研发":   "高频代码托管、AI 编程助手或容器/开发生态工具",
-		"AI 前沿探索 / 科研": "高频使用主流大模型与知识库工具链",
-		"金融 / 投资理财":    "持续关注行情走势、券商交易或加密资产",
-		"内容创作 / 新媒体":   "长时段沉浸视觉/社区/长短视频平台并伴随互动发布",
-		"互联网产品 / 职场白领": "高频办公协同、即时通讯与知识管理文档",
-		"跨境 / 国际商务":    "高出海代理比重、境外即时通讯与跨国资讯流",
-		"高校学生 / 考学群体":  "B站/社区学习与晚间文娱游戏交替活跃",
-		"电竞 / 重度游戏":    "Steam/主机/竞技游戏长时间连续沉浸",
-		"居家生活 / 家庭采购":  "综合电商、本地生活、健康问诊与家庭泛娱乐",
-		"商务管理 / 差旅出行":  "差旅预订、新能源汽车生态、金融与商务协作组合",
-	}
+	ageCohortAnchors = [6]float64{16, 22, 29, 38, 49, 64}
 
 	mbtiArchetypes = map[string]struct{ archetype, summary string }{
 		"INTJ": {"战略构建型", "高开放性与深度专注倾向，偏好独立思考与系统化工具，深夜或长时段心流特征显著"},
@@ -152,48 +123,51 @@ var (
 	}
 
 	appSignalMatrix = []appSignalRule{
-		{[]string{"github", "cursor", "docker", "stackoverflow", "sourcehut", "models.dev"}, 0.45, [6]float64{0.05, 0.30, 0.45, 0.16, 0.04, 0}, map[string]float64{"软件工程 / AI 研发": 3.4, "高校学生 / 考学群体": 0.9}, 0.4, 26, []string{"软件工程与开源", "效率工具与开发栈"}, [5]float64{18, 12, -8, 0, 6}, psycheBucketDevAI},
-		{[]string{"openai", "chatgpt", "claude", "anthropic", "gemini", "grok", "magpie", "exa"}, 0.25, [6]float64{0.06, 0.28, 0.42, 0.18, 0.06, 0}, map[string]float64{"软件工程 / AI 研发": 2.4, "AI 前沿探索 / 科研": 3.0, "互联网产品 / 职场白领": 1.2}, 0.5, 22, []string{"生成式 AI 与前沿科技"}, [5]float64{22, 8, -4, 0, 4}, psycheBucketDevAI},
-		{[]string{"notion", "obsidian", "飞书", "钉钉", "onedrive", "microsoft"}, 0.05, [6]float64{0.02, 0.15, 0.45, 0.28, 0.10, 0}, map[string]float64{"互联网产品 / 职场白领": 2.5, "商务管理 / 差旅出行": 1.2, "软件工程 / AI 研发": 0.9}, 0.25, 8, []string{"协同办公与知识沉淀"}, [5]float64{6, 18, 6, 8, 8}, psycheBucketWorkFin},
-		{[]string{"tradingview", "富途", "crypto", "加密", "paypal", "银行"}, 0.35, [6]float64{0, 0.08, 0.36, 0.34, 0.18, 0.04}, map[string]float64{"金融 / 投资理财": 3.2, "商务管理 / 差旅出行": 1.3}, 0.75, 10, []string{"金融投资与宏观市场"}, [5]float64{6, 14, 0, -4, 6}, psycheBucketWorkFin},
-		{[]string{"小红书"}, -0.78, [6]float64{0.12, 0.36, 0.36, 0.12, 0.04, 0}, map[string]float64{"内容创作 / 新媒体": 2.2, "居家生活 / 家庭采购": 1.5, "互联网产品 / 职场白领": 0.8}, 0.3, 0, []string{"生活方式与种草测评"}, [5]float64{12, -2, 12, 10, -2}, psycheBucketAestheticLife},
-		{[]string{"微博"}, -0.42, [6]float64{0.12, 0.35, 0.36, 0.12, 0.05, 0}, map[string]float64{"内容创作 / 新媒体": 1.8, "互联网产品 / 职场白领": 0.8}, 0.2, 0, []string{"娱乐热榜与社交动态"}, [5]float64{8, -4, 16, 6, -4}, psycheBucketSocialIM},
-		{[]string{"instagram"}, -0.42, [6]float64{0.12, 0.35, 0.36, 0.12, 0.05, 0}, map[string]float64{"内容创作 / 新媒体": 1.8, "互联网产品 / 职场白领": 0.8}, 0.25, 2, []string{"视觉美学与社交动态"}, [5]float64{10, -2, 14, 8, -2}, psycheBucketAestheticLife},
-		{[]string{"淘宝", "天猫"}, -0.46, [6]float64{0.03, 0.20, 0.38, 0.24, 0.11, 0.04}, map[string]float64{"居家生活 / 家庭采购": 2.3}, 0.15, 0, []string{"品质电商与日常消费"}, [5]float64{2, 2, 6, 8, 0}, psycheBucketHomeCare},
-		{[]string{"京东"}, 0.16, [6]float64{0.02, 0.16, 0.40, 0.26, 0.12, 0.04}, map[string]float64{"居家生活 / 家庭采购": 2.1, "互联网产品 / 职场白领": 0.9}, 0.22, 4, []string{"数码家电与品质电商"}, [5]float64{2, 8, 2, 6, 4}, psycheBucketHomeCare},
-		{[]string{"支付宝", "alipay"}, 0.0, [6]float64{0.02, 0.16, 0.36, 0.26, 0.14, 0.06}, map[string]float64{"居家生活 / 家庭采购": 1.6, "金融 / 投资理财": 1.2}, 0.15, 2, []string{"移动支付与日常金融"}, [5]float64{0, 8, 4, 6, 4}, psycheBucketHomeCare},
-		{[]string{"拼多多"}, -0.25, [6]float64{0.02, 0.10, 0.22, 0.26, 0.24, 0.16}, map[string]float64{"居家生活 / 家庭采购": 2.5}, -0.35, -4, []string{"高性价比网购补贴"}, [5]float64{-2, 4, 2, 6, 2}, psycheBucketHomeCare},
-		{[]string{"阿里健康"}, -0.15, [6]float64{0, 0.04, 0.15, 0.25, 0.28, 0.28}, map[string]float64{"居家生活 / 家庭采购": 2.0}, 0.05, 0, []string{"健康管理与医疗保健"}, [5]float64{-2, 10, -2, 10, 0}, psycheBucketHomeCare},
-		{[]string{"今日头条"}, 0.22, [6]float64{0.01, 0.05, 0.14, 0.24, 0.28, 0.28}, map[string]float64{"居家生活 / 家庭采购": 1.4}, -0.15, -4, []string{"时政要闻与社会资讯"}, [5]float64{0, 4, 2, 4, 4}, psycheBucketDeepRead},
-		{[]string{"快手"}, 0.05, [6]float64{0.04, 0.12, 0.22, 0.22, 0.22, 0.18}, map[string]float64{"居家生活 / 家庭采购": 1.4, "内容创作 / 新媒体": 0.9}, -0.25, -4, []string{"下沉短视频与生活记录"}, [5]float64{2, -6, 8, 6, 0}, psycheBucketShortVideo},
-		{[]string{"爱奇艺", "腾讯视频", "优酷"}, -0.35, [6]float64{0.06, 0.18, 0.30, 0.24, 0.14, 0.08}, map[string]float64{"居家生活 / 家庭采购": 1.1, "内容创作 / 新媒体": 0.9}, 0.1, 0, []string{"剧集综艺与院线长视频"}, [5]float64{4, -2, 4, 8, 0}, psycheBucketLongMedia},
-		{[]string{"netflix", "disney", "hbo", "prime video"}, 0.05, [6]float64{0.05, 0.24, 0.40, 0.22, 0.07, 0.02}, map[string]float64{"跨境 / 国际商务": 1.4, "内容创作 / 新媒体": 1.0}, 0.45, 6, []string{"海外流媒体与高分剧集"}, [5]float64{12, 0, 2, 4, 4}, psycheBucketLongMedia},
-		{[]string{"哔哩哔哩", "bilibili"}, 0.22, [6]float64{0.20, 0.44, 0.28, 0.06, 0.02, 0}, map[string]float64{"高校学生 / 考学群体": 2.2, "软件工程 / AI 研发": 0.9, "内容创作 / 新媒体": 1.2}, 0.05, 6, []string{"二次元 / 知识科普长视频"}, [5]float64{12, 0, 2, 4, 0}, psycheBucketLongMedia},
-		{[]string{"youtube", "twitch"}, 0.28, [6]float64{0.10, 0.28, 0.38, 0.16, 0.06, 0.02}, map[string]float64{"跨境 / 国际商务": 1.3, "AI 前沿探索 / 科研": 1.0, "内容创作 / 新媒体": 1.0}, 0.25, 8, []string{"海外科技评测与视频生态"}, [5]float64{14, 2, 0, 2, 2}, psycheBucketLongMedia},
-		{[]string{"抖音", "tiktok"}, -0.08, [6]float64{0.14, 0.30, 0.32, 0.14, 0.06, 0.04}, map[string]float64{"内容创作 / 新媒体": 1.6}, 0.0, 0, []string{"高频信息流短视频"}, [5]float64{4, -10, 12, 4, -4}, psycheBucketShortVideo},
-		{[]string{"steam", "playstation", "nintendo", "王者", "腾讯游戏", "米哈游", "supercell"}, 0.52, [6]float64{0.22, 0.42, 0.28, 0.07, 0.01, 0}, map[string]float64{"电竞 / 重度游戏": 3.5, "高校学生 / 考学群体": 1.4}, 0.2, 6, []string{"主机 / PC 沉浸游戏"}, [5]float64{8, -6, 4, -2, -2}, psycheBucketGaming},
-		{[]string{"telegram", "discord", "twitter", "x (", "reddit"}, 0.32, [6]float64{0.08, 0.32, 0.40, 0.15, 0.04, 0.01}, map[string]float64{"跨境 / 国际商务": 2.0, "AI 前沿探索 / 科研": 1.1, "金融 / 投资理财": 0.9}, 0.25, 14, []string{"海外实时资讯与极客社群"}, [5]float64{14, 0, 8, 0, 0}, psycheBucketSocialIM},
-		{[]string{"whatsapp", "facebook", "meta"}, 0.05, [6]float64{0.02, 0.14, 0.34, 0.28, 0.16, 0.06}, map[string]float64{"跨境 / 国际商务": 2.2, "互联网产品 / 职场白领": 0.9}, 0.2, 6, []string{"海外社交与跨境联络"}, [5]float64{6, 4, 14, 8, 2}, psycheBucketSocialIM},
-		{[]string{"携程", "蔚来", "滴滴"}, 0.10, [6]float64{0, 0.12, 0.40, 0.32, 0.12, 0.04}, map[string]float64{"商务管理 / 差旅出行": 2.4, "互联网产品 / 职场白领": 1.0}, 0.45, 2, []string{"商旅出行与品质生活"}, [5]float64{4, 10, 8, 6, 6}, psycheBucketWorkFin},
-		{[]string{"美团"}, 0.02, [6]float64{0.02, 0.20, 0.42, 0.24, 0.09, 0.03}, map[string]float64{"居家生活 / 家庭采购": 1.8, "互联网产品 / 职场白领": 0.9}, 0.15, 0, []string{"本地生活与即时外卖"}, [5]float64{2, 4, 6, 6, 2}, psycheBucketHomeCare},
-		{[]string{"boss"}, 0.0, [6]float64{0, 0.26, 0.50, 0.20, 0.04, 0}, map[string]float64{"互联网产品 / 职场白领": 1.8, "软件工程 / AI 研发": 1.0}, 0.0, 2, []string{"职业跃迁与求职动态"}, [5]float64{4, 8, 4, 2, -6}, psycheBucketWorkFin},
-		{[]string{"spotify", "apple music", "网易云", "qq音乐"}, -0.05, [6]float64{0.12, 0.32, 0.36, 0.14, 0.04, 0.02}, nil, 0.2, 2, []string{"流媒体音乐与白噪音伴学"}, [5]float64{10, 4, 2, 8, 4}, psycheBucketAestheticLife},
-		{[]string{"知乎"}, 0.25, [6]float64{0.04, 0.24, 0.44, 0.20, 0.06, 0.02}, map[string]float64{"互联网产品 / 职场白领": 1.2, "高校学生 / 考学群体": 1.0}, 0.15, 4, []string{"深度问答与行业讨论"}, [5]float64{12, 6, -2, 0, 4}, psycheBucketDeepRead},
-		{[]string{"维基百科", "wikipedia"}, 0.20, [6]float64{0.08, 0.30, 0.36, 0.18, 0.06, 0.02}, map[string]float64{"AI 前沿探索 / 科研": 1.8, "高校学生 / 考学群体": 1.4}, 0.1, 10, []string{"百科检索与深度求知"}, [5]float64{16, 8, -4, 2, 4}, psycheBucketDeepRead},
-		{[]string{"brave"}, 0.38, [6]float64{0.04, 0.24, 0.44, 0.20, 0.06, 0.02}, map[string]float64{"软件工程 / AI 研发": 1.8, "跨境 / 国际商务": 1.2}, 0.25, 18, []string{"隐私优先浏览与极客工具"}, [5]float64{14, 10, -4, 0, 6}, psycheBucketDevAI},
-		{[]string{"百度"}, 0.08, [6]float64{0.04, 0.16, 0.28, 0.24, 0.18, 0.10}, map[string]float64{"居家生活 / 家庭采购": 0.8, "互联网产品 / 职场白领": 0.8}, 0.0, 0, []string{"综合信息检索"}, [5]float64{2, 4, 0, 2, 2}, psycheBucketDeepRead},
-		{[]string{"微信", "qq"}, 0.0, [6]float64{0.06, 0.18, 0.26, 0.22, 0.16, 0.12}, nil, 0.0, 0, []string{"日常即时通讯"}, [5]float64{0, 4, 12, 12, 4}, psycheBucketSocialIM},
-		{[]string{"home assistant", "小米", "涂鸦"}, 0.35, [6]float64{0, 0.08, 0.38, 0.36, 0.14, 0.04}, map[string]float64{"软件工程 / AI 研发": 1.0, "居家生活 / 家庭采购": 1.0}, 0.35, 16, []string{"智能家居自动化控制"}, [5]float64{10, 12, -2, 4, 8}, psycheBucketHomeCare},
+		{[]string{"github", "cursor", "stackoverflow", "sourcehut", "models.dev"}, 0.48, [6]float64{0.04, 0.28, 0.48, 0.16, 0.04, 0}, map[string]float64{"软件工程师": 3.6, "AI 研发工程师": 1.6, "在校学生": 0.7}, 0.4, 26, []string{"软件工程与开源", "效率工具与开发栈"}, [4]float64{-10, 18, 22, 12}, psycheBucketDevAI},
+		{[]string{"docker", "kubernetes", "cloudflare", "synology", "tailscale"}, 0.50, [6]float64{0.02, 0.22, 0.46, 0.24, 0.06, 0}, map[string]float64{"运维工程师": 3.4, "软件工程师": 1.8}, 0.4, 24, []string{"基础设施与云原生运维"}, [4]float64{-10, 14, 20, 14}, psycheBucketDevAI},
+		{[]string{"openai", "chatgpt", "claude", "anthropic", "gemini", "grok", "magpie", "exa"}, 0.28, [6]float64{0.05, 0.26, 0.44, 0.19, 0.06, 0}, map[string]float64{"AI 研发工程师": 3.5, "软件工程师": 1.8, "产品经理": 1.0}, 0.5, 22, []string{"生成式 AI 与前沿科技"}, [4]float64{-6, 22, 18, 8}, psycheBucketDevAI},
+		{[]string{"figma", "dribbble", "behance", "pinterest"}, -0.35, [6]float64{0.04, 0.30, 0.48, 0.14, 0.04, 0}, map[string]float64{"UI 设计师": 3.6, "新媒体运营": 1.1}, 0.35, 10, []string{"视觉设计与界面美学"}, [4]float64{-2, 18, -10, 4}, psycheBucketAestheticLife},
+		{[]string{"notion", "obsidian", "飞书", "钉钉"}, 0.05, [6]float64{0.02, 0.16, 0.46, 0.26, 0.10, 0}, map[string]float64{"产品经理": 2.6, "企业白领": 2.0, "软件工程师": 0.8}, 0.25, 8, []string{"协同办公与知识沉淀"}, [4]float64{6, 8, 8, 18}, psycheBucketWorkFin},
+		{[]string{"onedrive", "microsoft"}, 0.08, [6]float64{0.02, 0.14, 0.40, 0.30, 0.14, 0}, map[string]float64{"企业白领": 2.6, "产品经理": 1.0}, 0.25, 6, []string{"协同办公与文档处理"}, [4]float64{4, 2, 6, 16}, psycheBucketWorkFin},
+		{[]string{"tradingview", "富途", "crypto", "加密", "paypal", "银行"}, 0.38, [6]float64{0, 0.08, 0.36, 0.34, 0.18, 0.04}, map[string]float64{"金融分析师": 3.6, "企业白领": 1.0}, 0.75, 10, []string{"金融投资与宏观市场"}, [4]float64{0, 8, 18, 14}, psycheBucketWorkFin},
+		{[]string{"小红书"}, -0.78, [6]float64{0.10, 0.36, 0.38, 0.12, 0.04, 0}, map[string]float64{"新媒体运营": 2.4, "电商从业者": 1.4, "UI 设计师": 0.6}, 0.3, 0, []string{"生活方式与种草测评"}, [4]float64{12, 10, -14, -4}, psycheBucketAestheticLife},
+		{[]string{"微博"}, -0.45, [6]float64{0.12, 0.35, 0.36, 0.12, 0.05, 0}, map[string]float64{"新媒体运营": 2.2, "企业白领": 0.8}, 0.2, 0, []string{"娱乐热榜与社交动态"}, [4]float64{16, 6, -10, -6}, psycheBucketSocialIM},
+		{[]string{"instagram"}, -0.42, [6]float64{0.10, 0.35, 0.38, 0.12, 0.05, 0}, map[string]float64{"新媒体运营": 2.0, "UI 设计师": 1.2}, 0.25, 2, []string{"视觉美学与社交动态"}, [4]float64{14, 10, -12, -4}, psycheBucketAestheticLife},
+		{[]string{"淘宝", "天猫"}, -0.48, [6]float64{0.03, 0.20, 0.38, 0.24, 0.11, 0.04}, map[string]float64{"电商从业者": 2.4, "企业白领": 0.8}, 0.15, 0, []string{"品质电商与日常消费"}, [4]float64{6, -4, -6, 2}, psycheBucketHomeCare},
+		{[]string{"京东"}, 0.18, [6]float64{0.02, 0.16, 0.40, 0.26, 0.12, 0.04}, map[string]float64{"电商从业者": 2.0, "企业白领": 1.2}, 0.22, 4, []string{"数码家电与品质电商"}, [4]float64{2, -2, 4, 8}, psycheBucketHomeCare},
+		{[]string{"支付宝", "alipay"}, 0.0, [6]float64{0.02, 0.16, 0.36, 0.26, 0.14, 0.06}, map[string]float64{"企业白领": 1.4, "金融分析师": 1.1}, 0.15, 2, []string{"移动支付与日常金融"}, [4]float64{4, -4, 2, 8}, psycheBucketHomeCare},
+		{[]string{"拼多多"}, -0.22, [6]float64{0.01, 0.08, 0.18, 0.24, 0.27, 0.22}, map[string]float64{"电商从业者": 1.8, "退休人员": 1.6}, -0.35, -4, []string{"高性价比网购补贴"}, [4]float64{2, -8, -4, 4}, psycheBucketHomeCare},
+		{[]string{"阿里健康"}, -0.15, [6]float64{0, 0.03, 0.12, 0.23, 0.30, 0.32}, map[string]float64{"退休人员": 2.6, "企业白领": 0.6}, 0.05, 0, []string{"健康管理与医疗保健"}, [4]float64{-2, -8, -6, 10}, psycheBucketHomeCare},
+		{[]string{"今日头条"}, 0.24, [6]float64{0, 0.04, 0.12, 0.22, 0.30, 0.32}, map[string]float64{"退休人员": 2.4, "自由职业者": 0.8}, -0.15, -4, []string{"时政要闻与社会资讯"}, [4]float64{2, -6, 4, 4}, psycheBucketDeepRead},
+		{[]string{"快手"}, 0.06, [6]float64{0.03, 0.10, 0.18, 0.22, 0.25, 0.22}, map[string]float64{"退休人员": 1.5, "视频创作者": 1.2}, -0.25, -4, []string{"下沉短视频与生活记录"}, [4]float64{8, -4, -6, -8}, psycheBucketShortVideo},
+		{[]string{"爱奇艺", "腾讯视频", "优酷"}, -0.36, [6]float64{0.06, 0.18, 0.30, 0.24, 0.14, 0.08}, map[string]float64{"视频创作者": 1.2, "企业白领": 1.0}, 0.1, 0, []string{"剧集综艺与院线长视频"}, [4]float64{4, 2, -8, -4}, psycheBucketLongMedia},
+		{[]string{"netflix", "disney", "hbo", "prime video"}, 0.06, [6]float64{0.05, 0.24, 0.40, 0.22, 0.07, 0.02}, map[string]float64{"跨境商务": 1.4, "视频创作者": 1.3}, 0.45, 6, []string{"海外流媒体与高分剧集"}, [4]float64{2, 10, -2, 0}, psycheBucketLongMedia},
+		{[]string{"哔哩哔哩", "bilibili"}, 0.24, [6]float64{0.20, 0.44, 0.28, 0.06, 0.02, 0}, map[string]float64{"在校学生": 2.4, "视频创作者": 1.6, "软件工程师": 0.8}, 0.05, 6, []string{"二次元 / 知识科普长视频"}, [4]float64{2, 10, 2, -2}, psycheBucketLongMedia},
+		{[]string{"youtube", "twitch"}, 0.28, [6]float64{0.10, 0.28, 0.38, 0.16, 0.06, 0.02}, map[string]float64{"视频创作者": 2.2, "跨境商务": 1.2, "AI 研发工程师": 0.9}, 0.25, 8, []string{"海外科技评测与视频生态"}, [4]float64{0, 12, 4, 0}, psycheBucketLongMedia},
+		{[]string{"抖音", "tiktok"}, -0.08, [6]float64{0.14, 0.30, 0.32, 0.14, 0.06, 0.04}, map[string]float64{"新媒体运营": 1.8, "视频创作者": 1.5}, 0.0, 0, []string{"高频信息流短视频"}, [4]float64{12, 2, -6, -12}, psycheBucketShortVideo},
+		{[]string{"steam", "playstation", "nintendo", "王者", "腾讯游戏", "米哈游", "supercell"}, 0.54, [6]float64{0.22, 0.42, 0.28, 0.07, 0.01, 0}, map[string]float64{"电竞玩家": 3.4, "在校学生": 1.6}, 0.2, 6, []string{"主机 / PC 沉浸游戏"}, [4]float64{4, 6, 8, -10}, psycheBucketGaming},
+		{[]string{"telegram", "discord", "twitter", "x (", "reddit"}, 0.34, [6]float64{0.08, 0.32, 0.40, 0.15, 0.04, 0.01}, map[string]float64{"跨境商务": 2.0, "AI 研发工程师": 1.2, "金融分析师": 1.0}, 0.25, 14, []string{"海外实时资讯与极客社群"}, [4]float64{8, 14, 6, -2}, psycheBucketSocialIM},
+		{[]string{"whatsapp", "facebook", "meta"}, 0.05, [6]float64{0.02, 0.14, 0.34, 0.28, 0.16, 0.06}, map[string]float64{"跨境商务": 2.6, "企业白领": 1.0}, 0.2, 6, []string{"海外社交与跨境联络"}, [4]float64{14, 4, -4, 4}, psycheBucketSocialIM},
+		{[]string{"携程", "蔚来", "滴滴"}, 0.12, [6]float64{0, 0.12, 0.40, 0.32, 0.12, 0.04}, map[string]float64{"企业白领": 2.6, "跨境商务": 1.0}, 0.45, 2, []string{"商旅出行与品质生活"}, [4]float64{8, 2, 4, 10}, psycheBucketWorkFin},
+		{[]string{"美团"}, 0.02, [6]float64{0.02, 0.20, 0.42, 0.24, 0.09, 0.03}, map[string]float64{"企业白领": 1.6, "电商从业者": 1.4}, 0.15, 0, []string{"本地生活与即时外卖"}, [4]float64{6, -4, -4, 4}, psycheBucketHomeCare},
+		{[]string{"boss"}, 0.02, [6]float64{0, 0.26, 0.50, 0.20, 0.04, 0}, map[string]float64{"产品经理": 1.8, "软件工程师": 1.2, "企业白领": 1.2}, 0.0, 2, []string{"职业跃迁与求职动态"}, [4]float64{4, 4, 4, 8}, psycheBucketWorkFin},
+		{[]string{"spotify", "apple music", "网易云", "qq音乐"}, -0.06, [6]float64{0.12, 0.32, 0.36, 0.14, 0.04, 0.02}, map[string]float64{"自由职业者": 1.0}, 0.2, 2, []string{"流媒体音乐与白噪音伴学"}, [4]float64{-2, 8, -10, 2}, psycheBucketAestheticLife},
+		{[]string{"知乎"}, 0.26, [6]float64{0.04, 0.24, 0.44, 0.20, 0.06, 0.02}, map[string]float64{"产品经理": 1.4, "在校学生": 1.0, "软件工程师": 0.8}, 0.15, 4, []string{"深度问答与行业讨论"}, [4]float64{-4, 12, 10, 6}, psycheBucketDeepRead},
+		{[]string{"维基百科", "wikipedia"}, 0.20, [6]float64{0.08, 0.30, 0.36, 0.18, 0.06, 0.02}, map[string]float64{"AI 研发工程师": 1.6, "在校学生": 1.6}, 0.1, 10, []string{"百科检索与深度求知"}, [4]float64{-6, 16, 12, 8}, psycheBucketDeepRead},
+		{[]string{"brave"}, 0.38, [6]float64{0.04, 0.24, 0.44, 0.20, 0.06, 0.02}, map[string]float64{"软件工程师": 1.8, "运维工程师": 1.4, "跨境商务": 1.0}, 0.25, 18, []string{"隐私优先浏览与极客工具"}, [4]float64{-6, 14, 14, 10}, psycheBucketDevAI},
+		{[]string{"百度"}, 0.08, [6]float64{0.04, 0.16, 0.28, 0.24, 0.18, 0.10}, map[string]float64{"企业白领": 1.0, "自由职业者": 0.8}, 0.0, 0, []string{"综合信息检索"}, [4]float64{0, -2, 2, 4}, psycheBucketDeepRead},
+		{[]string{"微信", "qq"}, 0.0, [6]float64{0.06, 0.18, 0.26, 0.22, 0.16, 0.12}, map[string]float64{"企业白领": 0.8}, 0.0, 0, []string{"日常即时通讯"}, [4]float64{12, -4, -8, 4}, psycheBucketSocialIM},
+		{[]string{"home assistant", "小米", "涂鸦"}, 0.35, [6]float64{0, 0.08, 0.38, 0.36, 0.14, 0.04}, map[string]float64{"运维工程师": 1.8, "软件工程师": 1.2}, 0.35, 16, []string{"智能家居自动化控制"}, [4]float64{-4, 10, 12, 12}, psycheBucketHomeCare},
 	}
 
 	categoryFallbackRules = map[AppCategory]*appSignalRule{
-		AppCategoryAIDev:       {maleBias: 0.30, ageWeights: [6]float64{0.05, 0.28, 0.44, 0.18, 0.05, 0}, occWeights: map[string]float64{"软件工程 / AI 研发": 2.2, "AI 前沿探索 / 科研": 1.8}, tierBoost: 0.3, techBoost: 18, interests: []string{"效率工具与开发栈"}, bigFive: [5]float64{16, 10, -4, 0, 4}, psycheBucket: psycheBucketDevAI},
-		AppCategoryGaming:      {maleBias: 0.40, ageWeights: [6]float64{0.20, 0.42, 0.28, 0.08, 0.02, 0}, occWeights: map[string]float64{"电竞 / 重度游戏": 2.6, "高校学生 / 考学群体": 1.2}, tierBoost: 0.15, techBoost: 4, interests: []string{"数字娱乐与竞技游戏"}, bigFive: [5]float64{6, -4, 4, 0, 0}, psycheBucket: psycheBucketGaming},
-		AppCategoryGamingMusic: {maleBias: 0.25, ageWeights: [6]float64{0.16, 0.38, 0.32, 0.10, 0.03, 0.01}, occWeights: map[string]float64{"电竞 / 重度游戏": 1.8, "高校学生 / 考学群体": 1.0}, tierBoost: 0.15, techBoost: 4, interests: []string{"数字娱乐与流媒体音乐"}, bigFive: [5]float64{8, -2, 4, 4, 2}, psycheBucket: psycheBucketGaming},
-		AppCategoryVideo:       {maleBias: 0.0, ageWeights: [6]float64{0.10, 0.26, 0.32, 0.18, 0.09, 0.05}, occWeights: map[string]float64{"内容创作 / 新媒体": 1.2}, tierBoost: 0.05, techBoost: 0, interests: []string{"在线影音与流媒体"}, bigFive: [5]float64{6, -4, 6, 4, 0}, psycheBucket: psycheBucketLongMedia},
-		AppCategorySocial:      {maleBias: -0.10, ageWeights: [6]float64{0.08, 0.26, 0.34, 0.18, 0.10, 0.04}, occWeights: map[string]float64{"互联网产品 / 职场白领": 1.0, "内容创作 / 新媒体": 1.0}, tierBoost: 0.05, techBoost: 0, interests: []string{"社交互动与圈层动态"}, bigFive: [5]float64{6, 0, 14, 8, 0}, psycheBucket: psycheBucketSocialIM},
-		AppCategoryShopping:    {maleBias: -0.20, ageWeights: [6]float64{0.02, 0.16, 0.36, 0.26, 0.14, 0.06}, occWeights: map[string]float64{"居家生活 / 家庭采购": 2.0}, tierBoost: 0.1, techBoost: 0, interests: []string{"品质电商与日常消费"}, bigFive: [5]float64{2, 4, 4, 6, 2}, psycheBucket: psycheBucketHomeCare},
-		AppCategoryMusic:       {maleBias: -0.05, ageWeights: [6]float64{0.12, 0.32, 0.36, 0.14, 0.04, 0.02}, tierBoost: 0.15, techBoost: 2, interests: []string{"流媒体音乐与白噪音伴学"}, bigFive: [5]float64{10, 4, 2, 8, 4}, psycheBucket: psycheBucketAestheticLife},
+		AppCategoryAIDev:       {maleBias: 0.32, ageWeights: [6]float64{0.05, 0.28, 0.44, 0.18, 0.05, 0}, occWeights: map[string]float64{"软件工程师": 2.4, "AI 研发工程师": 1.8}, tierBoost: 0.3, techBoost: 18, interests: []string{"效率工具与开发栈"}, mbtiAxes: [4]float64{-6, 16, 16, 10}, psycheBucket: psycheBucketDevAI},
+		AppCategoryGaming:      {maleBias: 0.42, ageWeights: [6]float64{0.20, 0.42, 0.28, 0.08, 0.02, 0}, occWeights: map[string]float64{"电竞玩家": 2.6, "在校学生": 1.4}, tierBoost: 0.15, techBoost: 4, interests: []string{"数字娱乐与竞技游戏"}, mbtiAxes: [4]float64{4, 4, 6, -6}, psycheBucket: psycheBucketGaming},
+		AppCategoryGamingMusic: {maleBias: 0.25, ageWeights: [6]float64{0.16, 0.38, 0.32, 0.10, 0.03, 0.01}, occWeights: map[string]float64{"电竞玩家": 1.8, "在校学生": 1.2}, tierBoost: 0.15, techBoost: 4, interests: []string{"数字娱乐与流媒体音乐"}, mbtiAxes: [4]float64{4, 6, 2, -4}, psycheBucket: psycheBucketGaming},
+		AppCategoryVideo:       {maleBias: 0.0, ageWeights: [6]float64{0.10, 0.26, 0.32, 0.18, 0.09, 0.05}, occWeights: map[string]float64{"视频创作者": 1.4, "自由职业者": 0.8}, tierBoost: 0.05, techBoost: 0, interests: []string{"在线影音与流媒体"}, mbtiAxes: [4]float64{6, 4, -4, -6}, psycheBucket: psycheBucketLongMedia},
+		AppCategorySocial:      {maleBias: -0.12, ageWeights: [6]float64{0.08, 0.26, 0.34, 0.18, 0.10, 0.04}, occWeights: map[string]float64{"新媒体运营": 1.2, "企业白领": 1.0}, tierBoost: 0.05, techBoost: 0, interests: []string{"社交互动与圈层动态"}, mbtiAxes: [4]float64{14, 4, -8, -2}, psycheBucket: psycheBucketSocialIM},
+		AppCategoryShopping:    {maleBias: -0.22, ageWeights: [6]float64{0.02, 0.16, 0.36, 0.26, 0.14, 0.06}, occWeights: map[string]float64{"电商从业者": 2.0, "企业白领": 0.8}, tierBoost: 0.1, techBoost: 0, interests: []string{"品质电商与日常消费"}, mbtiAxes: [4]float64{4, -4, -6, 4}, psycheBucket: psycheBucketHomeCare},
+		AppCategoryMusic:       {maleBias: -0.06, ageWeights: [6]float64{0.12, 0.32, 0.36, 0.14, 0.04, 0.02}, occWeights: map[string]float64{"自由职业者": 1.0}, tierBoost: 0.15, techBoost: 2, interests: []string{"流媒体音乐与白噪音伴学"}, mbtiAxes: [4]float64{-2, 8, -10, 2}, psycheBucket: psycheBucketAestheticLife},
 	}
 )
 
@@ -257,16 +231,16 @@ func computeDeepPersonaProfile(rep *DeviceProfileReport, digest *deviceHistDiges
 	}
 	totalWeight, weights, matched := collectAppSignals(rep, histApps, blend)
 
-	gender := inferGenderTrait(effectiveMinutes, totalWeight, matched, maxConf, rep.summaryOnly)
-	age := inferAgeTrait(rep, effectiveMinutes, totalWeight, weights, matched, maxConf)
-	occ := inferOccupationTrait(rep, effectiveMinutes, totalWeight, weights, matched, maxConf)
+	gender := inferGenderTrait(rep, effectiveMinutes, totalWeight, matched, maxConf)
+	age := inferAgeTrait(rep, effectiveMinutes, totalWeight, weights, maxConf)
+	occ := inferOccupationTrait(rep, effectiveMinutes, age.EstimatedAge, totalWeight, weights, matched, maxConf)
 	personality := inferPersonality(rep, totalWeight, weights, maxConf)
 	socio := inferSocioeconomic(rep, totalWeight, weights, occ.Label, maxConf)
 	var interests []InterestAffinity
 	if !rep.summaryOnly {
 		interests = inferInterestsFromMatched(matched)
 	}
-	familyRole, lifeStage := inferFamilyAndLifeStage(rep, age.Label, occ.Label, socio.Tier)
+	lifeStage := inferLifeStage(rep, age.EstimatedAge, occ.Label, socio.Tier)
 
 	confOverall := int(math.Round(
 		float64(occ.Confidence)*0.30 +
@@ -291,7 +265,6 @@ func computeDeepPersonaProfile(rep *DeviceProfileReport, digest *deviceHistDiges
 		Gender:             gender,
 		AgeBracket:         age,
 		Occupation:         occ,
-		FamilyRole:         familyRole,
 		LifeStage:          lifeStage,
 		Personality:        personality,
 		Socioeconomic:      socio,
@@ -338,7 +311,7 @@ func isNonHumanDevice(rep *DeviceProfileReport) bool {
 
 func buildNonHumanPersona(rep *DeviceProfileReport) DeepPersonaProfile {
 	vendor := cmp.Or(rep.Fingerprint.Vendor, "嵌入式")
-	form := cmp.Or(rep.Fingerprint.FormFactor, "智能家居/基础设施终端")
+	form := cmp.Or(rep.Fingerprint.FormFactor, "智能家居终端")
 	var care []DeviceProfileSuggestion
 	if rep.Shadow.HighRiskFlows > 0 || rep.Shadow.PCDNFlows > 0 || rep.Shadow.OffScreenUploadBytes >= 10*1024*1024 {
 		care = append(care, DeviceProfileSuggestion{
@@ -349,15 +322,14 @@ func buildNonHumanPersona(rep *DeviceProfileReport) DeepPersonaProfile {
 	}
 	return DeepPersonaProfile{
 		DataQuality:       "non_human",
-		SampleNote:        "检测到纯后台心跳或物联网控制特征，无主动交互会话，已跳过自然人人口学推测",
+		SampleNote:        "检测到纯后台心跳或物联网控制特征，无主动交互会话，已跳过自然人人格侧写",
 		ConfidenceOverall: 95,
 		EffectiveMinutes:  0,
-		Gender:            ProfileTraitInference{Label: "非自然人终端", SubLabel: vendor + " · 硬件节点", Confidence: 95, Evidence: []string{"设备角色：" + cmp.Or(rep.DeviceRole, "iot"), "前景交互时长：0 分钟"}},
-		AgeBracket:        ProfileTraitInference{Label: "自动化设备", SubLabel: "7×24 常驻", Confidence: 95, Evidence: []string{"仅含后台底座通信或传感器心跳"}},
-		Occupation:        ProfileTraitInference{Label: "智能家居 / 基础设施", SubLabel: cmp.Or(rep.Fingerprint.FormFactor, "IoT 节点"), Confidence: 92, Evidence: []string{cmp.Or(rep.Fingerprint.OSFamily, "Embedded")}},
-		FamilyRole:        "家庭基础设施节点",
+		Gender:            ProfileTraitInference{Label: "不适用", Confidence: 95},
+		AgeBracket:        ProfileTraitInference{Label: "不适用", Confidence: 95},
+		Occupation:        ProfileTraitInference{Label: "不适用", Confidence: 95},
 		LifeStage:         "无人值守自动运行态",
-		Personality:       PersonalityProfile{MBTITendency: "SYS · 自动化节点", Archetype: "静默硬件", Summary: "该终端仅承担物联网连接、监控或基础网络职责，不对应具体个人使用习惯。", BigFive: BigFiveScores{Stability: 95, Conscientiousness: 95}, Confidence: 90},
+		Personality:       PersonalityProfile{MBTITendency: "SYS · 自动化节点", Archetype: "静默硬件", Summary: "该终端仅承担物联网连接、监控或基础网络职责，不对应具体个人使用习惯。", Confidence: 90},
 		Psychodynamics:    buildNonHumanPsychodynamics(rep),
 		Socioeconomic: SocioeconomicProfile{
 			Tier:            inferTierFromVendor(rep, 0.1),
@@ -378,7 +350,7 @@ func buildNonHumanPersona(rep *DeviceProfileReport) DeepPersonaProfile {
 
 func classifySampleQuality(rep *DeviceProfileReport, fg int) (string, int, string) {
 	if rep.IsNatSubRouter {
-		return "multi_user", 45, "下级路由 NAT 汇聚流量反映多台设备混合特征，人口学指标仅作群体均值参考"
+		return "multi_user", 45, "下级路由 NAT 汇聚流量反映多台设备混合特征，人格侧写指标仅作群体参考"
 	}
 	switch {
 	case fg < 5:
@@ -455,57 +427,34 @@ func collectAppSignals(rep *DeviceProfileReport, histApps []histAppAgg, blend fl
 	return total, weights, matched
 }
 
-func inferGenderTrait(effectiveMins int, total float64, matched []matchedAppSignal, maxConf int, summaryOnly bool) ProfileTraitInference {
+func inferGenderTrait(rep *DeviceProfileReport, effectiveMins int, total float64, matched []matchedAppSignal, maxConf int) ProfileTraitInference {
 	if total <= 0 {
-		if summaryOnly {
-			return ProfileTraitInference{Label: "样本不足", Confidence: min(25, maxConf)}
-		}
-		return ProfileTraitInference{
-			Label: "样本不足", SubLabel: "待积累特征应用", Confidence: min(25, maxConf),
-			Candidates: []ProfileCandidate{{Label: "中性 / 未知", ProbabilityPct: 100}},
-		}
+		return ProfileTraitInference{Label: "待判定", Confidence: min(25, maxConf)}
 	}
 	var biasSum float64
-	type hit struct {
-		name string
-		val  float64
-	}
-	var hits []hit
 	for _, m := range matched {
 		if m.rule != nil && m.rule.maleBias != 0 {
-			w := max(1.0, m.weight)
-			contrib := m.rule.maleBias * w
-			biasSum += contrib
-			if !summaryOnly {
-				hits = append(hits, hit{name: m.appName, val: math.Abs(contrib)})
-			}
+			biasSum += m.rule.maleBias * max(1.0, m.weight)
 		}
 	}
-	norm := math.Tanh(biasSum / max(24.0, total*0.55))
-	maleP := math.Round((50+norm*38)*10) / 10
-	femaleP := math.Round((100-maleP)*10) / 10
-	label, sub := "中性均衡倾向", "偏泛大众应用组合"
-	conf := 35 + int(math.Abs(norm)*45)
-	if maleP >= 62 {
-		label, sub = "偏男性倾向", "极客工具/硬核游戏/资讯特征"
-	} else if femaleP >= 62 {
-		label, sub = "偏女性倾向", "种草社交/品质电商/剧综特征"
+	if math.Abs(biasSum) < 0.01 {
+		if rep.Radar.TechAI >= 25 || rep.ProxySharePct >= 35 {
+			biasSum += 0.1
+		} else if rep.Radar.Social >= 45 {
+			biasSum -= 0.1
+		}
 	}
+	label := "男"
+	if biasSum < 0 {
+		label = "女"
+	}
+	norm := math.Tanh(math.Abs(biasSum) / max(24.0, total*0.55))
+	conf := 35 + int(norm*45)
 	if effectiveMins < 5 {
 		conf = min(conf, 30)
 	}
 	conf = min(maxConf, max(20, conf))
-	if summaryOnly {
-		return ProfileTraitInference{Label: label, Confidence: conf}
-	}
-	slices.SortFunc(hits, func(a, b hit) int { return cmp.Compare(b.val, a.val) })
-	var ev []string
-	for _, h := range hits[:min(3, len(hits))] {
-		ev = append(ev, h.name)
-	}
-	cands := []ProfileCandidate{{Label: "男性倾向", ProbabilityPct: maleP}, {Label: "女性倾向", ProbabilityPct: femaleP}}
-	slices.SortFunc(cands, func(a, b ProfileCandidate) int { return cmp.Compare(b.ProbabilityPct, a.ProbabilityPct) })
-	return ProfileTraitInference{Label: label, SubLabel: sub, Confidence: conf, Evidence: ev, Candidates: cands}
+	return ProfileTraitInference{Label: label, Confidence: conf}
 }
 
 func parseHourFromClock(hhmm string) int {
@@ -518,97 +467,114 @@ func parseHourFromClock(hhmm string) int {
 	return -1
 }
 
-func inferAgeTrait(rep *DeviceProfileReport, effectiveMins int, total float64, weights map[*appSignalRule]float64, matched []matchedAppSignal, maxConf int) ProfileTraitInference {
-	var scores [6]float64
+func inferAgeTrait(rep *DeviceProfileReport, effectiveMins int, total float64, weights map[*appSignalRule]float64, maxConf int) ProfileTraitInference {
 	if total <= 0 {
-		return ProfileTraitInference{Label: "样本积累中", SubLabel: "暂无足够代际信号", Confidence: min(25, maxConf)}
+		return ProfileTraitInference{Label: "待判定", Confidence: min(25, maxConf)}
 	}
+	var scores [6]float64
 	for r, w := range weights {
 		for idx := range 6 {
 			scores[idx] += r.ageWeights[idx] * w
 		}
 	}
-	var ev []string
-	// 生物钟作息代际先验修正
+
+	// 使用跨零点睡眠引擎产出的准确 WakeTime/SleepTime 进行作息代际修正（绝不用凌晨 00:05 活动误判早起）
 	wakeH := parseHourFromClock(rep.Circadian.WakeTime)
-	if wakeH >= 4 && wakeH <= 6 {
-		scores[4] += total * 0.16
-		scores[5] += total * 0.24
-		if !rep.summaryOnly {
-			ev = append(ev, fmt.Sprintf("早起作息 (%s 首次亮屏)", rep.Circadian.WakeTime))
-		}
-	} else if rep.Circadian.NightMinutes >= 15 {
-		scores[1] += total * 0.18
-		scores[2] += total * 0.15
-		if !rep.summaryOnly {
-			ev = append(ev, fmt.Sprintf("夜间高活跃 (%d 分钟)", rep.Circadian.NightMinutes))
-		}
+	sleepH := parseHourFromClock(rep.Circadian.SleepTime)
+	wakeTrusted := rep.Circadian.SleepStatus == "completed" || rep.Circadian.SleepStatus == "insufficient"
+	if wakeTrusted && wakeH >= 4 && wakeH <= 6 {
+		scores[4] += total * 0.25
+		scores[5] += total * 0.40
+	} else if (rep.Circadian.BedtimeNextDay && sleepH >= 1 && sleepH <= 4) || rep.Circadian.NightMinutes >= 15 {
+		scores[1] += total * 0.20
+		scores[2] += total * 0.16
+	}
+	if rep.Circadian.SleepStatus == "completed" && !rep.Circadian.BedtimeNextDay && sleepH >= 20 && sleepH <= 21 {
+		scores[4] += total * 0.15
+		scores[5] += total * 0.20
 	}
 	if rep.ProxySharePct >= 40 {
 		scores[1] += total * 0.10
 		scores[2] += total * 0.16
-		if !rep.summaryOnly {
-			ev = append(ev, fmt.Sprintf("跨境/国际信息流占比 %.0f%%", rep.ProxySharePct))
-		}
 	}
+
 	sum := 0.0
+	maxScore := 0.0
 	for _, s := range scores {
 		sum += s
+		maxScore = max(maxScore, s)
 	}
 	if sum <= 0 {
 		scores[2] = 1
-		sum = 1
+		sum, maxScore = 1, 1
 	}
-	type ageItem struct {
-		idx int
-		pct float64
-	}
-	var items [6]ageItem
+	weightedAge := 0.0
 	for i := range 6 {
-		items[i] = ageItem{idx: i, pct: math.Round((scores[i]/sum)*1000) / 10}
+		weightedAge += (scores[i] / sum) * ageCohortAnchors[i]
 	}
-	slices.SortFunc(items[:], func(a, b ageItem) int { return cmp.Compare(b.pct, a.pct) })
-	top := items[0]
-	conf := min(maxConf, max(25, 32+int(top.pct*0.95)))
+
+	// 精细确定性作息与行为修饰
+	if wakeTrusted && wakeH == 4 {
+		weightedAge += 5.0
+	} else if wakeTrusted && wakeH == 5 {
+		weightedAge += 4.0
+	} else if wakeTrusted && wakeH == 6 {
+		weightedAge += 2.0
+	}
+	if (rep.Circadian.BedtimeNextDay && sleepH >= 1 && sleepH <= 4) || rep.Circadian.NightMinutes >= 20 {
+		weightedAge -= 2.5
+	}
+	if seniorShare := (scores[4] + scores[5]) / sum; seniorShare >= 0.45 {
+		weightedAge += (seniorShare - 0.40) * 18.0
+	} else if youthShare := (scores[0] + scores[1]) / sum; youthShare >= 0.55 {
+		weightedAge -= (youthShare - 0.50) * 10.0
+	}
+	if rep.Radar.TechAI >= 50 {
+		if weightedAge > 33 {
+			weightedAge -= 1.5
+		} else if weightedAge < 25 {
+			weightedAge += 1.5
+		}
+	}
+
+	age := min(72, max(14, int(math.Round(weightedAge))))
+	topPct := (maxScore / sum) * 100
+	conf := min(maxConf, max(25, 32+int(topPct*0.95)))
 	if effectiveMins < 5 {
 		conf = min(conf, 30)
 	}
-	if rep.summaryOnly {
-		return ProfileTraitInference{Label: ageBrackets[top.idx].label, Confidence: conf}
-	}
-	for i := 0; i < min(2, len(matched)); i++ {
-		ev = append(ev, matched[i].appName)
-	}
-	cands := make([]ProfileCandidate, 3)
-	for i := range 3 {
-		cands[i] = ProfileCandidate{Label: ageBrackets[items[i].idx].label, ProbabilityPct: items[i].pct}
-	}
 	return ProfileTraitInference{
-		Label:      ageBrackets[top.idx].label,
-		SubLabel:   ageBrackets[top.idx].sub,
-		Confidence: conf,
-		Evidence:   ev,
-		Candidates: cands,
+		Label:        fmt.Sprintf("%d 岁", age),
+		EstimatedAge: age,
+		Confidence:   conf,
 	}
 }
 
-func inferOccupationTrait(rep *DeviceProfileReport, effectiveMins int, total float64, weights map[*appSignalRule]float64, matched []matchedAppSignal, maxConf int) ProfileTraitInference {
-	occScores := make(map[string]float64, 8)
+func inferOccupationTrait(rep *DeviceProfileReport, effectiveMins int, estAge int, total float64, weights map[*appSignalRule]float64, matched []matchedAppSignal, maxConf int) ProfileTraitInference {
+	if total <= 0 {
+		return ProfileTraitInference{Label: "待判定", Confidence: min(25, maxConf)}
+	}
+	occScores := make(map[string]float64, 12)
 	for r, w := range weights {
 		for occ, weight := range r.occWeights {
 			occScores[occ] += w * weight
 		}
 	}
-	if rep.ProxySharePct >= 45 && total > 0 {
-		occScores["跨境 / 国际商务"] += total * 0.55
-		occScores["软件工程 / AI 研发"] += total * 0.25
+	if rep.ProxySharePct >= 45 {
+		occScores["跨境商务"] += total * 0.40
+		occScores["软件工程师"] += total * 0.20
 	}
-	if rep.Attention.FocusScore >= 70 && total > 0 {
-		occScores["软件工程 / AI 研发"] += total * 0.20
-		occScores["AI 前沿探索 / 科研"] += total * 0.20
+	if rep.Attention.FocusScore >= 70 {
+		occScores["软件工程师"] += total * 0.20
+		occScores["AI 研发工程师"] += total * 0.20
+	}
+	if estAge >= 54 {
+		occScores["退休人员"] += total * 2.2
+	} else if estAge > 0 && estAge <= 21 {
+		occScores["在校学生"] += total * 1.4
 	}
 	if len(occScores) == 0 {
-		return ProfileTraitInference{Label: "泛综合用户", SubLabel: "生活娱乐混合轨迹", Confidence: min(30, maxConf)}
+		return ProfileTraitInference{Label: "自由职业者", Confidence: min(35, maxConf)}
 	}
 	type kv struct {
 		k string
@@ -624,7 +590,7 @@ func inferOccupationTrait(rep *DeviceProfileReport, effectiveMins int, total flo
 	}
 	slices.SortFunc(list, func(a, b kv) int { return cmp.Or(cmp.Compare(b.v, a.v), cmp.Compare(a.k, b.k)) })
 	top := list[0]
-	topShare := (top.v / sum) * 100
+	topShare := (top.v / max(1e-6, sum)) * 100
 	conf := min(maxConf, max(28, 30+int(topShare*0.75)))
 	if effectiveMins < 5 {
 		conf = min(conf, 30)
@@ -632,62 +598,49 @@ func inferOccupationTrait(rep *DeviceProfileReport, effectiveMins int, total flo
 	if rep.summaryOnly {
 		return ProfileTraitInference{Label: top.k, Confidence: conf}
 	}
-	cands := make([]ProfileCandidate, 0, min(3, len(list)))
-	for i := 0; i < min(3, len(list)); i++ {
-		cands = append(cands, ProfileCandidate{Label: list[i].k, ProbabilityPct: math.Round((list[i].v/sum)*1000) / 10})
-	}
 	ev := make([]string, 0, min(3, len(matched)))
 	for i := 0; i < min(3, len(matched)); i++ {
 		ev = append(ev, matched[i].appName)
 	}
-	return ProfileTraitInference{Label: top.k, SubLabel: occDescriptions[top.k], Confidence: conf, Evidence: ev, Candidates: cands}
+	return ProfileTraitInference{Label: top.k, Confidence: conf, Evidence: ev}
 }
 
 func inferPersonality(rep *DeviceProfileReport, total float64, weights map[*appSignalRule]float64, maxConf int) PersonalityProfile {
-	o, c, e, a, s := 50.0, 50.0, 48.0, 52.0, 54.0
+	// 直接由行为、作息与注意力信号计算 MBTI 四个认知维度（不依赖大五人格）
+	eScore, nScore, tScore, jScore := 48.0, 50.0, 50.0, 52.0
 	if total > 0 {
 		for r, w := range weights {
 			ratio := w / total
-			o += r.bigFive[0] * ratio * 1.4
-			c += r.bigFive[1] * ratio * 1.4
-			e += r.bigFive[2] * ratio * 1.4
-			a += r.bigFive[3] * ratio * 1.4
-			s += r.bigFive[4] * ratio * 1.4
+			eScore += r.mbtiAxes[0] * ratio * 1.35
+			nScore += r.mbtiAxes[1] * ratio * 1.35
+			tScore += r.mbtiAxes[2] * ratio * 1.35
+			jScore += r.mbtiAxes[3] * ratio * 1.35
 		}
 	}
-	// 结合行为专注度、切屏率与生物钟规律性
-	c += float64(rep.Circadian.RegularityScore-55) * 0.35
-	c += float64(rep.Attention.FocusScore-55) * 0.25
-	o += min(18, rep.ProxySharePct*0.22)
-	e -= min(14, float64(max(0, rep.Attention.FocusScore-65))*0.35)
-	s += float64(rep.Circadian.RegularityScore-50)*0.28 - min(18, float64(rep.Circadian.NightMinutes)*0.45)
-
-	clamp := func(v float64) int { return min(98, max(12, int(math.Round(v)))) }
-	bf := BigFiveScores{
-		Openness:          clamp(o),
-		Conscientiousness: clamp(c),
-		Extraversion:      clamp(e),
-		Agreeableness:     clamp(a),
-		Stability:         clamp(s),
-	}
+	jScore += float64(rep.Circadian.RegularityScore-55) * 0.35
+	jScore += float64(rep.Attention.FocusScore-55) * 0.25
+	jScore -= min(14, float64(rep.Circadian.NightMinutes)*0.35)
+	nScore += min(18, rep.ProxySharePct*0.22)
+	eScore -= min(14, float64(max(0, rep.Attention.FocusScore-65))*0.35)
+	tScore += float64(rep.Radar.TechAI) * 0.25
 
 	var mbti [4]byte
-	if bf.Extraversion >= 55 {
+	if eScore >= 55 {
 		mbti[0] = 'E'
 	} else {
 		mbti[0] = 'I'
 	}
-	if bf.Openness >= 58 {
+	if nScore >= 56 {
 		mbti[1] = 'N'
 	} else {
 		mbti[1] = 'S'
 	}
-	if rep.Radar.TechAI >= 30 || bf.Openness-bf.Agreeableness >= 12 {
+	if rep.Radar.TechAI >= 30 || tScore >= 54 {
 		mbti[2] = 'T'
 	} else {
 		mbti[2] = 'F'
 	}
-	if bf.Conscientiousness >= 56 && rep.Attention.SwitchingPerHour < 18 {
+	if jScore >= 55 && rep.Attention.SwitchingPerHour < 18 {
 		mbti[3] = 'J'
 	} else {
 		mbti[3] = 'P'
@@ -698,7 +651,6 @@ func inferPersonality(rep *DeviceProfileReport, total float64, weights map[*appS
 		return PersonalityProfile{
 			MBTITendency: code + " · " + meta.archetype,
 			Archetype:    meta.archetype,
-			BigFive:      bf,
 			Confidence:   min(maxConf, max(25, maxConf-8)),
 		}
 	}
@@ -713,7 +665,6 @@ func inferPersonality(rep *DeviceProfileReport, total float64, weights map[*appS
 		MBTITendency: code + " · " + meta.archetype,
 		Archetype:    meta.archetype,
 		Summary:      meta.summary + "（由网络交互节奏推演的行为特征映射，非临床心理测评）",
-		BigFive:      bf,
 		Confidence:   min(maxConf, max(25, maxConf-8)),
 		Evidence:     ev,
 	}
@@ -810,23 +761,23 @@ func inferInterestsFromMatched(matched []matchedAppSignal) []InterestAffinity {
 	return out
 }
 
-func inferFamilyAndLifeStage(rep *DeviceProfileReport, ageLabel, occLabel, tier string) (string, string) {
+func inferLifeStage(rep *DeviceProfileReport, estAge int, occLabel, tier string) string {
 	if rep.IsNatSubRouter {
-		return "跨房间/子网多端出口", "家庭汇聚网络"
+		return "多端汇聚网络"
 	}
 	switch {
-	case strings.Contains(ageLabel, "55+") || strings.Contains(ageLabel, "45–54"):
-		return "长辈 / 家庭资深成员", "银发居家或成熟稳健期"
-	case strings.Contains(ageLabel, "13–18"):
-		return "青少年学生", "中学成长期（建议关注深夜与游戏时长）"
-	case strings.Contains(ageLabel, "18–24") && strings.Contains(occLabel, "学生"):
-		return "青年大学生 / 年轻成员", "高校求学与独立探索期"
-	case strings.Contains(occLabel, "居家生活"):
-		return "家庭生活采购决策者", "注重居家品质与日常实用"
-	case strings.Contains(occLabel, "工程") || strings.Contains(occLabel, "金融") || strings.Contains(occLabel, "商务"):
-		return "家庭技术与经济核心成员", fmt.Sprintf("职业上升期 · %s", tier)
+	case estAge >= 55 || occLabel == "退休人员":
+		return "银发居家与成熟稳健期"
+	case estAge >= 45:
+		return "成熟稳健期"
+	case estAge > 0 && estAge <= 18:
+		return "中学成长期（建议关注深夜与游戏时长）"
+	case estAge > 0 && estAge <= 23 && occLabel == "在校学生":
+		return "高校求学与独立探索期"
+	case strings.Contains(occLabel, "工程") || strings.Contains(occLabel, "金融") || strings.Contains(occLabel, "商务") || occLabel == "产品经理":
+		return fmt.Sprintf("职业上升期 · %s", tier)
 	default:
-		return "独立高频个人终端", "都市日常活跃阶段"
+		return "都市日常活跃阶段"
 	}
 }
 
@@ -838,7 +789,7 @@ func buildDeepPersonaTakeaways(rep *DeviceProfileReport, dp *DeepPersonaProfile)
 	case "multi_user":
 		out = append(out, fmt.Sprintf("群体出口：下级 NAT 路由汇聚多端流量，整体呈现「%s」与「%s」倾向", dp.Occupation.Label, dp.Personality.MBTITendency))
 	default:
-		out = append(out, fmt.Sprintf("核心画像：%s · %s，行为偏向「%s」（综合置信 %d%%）", dp.AgeBracket.Label, dp.Occupation.Label, dp.Personality.MBTITendency, dp.ConfidenceOverall))
+		out = append(out, fmt.Sprintf("核心画像：%s · %s · %s，行为偏向「%s」（综合置信 %d%%）", dp.Gender.Label, dp.AgeBracket.Label, dp.Occupation.Label, dp.Personality.MBTITendency, dp.ConfidenceOverall))
 	}
 	switch {
 	case rep.Circadian.NightMinutes >= 15:
@@ -850,7 +801,7 @@ func buildDeepPersonaTakeaways(rep *DeviceProfileReport, dp *DeepPersonaProfile)
 		if rep.Circadian.WakeApp != "" {
 			wakePart += "（" + rep.Circadian.WakeApp + "）"
 		}
-		out = append(out, fmt.Sprintf("作息与专注：首亮 %s · 专注度 %d/100（%s）", wakePart, rep.Attention.FocusScore, cmp.Or(rep.Attention.StyleLabel, "均衡切换型")))
+		out = append(out, fmt.Sprintf("作息与专注：醒来 %s · 专注度 %d/100（%s）", wakePart, rep.Attention.FocusScore, cmp.Or(rep.Attention.StyleLabel, "均衡切换型")))
 	}
 	if len(dp.Interests) > 0 {
 		topics := dp.Interests[0].Topic
@@ -887,7 +838,7 @@ func buildDeepPersonaCareSuggestions(rep *DeviceProfileReport, dp *DeepPersonaPr
 		if a.AppName == defaultUnclassifiedWebsiteApp && len(a.Targets) > 0 && a.Targets[0].Target != "" {
 			out = append(out, DeviceProfileSuggestion{
 				ID: "care_classify_unknown", Action: "classify_domain", Title: "归类未识别高频域名",
-				Detail: fmt.Sprintf("将 %s 归类至自定义应用词典后，可进一步提升人口学与兴趣侧写精度", a.Targets[0].Target),
+				Detail: fmt.Sprintf("将 %s 归类至自定义应用词典后，可进一步提升人格侧写与兴趣精度", a.Targets[0].Target),
 				Target: a.Targets[0].Target, Tone: "accent",
 			})
 			break
@@ -916,8 +867,8 @@ func buildDeepPersonaCareSuggestions(rep *DeviceProfileReport, dp *DeepPersonaPr
 	}
 	if len(out) < 4 && dp.DataQuality != "non_human" {
 		out = append(out, DeviceProfileSuggestion{
-			ID: "care_open_psyche", Action: "open_psyche", Title: "深入三流派性格剖析",
-			Detail: fmt.Sprintf("查看精神分析、荣格八维认知栈（%s）与阿德勒人生课题完整证据", strings.Join(dp.Psychodynamics.Jungian.FunctionStack, "→")),
+			ID: "care_open_psyche", Action: "open_psyche", Title: "查看荣格人物性格剖析",
+			Detail: fmt.Sprintf("查看荣格八维认知栈（%s）、主导原型与 MBTI 行为映射详析", strings.Join(dp.Psychodynamics.Jungian.FunctionStack, "→")),
 			Tone:   "ok",
 		})
 	}
@@ -929,7 +880,7 @@ func synthesizeBehaviorDossier(rep *DeviceProfileReport, dp *DeepPersonaProfile)
 		return "当前周期主动交互样本过少，暂以设备指纹与后台连接特征观察为主，建议连续采集 30 分钟以上后查看深度侧写。"
 	}
 	if dp.DataQuality == "multi_user" {
-		return fmt.Sprintf("该设备为下级路由 NAT 汇总出口，聚合偏好呈现「%s」与「%s」特征，适合从全家/子网集体角度参考用网分布。", dp.Occupation.Label, dp.Personality.Archetype)
+		return fmt.Sprintf("该设备为下级路由 NAT 汇总出口，聚合偏好呈现「%s」与「%s」特征，适合从多终端整体角度参考用网分布。", dp.Occupation.Label, dp.Personality.Archetype)
 	}
 	topInterests := make([]string, 0, min(2, len(dp.Interests)))
 	for i := 0; i < min(2, len(dp.Interests)); i++ {
@@ -943,13 +894,13 @@ func synthesizeBehaviorDossier(rep *DeviceProfileReport, dp *DeepPersonaProfile)
 	if dp.HistoricalDaysUsed > 0 {
 		histPart = fmt.Sprintf("（融合近 %d 天基线）", dp.HistoricalDaysUsed)
 	}
-	return fmt.Sprintf("综合应用行为向量%s、%s生物钟节律与%s特征，终端使用者高度契合「%s / %s」画像（%s）。%s认知行为呈「%s」（%s），数字技术深度达 %d/100。",
+	return fmt.Sprintf("综合应用行为向量%s、%s生物钟节律与%s特征，终端使用者高度契合「%s · %s · %s」画像。%s认知行为呈「%s」（%s），数字技术深度达 %d/100。",
 		histPart,
 		cmp.Or(rep.Circadian.RoutineLabel, "日常"),
 		cmp.Or(dp.Socioeconomic.Tier, "通用生态"),
+		dp.Gender.Label,
 		dp.AgeBracket.Label,
 		dp.Occupation.Label,
-		dp.Gender.Label,
 		intPart,
 		dp.Personality.MBTITendency,
 		cmp.Or(rep.Attention.StyleLabel, "均衡切换"),

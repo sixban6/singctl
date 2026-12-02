@@ -21,8 +21,7 @@ func (s *Server) syncDriftPoliciesAfterAction(ctx context.Context) string {
 		return ""
 	}
 	baseCfg := s.readConfigOrEmpty()
-	collector := s.activeAuditCollector(baseCfg)
-	snap := collector.EvaluateIdentityDrift(baseCfg)
+	snap := s.evaluateIdentityDrift(ctx, baseCfg)
 	if audit.PlanDriftPolicySync(baseCfg, snap).IsEmpty() {
 		return ""
 	}
@@ -70,7 +69,7 @@ func (s *Server) syncDriftPoliciesAfterAction(ctx context.Context) string {
 	if txErr != nil {
 		if errors.Is(txErr, errWebUIDriftNoChange) {
 			if len(applyRes.AppliedGrants) > 0 || len(applyRes.ConsumedRevocations) > 0 {
-				collector.CommitDriftPolicySync(applyRes.AppliedGrants, applyRes.ConsumedRevocations)
+				s.commitDriftPolicySync(ctx, baseCfg, applyRes.AppliedGrants, applyRes.ConsumedRevocations)
 			}
 			return ""
 		}
@@ -78,7 +77,7 @@ func (s *Server) syncDriftPoliciesAfterAction(ctx context.Context) string {
 		return ""
 	}
 
-	collector.CommitDriftPolicySync(applyRes.AppliedGrants, applyRes.ConsumedRevocations)
+	s.commitDriftPolicySync(ctx, baseCfg, applyRes.AppliedGrants, applyRes.ConsumedRevocations)
 	s.invalidateAuditCache()
 	_ = daemon.NotifyReload()
 	return audit.FormatDriftPolicySummary(applyRes)

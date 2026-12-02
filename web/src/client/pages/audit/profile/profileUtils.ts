@@ -1,4 +1,6 @@
-import { AuditDeviceProfile, AuditDeviceProfileAISummary, AuditDeviceProfileRange } from '../../../types';
+import {
+  AuditDeviceCircadianProfile, AuditDeviceProfile, AuditDeviceProfileAISummary, AuditDeviceProfileRange,
+} from '../../../types';
 import { formatBytes } from '../../../../ui';
 
 export const CATEGORY_COLORS: Record<string, string> = {
@@ -101,8 +103,54 @@ export function invalidateDeviceProfileCache(ip?: string): void {
   } catch { /* ignore */ }
 }
 
+export function formatCircadianSleepSpan(
+  circadian: AuditDeviceCircadianProfile | undefined,
+  range: AuditDeviceProfileRange,
+): string {
+  if (!circadian?.sleepTime || !circadian?.wakeTime) return '';
+  if (range === '7d') {
+    return circadian.bedtimeNextDay
+      ? `常规次日 ${circadian.sleepTime} 睡 → ${circadian.wakeTime} 醒`
+      : `常规 ${circadian.sleepTime} → ${circadian.wakeTime}`;
+  }
+  return circadian.bedtimeNextDay
+    ? `次日 ${circadian.sleepTime} 睡 → ${circadian.wakeTime} 醒`
+    : `昨晚 ${circadian.sleepTime} 睡 → 今晨 ${circadian.wakeTime} 醒`;
+}
+
 export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditDeviceProfileAISummary | null): string {
   const rangeName = prof.range === 'today' ? '今日' : prof.range === '7d' ? '近 7 天' : '近 24 小时';
+  const circ = prof.circadian;
+  const sleepStatus = circ?.sleepStatus;
+  const hasCompletedSleep = sleepStatus === 'completed' || (!sleepStatus && (circ?.estSleepHours ?? 0) > 0);
+  const sleepSpan = hasCompletedSleep ? formatCircadianSleepSpan(circ, prof.range) : '';
+  const hasAvgSleep = (circ?.avgSleepHours ?? 0) > 0 && (circ?.sleepSampleNights ?? 0) > 0;
+  let sleepSummary = '跨夜样本积累中';
+  if (hasCompletedSleep && (circ?.estSleepHours ?? 0) > 0) {
+    sleepSummary = `${Number(circ!.estSleepHours).toFixed(1)} 小时${sleepSpan ? `（${sleepSpan}）` : ''}${hasAvgSleep ? ` · 近 ${circ!.sleepSampleNights} 晚均值 ${Number(circ!.avgSleepHours).toFixed(1)}h` : ''}`;
+  } else if (sleepStatus === 'pending') {
+    sleepSummary = `待今晨醒来后统计${hasAvgSleep ? `（近 ${circ!.sleepSampleNights} 晚均值 ${Number(circ!.avgSleepHours).toFixed(1)}h）` : ''}`;
+  } else if (sleepStatus === 'not_applicable') {
+    sleepSummary = '非自然人终端';
+  }
+  const bedtimeText = circ?.sleepTime
+    ? `${circ.bedtimeNextDay && !circ.sleepTime.startsWith('次日') ? '次日 ' : ''}${circ.sleepTime}`
+    : '—';
+  const awayStatus = circ?.awayStatus;
+  const awayHoursVal = circ?.awayHours ?? 0;
+  let awaySummary = '暂无离家/回家记录';
+  if (awayStatus === 'returned' && circ?.leaveHomeTime && circ?.returnHomeTime) {
+    const sampleNote = prof.range === '7d' && (circ.awaySampleDays ?? 0) > 0
+      ? `（近 ${circ.awaySampleDays} 天中位${awayHoursVal > 0 ? `，日均外出 ${Number(awayHoursVal).toFixed(1)}h` : ''}）`
+      : (awayHoursVal > 0 ? `（外出约 ${Number(awayHoursVal).toFixed(1)}h）` : '');
+    awaySummary = `离家 ${circ.leaveHomeTime} → 回家 ${circ.returnHomeTime}${sampleNote}`;
+  } else if (awayStatus === 'away' && circ?.leaveHomeTime) {
+    awaySummary = `离家 ${circ.leaveHomeTime} · 尚未回家${awayHoursVal > 0 ? `（已离家 ${Number(awayHoursVal).toFixed(1)}h）` : ''}`;
+  } else if (awayStatus === 'at_home') {
+    awaySummary = '全天在家';
+  } else if (awayStatus === 'not_applicable') {
+    awaySummary = '常驻设备（不适用）';
+  }
   const lines: string[] = [
     `# SingCtl 设备行为侧写档案 — ${prof.deviceName} (${prof.deviceIp})`,
     '',
@@ -112,39 +160,76 @@ export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditD
     `- **分流分布**：出海代理占比 ${Number(prof.proxySharePct || 0).toFixed(1)}%`,
     `- **核心时长**：前台停留 ${formatDwellMinutes(prof.totalForegroundMinutes)} · 后台静默 ${formatDwellMinutes(prof.totalBackgroundMinutes)} · 累计流量 ↑${formatBytes(prof.uploadBytes)} / ↓${formatBytes(prof.downloadBytes)}`,
     '',
-    '## 一、生物钟与注意力特征',
-    `- **首次亮屏 / 熄屏**：${prof.circadian?.wakeTime || '—'} (${prof.circadian?.wakeApp || '—'}) → ${prof.circadian?.sleepTime || '—'} (${prof.circadian?.bedtimeApp || '—'})`,
-    `- **作息规律度**：${prof.circadian?.regularityScore ?? 0}/100（${prof.circadian?.routineLabel || '—'}）· 凌晨活跃 ${prof.circadian?.nightMinutes ?? 0} 分钟`,
-    `- **专注度模型**：${prof.attention?.focusScore ?? 0}/100（${prof.attention?.styleLabel || '—'}，每小时切屏 ${prof.attention?.switchingPerHour ?? 0} 次）`,
+    '## 一、作息侧写',
+    `- **首次亮屏 / 睡前驻留**：${circ?.wakeTime || '—'} (${circ?.wakeApp || '—'}) / ${bedtimeText} (${circ?.bedtimeApp || '—'})`,
+    `- **离家时间 / 回家时间**：${awaySummary}`,
+    `- **睡眠小时**：${sleepSummary}`,
+    `- **作息规律度**：${circ?.regularityScore ?? 0}/100（${circ?.routineLabel || '—'}）· 零点后活跃 ${circ?.postMidnightMinutes ?? circ?.nightMinutes ?? 0} 分钟${(circ?.lateNightStreakDays ?? 0) >= 2 ? ` · 连续 ${circ!.lateNightStreakDays} 晚熬夜` : ''}`,
   ];
+  if (circ?.longestStretch && circ.longestStretch.minutes >= 15) {
+    const st = circ.longestStretch;
+    const dur = st.minutes >= 60 ? `${(st.minutes / 60).toFixed(1)} 小时` : `${st.minutes} 分钟`;
+    lines.push(`- **最长连续刷屏**：${dur}（${st.startTime}–${st.endTime}${st.topApp ? ` · ${st.topApp}` : ''}${st.date ? ` · ${st.date}` : ''}）`);
+  }
+  if (circ?.middayRest?.detected) {
+    lines.push(`- **在家午休**：${circ.middayRest.startTime}–${circ.middayRest.endTime}${circ.middayRest.minutes ? `（${circ.middayRest.minutes} 分钟）` : ''}`);
+  }
+  if (prof.factualMetrics) {
+    const fm = prof.factualMetrics;
+    lines.push('', '## 实测网络与设备事实');
+    if (fm.ecosystem) {
+      lines.push(`- **系统生态**：${fm.ecosystem}${fm.ecosystemConfidence ? `（置信 ${fm.ecosystemConfidence}%）` : ''}${fm.ecosystemEvidence?.length ? ` · 依据：${fm.ecosystemEvidence.join('、')}` : ''}`);
+    }
+    if ((fm.ipv4Bytes || 0) + (fm.ipv6Bytes || 0) > 0) {
+      lines.push(`- **IPv4 / IPv6 双栈**：IPv6 占比 ${Number(fm.ipv6SharePct || 0).toFixed(1)}%（IPv6 ${formatBytes(fm.ipv6Bytes || 0)} / ${fm.ipv6Conns || 0} 连 · IPv4 ${formatBytes(fm.ipv4Bytes || 0)} / ${fm.ipv4Conns || 0} 连）`);
+    }
+    lines.push(`- **上下行不对称比**：${Number(fm.uploadDownloadRatio || 0).toFixed(2)}（${fm.uploadRatioStatus === 'abnormal' ? '异常偏高' : fm.uploadRatioStatus === 'elevated' ? '偏高' : '正常'}）`);
+    if (fm.outboundBreakdown?.length) {
+      lines.push(`- **出口实测占比**：${fm.outboundBreakdown.map((ob) => `${ob.outbound} ${ob.sharePct.toFixed(1)}% (${formatBytes(ob.bytes)})`).join(' · ')}`);
+    }
+    if (fm.proxyLeakSuspects?.length) {
+      lines.push('- **疑似国内流量误走代理**：', ...fm.proxyLeakSuspects.map((s) => `  - \`${s.target}\` [${s.outbound}] ${formatBytes(s.bytes)}${s.appName ? ` (${s.appName})` : ''} — ${s.reason}`));
+    }
+    if (fm.topBandwidthApps?.length) {
+      lines.push('- **耗流 Top 5**：', ...fm.topBandwidthApps.slice(0, 5).map((a, idx) => `  ${idx + 1}. **${a.appName}** — ${formatBytes(a.bytes)}（${Number(a.bytesPerMinMb || 0).toFixed(2)} MB/min，前景 ${a.foregroundMinutes}m）`));
+    }
+    if (fm.retryStorms?.length) {
+      lines.push('- **连接异常重试 / 疑似受阻**：', ...fm.retryStorms.map((r) => `  - \`${r.target}\`${r.appName ? ` (${r.appName})` : ''} [${r.outbound}] — ${r.connCount} 次重试 · ↓${formatBytes(r.downBytes)} · ${r.reason}`));
+    }
+    if (fm.backgroundWakeups?.length) {
+      lines.push('- **高频后台 / 夜间唤醒**：', ...fm.backgroundWakeups.slice(0, 5).map((w) => `  - **${w.appName || '后台服务'}** \`${w.target}\` — ${w.connCount} 次建连 · ${formatBytes(w.bytes)}${w.isNight ? ' [夜间]' : ''}`));
+    }
+    if (fm.firstSeenDirectIps?.length) {
+      lines.push('- **近 7 日首次现身异常直连 IP**：', ...fm.firstSeenDirectIps.map((ip) => `  - \`${ip.target}\` [${ip.outbound}] — ${ip.connCount} 连 · ${formatBytes(ip.bytes)}${ip.riskScore > 0 ? ` · 风险 ${ip.riskScore}` : ''}`));
+    }
+  }
   if (prof.deepPersona) {
     const dp = prof.deepPersona;
+    const ageDisplay = dp.ageBracket?.estimatedAge && dp.ageBracket.estimatedAge > 0
+      ? `${dp.ageBracket.estimatedAge} 岁`
+      : (dp.ageBracket?.label || '—');
     lines.push(
       '',
-      '## 全方位人口学与人格侧写',
+      '## 人格侧写',
       `- **综合置信度**：${dp.confidenceOverall ?? 0}%${dp.historicalDaysUsed ? `（已融合近 ${dp.historicalDaysUsed} 天历史基线，等效 ${dp.effectiveMinutes ?? prof.totalForegroundMinutes} 分钟）` : ''}`,
-      `- **性别 / 年龄**：${dp.gender?.label || '—'}（置信 ${dp.gender?.confidence ?? 0}%）· ${dp.ageBracket?.label || '—'}（置信 ${dp.ageBracket?.confidence ?? 0}%）`,
-      `- **职业 / 家庭**：${dp.occupation?.label || '—'}（置信 ${dp.occupation?.confidence ?? 0}%）· ${dp.familyRole || '—'} · ${dp.lifeStage || '—'}`,
-      `- **人格与素养**：${dp.personality?.mbtiTendency || '—'} · ${dp.socioeconomic?.tier || '—'} · 技术深度 ${dp.socioeconomic?.techSavviness ?? 0}/100`,
+      `- **性别 / 年龄 / 职业**：${dp.gender?.label || '—'} · ${ageDisplay} · ${dp.occupation?.label || '—'}`,
+      `- **人格倾向**：${dp.personality?.mbtiTendency || '—'}`,
     );
     if (dp.keyTakeaways?.length) {
       lines.push('- **核心画像速读**：', ...dp.keyTakeaways.map((t) => `  - ${t}`));
     }
-    if (dp.interests?.length) {
-      lines.push(`- **核心兴趣**：${dp.interests.map((it) => `${it.topic}(${it.score})`).join('、')}`);
-    }
     if (dp.behaviorDossier) lines.push(`- **综合结论**：${dp.behaviorDossier}`);
-    if (dp.psychodynamics) {
+    if (dp.psychodynamics?.jungian) {
       const psy = dp.psychodynamics;
+      const jung = psy.jungian;
       lines.push(
         '',
-        '### 三大流派深度人格与性格分析（精神分析 · 荣格 · 阿德勒）',
-        `- **核心性格底色**：${psy.coreTemperament}`,
-        `- **精神分析（弗洛伊德 & 客体关系）**：${psy.psychoanalysis.structuralType}（本我 ${psy.psychoanalysis.idDrive} / 自我 ${psy.psychoanalysis.egoStrength} / 超我 ${psy.psychoanalysis.superegoOrder}）· 防御机制：${psy.psychoanalysis.defenseMechanism} · 依恋模式：${psy.psychoanalysis.attachmentStyle}`,
-        `- **荣格分析心理学**：${psy.jungian.primaryArchetype} · ${psy.jungian.attitude} · 认知功能栈 ${(psy.jungian.functionStack || []).join(' → ')}（自性化整合度 ${psy.jungian.individuationScore}/100）· 面具：${psy.jungian.personaMask} · 阴影补偿：${psy.jungian.shadowAspect}`,
-        `- **阿德勒个体心理学**：${psy.adlerian.lifestyleType} · 目的论：${psy.adlerian.teleologyGoal} · 共同体感觉 ${psy.adlerian.socialInterest} / 精进追求 ${psy.adlerian.masteryStriving} / 课题勇气 ${psy.adlerian.autonomyCourage} · 三大人生课题（工作 ${psy.adlerian.lifeTasks.workTaskPct}% / 社交 ${psy.adlerian.lifeTasks.socialTaskPct}% / 生活 ${psy.adlerian.lifeTasks.lifeTaskPct}%）`,
+        '### 荣格分析心理学（MBTI & 八维认知功能）',
+        `- **核心性格底色**：${psy.coreTemperament || '—'} · **MBTI**：${dp.personality?.mbtiTendency || '—'}`,
+        `- **原型与认知功能栈**：${jung.primaryArchetype}${jung.secondaryArchetype ? `（副原型：${jung.secondaryArchetype}）` : ''} · ${jung.attitude} · ${(jung.functionStack || []).join(' → ')}（自性化整合度 ${jung.individuationScore}/100）`,
+        `- **面具与补偿**：日间社会面具：${jung.personaMask} · 潜在补偿倾向：${jung.shadowAspect}`,
       );
-      if (psy.synthesisSummary) lines.push(`- **三流派交叉综述**：${psy.synthesisSummary}`);
+      if (psy.synthesisSummary) lines.push(`- **性格综述**：${psy.synthesisSummary}`);
     }
   }
   if (ai?.summary) {

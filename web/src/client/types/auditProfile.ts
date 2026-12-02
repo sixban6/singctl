@@ -45,10 +45,39 @@ export interface AuditDeviceSessionBlock {
   hour: number;
 }
 
+export interface AuditDeviceContinuousStretch {
+  minutes: number;
+  startTime: string;
+  endTime: string;
+  topApp?: string;
+  date?: string;
+}
+
+export interface AuditDeviceMiddayRest {
+  detected: boolean;
+  startTime?: string;
+  endTime?: string;
+  minutes?: number;
+}
+
 export interface AuditDeviceCircadianProfile {
   wakeTime?: string;
   sleepTime?: string;
   estSleepHours?: number;
+  sleepStatus?: 'completed' | 'pending' | 'insufficient' | 'not_applicable' | string;
+  sleepDate?: string;
+  bedtimeNextDay?: boolean;
+  avgSleepHours?: number;
+  sleepSampleNights?: number;
+  leaveHomeTime?: string;
+  returnHomeTime?: string;
+  awayStatus?: 'returned' | 'away' | 'at_home' | 'insufficient' | 'not_applicable' | string;
+  awayHours?: number;
+  awaySampleDays?: number;
+  longestStretch?: AuditDeviceContinuousStretch;
+  postMidnightMinutes?: number;
+  lateNightStreakDays?: number;
+  middayRest?: AuditDeviceMiddayRest;
   wakeApp?: string;
   bedtimeApp?: string;
   regularityScore: number;
@@ -133,6 +162,7 @@ export interface AuditDeviceAppStat {
   longestSessionMin: number;
   uploadBytes: number;
   downloadBytes: number;
+  bytesPerMinMb?: number;
   proxySharePct?: number;
   primaryOutbound?: string;
   peakPeriod: string;
@@ -185,38 +215,16 @@ export interface AuditProfileCandidate {
 export interface AuditProfileTraitInference {
   label: string;
   subLabel?: string;
+  estimatedAge?: number;
   confidence: number;
   evidence?: string[];
   candidates?: AuditProfileCandidate[];
-}
-
-export interface AuditBigFiveScores {
-  openness: number;
-  conscientiousness: number;
-  extraversion: number;
-  agreeableness: number;
-  stability: number;
 }
 
 export interface AuditPersonalityProfile {
   mbtiTendency: string;
   archetype?: string;
   summary: string;
-  bigFive: AuditBigFiveScores;
-  confidence: number;
-  evidence?: string[];
-}
-
-export interface AuditPsychoanalyticProfile {
-  structuralType: string;
-  idDrive: number;
-  egoStrength: number;
-  superegoOrder: number;
-  defenseMechanism: string;
-  defenseLevel: string;
-  attachmentStyle: string;
-  libidoFocus: string;
-  insight: string;
   confidence: number;
   evidence?: string[];
 }
@@ -244,31 +252,10 @@ export interface AuditJungianProfile {
   evidence?: string[];
 }
 
-export interface AuditAdlerLifeTaskSplit {
-  workTaskPct: number;
-  socialTaskPct: number;
-  lifeTaskPct: number;
-}
-
-export interface AuditAdlerianProfile {
-  teleologyGoal: string;
-  lifestyleType: string;
-  superiorityDrive: string;
-  socialInterest: number;
-  masteryStriving: number;
-  autonomyCourage: number;
-  lifeTasks: AuditAdlerLifeTaskSplit;
-  insight: string;
-  confidence: number;
-  evidence?: string[];
-}
-
 export interface AuditPsychodynamicTriadProfile {
   coreTemperament: string;
   synthesisSummary: string;
-  psychoanalysis: AuditPsychoanalyticProfile;
   jungian: AuditJungianProfile;
-  adlerian: AuditAdlerianProfile;
 }
 
 export interface AuditInterestAffinity {
@@ -296,8 +283,7 @@ export interface AuditDeepPersonaProfile {
   gender: AuditProfileTraitInference;
   ageBracket: AuditProfileTraitInference;
   occupation: AuditProfileTraitInference;
-  familyRole: string;
-  lifeStage: string;
+  lifeStage?: string;
   personality: AuditPersonalityProfile;
   psychodynamics?: AuditPsychodynamicTriadProfile;
   socioeconomic: AuditSocioeconomicProfile;
@@ -343,6 +329,77 @@ export interface AuditProfileMergeConfig {
   policyThreshold?: number;
 }
 
+export interface AuditDeviceWakeupItem {
+  appName: string;
+  target: string;
+  connCount: number;
+  bytes: number;
+  category: string;
+  isNight: boolean;
+}
+
+export interface AuditDeviceDirectIPNovelty {
+  target: string;
+  bytes: number;
+  connCount: number;
+  outbound: string;
+  riskScore: number;
+}
+
+export interface AuditDeviceOutboundStat {
+  outbound: string;
+  bytes: number;
+  sharePct: number;
+  connCount: number;
+  isDirect: boolean;
+}
+
+export interface AuditDeviceProxyLeakItem {
+  target: string;
+  appName: string;
+  outbound: string;
+  bytes: number;
+  reason: string;
+}
+
+export interface AuditDeviceRetryStormItem {
+  target: string;
+  appName: string;
+  outbound: string;
+  connCount: number;
+  downBytes: number;
+  reason: string;
+}
+
+export interface AuditDeviceBandwidthApp {
+  appName: string;
+  category: string;
+  bytes: number;
+  foregroundMinutes: number;
+  bytesPerMinMb: number;
+  proxySharePct: number;
+}
+
+export interface AuditDeviceFactualMetrics {
+  uploadDownloadRatio: number;
+  uploadRatioStatus: 'normal' | 'elevated' | 'abnormal' | string;
+  backgroundWakeups?: AuditDeviceWakeupItem[];
+  firstSeenApps?: string[];
+  firstSeenDirectIps?: AuditDeviceDirectIPNovelty[];
+  outboundBreakdown?: AuditDeviceOutboundStat[];
+  proxyLeakSuspects?: AuditDeviceProxyLeakItem[];
+  retryStorms?: AuditDeviceRetryStormItem[];
+  topBandwidthApps?: AuditDeviceBandwidthApp[];
+  ecosystem?: string;
+  ecosystemConfidence?: number;
+  ecosystemEvidence?: string[];
+  ipv4Bytes: number;
+  ipv6Bytes: number;
+  ipv6SharePct: number;
+  ipv4Conns: number;
+  ipv6Conns: number;
+}
+
 export interface AuditDeviceProfile {
   deviceIp: string;
   associatedIps?: string[];
@@ -378,6 +435,7 @@ export interface AuditDeviceProfile {
   radar: AuditDeviceRadarScores;
   baselineDrift: AuditDeviceBaselineDrift;
   shadow: AuditDeviceShadowProfile;
+  factualMetrics?: AuditDeviceFactualMetrics;
   deepPersona?: AuditDeepPersonaProfile;
   storage: AuditDeviceProfileStorage;
 }
@@ -438,9 +496,7 @@ export interface AuditHouseDeviceProfileCard {
   occupation?: string;
   personalityType?: string;
   jungArchetype?: string;
-  adlerLifestyle?: string;
   coreTemperament?: string;
-  familyRole?: string;
   techSavviness?: number;
 }
 
@@ -489,6 +545,24 @@ export interface AuditHouseUnknownDomain {
   devices: string[];
 }
 
+export interface AuditHouseDevicePresence {
+  deviceIp: string;
+  deviceName: string;
+  status: 'at_home' | 'away' | 'returned' | 'sleeping' | string;
+  leaveHomeTime?: string;
+  returnHomeTime?: string;
+  awayHours?: number;
+}
+
+export interface AuditHousePresenceSummary {
+  atHomeCount: number;
+  awayCount: number;
+  sleepingCount: number;
+  emptyHouseWindow?: string;
+  allHomeWindow?: string;
+  portableDevices?: AuditHouseDevicePresence[];
+}
+
 export interface AuditHouseProfileOverview {
   range: AuditDeviceProfileRange;
   generatedAt: string;
@@ -500,6 +574,7 @@ export interface AuditHouseProfileOverview {
   proxySharePct: number;
   nightActiveDevices: string[];
   unknownDomainCount: number;
+  presence?: AuditHousePresenceSummary;
   devices: AuditHouseDeviceProfileCard[];
   hourlyMatrix: AuditHouseDeviceHourRow[];
   topApps: AuditHouseAppDistribution[];

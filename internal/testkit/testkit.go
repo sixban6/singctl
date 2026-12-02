@@ -54,6 +54,7 @@ func NewTestWebUI(t *testing.T, mutators ...func(*webui.Options)) (*webui.Server
 	t.Helper()
 	opts := webui.Options{
 		SkipAdGuardProbeForTest: true,
+		DisableAuditIPC:         true,
 	}
 	for _, fn := range mutators {
 		if fn != nil {

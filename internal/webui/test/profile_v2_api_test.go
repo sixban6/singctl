@@ -63,14 +63,21 @@ func TestProfileV2_APIsOverviewCatalogAndClear(t *testing.T) {
 	})
 	tk := srv.SessionToken()
 
-	// 1. 单设备 today/24h/7d 档案含 FBI 侧写、三维人格（精神分析/荣格/阿德勒）与增强人口学字段
+	// 1. 单设备 today/24h/7d 档案含 FBI 侧写、荣格分析心理学（MBTI & 八维认知功能）、睡眠状态及精简人口学字段
 	for _, rng := range []string{"today", "24h", "7d"} {
 		prof := doJSON[audit.DeviceProfileReport](t, srv, http.MethodGet, "/api/audit/device-profile?ip=192.168.1.50&range="+rng, nil, tk)
 		psy := prof.DeepPersona.Psychodynamics
-		taskSum := psy.Adlerian.LifeTasks.WorkTaskPct + psy.Adlerian.LifeTasks.SocialTaskPct + psy.Adlerian.LifeTasks.LifeTaskPct
 		chk(t, prof.Codename != "" && prof.Fingerprint.Vendor == "Apple" && len(prof.LiveNow) >= 1 && len(prof.SessionsTimeline) >= 1, rng, prof)
-		chk(t, psy.CoreTemperament != "" && len(psy.Jungian.FunctionScores) == 8 && psy.Psychoanalysis.StructuralType != "" && taskSum == 100, rng, psy)
+		chk(t, prof.Circadian.SleepStatus != "" && prof.Circadian.AwayStatus != "", rng, prof.Circadian)
+		chk(t, prof.FactualMetrics != nil && prof.FactualMetrics.UploadRatioStatus != "" && len(prof.FactualMetrics.OutboundBreakdown) >= 1 && prof.FactualMetrics.Ecosystem != "", rng, prof.FactualMetrics)
+		chk(t, psy.CoreTemperament != "" && len(psy.Jungian.FunctionScores) == 8 && psy.SynthesisSummary != "", rng, psy)
 		chk(t, prof.DeepPersona.ConfidenceOverall > 0 && len(prof.DeepPersona.KeyTakeaways) >= 1, rng, prof.DeepPersona)
+		chk(t, !strings.Contains(prof.DeepPersona.Occupation.Label, "/"), rng, prof.DeepPersona.Occupation)
+		rawProf, mErr := json.Marshal(prof)
+		chk(t, mErr == nil, mErr)
+		for _, forbidden := range []string{`"familyRole"`, `"bigFive"`, `"psychoanalysis"`, `"adlerian"`} {
+			chk(t, !strings.Contains(string(rawProf), forbidden), "forbidden legacy JSON field present", rng, forbidden)
+		}
 	}
 
 	// 1b. 默认采集器 7 天历史存储上限翻倍为 256KB

@@ -18,7 +18,7 @@ import { formatDeviceRoleLabel, isProtectedBootstrapTarget } from './auditHelper
 import { ProfileAppGovernanceTab } from './profile/ProfileAppGovernanceTab';
 import { ProfileMergedPeersStrip } from './profile/ProfileDriftMergePanel';
 import { ProfileOverviewTab } from './profile/ProfileOverviewTab';
-import { ProfilePsycheTab, PsycheSchoolFocus } from './profile/ProfilePsycheTab';
+import { ProfilePsycheTab } from './profile/ProfilePsycheTab';
 import { ProfileShadowTab } from './profile/ProfileShadowTab';
 import { ProfileTimelineCharts } from './profile/ProfileTimelineCharts';
 import {
@@ -52,7 +52,6 @@ export const AuditDeviceProfileDrawer: React.FC<{
   const { success, error, toast } = useToast();
   const [range, setRange] = useState<AuditDeviceProfileRange>('24h');
   const [activeTab, setActiveTab] = useState<ProfileTabKey>('overview');
-  const [psycheFocus, setPsycheFocus] = useState<PsycheSchoolFocus>('all');
   const [profile, setProfile] = useState<AuditDeviceProfile | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -84,10 +83,10 @@ export const AuditDeviceProfileDrawer: React.FC<{
   useEffect(() => {
     if (!device?.deviceIp) {
       setProfile(null); setErrorMsg(null); setAiSummary(null); setAiError(null);
-      setSelectedHour(null); setExpandedAppName(null); setPsycheFocus('all');
+      setSelectedHour(null); setExpandedAppName(null);
       return;
     }
-    setAiSummary(null); setAiError(null); setSelectedHour(null); setExpandedAppName(null); setPsycheFocus('all');
+    setAiSummary(null); setAiError(null); setSelectedHour(null); setExpandedAppName(null);
     const ac = new AbortController();
     void loadProfile(device.deviceIp, range, ac.signal, refreshSignal > 0);
     return () => ac.abort();
@@ -145,7 +144,6 @@ export const AuditDeviceProfileDrawer: React.FC<{
     if (sg.action === 'inspect_shadow') return setActiveTab('shadow');
     if (sg.action === 'inspect_timeline') return setActiveTab('timeline');
     if (sg.action === 'open_psyche') {
-      setPsycheFocus('all');
       return setActiveTab('psyche');
     }
     if ((sg.action === 'route_app' || sg.action === 'block_app') && sg.appName) {
@@ -188,6 +186,26 @@ export const AuditDeviceProfileDrawer: React.FC<{
         void loadProfile(device.deviceIp, range, undefined, true);
         onProfileMutated?.();
       }
+    } finally { setGovBusy(false); }
+  };
+
+  const handlePinDirectTarget = async (target: string, appName: string) => {
+    if (!onUpsertRouteRule || !device) return;
+    const clean = target.trim();
+    if (!clean || isProtectedBootstrapTarget(clean)) return toast('受保护目标不可修改分流', 'info');
+    setGovBusy(true);
+    try {
+      await onUpsertRouteRule({
+        target: clean,
+        matchType: 'domain_suffix',
+        outbound: 'direct',
+        sourceIp: device.deviceIp !== '127.0.0.1' ? device.deviceIp : undefined,
+        note: `画像改直连: ${appName || clean}`,
+        closeConnections: true,
+      });
+      invalidateDeviceProfileCache(device.deviceIp);
+      void loadProfile(device.deviceIp, range, undefined, true);
+      onProfileMutated?.();
     } finally { setGovBusy(false); }
   };
 
@@ -330,22 +348,24 @@ export const AuditDeviceProfileDrawer: React.FC<{
               <SegmentedTabs<ProfileTabKey> value={activeTab} onChange={setActiveTab} className="w-full sm:w-auto"
                 items={[
                   { key: 'overview', label: '总览侧写' },
-                  { key: 'psyche', label: '人格性格' },
+                  { key: 'psyche', label: '人物性格' },
                   { key: 'timeline', label: '时间轴' },
                   { key: 'apps', label: `应用 (${(profile.topApps || []).length})` },
-                  { key: 'shadow', label: `暗流${((profile.shadow?.highRiskFlows || 0) + (profile.shadow?.suspiciousFlows || 0)) > 0 ? ' !' : ''}` },
+                  { key: 'shadow', label: `暗流${((profile.shadow?.highRiskFlows || 0) + (profile.shadow?.suspiciousFlows || 0) + (profile.factualMetrics?.retryStorms?.length || 0)) > 0 ? ' !' : ''}` },
                 ]} />
             </div>
 
             {activeTab === 'overview' && (
               <ProfileOverviewTab profile={profile} aiSummary={aiSummary} aiLoading={aiLoading} aiError={aiError}
+                isAuditOnlyMode={isAuditOnlyMode} busy={govBusy}
                 onTriggerAI={(f) => void triggerAI(f)} onExecuteSuggestion={handleExecuteSuggestion}
-                onOpenPsycheTab={(focus) => { setPsycheFocus(focus || 'all'); setActiveTab('psyche'); }}
+                onOpenPsycheTab={() => setActiveTab('psyche')}
+                onPinDirectTarget={onUpsertRouteRule ? (tgt, app) => void handlePinDirectTarget(tgt, app) : undefined}
                 onSelectAppName={(name) => { setExpandedAppName(name); setActiveTab('apps'); }} />
             )}
 
             {activeTab === 'psyche' && (
-              <ProfilePsycheTab profile={profile} focusSchool={psycheFocus} onFocusSchoolChange={setPsycheFocus} />
+              <ProfilePsycheTab profile={profile} />
             )}
 
             {activeTab === 'timeline' && (
@@ -375,8 +395,12 @@ export const AuditDeviceProfileDrawer: React.FC<{
             {activeTab === 'shadow' && (
               <ProfileShadowTab
                 profile={profile}
+                isAuditOnlyMode={isAuditOnlyMode}
+                busy={govBusy}
                 onBlockTarget={(tgt, reason) => void handleBlockSingleTarget(tgt, reason)}
                 onClassifyDomain={(dom) => onClassifyDomain?.(dom)}
+                onSelectAppName={(name) => { setExpandedAppName(name); setActiveTab('apps'); }}
+                onPinDirectTarget={onUpsertRouteRule ? (tgt, app) => void handlePinDirectTarget(tgt, app) : undefined}
               />
             )}
 

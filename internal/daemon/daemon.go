@@ -34,6 +34,8 @@ const (
 	ruleSetRetryCooldown                  = 30 * time.Minute
 	p2pDirectEventInterval                = 2 * time.Hour
 	defaultAuditSampleInterval            = 15 * time.Second
+	defaultAuditStateSaveInterval         = 60 * time.Second
+	defaultAuditIPCStateSaveInterval      = 10 * time.Minute
 	defaultAuditThrottleReconcileInterval = 10 * time.Minute
 )
 
@@ -77,6 +79,8 @@ type DaemonOptions struct {
 	LowMemoryMode                                                           *bool
 	P2PController                                                           *tailscale.P2PAssistController
 	AuditCollector                                                          *audit.Collector
+	AuditIPCSocketPath                                                      string
+	DisableAuditIPC                                                         bool
 	DriftPolicyDeps                                                         *DriftPolicyDeps
 	DNSDeps                                                                 *localdns.EngineDeps
 	NotifyDispatcher                                                        *notify.Dispatcher
@@ -107,6 +111,7 @@ type Daemon struct {
 	failover                                                                                                 *GroupFailoverState
 	sideRouterGuard                                                                                          *SideRouterFailoverGuard
 	auditCollector                                                                                           *audit.Collector
+	auditIPCServer                                                                                           *audit.IPCServer
 	driftPolicyDeps                                                                                          *DriftPolicyDeps
 	p2pCtrl                                                                                                  *tailscale.P2PAssistController
 	homeDomainWorker                                                                                         *HomeDomainWorker
@@ -246,6 +251,20 @@ func NewDaemonWithOptions(cfg *config.Config, opts DaemonOptions) *Daemon {
 	if d.autoUpdater == nil {
 		d.autoUpdater = NewComponentAutoUpdater(AutoUpdaterOptions{Targets: DefaultAutoUpdateTargets(d), StateStore: stateStore})
 	}
+	if !opts.DisableAuditIPC {
+		ipcSockPath := strings.TrimSpace(opts.AuditIPCSocketPath)
+		if ipcSockPath == "" && !opts.SkipSignalSetup {
+			ipcSockPath = audit.DefaultIPCSocketPath()
+		}
+		if ipcSockPath != "" {
+			d.auditIPCServer = audit.NewIPCServer(ipcSockPath, d.auditCollector, d.currentConfig, func() {
+				_, fresh := d.reloadConfigIfChanged(true)
+				if d.auditCollector != nil {
+					d.auditCollector.UpdateConfig(fresh)
+				}
+			})
+		}
+	}
 	return d
 }
 func (d *Daemon) SmartDNSStatsRing() *localdns.StatsRing {
@@ -271,6 +290,15 @@ func (d *Daemon) AuditCollector() *audit.Collector {
 		return nil
 	}
 	return d.auditCollector
+}
+func (d *Daemon) AuditIPCServerRunning() bool {
+	return d != nil && d.auditIPCServer != nil && d.auditIPCServer.Running()
+}
+func (d *Daemon) AuditStateSaveInterval() time.Duration {
+	if d.AuditIPCServerRunning() {
+		return defaultAuditIPCStateSaveInterval
+	}
+	return defaultAuditStateSaveInterval
 }
 func (d *Daemon) HasOpenLogFile() bool {
 	if d == nil {
@@ -456,6 +484,35 @@ func (d *Daemon) BuildForegroundLifecycle() *lifecycle.Group {
 				return nil
 			},
 		},
+		lifecycle.FuncService{
+			ServiceName: "audit-collector",
+			OnClose: func() error {
+				if d.auditCollector != nil {
+					d.auditCollector.Flush()
+				}
+				return nil
+			},
+		},
+		lifecycle.FuncService{
+			ServiceName: "audit-ipc",
+			OnStart: func(context.Context) error {
+				if d.auditIPCServer == nil {
+					return nil
+				}
+				if err := d.auditIPCServer.Start(d.ctx); err != nil {
+					logger.Warn("[Audit-IPC] 启动 Unix Socket 审计服务失败 (%s)，已降级为本地落盘模式: %v", d.auditIPCServer.SocketPath(), err)
+				}
+				return nil
+			},
+			OnClose: func() error {
+				if d.auditIPCServer == nil {
+					return nil
+				}
+				closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				return d.auditIPCServer.Close(closeCtx)
+			},
+		},
 	)
 	if d.embeddedService != nil {
 		var (
@@ -637,7 +694,7 @@ func (d *Daemon) monitorLoop() error {
 	syncOptTickers(cfg)
 	defer func() {
 		if d.auditCollector != nil {
-			d.auditCollector.FlushProfileHistory()
+			d.auditCollector.Flush()
 		}
 		for _, t := range []*time.Ticker{watchdogTicker, failoverTicker, p2pAssistTicker, auditSampleTicker, throttleReconcileTicker, autoUpdateTicker} {
 			t.Stop()

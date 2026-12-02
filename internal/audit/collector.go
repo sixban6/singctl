@@ -73,7 +73,8 @@ type Collector struct {
 	rtnlClient                                                         rtnl.Client
 	cachedState                                                        *persistedAuditState
 	lastSavedUnix, lastHistorySavedUnix, earliestFlowExpiryUnix        int64
-	lastPollAt, selfIPsFetchedAt, lanDevsFetchedAt, ipv6NeighFetchedAt time.Time
+	lastSavedAt, lastPollAt, selfIPsFetchedAt, lanDevsFetchedAt        time.Time
+	ipv6NeighFetchedAt                                                 time.Time
 	cachedIPv6Stamp                                                    time.Time
 	connRateCursors                                                    map[string]connRateCursor
 	flowLiveRates                                                      map[string]flowLiveRate
@@ -176,6 +177,7 @@ func (c *Collector) SetEndpointsForTest(endpoints []string, secret, statePath st
 	c.endpoints, c.secret, c.customEndpoints = endpoints, secret, true
 	if statePath != "" {
 		c.statePath, c.cachedState, c.cachedStateFp = statePath, nil, ""
+		c.stateDirty, c.lastSavedUnix, c.lastSavedAt = false, 0, time.Time{}
 		c.lastPollAt, c.connRateCursors, c.flowLiveRates, c.flowActiveDetails = time.Time{}, nil, nil, nil
 		c.profileHistoryPath, c.cachedHistory, c.cachedHistoryFp, c.cachedHistoryBytes = statePath+".profile-history.json", nil, "", 0
 		c.historyDirty, c.historyDirtyNewMins, c.lastHistorySavedUnix, c.lastHistoryDate, c.earliestFlowExpiryUnix = false, 0, 0, "", 0
@@ -269,10 +271,43 @@ func (c *Collector) CollectWithConfig(ctx context.Context, cfg *config.Config, o
 	return c.collectLocked(ctx, opts)
 }
 func (c *Collector) SampleActiveConnections(ctx context.Context) bool {
+	return c.SampleActiveConnectionsDebounced(ctx, 0)
+}
+
+// SampleActiveConnectionsDebounced 采样活跃连接，并在脏状态下按 minSaveInterval 防抖落盘。
+// 当 minSaveInterval <= 0 时退化为每次状态变更立即写盘（与 SampleActiveConnections 一致）。
+func (c *Collector) SampleActiveConnectionsDebounced(ctx context.Context, minSaveInterval time.Duration) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, _, _, _, _, _, reachable := c.sampleActiveLocked(ctx, c.nowFunc(), true)
+	_, _, _, _, _, _, reachable := c.sampleActiveLocked(ctx, c.currentTimeLocked(), minSaveInterval)
 	return reachable
+}
+
+// Flush 将内存中尚未落盘的脏审计状态与画像 7 天历史立即原子刷盘（幂等、并发安全，供优雅退出使用）。
+func (c *Collector) Flush() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.currentTimeLocked()
+	if c.stateDirty && c.cachedState != nil && c.statePath != "" {
+		c.saveStateLocked(c.cachedState, nil, now)
+	}
+	if c.historyDirty && c.profileHistoryPath != "" {
+		c.flushProfileHistoryLocked(now)
+	}
+}
+
+func (c *Collector) shouldSaveDirtyStateLocked(now time.Time, minSaveInterval time.Duration) bool {
+	if minSaveInterval <= 0 || c.lastSavedUnix == 0 || c.lastSavedAt.IsZero() {
+		return true
+	}
+	if now.Unix() < c.lastSavedUnix {
+		return true
+	}
+	elapsed := now.Sub(c.lastSavedAt)
+	return elapsed < 0 || elapsed >= minSaveInterval
 }
 func (c *Collector) Collect(ctx context.Context, opts CollectOptions) *Report {
 	c.mu.Lock()
@@ -322,7 +357,7 @@ func purgeBlockedFlows(state *persistedAuditState, selfIPs map[string]bool, devD
 	}
 	return changed
 }
-func (c *Collector) sampleActiveLocked(ctx context.Context, now time.Time, persistImmediately bool) (
+func (c *Collector) sampleActiveLocked(ctx context.Context, now time.Time, minSaveInterval time.Duration) (
 	state *persistedAuditState, activeByKey map[string][]string, devDirectory map[string]lanDeviceInfo,
 	selfIPs map[string]bool, engine *NonlinearEngine, usedAddr string, reachable bool,
 ) {
@@ -370,7 +405,7 @@ func (c *Collector) sampleActiveLocked(ctx context.Context, now time.Time, persi
 	}
 	missing := c.statePath != "" && (c.cachedStateFp == "" || strings.HasSuffix(c.cachedStateFp, "|missing"))
 	needSave := (missing && len(state.Flows) > 0) || blockTrimmed ||
-		(c.stateDirty && (persistImmediately || c.lastSavedUnix == 0 || now.Unix()-c.lastSavedUnix >= auditReadPathSaveDebounceSec)) ||
+		(c.stateDirty && c.shouldSaveDirtyStateLocked(now, minSaveInterval)) ||
 		(!c.stateDirty && c.lastSavedUnix > 0 && now.Unix()-c.lastSavedUnix >= 3600 && len(state.Flows) > 0)
 	if needSave {
 		c.saveStateLocked(state, activeByKey, now)
@@ -519,7 +554,7 @@ func (c *Collector) collectLocked(ctx context.Context, opts CollectOptions) *Rep
 		rep.BlockedCount, rep.WhitelistCount = len(rep.BlockRules), len(rep.Whitelist)
 		rep.DirectDevices, rep.PCDNBlockEnabled = slices.Clone(c.cfg.Audit.DirectDevices), c.cfg.Audit.IsPCDNBlockEnabled()
 	}
-	state, activeByKey, devDirectory, selfIPs, engine, usedAddr, reachable := c.sampleActiveLocked(ctx, now, false)
+	state, activeByKey, devDirectory, selfIPs, engine, usedAddr, reachable := c.sampleActiveLocked(ctx, now, auditReadPathSaveDebounceSec*time.Second)
 	if !reachable {
 		if len(state.Flows) == 0 {
 			rep.Message = "未检测到运行中的 sing-box 代理实例 (Clash API 不可达)"
@@ -649,7 +684,7 @@ func pruneExcessConnCursors(st *persistedAuditState, maxCursors int, activeByKey
 		_, active := activeIDs[id]
 		return !active && nowUnix > 0 && nowUnix-cur.SeenUnix > idleTTL
 	})
-	if len(st.ConnCursors) > maxCursors {
+	if activeByKey != nil && len(st.ConnCursors) > maxCursors {
 		maps.DeleteFunc(st.ConnCursors, func(id string, _ connByteCursor) bool {
 			_, active := activeIDs[id]
 			return !active

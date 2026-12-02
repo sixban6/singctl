@@ -89,6 +89,8 @@ type Options struct {
 	SingBoxLookPath                    func(file string) (string, error)
 	IOSGenerator                       func(cfg *config.Config) (string, error)
 	AuditCollector                     *audit.Collector
+	AuditIPCSocketPath                 string
+	DisableAuditIPC                    bool
 	AuditLimiter                       *AuditRateLimiter
 	AppCatalogStoreForTest             *audit.AppCatalogStore
 	SkipAdGuardProbeForTest            bool
@@ -157,7 +159,9 @@ type Server struct {
 	cfgStore                   *config.Store
 	passwordPtr                atomic.Pointer[string]
 	auditLimiter               *AuditRateLimiter
+	auditColMu                 sync.Mutex
 	auditCollector             *audit.Collector
+	auditIPC                   *audit.IPCClient
 	loginLimiter               *httpx.LoginLimiter
 	clash                      *clashapi.Client
 	dohProber                  *dohprobe.Prober
@@ -195,8 +199,15 @@ func New(opts Options) *Server {
 	sbCfgPath := cmp.Or(strings.TrimSpace(opts.SingBoxConfigPath), constant.SingBoxConfigFile)
 	clashCli := clashapi.NewClient(clashapi.Options{ConfigPath: sbCfgPath})
 	audCollector := opts.AuditCollector
-	if audCollector == nil {
-		audCollector = audit.NewCollector(nil)
+	var audIPC *audit.IPCClient
+	if !opts.DisableAuditIPC {
+		ipcPath := strings.TrimSpace(opts.AuditIPCSocketPath)
+		if ipcPath == "" && audCollector == nil && !opts.EmbeddedInDaemon && !opts.SkipAdGuardProbeForTest {
+			ipcPath = audit.DefaultIPCSocketPath()
+		}
+		if ipcPath != "" {
+			audIPC = audit.NewIPCClient(ipcPath)
+		}
 	}
 	audLimiter := opts.AuditLimiter
 	if audLimiter == nil {
@@ -226,7 +237,7 @@ func New(opts Options) *Server {
 	}
 	s := &Server{
 		opts: opts, Mux: http.NewServeMux(), cfgStore: cfgStore,
-		auditLimiter: audLimiter, auditCollector: audCollector,
+		auditLimiter: audLimiter, auditCollector: audCollector, auditIPC: audIPC,
 		loginLimiter: httpx.NewLoginLimiter(8, 5*time.Minute, 5*time.Minute),
 		clash:        clashCli, smartDNSStatsRing: sdRing, smartDNSTailer: sdTailer,
 		cpuSampler: cpuSampler, wifiOptSvc: wifiOptSvc, shutdownCh: make(chan struct{}),
@@ -443,7 +454,7 @@ func (s *Server) registerRoutes() {
 }
 
 func (s *Server) ConfigStore() *config.Store                  { return s.cfgStore }
-func (s *Server) AuditCollector() *audit.Collector            { return s.auditCollector }
+func (s *Server) AuditCollector() *audit.Collector            { return s.activeAuditCollector(s.readConfigOrEmpty()) }
 func (s *Server) AuditLimiter() *AuditRateLimiter             { return s.auditLimiter }
 func (s *Server) LoadConfigSnapshot() (*config.Config, error) { return s.loadConfigSnapshot() }
 func (s *Server) ReadConfigOrEmpty() *config.Config           { return s.readConfigOrEmpty() }
@@ -490,6 +501,7 @@ func (s *Server) saveConfig(cfg *config.Config) error {
 		s.cfgStore.Set(cfg)
 	}
 	s.invalidateStatusCache()
+	s.notifyAuditConfigReload(context.Background())
 	return nil
 }
 
@@ -498,6 +510,7 @@ func (s *Server) invalidateConfigStore() {
 		s.cfgStore.Invalidate()
 	}
 	s.invalidateStatusCache()
+	s.notifyAuditConfigReload(context.Background())
 }
 
 func (s *Server) invalidateStatusCache() {
@@ -519,6 +532,9 @@ func (s *Server) buildLifecycle(bgCtx context.Context, cancelBg context.CancelFu
 		lifecycle.FuncService{ServiceName: "webui-runtime", OnClose: func() error {
 			if cancelBg != nil {
 				cancelBg()
+			}
+			if s.auditIPC != nil {
+				s.auditIPC.Close()
 			}
 			return nil
 		}},

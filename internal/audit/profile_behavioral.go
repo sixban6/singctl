@@ -46,19 +46,33 @@ type DeviceSessionBlock struct {
 	Hour          int         `json:"hour"`
 }
 
-// DeviceCircadianProfile 描述设备的生物钟、睡眠窗口与工作日/周末作息对比。
+// DeviceCircadianProfile 描述设备的生物钟、跨零点睡眠窗口与工作日/周末作息对比。
 type DeviceCircadianProfile struct {
-	WakeTime        string  `json:"wakeTime,omitempty"`
-	SleepTime       string  `json:"sleepTime,omitempty"`
-	EstSleepHours   float64 `json:"estSleepHours,omitempty"`
-	WakeApp         string  `json:"wakeApp,omitempty"`
-	BedtimeApp      string  `json:"bedtimeApp,omitempty"`
-	RegularityScore int     `json:"regularityScore"`
-	RoutineLabel    string  `json:"routineLabel"`
-	NightMinutes    int     `json:"nightMinutes"`
-	WeekdayAvgMin   int     `json:"weekdayAvgMin"`
-	WeekendAvgMin   int     `json:"weekendAvgMin"`
-	WeekendShiftPct float64 `json:"weekendShiftPct"`
+	WakeTime          string  `json:"wakeTime,omitempty"`
+	SleepTime         string  `json:"sleepTime,omitempty"`
+	EstSleepHours     float64 `json:"estSleepHours,omitempty"`
+	WakeApp           string  `json:"wakeApp,omitempty"`
+	BedtimeApp        string  `json:"bedtimeApp,omitempty"`
+	RegularityScore   int     `json:"regularityScore"`
+	RoutineLabel      string  `json:"routineLabel"`
+	NightMinutes      int     `json:"nightMinutes"`
+	WeekdayAvgMin     int     `json:"weekdayAvgMin"`
+	WeekendAvgMin     int     `json:"weekendAvgMin"`
+	WeekendShiftPct   float64 `json:"weekendShiftPct"`
+	SleepStatus       string  `json:"sleepStatus"`
+	SleepDate         string  `json:"sleepDate,omitempty"`
+	BedtimeNextDay    bool    `json:"bedtimeNextDay,omitempty"`
+	AvgSleepHours     float64 `json:"avgSleepHours,omitempty"`
+	SleepSampleNights int     `json:"sleepSampleNights"`
+	LeaveHomeTime       string                   `json:"leaveHomeTime,omitempty"`
+	ReturnHomeTime      string                   `json:"returnHomeTime,omitempty"`
+	AwayStatus          string                   `json:"awayStatus,omitempty"`
+	AwayHours           float64                  `json:"awayHours,omitempty"`
+	AwaySampleDays      int                      `json:"awaySampleDays,omitempty"`
+	LongestStretch      *DeviceContinuousStretch `json:"longestStretch,omitempty"`
+	PostMidnightMinutes int                      `json:"postMidnightMinutes"`
+	LateNightStreakDays int                      `json:"lateNightStreakDays"`
+	MiddayRest          *DeviceMiddayRest        `json:"middayRest,omitempty"`
 }
 
 // DeviceHabitTransition 描述基于 1 分钟时间序列抽取的 Markov App 习惯转移链。
@@ -388,11 +402,12 @@ func computeBehavioralInsights(
 
 	// 3. 生物钟、睡眠推算与工作日 vs 周末分析
 	digest := env.lookupDeviceHistDigest(ip, mac)
-	computeCircadianAndDrift(rep, digest)
+	computeCircadianAndDrift(rep, env, devProf, digest, ip, mac)
 
-	// 4. 六维雷达、综合侧写代号与全方位人口学/人格深度侧写（支持 7 日历史基线融合）
+	// 4. 六维雷达、综合侧写代号、人格深度侧写与 12 项事实级网络遥测指标
 	computeRadarAndCodename(rep)
 	computeDeepPersonaProfile(rep, digest)
+	computeDeviceFactualMetrics(rep, env, digest, ip, mac)
 }
 
 func cosineSim24(a, b [24]int) float64 {
@@ -409,7 +424,7 @@ func cosineSim24(a, b [24]int) float64 {
 	return dot / (math.Sqrt(na) * math.Sqrt(nb))
 }
 
-func computeCircadianAndDrift(rep *DeviceProfileReport, digest *deviceHistDigest) {
+func computeCircadianAndDrift(rep *DeviceProfileReport, env *profileBuildEnv, devProf *persistedDeviceProfile, digest *deviceHistDigest, ip, mac string) {
 	nightMin := 0
 	for _, h := range rep.HourlyTimeline {
 		if h.Hour >= 1 && h.Hour <= 5 {
@@ -417,14 +432,12 @@ func computeCircadianAndDrift(rep *DeviceProfileReport, digest *deviceHistDigest
 		}
 	}
 
-	var wakeTime, sleepTime, wakeApp, bedtimeApp string
-	var estSleepHours float64
-
+	var fallbackWakeTime, fallbackSleepTime, fallbackWakeApp, fallbackBedtimeApp string
 	if rep.todayBounds.has {
-		wakeTime = clockHHMM[rep.todayBounds.firstMin]
-		wakeApp = rep.todayBounds.firstApp
-		sleepTime = clockHHMM[rep.todayBounds.lastEndMod]
-		bedtimeApp = rep.todayBounds.lastApp
+		fallbackWakeTime = clockHHMM[rep.todayBounds.firstMin]
+		fallbackWakeApp = rep.todayBounds.firstApp
+		fallbackSleepTime = clockHHMM[rep.todayBounds.lastEndMod]
+		fallbackBedtimeApp = rep.todayBounds.lastApp
 	} else if len(rep.SessionsTimeline) > 0 {
 		firstSess := rep.SessionsTimeline[0]
 		lastSess := rep.SessionsTimeline[0]
@@ -433,38 +446,10 @@ func computeCircadianAndDrift(rep *DeviceProfileReport, digest *deviceHistDigest
 				lastSess = sess
 			}
 		}
-		wakeTime = firstSess.StartLabel
-		wakeApp = firstSess.AppName
-		sleepTime = lastSess.EndLabel
-		bedtimeApp = lastSess.AppName
-	}
-
-	// 在 24h 小时活跃向量上查找最长连续 0 活跃区间，估算主睡眠窗口
-	var activeHours [24]int
-	for _, h := range rep.HourlyTimeline {
-		activeHours[h.Hour] = h.ForegroundMinutes
-	}
-	bestZeroLen, bestZeroEnd := 0, -1
-	curZeroLen := 0
-	for i := range 48 {
-		h := i % 24
-		if activeHours[h] == 0 {
-			curZeroLen++
-			if curZeroLen > bestZeroLen && curZeroLen <= 14 {
-				bestZeroLen = curZeroLen
-				bestZeroEnd = (h + 1) % 24
-			}
-		} else {
-			curZeroLen = 0
-		}
-	}
-	if bestZeroLen >= 4 && bestZeroLen < 24 {
-		estSleepHours = float64(bestZeroLen)
-		if wakeTime == "" {
-			wakeTime = clockHHMM[bestZeroEnd*60]
-			sleepStart := ((bestZeroEnd - bestZeroLen) % 24 + 24) % 24
-			sleepTime = clockHHMM[sleepStart*60]
-		}
+		fallbackWakeTime = firstSess.StartLabel
+		fallbackWakeApp = firstSess.AppName
+		fallbackSleepTime = lastSess.EndLabel
+		fallbackBedtimeApp = lastSess.AppName
 	}
 
 	var todayRollup *dailyDeviceRollup
@@ -488,23 +473,43 @@ func computeCircadianAndDrift(rep *DeviceProfileReport, digest *deviceHistDigest
 			regularity = 42
 		}
 		if todayRollup != nil {
-			if wakeApp == "" && todayRollup.FirstApp != "" {
-				wakeApp = todayRollup.FirstApp
+			if fallbackWakeApp == "" && todayRollup.FirstApp != "" {
+				fallbackWakeApp = todayRollup.FirstApp
 			}
-			if bedtimeApp == "" && todayRollup.LastApp != "" {
-				bedtimeApp = todayRollup.LastApp
+			if fallbackBedtimeApp == "" && todayRollup.LastApp != "" {
+				fallbackBedtimeApp = todayRollup.LastApp
 			}
-			if wakeTime == "" && todayRollup.FirstFgMin > 0 {
+			if fallbackWakeTime == "" && todayRollup.FirstFgMin > 0 {
 				m := int(todayRollup.FirstFgMin - 1)
-				wakeTime = clockHHMM[min(profileDayMinutes-1, max(0, m))]
+				fallbackWakeTime = clockHHMM[min(profileDayMinutes-1, max(0, m))]
 			}
-			if sleepTime == "" && todayRollup.LastFgMinOfDay > 0 {
+			if fallbackSleepTime == "" && todayRollup.LastFgMinOfDay > 0 {
 				m := int(todayRollup.LastFgMinOfDay - 1)
-				sleepTime = clockHHMM[min(profileDayMinutes-1, max(0, m))]
+				fallbackSleepTime = clockHHMM[min(profileDayMinutes-1, max(0, m))]
 			}
 		}
 	} else if nightMin >= 20 {
 		regularity = 42
+	}
+
+	sleepRes := computeDeviceSleepProfile(rep, env, devProf, digest, ip, mac)
+	var wakeTime, sleepTime, wakeApp, bedtimeApp string
+	switch sleepRes.status {
+	case "completed":
+		wakeTime = sleepRes.wakeTime
+		sleepTime = sleepRes.sleepTime
+		wakeApp = cmp.Or(sleepRes.wakeApp, fallbackWakeApp)
+		bedtimeApp = cmp.Or(sleepRes.bedtimeApp, fallbackBedtimeApp)
+	case "pending":
+		sleepTime = sleepRes.sleepTime
+		bedtimeApp = sleepRes.bedtimeApp
+	case "not_applicable":
+		// 非自然人终端/下级路由不输出睡眠时刻
+	default:
+		wakeTime = fallbackWakeTime
+		sleepTime = fallbackSleepTime
+		wakeApp = fallbackWakeApp
+		bedtimeApp = fallbackBedtimeApp
 	}
 
 	routineLabel := "作息平稳"
@@ -516,18 +521,35 @@ func computeCircadianAndDrift(rep *DeviceProfileReport, digest *deviceHistDigest
 		routineLabel = "作息波动较大"
 	}
 
+	awayRes := computeDeviceAwayProfile(rep, env, devProf, digest, sleepRes.wakeSlots, ip, mac)
+	cFacts := computeCircadianFacts(rep, env, devProf, digest, awayRes, ip, mac)
+
 	rep.Circadian = DeviceCircadianProfile{
-		WakeTime:        wakeTime,
-		SleepTime:       sleepTime,
-		EstSleepHours:   estSleepHours,
-		WakeApp:         wakeApp,
-		BedtimeApp:      bedtimeApp,
-		RegularityScore: regularity,
-		RoutineLabel:    routineLabel,
-		NightMinutes:    nightMin,
-		WeekdayAvgMin:   wdAvg,
-		WeekendAvgMin:   weAvg,
-		WeekendShiftPct: weShift,
+		WakeTime:            wakeTime,
+		SleepTime:           sleepTime,
+		EstSleepHours:       sleepRes.estSleepHours,
+		WakeApp:             wakeApp,
+		BedtimeApp:          bedtimeApp,
+		RegularityScore:     regularity,
+		RoutineLabel:        routineLabel,
+		NightMinutes:        nightMin,
+		WeekdayAvgMin:       wdAvg,
+		WeekendAvgMin:       weAvg,
+		WeekendShiftPct:     weShift,
+		SleepStatus:         sleepRes.status,
+		SleepDate:           sleepRes.sleepDate,
+		BedtimeNextDay:      sleepRes.bedtimeNextDay,
+		AvgSleepHours:       sleepRes.avgSleepHours,
+		SleepSampleNights:   sleepRes.sampleNights,
+		LeaveHomeTime:       awayRes.leaveHomeTime,
+		ReturnHomeTime:      awayRes.returnHomeTime,
+		AwayStatus:          awayRes.awayStatus,
+		AwayHours:           awayRes.awayHours,
+		AwaySampleDays:      awayRes.awaySampleDays,
+		LongestStretch:      cFacts.longestStretch,
+		PostMidnightMinutes: cFacts.postMidnightMinutes,
+		LateNightStreakDays: cFacts.lateNightStreakDays,
+		MiddayRest:          cFacts.middayRest,
 	}
 
 	// 计算基线偏移与首次现身新应用

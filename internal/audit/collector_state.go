@@ -249,6 +249,7 @@ func (c *Collector) saveStateLocked(st *persistedAuditState, activeByKey map[str
 	c.cachedStateFp = auditFileFingerprint(c.statePath)
 	c.stateDirty = false
 	c.lastSavedUnix = nowUnix
+	c.lastSavedAt = now
 }
 
 // CloseConnectionsRequest 描述 WebUI 临时断开活跃连接的筛选条件。

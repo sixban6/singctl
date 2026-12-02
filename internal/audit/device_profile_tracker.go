@@ -323,6 +323,7 @@ func getOrCreateDeviceProfileLocked(state *persistedAuditState, devIP, devName, 
 			for _, aip := range ipLegacy.AssociatedIPs {
 				prof.AssociatedIPs = addAssociatedIP(prof.AssociatedIPs, aip)
 			}
+			mergeDeviceOnlineBits(prof, ipLegacy, max(prof.EpochMinute, ipLegacy.EpochMinute))
 			delete(state.Profiles, devIP)
 		}
 	}
@@ -446,6 +447,12 @@ func (c *Collector) recordProfileSamplesLocked(state *persistedAuditState, sampl
 
 		totalDelta := s.DeltaUp + s.DeltaDown
 		directOB := isDirectOutbound(s.Outbound)
+		if totalDelta > 0 || s.IsNewConn {
+			if recordOnlineQtrOnRollup(histDev, int(minOfDay), histDev.UploadBytes+histDev.DownloadBytes, histDev.FgMins) {
+				c.historyDirty = true
+			}
+			recordDeviceOnlineBit(devProf, curMin)
+		}
 		if totalDelta > 0 {
 			mutated = true
 			if directOB {
@@ -597,6 +604,8 @@ func (c *Collector) recordProfileSamplesLocked(state *persistedAuditState, sampl
 					histApp.PeriodMins[min(max(0, hour), 23)/6]++
 					histApp.PeakPeriod = peakPeriodFromCounts(histApp.PeriodMins, hour)
 					if histDev.LastFgMinute < curMin {
+						priorFg := histDev.FgMins
+						recordQtrMinOnRollup(histDev, int(minOfDay), priorFg)
 						histDev.LastFgMinute, histDev.FgMins = curMin, histDev.FgMins+1
 						if histDev.HourlyActiveMins[hour] < 60 {
 							histDev.HourlyActiveMins[hour]++
@@ -812,6 +821,7 @@ func (c *Collector) ReclassifyProfiles() int {
 	now := c.currentTimeLocked()
 	state := c.loadStateLocked(now.Unix())
 	store := c.effectiveCatalogStoreLocked()
+	_, _ = store.ReloadIfChanged(true)
 	if state == nil || len(state.Profiles) == 0 {
 		return 0
 	}

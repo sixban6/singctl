@@ -77,13 +77,13 @@ func (s *Server) auditGuardErr(r *http.Request, scope string, limit int, msg str
 
 func (s *Server) collectDefaultAuditReport(ctx context.Context) (*audit.Report, error) {
 	cfg := s.readConfigOrEmpty()
-	return s.activeAuditCollector(cfg).CollectWithConfig(ctx, cfg, audit.CollectOptions{Limit: -1, SortBy: "active"}), nil
+	return s.collectAuditReport(ctx, cfg, audit.CollectOptions{Limit: -1, SortBy: "active"}), nil
 }
 
 func (s *Server) makeProfileOverviewLoader(rng audit.DeviceProfileRange) func(context.Context) (*audit.HouseProfileOverview, error) {
 	return func(ctx context.Context) (*audit.HouseProfileOverview, error) {
 		cfg := s.readConfigOrEmpty()
-		return s.activeAuditCollector(cfg).BuildHouseProfileOverview(ctx, cfg, rng), nil
+		return s.buildHouseOverview(ctx, cfg, rng), nil
 	}
 }
 
@@ -106,10 +106,12 @@ func (s *Server) activeAppCatalogStore() *audit.AppCatalogStore {
 }
 
 func (s *Server) activeAuditCollector(cfg *config.Config) *audit.Collector {
-	if s.auditCollector != nil {
-		return s.auditCollector
+	s.auditColMu.Lock()
+	defer s.auditColMu.Unlock()
+	if s.auditCollector == nil {
+		s.auditCollector = audit.NewCollector(cfg)
 	}
-	return audit.NewCollector(cfg)
+	return s.auditCollector
 }
 
 func (s *Server) newAuditEnforcer(cfg *config.Config) *audit.Enforcer {
@@ -149,7 +151,7 @@ func (s *Server) handleAuditGet(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if rep == nil {
-		rep = s.activeAuditCollector(cfg).CollectWithConfig(r.Context(), cfg, opts)
+		rep = s.collectAuditReport(r.Context(), cfg, opts)
 	}
 	ts := time.Now().Format("20060102-150405")
 	switch exportFormat {
@@ -368,7 +370,7 @@ func (s *Server) handleAuditCloseConnections(r *http.Request, req audit.CloseCon
 	if !req.All && len(req.ConnIDs) == 0 && strings.TrimSpace(req.Target) == "" {
 		return nil, httpx.BadRequest("请指定要断开的连接 ID、目标域名或 all=true")
 	}
-	res, err := s.activeAuditCollector(nil).CloseConnections(r.Context(), req)
+	res, err := s.closeAuditConnections(r.Context(), nil, req)
 	if err != nil {
 		return nil, httpx.BadGateway("断开活跃连接失败: " + err.Error())
 	}
@@ -455,6 +457,8 @@ func (s *Server) handleAuditDeviceAccess(r *http.Request, req struct {
 	if s.cfgStore != nil {
 		s.cfgStore.Set(cfg)
 	}
+	s.invalidateAuditCache()
+	s.notifyAuditConfigReload(r.Context())
 	s.invalidateIOSCache()
 	_ = daemon.NotifyReload()
 	return res, nil
@@ -481,7 +485,7 @@ func (s *Server) handleAuditDeviceProfileGet(r *http.Request) (any, error) {
 		return nil, httpx.BadRequest("请提供有效的局域网设备 IP (?ip=...)")
 	}
 	cfg := s.readConfigOrEmpty()
-	return s.activeAuditCollector(cfg).BuildDeviceProfile(r.Context(), cfg, rawIP, parseProfileRange(q.Get("range"))), nil
+	return s.buildDeviceProfile(r.Context(), cfg, rawIP, parseProfileRange(q.Get("range"))), nil
 }
 
 func (s *Server) handleAuditDeviceProfileDelete(r *http.Request, req struct {
@@ -492,7 +496,7 @@ func (s *Server) handleAuditDeviceProfileDelete(r *http.Request, req struct {
 		return nil, httpx.BadRequest("请提供有效的局域网设备 IP")
 	}
 	cfg := s.readConfigOrEmpty()
-	cleared := s.activeAuditCollector(cfg).ClearDeviceProfile(rawIP)
+	cleared := s.clearDeviceProfile(r.Context(), cfg, rawIP)
 	s.invalidateAuditCache()
 	msg := "该设备暂无历史画像记录"
 	if cleared {
@@ -511,7 +515,7 @@ func (s *Server) handleAuditDeviceProfileAIPost(r *http.Request, req struct {
 		return nil, httpx.BadRequest("请提供有效的局域网设备 IP")
 	}
 	cfg := s.readConfigOrEmpty()
-	prof := s.activeAuditCollector(cfg).BuildDeviceProfile(r.Context(), cfg, rawIP, parseProfileRange(req.Range))
+	prof := s.buildDeviceProfile(r.Context(), cfg, rawIP, parseProfileRange(req.Range))
 	return audit.NewAdvisor(cfg.Audit.AI).SummarizeDeviceProfileWithOptions(r.Context(), prof, httpx.RemoteHost(r), req.Force), nil
 }
 
@@ -529,7 +533,7 @@ func (s *Server) handleAuditProfilesOverviewGet(r *http.Request) (any, error) {
 		}
 	}
 	cfg := s.readConfigOrEmpty()
-	return s.activeAuditCollector(cfg).BuildHouseProfileOverview(r.Context(), cfg, rng), nil
+	return s.buildHouseOverview(r.Context(), cfg, rng), nil
 }
 
 func (s *Server) handleAuditProfileMergePost(r *http.Request, req struct {
@@ -537,7 +541,7 @@ func (s *Server) handleAuditProfileMergePost(r *http.Request, req struct {
 	AliasIP   string `json:"aliasIp"`
 }) (any, error) {
 	cfg := s.readConfigOrEmpty()
-	if err := s.activeAuditCollector(cfg).MergeDeviceIdentities(req.PrimaryIP, req.AliasIP); err != nil {
+	if err := s.mergeDeviceIdentities(r.Context(), cfg, req.PrimaryIP, req.AliasIP); err != nil {
 		return nil, httpx.BadRequest(err.Error())
 	}
 	s.invalidateAuditCache()
@@ -570,7 +574,7 @@ func (s *Server) handleAuditProfileSplitPost(r *http.Request, req struct {
 		}
 	}
 	cfg := s.readConfigOrEmpty()
-	ok := s.activeAuditCollector(cfg).SplitDeviceIdentities(req.IPA, req.IPB)
+	ok := s.splitDeviceIdentities(r.Context(), cfg, req.IPA, req.IPB)
 	s.invalidateAuditCache()
 	policySummary := s.syncDriftPoliciesAfterAction(r.Context())
 	msg := "已拆开设备关联并加入防重复合并保护"
@@ -628,18 +632,18 @@ func (s *Server) handleAuditAppCatalogGet(r *http.Request) (any, error) {
 	return s.activeAppCatalogStore().ExportCatalogView(), nil
 }
 
-func (s *Server) handleAuditAppCatalogPost(_ *http.Request, req audit.AppCatalogUpsertRequest) (any, error) {
+func (s *Server) handleAuditAppCatalogPost(r *http.Request, req audit.AppCatalogUpsertRequest) (any, error) {
 	res, err := s.activeAppCatalogStore().UpsertOverrideItem(req)
 	if err != nil {
 		return nil, httpx.BadRequest(err.Error())
 	}
 	cfg := s.readConfigOrEmpty()
-	s.activeAuditCollector(cfg).ReclassifyProfiles()
+	s.reclassifyProfiles(r.Context(), cfg)
 	s.invalidateAuditCache()
 	return res, nil
 }
 
-func (s *Server) handleAuditAppCatalogDelete(_ *http.Request, req struct {
+func (s *Server) handleAuditAppCatalogDelete(r *http.Request, req struct {
 	Name   string `json:"name"`
 	Suffix string `json:"suffix,omitempty"`
 }) (any, error) {
@@ -648,7 +652,7 @@ func (s *Server) handleAuditAppCatalogDelete(_ *http.Request, req struct {
 		return nil, httpx.BadRequest(err.Error())
 	}
 	cfg := s.readConfigOrEmpty()
-	s.activeAuditCollector(cfg).ReclassifyProfiles()
+	s.reclassifyProfiles(r.Context(), cfg)
 	s.invalidateAuditCache()
 	return res, nil
 }
@@ -702,13 +706,13 @@ func (s *Server) closeSwitchedConnections(ctx context.Context, cfg *config.Confi
 	if closeFlag != nil && !*closeFlag {
 		return 0
 	}
-	collector, matchSuffix, closedTotal := s.activeAuditCollector(cfg), matchType == config.TrafficMatchDomainSuffix, 0
-	if res, err := collector.CloseConnections(ctx, audit.CloseConnectionsRequest{Target: target, MatchSuffix: matchSuffix, DeviceIP: sourceIP}); err == nil {
+	matchSuffix, closedTotal := matchType == config.TrafficMatchDomainSuffix, 0
+	if res, err := s.closeAuditConnections(ctx, cfg, audit.CloseConnectionsRequest{Target: target, MatchSuffix: matchSuffix, DeviceIP: sourceIP}); err == nil {
 		closedTotal += res.Closed
 	}
 	ct := strings.TrimSpace(connTarget)
 	if ct != "" && !strings.EqualFold(ct, target) && !(matchSuffix && strings.HasSuffix(strings.ToLower(strings.TrimSuffix(ct, ".")), "."+strings.ToLower(target))) {
-		if res2, err := collector.CloseConnections(ctx, audit.CloseConnectionsRequest{Target: ct, DeviceIP: sourceIP}); err == nil {
+		if res2, err := s.closeAuditConnections(ctx, cfg, audit.CloseConnectionsRequest{Target: ct, DeviceIP: sourceIP}); err == nil {
 			closedTotal += res2.Closed
 		}
 	}

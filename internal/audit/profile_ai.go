@@ -121,18 +121,25 @@ func buildOfflineDeviceProfileInsights(prof *DeviceProfileReport) (summary strin
 	if prof.PeakHourLabel != "" {
 		parts = append(parts, "活跃高峰集中在 "+prof.PeakHourLabel+"。")
 	}
-	if prof.Circadian.WakeTime != "" && prof.Circadian.SleepTime != "" {
-		highlights = append(highlights, fmt.Sprintf("作息节律：%s 首次亮屏（%s）→ %s 熄屏（规律度 %d/100）",
+	if prof.Circadian.SleepStatus == "completed" && prof.Circadian.EstSleepHours > 0 {
+		bedPrefix := ""
+		if prof.Circadian.BedtimeNextDay {
+			bedPrefix = "次日 "
+		}
+		highlights = append(highlights, fmt.Sprintf("作息睡眠：%s%s 睡 → %s 醒（约 %.1fh，规律度 %d/100）",
+			bedPrefix, prof.Circadian.SleepTime, prof.Circadian.WakeTime, prof.Circadian.EstSleepHours, prof.Circadian.RegularityScore))
+	} else if prof.Circadian.WakeTime != "" && prof.Circadian.SleepTime != "" {
+		highlights = append(highlights, fmt.Sprintf("作息节律：%s 首次亮屏（%s）→ %s 末次活跃（规律度 %d/100）",
 			prof.Circadian.WakeTime, cmp.Or(prof.Circadian.WakeApp, "未知"), prof.Circadian.SleepTime, prof.Circadian.RegularityScore))
 	}
 	if dp := prof.DeepPersona; dp.BehaviorDossier != "" && (dp.DataQuality == "medium" || dp.DataQuality == "high") {
-		highlights = append(highlights, fmt.Sprintf("深度侧写：%s · %s · %s（%s）", dp.Gender.Label, dp.AgeBracket.Label, dp.Occupation.Label, dp.Personality.MBTITendency))
+		highlights = append(highlights, fmt.Sprintf("人格侧写：%s · %s · %s（%s）", dp.Gender.Label, dp.AgeBracket.Label, dp.Occupation.Label, dp.Personality.MBTITendency))
 		if psy := dp.Psychodynamics; psy.CoreTemperament != "" {
-			highlights = append(highlights, fmt.Sprintf("三流派性格：%s（精神分析：%s · 荣格：%s · 阿德勒：%s）",
+			topStack := strings.Join(psy.Jungian.FunctionStack[:min(2, len(psy.Jungian.FunctionStack))], "→")
+			highlights = append(highlights, fmt.Sprintf("荣格性格：%s（主导原型：%s · 功能轴：%s）",
 				psy.CoreTemperament,
-				strings.Split(psy.Psychoanalysis.StructuralType, "（")[0],
 				strings.Split(psy.Jungian.PrimaryArchetype, " (")[0],
-				strings.Split(psy.Adlerian.LifestyleType, " (")[0],
+				topStack,
 			))
 		}
 	}
@@ -267,6 +274,10 @@ func (a *Advisor) SummarizeDeviceProfileWithOptions(ctx context.Context, prof *D
 		"peak_hour":         prof.PeakHourLabel,
 		"wake_time":         prof.Circadian.WakeTime,
 		"sleep_time":        prof.Circadian.SleepTime,
+		"sleep_status":      prof.Circadian.SleepStatus,
+		"est_sleep_hours":   prof.Circadian.EstSleepHours,
+		"bedtime_next_day":  prof.Circadian.BedtimeNextDay,
+		"avg_sleep_hours":   prof.Circadian.AvgSleepHours,
 		"regularity_score":  prof.Circadian.RegularityScore,
 		"night_minutes":     prof.Circadian.NightMinutes,
 		"focus_score":       prof.Attention.FocusScore,
@@ -280,27 +291,24 @@ func (a *Advisor) SummarizeDeviceProfileWithOptions(ctx context.Context, prof *D
 			"data_quality":   prof.DeepPersona.DataQuality,
 			"gender":         prof.DeepPersona.Gender.Label,
 			"age_bracket":    prof.DeepPersona.AgeBracket.Label,
+			"estimated_age":  prof.DeepPersona.AgeBracket.EstimatedAge,
 			"occupation":     prof.DeepPersona.Occupation.Label,
-			"family_role":    prof.DeepPersona.FamilyRole,
 			"mbti_tendency":  prof.DeepPersona.Personality.MBTITendency,
-			"big_five":       prof.DeepPersona.Personality.BigFive,
 			"tier":           prof.DeepPersona.Socioeconomic.Tier,
 			"tech_savviness": prof.DeepPersona.Socioeconomic.TechSavviness,
 			"interests":      prof.DeepPersona.Interests,
 			"psychodynamics": map[string]any{
-				"core_temperament":    prof.DeepPersona.Psychodynamics.CoreTemperament,
-				"psychoanalysis_type": prof.DeepPersona.Psychodynamics.Psychoanalysis.StructuralType,
-				"defense_mechanism":   prof.DeepPersona.Psychodynamics.Psychoanalysis.DefenseMechanism,
-				"jung_dominant":       prof.DeepPersona.Psychodynamics.Jungian.DominantFunction,
-				"jung_archetype":      prof.DeepPersona.Psychodynamics.Jungian.PrimaryArchetype,
-				"adler_teleology":     prof.DeepPersona.Psychodynamics.Adlerian.TeleologyGoal,
-				"adler_lifestyle":     prof.DeepPersona.Psychodynamics.Adlerian.LifestyleType,
+				"core_temperament": prof.DeepPersona.Psychodynamics.CoreTemperament,
+				"jung_dominant":    prof.DeepPersona.Psychodynamics.Jungian.DominantFunction,
+				"jung_auxiliary":   prof.DeepPersona.Psychodynamics.Jungian.AuxiliaryFunction,
+				"jung_stack":       prof.DeepPersona.Psychodynamics.Jungian.FunctionStack,
+				"jung_archetype":   prof.DeepPersona.Psychodynamics.Jungian.PrimaryArchetype,
 			},
 		},
 	})
 
-	sysPrompt := `你是一名行为侧写与家庭智能网关分析专家。请根据以下【已彻底脱敏、无任何 IP/MAC/真实主机名】的终端行为摘要与多维侧写指标（含人口学概率特征、职业倾向、大五人格、精神分析/荣格/阿德勒性格投射与兴趣图谱），交叉印证后输出一段严谨、克制、信息密度极高的中文 JSON 侧写结论（严格只返回 JSON 对象，不要输出 Markdown 代码块）：
-{"summary":"2句客观行为侧写总览(不超过120字，融合生物钟、性格动力与社会角色研判)","highlights":["关键行为发现1","关键行为发现2"],"risks":["异常偏移或风险提示(无异常可返回空数组)"]}`
+	sysPrompt := `你是一名行为侧写与家庭智能网关分析专家。请根据以下【已彻底脱敏、无任何 IP/MAC/真实主机名】的终端行为摘要与多维侧写指标（含人口学特征、职业倾向、跨零点作息睡眠、荣格分析心理学 MBTI 与八维认知功能及兴趣图谱），交叉印证后输出一段严谨、克制、信息密度极高的中文 JSON 侧写结论（严格只返回 JSON 对象，不要输出 Markdown 代码块）：
+{"summary":"2句客观行为侧写总览(不超过120字，融合生物钟、荣格认知特征与职业偏好研判)","highlights":["关键行为发现1","关键行为发现2"],"risks":["异常偏移或风险提示(无异常可返回空数组)"]}`
 
 	var result *DeviceProfileAISummary
 	a.callFirstReachableEndpoint(ctx, callerIP, 25*time.Second, func(llmCtx context.Context, ep string) bool {
