@@ -108,6 +108,10 @@ type Options struct {
 	TailscaleUpgradeForTest            *TailscaleUpgradeTestHooks
 	HomeDomainForTest                  *HomeDomainTestHooks
 	Listen                             string
+	AllowPublicListen                  bool
+	ListenInterfacesForTest            func() ([]PrivateBindInterface, error)
+	PrivateListenReconcileInterval     time.Duration
+	PrivateListenDialerForTest         func(network, address string) (net.Listener, error)
 	Password                           string
 	NoService                          bool
 	ClearPassword                      bool
@@ -624,9 +628,19 @@ func (s *Server) ServeContext(ctx context.Context) error {
 		return nil
 	}
 	s.opts.Listen = NormalizeLegacyWildcardListen(s.opts.Listen)
-	ln, err := net.Listen("tcp", s.opts.Listen)
+	allowPublic := s.allowPublicListen()
+	if !allowPublic {
+		if port, isWildcard := IsWildcardListenAddr(s.opts.Listen); isWildcard {
+			return s.servePrivatePool(ctx, port)
+		}
+	}
+	listenFn := s.opts.PrivateListenDialerForTest
+	if listenFn == nil {
+		listenFn = net.Listen
+	}
+	ln, err := listenFn("tcp", s.opts.Listen)
 	if err != nil && strings.HasPrefix(s.opts.Listen, ":") {
-		ln, err = net.Listen("tcp4", "0.0.0.0"+s.opts.Listen)
+		ln, err = listenFn("tcp4", "0.0.0.0"+s.opts.Listen)
 	}
 	if err != nil {
 		return err
@@ -646,8 +660,12 @@ func (s *Server) ServeContext(ctx context.Context) error {
 	if s.opts.OnReady != nil {
 		s.opts.OnReady(actualAddr)
 	}
-	s.printBanner(ln)
-	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
+	s.printBannerAddrs(FormatListenURLs(ln.Addr().String()), !allowPublic)
+	handler := s.Handler()
+	if !allowPublic {
+		handler = WrapPrivateSourceGuard(handler)
+	}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second}
 	serveDone := make(chan struct{})
 	defer close(serveDone)
 	go func() {
@@ -697,9 +715,13 @@ func (s *Server) ensureDefaultPCDNBlockWithContext(ctx context.Context) {
 	}
 }
 
-func (s *Server) printBanner(ln net.Listener) {
-	logger.Success("SingCtl WebUI 已启动")
-	for _, a := range FormatListenURLs(ln.Addr().String()) {
+func (s *Server) printBannerAddrs(addrs []string, privateOnly bool) {
+	if privateOnly {
+		logger.Success("SingCtl WebUI 已启动（内网隔离模式：仅监听回环/局域网/Tailscale 地址，拒绝公网来源）")
+	} else {
+		logger.Success("SingCtl WebUI 已启动")
+	}
+	for _, a := range addrs {
 		logger.Info("  ➜  http://%s", a)
 	}
 	if s.currentPassword() == "" {
@@ -708,17 +730,13 @@ func (s *Server) printBanner(ln net.Listener) {
 }
 
 func lanIPv4() string {
-	if ifaces, err := net.Interfaces(); err == nil {
-		for _, iface := range ifaces {
-			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-				continue
-			}
-			addrs, _ := iface.Addrs()
-			for _, a := range addrs {
-				if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.To4() != nil && !ipnet.IP.IsLoopback() {
-					return ipnet.IP.String()
-				}
-			}
+	ifaces, err := SystemPrivateBindInterfaces()
+	if err != nil {
+		return ""
+	}
+	for _, ip := range SelectPrivateBindAddrs(ifaces) {
+		if ip.Is4() && !ip.IsLoopback() {
+			return ip.String()
 		}
 	}
 	return ""

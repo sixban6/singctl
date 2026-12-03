@@ -25,7 +25,7 @@ func NewWebCmd(version string) *cobra.Command { return NewWebCmdWithDeps(version
 // NewWebCmdWithDeps 使用显式依赖创建 Web 管理界面命令。
 func NewWebCmdWithDeps(version string, deps WebCmdDeps) *cobra.Command {
 	var listen, password string
-	var managed, noService, clearPassword bool
+	var managed, noService, clearPassword, allowPublic bool
 
 	root := newCmd("web", []string{"w"}, "网页  : 启动Web管理界面(简写singctl w)", nil, func(cmd *cobra.Command, args []string) error {
 		if len(args) > 0 {
@@ -33,7 +33,7 @@ func NewWebCmdWithDeps(version string, deps WebCmdDeps) *cobra.Command {
 		}
 		configPath := cmd.Flag("config").Value.String()
 		opts := webui.Options{
-			ConfigPath: configPath, Listen: listen,
+			ConfigPath: configPath, Listen: listen, AllowPublicListen: allowPublic,
 			Password: webui.ResolveWebPassword(password, configPath), Version: version,
 		}
 		if managed {
@@ -50,7 +50,8 @@ func NewWebCmdWithDeps(version string, deps WebCmdDeps) *cobra.Command {
 	root.Long = "启动 SingCtl Web 管理界面,在浏览器中管理 sing-box、守护进程、Tailscale、防火墙和配置。\n\n" +
 		"  singctl web                  # 前台运行(Ctrl+C 停止)\n  singctl web start            # 后台启动(支持系统服务托管)\n" +
 		"  singctl web stop             # 停止后台 WebUI (简写 singctl w s)\n  singctl web status           # 查看后台运行状态"
-	root.PersistentFlags().StringVarP(&listen, "listen", "l", ":8090", "监听地址 / Listen address (e.g. :8090 or 127.0.0.1:8090)")
+	root.PersistentFlags().StringVarP(&listen, "listen", "l", ":8090", "监听地址（默认通配仅绑回环/内网/Tailscale，不暴露公网 WAN） / Listen address (default binds private/loopback/Tailscale only)")
+	root.PersistentFlags().BoolVar(&allowPublic, "allow-public", false, "显式允许通配地址绑定公网接口（不推荐，亦可设 SINGCTL_WEB_ALLOW_PUBLIC=1）")
 	root.PersistentFlags().StringVarP(&password, "password", "p", "", "访问口令(用户名固定 admin,留空则不鉴权) / Web UI password (username: admin)")
 	root.Flags().BoolVar(&managed, "managed", false, "由 procd/systemd 系统服务托管运行（内部标志）")
 	_ = root.Flags().MarkHidden("managed")
@@ -62,7 +63,7 @@ func NewWebCmdWithDeps(version string, deps WebCmdDeps) *cobra.Command {
 			pw = ""
 		}
 		return webui.Options{
-			ConfigPath: cfgPath, Listen: listen, Password: pw,
+			ConfigPath: cfgPath, Listen: listen, AllowPublicListen: allowPublic, Password: pw,
 			NoService: noService, ClearPassword: clearPassword, Version: version,
 		}
 	}
