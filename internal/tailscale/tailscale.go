@@ -41,6 +41,42 @@ type Tailscale struct {
 type StartOptions struct {
 	AdvertiseExitNode, IsMainRouter, Reconfigure bool
 	AcceptRoutesOverride                         *bool
+	SNATSubnetRoutesOverride                     *bool
+	GatewayMode                                  string
+}
+
+func resolveStartSNAT(cfg *config.TailscaleConfig, opts StartOptions) bool {
+	if opts.SNATSubnetRoutesOverride != nil {
+		return *opts.SNATSubnetRoutesOverride
+	}
+	if cfg != nil {
+		return cfg.EffectiveSNATSubnetRoutes(opts.GatewayMode)
+	}
+	return strings.EqualFold(strings.TrimSpace(opts.GatewayMode), "side")
+}
+
+func BuildTailscaleUpArgs(cfg *config.TailscaleConfig, opts StartOptions, lanSubnet string, isOpenWrt bool) []string {
+	acceptRoutes := !opts.IsMainRouter && !opts.AdvertiseExitNode
+	if cfg != nil && cfg.AcceptRoutes != nil {
+		acceptRoutes = *cfg.AcceptRoutes
+	}
+	if opts.AcceptRoutesOverride != nil {
+		acceptRoutes = *opts.AcceptRoutesOverride
+	}
+	args := []string{"up", "--reset", "--accept-dns=false", fmt.Sprintf("--accept-routes=%t", acceptRoutes)}
+	if opts.IsMainRouter {
+		if sub := strings.TrimSpace(lanSubnet); sub != "" {
+			args = append(args, "--advertise-routes="+sub)
+			if isOpenWrt || opts.SNATSubnetRoutesOverride != nil || (cfg != nil && cfg.SNATSubnetRoutes != nil) {
+				args = append(args, fmt.Sprintf("--snat-subnet-routes=%t", resolveStartSNAT(cfg, opts)))
+			}
+		}
+	}
+	args = append(args, "--netfilter-mode=off")
+	if opts.AdvertiseExitNode {
+		args = append(args, "--advertise-exit-node")
+	}
+	return args
 }
 type tsVersionCacheEntry struct {
 	mtimeNano, size int64
@@ -179,40 +215,29 @@ func (t *Tailscale) StartWithOptions(opts StartOptions) error {
 	tsBin := filepath.Join(installDir, "tailscale")
 	st, statusOK := queryStatusJSON(context.Background(), tsBin, "")
 	alreadyRunning := statusOK && st.BackendState == "Running"
+	lanSubnet := ""
+	if opts.IsMainRouter {
+		if t.config != nil {
+			lanSubnet = strings.TrimSpace(t.config.Subnets)
+		}
+		var err error
+		if lanSubnet == "" {
+			lanSubnet, err = netx.GetLANSubnet()
+		}
+		if err != nil {
+			logger.Warn("Failed to detect LAN subnet: %v", err)
+		} else if lanSubnet != "" {
+			logger.Info("Detected private LAN subnet: %s, adding to advertise-routes", lanSubnet)
+		}
+	}
+	effectiveSNAT := resolveStartSNAT(t.config, opts)
 	if alreadyRunning && !opts.Reconfigure {
 		logger.Success("Tailscale is already Running, skipping authorization step.")
 	} else {
 		if alreadyRunning {
 			logger.Info("🔄 正在在线热切换 Tailscale 启动模式与路由参数（无需重启服务）...")
 		}
-		acceptRoutes := !opts.IsMainRouter && !opts.AdvertiseExitNode
-		if opts.AcceptRoutesOverride != nil {
-			acceptRoutes = *opts.AcceptRoutesOverride
-		}
-		args := []string{"up", "--reset", "--accept-dns=false", fmt.Sprintf("--accept-routes=%t", acceptRoutes)}
-		if opts.IsMainRouter {
-			lanSubnet := ""
-			if t.config != nil {
-				lanSubnet = strings.TrimSpace(t.config.Subnets)
-			}
-			var err error
-			if lanSubnet == "" {
-				lanSubnet, err = netx.GetLANSubnet()
-			}
-			if err != nil {
-				logger.Warn("Failed to detect LAN subnet: %v", err)
-			} else if lanSubnet != "" {
-				logger.Info("Detected private LAN subnet: %s, adding to advertise-routes", lanSubnet)
-				args = append(args, "--advertise-routes="+lanSubnet)
-				if isOpenWrt {
-					args = append(args, "--snat-subnet-routes=false")
-				}
-			}
-		}
-		args = append(args, "--netfilter-mode=off")
-		if opts.AdvertiseExitNode {
-			args = append(args, "--advertise-exit-node")
-		}
+		args := BuildTailscaleUpArgs(t.config, opts, lanSubnet, isOpenWrt)
 		cmdEnv := os.Environ()
 		if !alreadyRunning && t.config != nil && strings.TrimSpace(t.config.AuthKey) != "" {
 			cmdEnv = append(cmdEnv, "TS_AUTHKEY="+strings.TrimSpace(t.config.AuthKey))
@@ -231,9 +256,22 @@ func (t *Tailscale) StartWithOptions(opts StartOptions) error {
 	}
 	if runtime.GOOS == "linux" {
 		t.syncLANShieldBestEffort(isOpenWrt, opts.IsMainRouter)
+		t.syncSubnetSNATBestEffort(isOpenWrt, opts.IsMainRouter && effectiveSNAT, lanSubnet)
 	}
 	logger.Success("Tailscale configured and started")
 	return nil
+}
+func (t *Tailscale) syncSubnetSNATBestEffort(isOpenWrt, enabled bool, subnetsCSV string) {
+	if !isOpenWrt {
+		return
+	}
+	sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := SyncSubnetSNAT(sCtx, SubnetSNATOptions{
+		Enabled: enabled, SubnetsCSV: subnetsCSV, IsOpenWrt: isOpenWrt,
+	}); err != nil {
+		logger.Warn("同步 Tailscale 子网回程 SNAT 规则表失败（非致命）: %v", err)
+	}
 }
 func (t *Tailscale) syncLANShieldBestEffort(isOpenWrt, advertiseLAN bool) {
 	sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -264,6 +302,7 @@ func (t *Tailscale) Stop() error {
 	if runtime.GOOS == "linux" {
 		rCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = RemoveLANCoexistenceShield(rCtx, nil)
+		_ = SyncSubnetSNAT(rCtx, SubnetSNATOptions{Enabled: false, IsOpenWrt: t.OpenWrtCheck()})
 		cancel()
 	}
 	mgr, svcName := t.serviceMgr(t.OpenWrtCheck())

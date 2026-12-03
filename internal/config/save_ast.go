@@ -57,6 +57,11 @@ var defaultSaveCleanupRules = []ASTSubtreeCleanupRule{
 	{Name: "watchdog_auto_update_dst", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "watchdog", DropChild: dropChildKey("auto_update")},
 	{Name: "watchdog_guards_src", When: func(c *Config, _, _ bool) bool { return c != nil && c.Watchdog.Guards.IsEmpty() }, TargetDoc: "src", ParentKey: "watchdog", DropChild: dropChildKey("guards")},
 	{Name: "watchdog_guards_dst", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "watchdog", DropChild: dropChildKey("guards")},
+	{Name: "tailscale_optional_bools_nil", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "tailscale",
+		DropChild: dropChildPreds(map[string]func(*Config) bool{
+			"snat_subnet_routes": func(c *Config) bool { return c.Tailscale.SNATSubnetRoutes == nil },
+			"accept_routes":      func(c *Config) bool { return c.Tailscale.AcceptRoutes == nil },
+		})},
 	{Name: "tailscale_p2p_assist_src", When: func(c *Config, _, _ bool) bool { return c != nil && c.Tailscale.P2PAssist.IsZero() }, TargetDoc: "src", ParentKey: "tailscale", DropChild: dropChildKey("p2p_assist")},
 	{Name: "tailscale_p2p_assist_dst", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "tailscale", DropChild: dropChildKey("p2p_assist")},
 	{Name: "server_warp_routing_src", When: func(c *Config, _, isClient bool) bool { return c != nil && !isClient && c.Server.WarpRouting.IsEmpty() }, TargetDoc: "src", ParentKey: "server", DropChild: dropChildKey("warp_routing")},

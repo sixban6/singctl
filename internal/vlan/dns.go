@@ -44,16 +44,20 @@ func buildCustomDNSFirewallRules(ov *Overview, fwUCI *UCIConfig, zoneName, segID
 		if err != nil {
 			continue
 		}
-		destZone := ""
+		destZone, inSelfSeg := "", false
 		if ov != nil {
 			for _, seg := range ov.Segments {
-				if pfx, pErr := netip.ParsePrefix(seg.CIDR); seg.ID != segID && seg.CIDR != "" && pErr == nil && pfx.Contains(addr) {
-					destZone = firewallZoneForSegment(fwUCI, seg.ID)
+				if pfx, pErr := netip.ParsePrefix(seg.CIDR); seg.CIDR != "" && pErr == nil && pfx.Contains(addr) {
+					if seg.ID == segID {
+						inSelfSeg = true
+					} else {
+						destZone = firewallZoneForSegment(fwUCI, seg.ID)
+					}
 					break
 				}
 			}
 		}
-		if destZone == "" && wanErr == nil && wanPfx.Contains(addr) {
+		if destZone == "" && !inSelfSeg && ((wanErr == nil && wanPfx.Contains(addr)) || addr.IsPrivate() || tailscaleCGNATPrefix.Contains(addr)) {
 			destZone = "wan"
 		}
 		if destZone == "" {

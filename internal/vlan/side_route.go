@@ -429,7 +429,8 @@ func buildSideRouterFirewallCommands(fwUCI *UCIConfig, zoneName, segID string, e
 	}
 	cmds = append(cmds, uciSetCmds("firewall", isoRef, "rule",
 		"name", "SingCtl-Side-Isolate-LAN-"+segID, "src", zoneName, "dest", "lan",
-		"dest_ip", "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10", "proto", "all", "target", "REJECT")...)
+		"family", "ipv4", "proto", "all", "target", "REJECT")...)
+	cmds = append(cmds, uciAddListCmds("firewall", isoRef, "dest_ip", isolatedPrivateIPv4CIDRs)...)
 	return append(cmds, uciSetCmds("firewall", fwdRef, "rule", "name", "SingCtl-Side-Forward-"+segID, "src", zoneName, "dest", "lan", "proto", "all", "target", "ACCEPT")...)
 }
 func collectSegmentProxyAndSideCIDRs(segments []Segment, excludeID string, req SaveSegmentRequest, newCIDR string) (bypassCIDRs, sideCIDRs []string) {

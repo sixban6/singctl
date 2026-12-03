@@ -102,13 +102,17 @@ export interface TailscaleP2PReport {
 }
 export interface TailscaleP2PPokeResult { ok: boolean; direct: boolean; curAddr?: string; relay?: string; latencyMs: number; pinholeMs: number; candidateCount: number; message: string; report?: TailscaleP2PReport; }
 export interface TailscaleMeshTopologyResponse {
-  gatewayRole: GatewayRoleMode | string; roleMode?: string; webPasswordConfigured: boolean; lanShieldActive: boolean;
+  gatewayRole: GatewayRoleMode | string; gatewayMode?: 'main' | 'side' | '' | string; roleMode?: string;
+  webPasswordConfigured: boolean; lanShieldActive: boolean;
+  snatSubnetRoutes?: boolean; snatSubnetRoutesConfigured?: boolean | null; recommendedSnat?: boolean;
+  acceptRoutes?: boolean; acceptRoutesConfigured?: boolean | null;
   tailscaleStatus: ClientTailscaleStatus; config: TailscaleConfigResponse; localNetworks: TailscaleLocalNetworkDTO[];
   cloudAcl?: TailscaleCloudAclSummary; p2p: TailscaleP2PReport; gatewayPeers: TailscaleP2PPeerView[]; personalDevices: TailscaleP2PPeerView[];
 }
 export interface TailscaleMeshSaveRequest {
   mode?: 'client' | 'router' | 'exit' | 'gateway' | string; subnets: string[]; local_rules?: TailscaleLocalSubnetRuleDTO[];
   peers: TailscaleP2PPeerConfig[]; jit_window_sec?: number; cooldown_sec?: number; sandbox_ujail?: boolean; downstream_assist?: boolean;
+  snat_subnet_routes?: boolean; accept_routes?: boolean;
 }
 export interface TailscaleMeshSaveResponse { ok: boolean; appliedLive: boolean; applyMode?: string; message: string; mesh: TailscaleMeshTopologyResponse; }
 export type TailscaleUpgradePhase = 'idle' | 'staging' | 'swapping' | 'verifying' | 'succeeded' | 'rolled_back' | 'failed' | string;

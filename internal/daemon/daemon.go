@@ -90,6 +90,8 @@ type DaemonOptions struct {
 	ProtectOOMFunc                                                          func(procRoot string) (safecommit.OOMShieldStatus, error)
 	AutoUpdater                                                             *ComponentAutoUpdater
 	WebUIGuardDeps                                                          *WebUIGuardDeps
+	SyncSubnetSNAT                                                          func(ctx context.Context, opts tailscale.SubnetSNATOptions) error
+	IsOpenWrtForTest                                                        func() bool
 }
 
 // Daemon 守护进程。
@@ -103,7 +105,7 @@ type Daemon struct {
 	logMu, lifecycleMu, ruleSetMu, subSyncMu, p2pSnapMu, webEmbeddedMu, oomGuardMu                           sync.Mutex
 	logFile                                                                                                  *os.File
 	reloading, ruleSetRefreshing, subSyncRunning, subSyncFailed, failoverRunning, sideGuardRunning           atomic.Bool
-	auditSampling, throttleReconciling, p2pReconciling, p2pLastActive, homeDomainReconciling, dnsTickRunning atomic.Bool
+	auditSampling, throttleReconciling, p2pReconciling, p2pLastActive, tsSNATReconciling, homeDomainReconciling, dnsTickRunning atomic.Bool
 	driftPolicySyncing, watchdogUnhealthy, webuiUnhealthy, webuiRecoveredPending                             atomic.Bool
 	reloadCh                                                                                                 chan struct{}
 	lastRuleSetFailedAt, lastSubSyncCheckAt, lastDriftPolicySyncAt                                           time.Time
@@ -133,6 +135,8 @@ type Daemon struct {
 	autoUpdater                                                                                              *ComponentAutoUpdater
 	webuiGuardDeps                                                                                           *WebUIGuardDeps
 	webuiLimiter                                                                                             *webuiHourlyLimiter
+	syncSubnetSNAT                                                                                           func(ctx context.Context, opts tailscale.SubnetSNATOptions) error
+	isOpenWrtFn                                                                                              func() bool
 }
 
 // NewDaemonWithMeta 创建带配置文件路径（支持热重载）与版本号标识的守护进程。
@@ -246,6 +250,7 @@ func NewDaemonWithOptions(cfg *config.Config, opts DaemonOptions) *Daemon {
 		telemetryDeps: opts.TelemetryDeps, resourceGuard: &resourceGuardState{}, auditGuard: &auditNotifyGuard{knownMACs: make(map[string]struct{})},
 		oomProcRoot: strings.TrimSpace(opts.OOMProcRoot), protectOOMFn: opts.ProtectOOMFunc,
 		webuiGuardDeps: opts.WebUIGuardDeps, webuiLimiter: newWebUIHourlyLimiter(cfg.Watchdog.MaxRestarts),
+		syncSubnetSNAT: opts.SyncSubnetSNAT, isOpenWrtFn: opts.IsOpenWrtForTest,
 	}
 	failover.OnNotify = d.emitNotify
 	d.autoUpdater = opts.AutoUpdater
@@ -736,6 +741,7 @@ func (d *Daemon) monitorLoop() error {
 			}
 			d.maybePatrolGroupFailoverAsync()
 			d.maybeReconcileTailscaleP2PAsync(true)
+			d.maybeReconcileTailscaleSNATAsync()
 			d.maybeReconcileAuditThrottlesAsync(true)
 			d.maybeSyncDriftPoliciesAsync(true)
 			if !d.skipSignalSetup && d.homeDomainWorker != nil {
@@ -745,6 +751,7 @@ func (d *Daemon) monitorLoop() error {
 			d.GuardTailscaleOOMOnce()
 			d.recordHealthResult(NewMonitor(d.currentConfig()).CheckHealth())
 			d.maybeReconcileTailscaleP2PAsync(true)
+			d.maybeReconcileTailscaleSNATAsync()
 			d.maybeReconcileAuditThrottlesAsync(true)
 			d.maybeSyncDriftPoliciesAsync(true)
 		case <-p2pAssistTicker.C:

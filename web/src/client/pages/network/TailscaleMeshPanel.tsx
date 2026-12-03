@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import {
-  ChevronDown, ChevronUp, ExternalLink, Home, Laptop, Network, Plus, Router, Shield, ShieldAlert, SlidersHorizontal, Wifi, X, Zap,
+  ChevronDown, ChevronUp, ExternalLink, Home, Laptop, Network, Plus, Router, ShieldAlert, SlidersHorizontal, Wifi, X, Zap,
 } from 'lucide-react';
 import { Badge, Button, CopyButton, InfoBanner } from '../../../ui';
 import { copyToClipboard } from '../../../lib/clipboard';
@@ -53,7 +53,8 @@ const TailscaleCloudAclAlert: React.FC<{ blockedCidrs: string[]; privacyMask: bo
 };
 
 export const TailscaleMeshPanel: React.FC<{
-  mode: string; localNetworks: TailscaleLocalNetworkDTO[]; customSubnets: string[];
+  openLocalLAN: boolean; acceptRemoteLAN: boolean; snatSubnetRoutes: boolean; recommendedSnat: boolean;
+  localNetworks: TailscaleLocalNetworkDTO[]; customSubnets: string[];
   subnetDrafts: Record<string, LocalSubnetDraft>; gatewayPeers: TailscaleP2PPeerView[];
   personalDevices: TailscaleP2PPeerView[]; peerDrafts: Record<string, PeerPolicyDraft>;
   tsStatus?: ClientTailscaleStatus; p2pLiveEnabled: boolean; pokingKey: string; privacyMask: boolean;
@@ -62,8 +63,10 @@ export const TailscaleMeshPanel: React.FC<{
   onToggleDevice: (cidr: string, deviceIP: string) => void; onAddManualDevice: (cidr: string, deviceIP: string) => void;
   onUpdatePeerPolicy: (peerKey: string, patch: Partial<PeerPolicyDraft>) => void; onPokePeer: (peer: TailscaleP2PPeerView) => void;
 }> = ({
-  mode, localNetworks, customSubnets, subnetDrafts, gatewayPeers, personalDevices, peerDrafts,
-  tsStatus, p2pLiveEnabled, pokingKey, privacyMask, onToggleSubnet, onAddCustomSubnet, onRemoveCustomSubnet,
+  openLocalLAN, acceptRemoteLAN, snatSubnetRoutes, recommendedSnat,
+  localNetworks, customSubnets, subnetDrafts, gatewayPeers, personalDevices, peerDrafts,
+  tsStatus, p2pLiveEnabled, pokingKey, privacyMask,
+  onToggleSubnet, onAddCustomSubnet, onRemoveCustomSubnet,
   onChangeScope, onToggleDevice, onAddManualDevice, onUpdatePeerPolicy, onPokePeer,
 }) => {
   const [newSubnetInput, setNewSubnetInput] = useState('');
@@ -74,7 +77,7 @@ export const TailscaleMeshPanel: React.FC<{
   const [personalExpanded, setPersonalExpanded] = useState(false);
   const [expandedExceptions, setExpandedExceptions] = useState<Record<string, boolean>>({});
 
-  const isSubnetRole = mode === 'router' || mode === 'gateway';
+  const isSubnetRole = openLocalLAN;
   const knownCIDRs = new Set(localNetworks.map((n) => n.cidr));
   const mergedNetworks: TailscaleLocalNetworkDTO[] = [
     ...localNetworks,
@@ -85,6 +88,7 @@ export const TailscaleMeshPanel: React.FC<{
     ? mergedNetworks.filter((n) => subnetDrafts[n.cidr]?.selected && n.approved && n.aclStatus === 'blocked').map((n) => n.cidr) : [];
 
   const handleAddSubnet = () => {
+    if (!openLocalLAN) return;
     const val = newSubnetInput.trim();
     if (!val) return;
     if (!/^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$/.test(val)) return setSubnetInputErr('请输入标准 IPv4 网段，例如 192.168.50.0/24');
@@ -92,6 +96,7 @@ export const TailscaleMeshPanel: React.FC<{
   };
 
   const handleAddDevice = (cidr: string) => {
+    if (!openLocalLAN) return;
     const raw = (manualDevInputs[cidr] || '').trim();
     if (!raw) return;
     if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(raw)) return setManualDevErrs((p) => ({ ...p, [cidr]: '请输入合法 IPv4 地址' }));
@@ -107,12 +112,19 @@ export const TailscaleMeshPanel: React.FC<{
               <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-primary"><Network className="w-4 h-4 text-[var(--accent)] shrink-0" /><span>本机开放范围</span></div>
               <p className="text-[11px] text-secondary mt-1 leading-relaxed">勾选允许参与组网的网段，可进一步展开精确允许或排除单台设备（进出双向生效）。</p>
             </div>
-            <Badge tone={isSubnetRole ? 'accent' : 'neutral'} className="shrink-0">{isSubnetRole ? `${selectedCount} 个已选` : '未广播内网'}</Badge>
+            <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
+              {openLocalLAN && recommendedSnat && snatSubnetRoutes && (
+                <Badge tone="ok" title="已自动对经 Tailscale 进入本机子网的流量做 SNAT 伪装，无需在主路由配置回程静态路由">旁路由自动回程</Badge>
+              )}
+              <Badge tone={openLocalLAN ? 'accent' : 'neutral'}>{openLocalLAN ? `${selectedCount} 个已选` : '未开启'}</Badge>
+            </div>
           </div>
-          {!isSubnetRole && <InfoBanner tone="accent">当前角色为「{mode === 'exit' ? '出口节点' : '默认客户端'}」，不广播本机网段；勾选下方任意网段将自动切换为「{mode === 'exit' ? '全能网关' : '子网路由器'}」。</InfoBanner>}
+          {!openLocalLAN && (
+            <InfoBanner tone="accent">开启上方「开放本机内网」后，可勾选开放的本地网段与设备权限。</InfoBanner>
+          )}
           <TailscaleCloudAclAlert blockedCidrs={aclBlockedCidrs} privacyMask={privacyMask} />
 
-          <div className="space-y-2.5">
+          <div aria-disabled={!openLocalLAN} className={`space-y-2.5 transition-opacity ${!openLocalLAN ? 'opacity-55 pointer-events-none select-none' : ''}`}>
             {!mergedNetworks.length ? (
               <div className="p-3 rounded-xl bg-surface2 border border-subtle text-xs text-secondary">暂未探测到本机内网子网，可在下方手动添加 CIDR。</div>
             ) : mergedNetworks.map((net) => {
@@ -126,9 +138,9 @@ export const TailscaleMeshPanel: React.FC<{
               return (
                 <div key={net.cidr} style={activeInNet ? { backgroundColor: 'var(--accent-soft)', borderColor: 'var(--accent)' } : undefined}
                   className={`p-3 rounded-xl border transition-all space-y-2.5 ${activeInNet ? '' : 'bg-surface2/80 border-subtle'}`}>
-                  <div onClick={() => !privacyMask && onToggleSubnet(net.cidr)} className={`flex items-start justify-between gap-2.5 ${privacyMask ? 'cursor-default' : 'cursor-pointer active:scale-[0.995]'}`}>
+                  <div onClick={() => openLocalLAN && !privacyMask && onToggleSubnet(net.cidr)} className={`flex items-start justify-between gap-2.5 ${!openLocalLAN || privacyMask ? 'cursor-default' : 'cursor-pointer active:scale-[0.995]'}`}>
                     <div className="flex items-start gap-2.5 min-w-0">
-                      <input type="checkbox" checked={draft.selected} disabled={privacyMask} onChange={() => onToggleSubnet(net.cidr)} onClick={(e) => e.stopPropagation()} aria-label={`选择网段 ${net.label} ${net.cidr}`} className="accent-[var(--accent)] w-4 h-4 mt-0.5 shrink-0" />
+                      <input type="checkbox" checked={openLocalLAN && draft.selected} disabled={!openLocalLAN || privacyMask} onChange={() => openLocalLAN && onToggleSubnet(net.cidr)} onClick={(e) => e.stopPropagation()} aria-label={`选择网段 ${net.label} ${net.cidr}`} className="accent-[var(--accent)] w-4 h-4 mt-0.5 shrink-0" />
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-xs font-semibold text-primary">{net.label}</span>
@@ -143,7 +155,7 @@ export const TailscaleMeshPanel: React.FC<{
                         </div>
                       </div>
                     </div>
-                    {net.kind === 'custom' && !privacyMask && <button type="button" onClick={(e) => { e.stopPropagation(); onRemoveCustomSubnet(net.cidr); }} title="移除自定义网段" className="text-secondary hover:text-rose-400 p-1 rounded cursor-pointer shrink-0"><X className="w-4 h-4" /></button>}
+                    {net.kind === 'custom' && openLocalLAN && !privacyMask && <button type="button" onClick={(e) => { e.stopPropagation(); onRemoveCustomSubnet(net.cidr); }} title="移除自定义网段" className="text-secondary hover:text-rose-400 p-1 rounded cursor-pointer shrink-0"><X className="w-4 h-4" /></button>}
                   </div>
                   {tsStatus?.running && activeInNet && (
                     net.approved && net.aclStatus === 'blocked' ? <div className="text-[10.5px] text-rose-300/95 pl-6 leading-relaxed">已获批通告，但云端 ACL 未放行该网段，远端设备访问将被 tailscaled 丢弃 (no rules matched)。</div>
@@ -216,12 +228,12 @@ export const TailscaleMeshPanel: React.FC<{
             })}
           </div>
         </div>
-        <div className="pt-2 border-t border-subtle space-y-1.5">
+        <div aria-disabled={!openLocalLAN} className={`pt-2 border-t border-subtle space-y-1.5 transition-opacity ${!openLocalLAN ? 'opacity-55 pointer-events-none select-none' : ''}`}>
           <div className="flex items-center gap-2">
-            <input type={privacyMask ? 'password' : 'text'} readOnly={privacyMask} value={newSubnetInput} onChange={(e) => { setNewSubnetInput(e.target.value); setSubnetInputErr(''); }}
+            <input type={privacyMask ? 'password' : 'text'} disabled={!openLocalLAN} readOnly={privacyMask} value={newSubnetInput} onChange={(e) => { setNewSubnetInput(e.target.value); setSubnetInputErr(''); }}
               onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddSubnet(); } }}
-              placeholder={privacyMask ? '••••••••' : '手动补充其他内网网段，如 192.168.50.0/24'} className="flex-1 h-10 sm:h-8 px-2.5 rounded-lg bg-surface1 border border-subtle text-base sm:text-xs font-mono text-primary focus:outline-none focus:border-strong" />
-            <Button type="button" size="xs" variant="secondary" disabled={privacyMask || !newSubnetInput.trim()} onClick={handleAddSubnet} icon={<Plus className="w-3.5 h-3.5" />}>添加网段</Button>
+              placeholder={privacyMask ? '••••••••' : '手动补充其他内网网段，如 192.168.50.0/24'} className="flex-1 h-10 sm:h-8 px-2.5 rounded-lg bg-surface1 border border-subtle text-base sm:text-xs font-mono text-primary focus:outline-none focus:border-strong disabled:cursor-not-allowed" />
+            <Button type="button" size="xs" variant="secondary" disabled={!openLocalLAN || privacyMask || !newSubnetInput.trim()} onClick={handleAddSubnet} icon={<Plus className="w-3.5 h-3.5" />}>添加网段</Button>
           </div>
           {subnetInputErr && <div className="text-[11px] text-rose-400">{subnetInputErr}</div>}
         </div>
@@ -232,7 +244,9 @@ export const TailscaleMeshPanel: React.FC<{
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-primary"><Home className="w-4 h-4 text-[var(--accent)] shrink-0" /><span>远端组网节点</span></div>
-              <p className="text-[11px] text-secondary mt-1 leading-relaxed">设置异地路由器的访问关系；自己的手机、电脑等随身设备默认直通左侧已允许设备。</p>
+              <p className="text-[11px] text-secondary mt-1 leading-relaxed">
+                {openLocalLAN ? '查看远端路由器连接状态、一键测直连，并按需控制是否允许其访问本机内网。' : '查看远端路由器在线与直连状态，随时一键测速打洞。'}
+              </p>
             </div>
             <Badge tone="neutral" className="shrink-0">{gatewayPeers.length} 个网关</Badge>
           </div>
@@ -244,7 +258,7 @@ export const TailscaleMeshPanel: React.FC<{
               const draft = peerDrafts[key] || { id: peer.id, name: peer.shortName || peer.name || key, tailscaleIP: peer.tailscaleIPs?.[0] || '', jitEnabled: true, accessMode: peer.effectiveAccessMode === 'bidirectional' || peer.effectiveAccessMode === 'bidirectional_timed' ? 'bidirectional' : 'outbound_only', allowedLanTargetsText: (peer.allowedLanTargets || []).join(', ') };
               const isBidir = draft.accessMode === 'bidirectional', isDirect = Boolean(peer.curAddr), excOpen = expandedExceptions[key] ?? Boolean(draft.allowedLanTargetsText.trim());
               return (
-                <div key={key} className="p-3 sm:p-3.5 rounded-xl border border-subtle bg-surface2/80 space-y-3">
+                <div key={key} className="p-3 sm:p-3.5 rounded-xl border border-subtle bg-surface2/80 space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -252,31 +266,71 @@ export const TailscaleMeshPanel: React.FC<{
                         <Badge tone={peer.online ? 'ok' : 'neutral'} dot>{peer.online ? '在线' : '离线'}</Badge>
                         {peer.online && <Badge tone={isDirect ? 'ok' : 'warn'}>{isDirect ? 'P2P 直连' : `中继${!privacyMask && peer.relay ? ` (${peer.relay})` : ''}`}</Badge>}
                       </div>
-                      <div className="text-[11px] font-mono text-secondary flex flex-wrap items-center gap-x-2.5 break-all">
+                      <div className="text-[11px] font-mono text-secondary flex flex-wrap items-center gap-x-2.5 gap-y-1 break-all">
                         <span>{maskFullIP(peer.tailscaleIPs?.[0], privacyMask)}</span>
-                        {peer.primaryRoutes?.length ? <span className="text-primary">对端网段: {privacyMask ? '••••••••' : peer.primaryRoutes.join(', ')}</span> : null}
+                        {peer.primaryRoutes?.length ? (
+                          <span className="inline-flex flex-wrap items-center gap-1.5 text-primary">
+                            <span>对端网段: {privacyMask ? '••••••••' : peer.primaryRoutes.join(', ')}</span>
+                            {!acceptRemoteLAN && (
+                              <span className="text-[10px] font-sans px-1.5 py-0.5 rounded bg-surface1 border border-subtle text-secondary">本机未接入</span>
+                            )}
+                          </span>
+                        ) : null}
                       </div>
                     </div>
                     <Button type="button" size="xs" variant="ghost" disabled={!p2pLiveEnabled || !peer.online || pokingKey === key} onClick={() => onPokePeer(peer)} title="触发 DISCO 瞬时打洞探测并升级 P2P 直连" className="shrink-0" icon={<Zap className="w-3.5 h-3.5" />}>
                       {pokingKey === key ? '打洞中…' : '测直连'}
                     </Button>
                   </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    {[{ mode: 'bidirectional' as const, active: isBidir, style: { backgroundColor: 'var(--accent-soft)', borderColor: 'var(--accent)' }, icon: <Home className="w-3.5 h-3.5 text-emerald-400 shrink-0" />, title: '互通', tag: '· 家庭网络', desc: '两地设备双向直通' },
-                      { mode: 'outbound_only' as const, active: !isBidir, style: { backgroundColor: 'rgba(14,165,233,0.12)', borderColor: 'rgb(56,189,248)' }, icon: <Shield className="w-3.5 h-3.5 text-sky-400 shrink-0" />, title: '单向', tag: '· 公共网络', desc: '只允许本机连过去' }].map((opt) => (
-                      <button key={opt.mode} type="button" onClick={() => onUpdatePeerPolicy(key, { accessMode: opt.mode })} style={opt.active ? opt.style : undefined}
-                        className={`min-h-[58px] p-2.5 rounded-xl border text-left transition-all cursor-pointer active:scale-[0.99] ${opt.active ? '' : 'bg-surface1/60 border-subtle hover:border-strong'}`}>
-                        <div className="flex items-center gap-1.5 text-xs font-semibold text-primary">{opt.icon}<span>{opt.title}</span><span className="text-[10px] font-normal text-secondary">{opt.tag}</span></div>
-                        <div className="text-[10.5px] text-secondary mt-1 leading-snug">{opt.desc}</div>
-                      </button>
-                    ))}
-                  </div>
-                  {isBidir && (
-                    <div className="pt-0.5">
-                      <button type="button" onClick={() => setExpandedExceptions((p) => ({ ...p, [key]: !excOpen }))} className="inline-flex items-center gap-1 text-[11px] text-secondary hover:text-primary py-1 cursor-pointer">
-                        <SlidersHorizontal className="w-3 h-3" /><span>{excOpen ? '收起端口级精确例外' : '例外：仅向该对端开放指定端口/IP（可选）'}</span>
-                      </button>
-                      {excOpen && <input type={privacyMask ? 'password' : 'text'} readOnly={privacyMask} value={draft.allowedLanTargetsText} onChange={(e) => onUpdatePeerPolicy(key, { allowedLanTargetsText: e.target.value })} placeholder={privacyMask ? '••••••••' : '留空跟随左侧范围；也可限定 tcp/192.168.31.10:8090'} className="mt-1.5 w-full h-10 sm:h-8 px-2.5 rounded-lg bg-surface1 border border-subtle text-base sm:text-xs font-mono text-primary focus:outline-none focus:border-strong" />}
+                  {openLocalLAN && (
+                    <div className="pt-2 border-t border-subtle/60 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-[11px] text-secondary shrink-0">入站权限</span>
+                          <div className="inline-flex items-center p-0.5 rounded-lg bg-surface1 border border-subtle">
+                            <button
+                              type="button"
+                              disabled={privacyMask}
+                              title="允许该远端节点下的设备访问本机已开放内网"
+                              onClick={() => !privacyMask && onUpdatePeerPolicy(key, { accessMode: 'bidirectional' })}
+                              style={isBidir ? { backgroundColor: 'var(--accent-soft)', borderColor: 'var(--accent)' } : undefined}
+                              className={`h-7 px-2.5 rounded-md text-[11px] font-medium border transition-colors ${privacyMask ? 'cursor-default' : 'cursor-pointer'} ${isBidir ? 'text-primary' : 'border-transparent text-secondary hover:text-primary'}`}
+                            >
+                              允许互访
+                            </button>
+                            <button
+                              type="button"
+                              disabled={privacyMask}
+                              title="禁止该远端节点反向访问本机内网"
+                              onClick={() => !privacyMask && onUpdatePeerPolicy(key, { accessMode: 'outbound_only' })}
+                              style={!isBidir ? { backgroundColor: 'rgba(14,165,233,0.14)', borderColor: 'rgba(56,189,248,0.65)' } : undefined}
+                              className={`h-7 px-2.5 rounded-md text-[11px] font-medium border transition-colors ${privacyMask ? 'cursor-default' : 'cursor-pointer'} ${!isBidir ? 'text-sky-200' : 'border-transparent text-secondary hover:text-primary'}`}
+                            >
+                              仅限单向
+                            </button>
+                          </div>
+                        </div>
+                        {isBidir && (
+                          <button
+                            type="button"
+                            onClick={() => setExpandedExceptions((p) => ({ ...p, [key]: !excOpen }))}
+                            className="inline-flex items-center gap-1 text-[11px] text-secondary hover:text-primary py-1 cursor-pointer shrink-0"
+                          >
+                            <SlidersHorizontal className="w-3 h-3" />
+                            <span>{excOpen ? '收起例外' : draft.allowedLanTargetsText.trim() ? '端口例外 · 已设' : '端口例外'}</span>
+                          </button>
+                        )}
+                      </div>
+                      {isBidir && excOpen && (
+                        <input
+                          type={privacyMask ? 'password' : 'text'}
+                          readOnly={privacyMask}
+                          value={draft.allowedLanTargetsText}
+                          onChange={(e) => onUpdatePeerPolicy(key, { allowedLanTargetsText: e.target.value })}
+                          placeholder={privacyMask ? '••••••••' : '留空跟随左侧范围；也可限定 tcp/192.168.31.10:8090'}
+                          className="w-full h-10 sm:h-8 px-2.5 rounded-lg bg-surface1 border border-subtle text-base sm:text-xs font-mono text-primary focus:outline-none focus:border-strong"
+                        />
+                      )}
                     </div>
                   )}
                 </div>
@@ -286,13 +340,22 @@ export const TailscaleMeshPanel: React.FC<{
         </div>
         <div className="rounded-xl border border-subtle bg-surface2/50 overflow-hidden">
           <button type="button" onClick={() => setPersonalExpanded((v) => !v)} className="w-full min-h-[44px] px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-surface2 transition-colors cursor-pointer">
-            <div className="flex flex-wrap items-center gap-2 text-xs text-primary min-w-0"><Laptop className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" /><span className="font-medium">📱 个人随身设备（{personalDevices.length} 台）</span><Badge tone="ok">默认直通已允许设备</Badge></div>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-primary min-w-0">
+              <Laptop className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+              <span className="font-medium">📱 个人随身设备（{personalDevices.length} 台）</span>
+              {openLocalLAN ? <Badge tone="ok">可访问已开放内网</Badge> : <Badge tone="neutral">仅访问路由器本机</Badge>}
+            </div>
             {personalExpanded ? <ChevronUp className="w-4 h-4 text-secondary shrink-0" /> : <ChevronDown className="w-4 h-4 text-secondary shrink-0" />}
           </button>
           {personalExpanded && (
             <div className="px-3 pb-2.5 pt-2 border-t border-subtle space-y-1.5 text-[11px]">
-              {!personalDevices.length ? <div className="text-secondary">暂无仅作为随身终端在线的个人设备（手机/电脑登录同账号后自动直通左侧已允许的设备与路由器后台）。</div>
-                : personalDevices.map((dev, i) => (
+              {!personalDevices.length ? (
+                <div className="text-secondary">
+                  {openLocalLAN
+                    ? '暂无仅作为随身终端在线的个人设备（手机/电脑登录同账号后自动直通左侧已允许的设备与路由器后台）。'
+                    : '暂无仅作为随身终端在线的个人设备（手机/电脑登录同账号后可访问路由器本机后台与 SSH）。'}
+                </div>
+              ) : personalDevices.map((dev, i) => (
                   <div key={meshPeerKey(dev)} className="flex flex-wrap items-center justify-between gap-2 py-1 border-b border-subtle/50 last:border-b-0">
                     <div className="flex items-center gap-1.5 min-w-0"><span className={`w-2 h-2 rounded-full ${dev.online ? 'bg-emerald-400' : 'bg-slate-500'}`} /><span className="font-medium text-primary truncate">{privacyMask ? `个人设备 #${i + 1}` : dev.shortName || dev.name || dev.hostName}</span><span className="font-mono text-secondary">{maskFullIP(dev.tailscaleIPs?.[0], privacyMask)}</span></div>
                     <Badge tone="neutral">{dev.online ? (dev.curAddr ? 'P2P 直连' : '在线 · 直通') : '离线 · 直通'}</Badge>

@@ -361,7 +361,7 @@ func (s *Service) compileSavePlan(ov *Overview, state *parsedState, req SaveSegm
 	}
 	cmds := append(slices.Clone(netCmds), buildDHCPCommands(state.DHCP, req)...)
 	cmds = append(cmds, buildWirelessCommands(state.WirelessUCI, ov.Radios, req, existing)...)
-	cmds = append(cmds, buildFirewallCommands(ov, state.Firewall, ov.WANSubnet, req)...)
+	cmds = append(cmds, buildFirewallCommands(ov, state.Firewall, req)...)
 	bypassCIDRs, sideCIDRs := collectSegmentProxyAndSideCIDRs(ov.Segments, req.ID, req, cidr.String())
 	dnsBypassRules := collectOtherSegmentDNSBypassRules(ov.Segments, req.ID)
 	customDNS := effectiveCustomDNS(req.DHCPDNS, req.IPAddr)
@@ -412,7 +412,7 @@ func (s *Service) compileSavePlan(ov *Overview, state *parsedState, req SaveSegm
 	for _, note := range []struct {
 		on   bool
 		text string
-	}{{req.Policy.BlockRouterMgmt, "禁止访问路由器后台"}, {req.Policy.BlockUpstreamLAN && ov.WANSubnet != "", "禁止访问上级主网"}, {req.Policy.AllowFromMainLAN, "允许主网单向控制"}} {
+	}{{req.Policy.BlockRouterMgmt, "禁止访问路由器后台"}, {req.Policy.BlockUpstreamLAN, "禁止访问上级主网、私网与 Tailscale 组网"}, {req.Policy.AllowFromMainLAN, "允许主网单向控制"}} {
 		if note.on {
 			secNotes = append(secNotes, note.text)
 		}

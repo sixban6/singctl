@@ -119,7 +119,7 @@ export const VlanSegmentCard: React.FC<{
 const POLICY_TOGGLES: Array<{ key: keyof VlanSecurityPolicy; title: string; description: string }> = [
   { key: 'allowWan', title: '允许访问外网 (Internet)', description: '关闭后该网段将成为纯离线内网（适合防摄像头偷传云端）' },
   { key: 'blockRouterMgmt', title: '禁止访问路由器管理后台（推荐隔离网开启）', description: '拦截该网段访问路由器的网页后台、SSH 与 SingCtl 面板，防止设备被入侵后提权' },
-  { key: 'blockUpstreamLan', title: '禁止访问家里主网设备（电脑 / NAS）', description: '该网段无法主动探测或访问上级主网与个人电脑，仅保留正常上网能力' },
+  { key: 'blockUpstreamLan', title: '禁止访问家里主网、其他私网与 Tailscale 组网', description: '彻底拦截该网段探测上级主网（电脑 / NAS）、其他内网私网与 Tailscale 异地组网，仅保留正常上网能力' },
   { key: 'allowFromMainLan', title: '允许主网设备单向控制此网', description: '允许主网手机/电脑主动访问此网段设备（例如从主力网控制扫地机），但反向被禁止' },
   { key: 'allowMdns', title: '支持跨网设备发现 (AirPlay / 米家 / mDNS)', description: '放行局域网 UDP 5353 组播发现，方便手机自动找到智能设备' },
 ];

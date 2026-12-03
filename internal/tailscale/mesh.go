@@ -61,10 +61,10 @@ type DiscoverOptions struct {
 	StaticHostIPs                                            map[string]bool
 }
 type SyncLiveMeshOptions struct {
-	BinPath, SubnetsCSV     string
-	AcceptRoutes, IsOpenWrt bool
-	AdvertiseExitNode       *bool
-	Runner                  CmdRunner
+	BinPath, SubnetsCSV                       string
+	AcceptRoutes, SNATSubnetRoutes, IsOpenWrt bool
+	AdvertiseExitNode                         *bool
+	Runner                                    CmdRunner
 }
 
 func DiscoverLocalNetworks(ctx context.Context, opts DiscoverOptions) []LocalNetwork {
@@ -150,7 +150,7 @@ func SyncLiveTailscaleMesh(ctx context.Context, opts SyncLiveMeshOptions) error 
 	bin, subnets := cmp.Or(strings.TrimSpace(opts.BinPath), FindInstalledTailscaleBin(), "tailscale"), strings.TrimSpace(opts.SubnetsCSV)
 	args := []string{"set", "--advertise-routes=" + subnets, fmt.Sprintf("--accept-routes=%t", opts.AcceptRoutes)}
 	if subnets != "" {
-		args = append(args, "--snat-subnet-routes=false")
+		args = append(args, fmt.Sprintf("--snat-subnet-routes=%t", opts.SNATSubnetRoutes))
 	}
 	if opts.IsOpenWrt {
 		args = append(args, "--netfilter-mode=off")

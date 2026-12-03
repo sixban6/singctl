@@ -246,7 +246,7 @@ func writeFile0600Atomic(path string, data []byte, allowDirectFallback bool) err
 var (
 	knownYAMLKeys = []string{
 		"low_memory", "subs", "name", "url", "skip_tls_verify", "remove-emoji", "include", "exclude", "rename", "match", "replace",
-		"github", "mirror_url", "hy2", "up", "down", "tailscale", "auth_key", "use_build", constant.TailscaleSubnets,
+		"github", "mirror_url", "hy2", "up", "down", "tailscale", "auth_key", "use_build", constant.TailscaleSubnets, "snat_subnet_routes", "accept_routes",
 		"p2p_assist", "role_mode", "local_rules", "cidr", "scope", "jit_window_sec", "cooldown_sec", "payload_filter", "downstream_assist", "sandbox_ujail", "listen_port", "peers", "id", "tailscale_ip", "jit_enabled", "access_mode", "bidirectional_until", "allowed_lan_targets",
 		"server", "node_tag", "sb_domain", "node_domain", "hy2_port", "vless_port", "substore_domain", "server_ip", "cf_dns_key", "sni", "cors_allowed_origins",
 		"web_terminal", "mtls_ca", "ssh_tunnel_port", "ssh_tunnel_path", "ssh_port", "web_admin", "enabled", "port", "path", "username", "password", "password_pending_ack",
@@ -488,6 +488,7 @@ func (c *Config) Clone() *Config {
 	out.DNS.Enabled, out.DNS.Upstreams, out.DNS.Whitelist = cloneBoolPtr(c.DNS.Enabled), slices.Clone(c.DNS.Upstreams), slices.Clone(c.DNS.Whitelist)
 	out.DNS.Rewrites, out.DNS.DisabledAdRuleSets, out.DNS.SmartDNSFilters = slices.Clone(c.DNS.Rewrites), slices.Clone(c.DNS.DisabledAdRuleSets), slices.Clone(c.DNS.SmartDNSFilters)
 	out.DNS.BypassGuard = c.DNS.BypassGuard.Clone()
+	out.Tailscale.SNATSubnetRoutes, out.Tailscale.AcceptRoutes = cloneBoolPtr(c.Tailscale.SNATSubnetRoutes), cloneBoolPtr(c.Tailscale.AcceptRoutes)
 	out.Tailscale.P2PAssist.PayloadFilter, out.Tailscale.P2PAssist.DownstreamAssist = cloneBoolPtr(c.Tailscale.P2PAssist.PayloadFilter), cloneBoolPtr(c.Tailscale.P2PAssist.DownstreamAssist)
 	out.Tailscale.P2PAssist.LocalRules = cloneSliceWith(c.Tailscale.P2PAssist.LocalRules, func(r TailscaleLocalSubnetRule) TailscaleLocalSubnetRule {
 		r.Devices = slices.Clone(r.Devices)

@@ -30,9 +30,26 @@ function buildDraftFromMesh(mesh: TailscaleMeshTopologyResponse) {
     peers[k] = { id: p.id || '', name: p.shortName || p.name || p.hostName || k, tailscaleIP: p.tailscaleIPs?.[0] || '', jitEnabled: p.configured ? Boolean(p.jitEnabled) : true, accessMode: isBidir ? 'bidirectional' : 'outbound_only', allowedLanTargetsText: (p.allowedLanTargets || []).join(', ') };
   }
   const p2pCfg = mesh.p2p?.config;
+  const gwMode = (mesh.gatewayMode || mesh.gatewayRole || '').toLowerCase();
+  const recommendedSnat = typeof mesh.recommendedSnat === 'boolean' ? mesh.recommendedSnat : gwMode === 'side';
+  const snatSubnetRoutes = typeof mesh.snatSubnetRoutes === 'boolean'
+    ? mesh.snatSubnetRoutes
+    : typeof mesh.snatSubnetRoutesConfigured === 'boolean'
+      ? mesh.snatSubnetRoutesConfigured
+      : recommendedSnat;
+  const rawMode = normalizeTSMode(mesh.roleMode || mesh.tailscaleStatus?.mode || (mesh.tailscaleStatus?.running ? 'client' : 'router'));
+  const acceptRemoteLAN = typeof mesh.acceptRoutes === 'boolean'
+    ? mesh.acceptRoutes
+    : typeof mesh.acceptRoutesConfigured === 'boolean'
+      ? mesh.acceptRoutesConfigured
+      : typeof mesh.tailscaleStatus?.acceptRoutes === 'boolean'
+        ? mesh.tailscaleStatus.acceptRoutes
+        : false;
   return {
-    mode: normalizeTSMode(mesh.roleMode || mesh.tailscaleStatus?.mode || (mesh.tailscaleStatus?.running ? 'client' : 'router')),
-    subnetDrafts, custom, peers,
+    openLocalLAN: rawMode === 'router' || rawMode === 'gateway',
+    advertiseExitNode: rawMode === 'exit' || rawMode === 'gateway',
+    acceptRemoteLAN,
+    subnetDrafts, custom, peers, snatSubnetRoutes,
     jitWindowSec: p2pCfg?.jit_window_sec && p2pCfg.jit_window_sec > 0 ? p2pCfg.jit_window_sec : 5,
     cooldownSec: p2pCfg?.cooldown_sec && p2pCfg.cooldown_sec > 0 ? p2pCfg.cooldown_sec : 300,
     sandboxUjail: mesh.p2p?.ujailAvailable ? (!p2pCfg?.enabled ? true : Boolean(p2pCfg?.sandbox_ujail)) : false,
@@ -46,14 +63,22 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
   const { data: mesh, loading: meshLoading, setData: setMeshData, refetch: refetchMesh } = useCachedQuery<TailscaleMeshTopologyResponse>(
     TAILSCALE_MESH_CACHE_KEY, () => clientApi.getTailscaleMesh(),
   );
-  const ts = mesh?.tailscaleStatus || status?.tailscale, tsCfg = mesh?.config, gatewayRole = mesh?.gatewayRole || status?.gateway?.mode || 'main';
+  const ts = mesh?.tailscaleStatus || status?.tailscale, tsCfg = mesh?.config;
+  const gatewayRole = (mesh?.gatewayMode || mesh?.gatewayRole || status?.gateway?.mode || 'main').toLowerCase();
+  const recommendedSnat = typeof mesh?.recommendedSnat === 'boolean' ? mesh.recommendedSnat : gatewayRole === 'side';
+  const initMode = normalizeTSMode(mesh?.roleMode || ts?.mode || 'router');
   const dirtyRef = useRef(false);
   const [hasDraftChanges, setHasDraftChanges] = useState(false);
   const [pokingKey, setPokingKey] = useState('');
-  const [mode, setMode] = useState<string>(() => normalizeTSMode(mesh?.roleMode || ts?.mode || 'router'));
+  const [openLocalLAN, setOpenLocalLAN] = useState<boolean>(() => initMode === 'router' || initMode === 'gateway');
+  const [advertiseExitNode, setAdvertiseExitNode] = useState<boolean>(() => initMode === 'exit' || initMode === 'gateway');
+  const [acceptRemoteLAN, setAcceptRemoteLAN] = useState<boolean>(() => (typeof mesh?.acceptRoutes === 'boolean' ? mesh.acceptRoutes : Boolean(ts?.acceptRoutes)));
   const [subnetDrafts, setSubnetDrafts] = useState<Record<string, LocalSubnetDraft>>({});
   const [customSubnets, setCustomSubnets] = useState<string[]>([]);
   const [peerDrafts, setPeerDrafts] = useState<Record<string, PeerPolicyDraft>>({});
+  const [snatSubnetRoutes, setSnatSubnetRoutes] = useState<boolean>(() => (typeof mesh?.snatSubnetRoutes === 'boolean' ? mesh.snatSubnetRoutes : recommendedSnat));
+  const [snatTouched, setSnatTouched] = useState(false);
+  const [acceptTouched, setAcceptTouched] = useState(false);
   const [jitWindowSec, setJitWindowSec] = useState(5);
   const [cooldownSec, setCooldownSec] = useState(300);
   const [sandboxUjail, setSandboxUjail] = useState(false);
@@ -65,9 +90,17 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
   const [upgradeDrawerOpen, setUpgradeDrawerOpen] = useState(false);
   const [newWebPassword, setNewWebPassword] = useState('');
 
+  const mode = openLocalLAN && advertiseExitNode ? 'gateway'
+    : openLocalLAN ? 'router'
+    : advertiseExitNode ? 'exit'
+    : 'client';
+
   const applyMeshHydration = useCallback((m: TailscaleMeshTopologyResponse) => {
     const d = buildDraftFromMesh(m);
-    setMode(d.mode); setSubnetDrafts(d.subnetDrafts); setCustomSubnets(d.custom); setPeerDrafts(d.peers);
+    setOpenLocalLAN(d.openLocalLAN); setAdvertiseExitNode(d.advertiseExitNode); setAcceptRemoteLAN(d.acceptRemoteLAN);
+    setSubnetDrafts(d.subnetDrafts); setCustomSubnets(d.custom); setPeerDrafts(d.peers);
+    setSnatSubnetRoutes(d.snatSubnetRoutes);
+    setSnatTouched(false); setAcceptTouched(false);
     setJitWindowSec(d.jitWindowSec); setCooldownSec(d.cooldownSec); setSandboxUjail(d.sandboxUjail); setDownstreamAssist(d.downstreamAssist);
     dirtyRef.current = false; setHasDraftChanges(false);
   }, []);
@@ -87,7 +120,7 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
 
   const collectSavePayload = () => {
     const orderedSubnets: string[] = [], localRules: TailscaleLocalSubnetRuleDTO[] = [];
-    if (mode === 'router' || mode === 'gateway') {
+    if (openLocalLAN) {
       const seen = new Set<string>();
       for (const cidr of [...(mesh?.localNetworks || []).map((n) => n.cidr), ...customSubnets]) {
         if (seen.has(cidr) || !subnetDrafts[cidr]?.selected) continue;
@@ -99,8 +132,12 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
       id: d.id || undefined, name: d.name, tailscale_ip: d.tailscaleIP || undefined, jit_enabled: d.jitEnabled,
       access_mode: d.accessMode, allowed_lan_targets: d.allowedLanTargetsText.split(/[,，\n]+/).map((s) => s.trim()).filter(Boolean),
     }));
+    const includeSnat = snatTouched || mesh?.snatSubnetRoutesConfigured != null;
+    const includeAccept = acceptTouched || mesh?.acceptRoutesConfigured != null || (!openLocalLAN && !advertiseExitNode && !acceptRemoteLAN);
     return {
       mode, subnets: orderedSubnets, local_rules: localRules, peers: peersPayload,
+      ...(includeSnat ? { snat_subnet_routes: snatSubnetRoutes } : {}),
+      ...(includeAccept ? { accept_routes: acceptRemoteLAN } : {}),
       jit_window_sec: Math.min(10, Math.max(3, Number(jitWindowSec) || 5)),
       cooldown_sec: Math.min(3600, Math.max(30, Number(cooldownSec) || 300)),
       sandbox_ujail: Boolean(mesh?.p2p?.ujailAvailable && sandboxUjail), downstream_assist: downstreamAssist,
@@ -118,7 +155,10 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
   };
 
   const handleStartWithAutoSave = async () => {
-    if (privacyMask) return onAction('ts-start', { mode, acceptRoutes: true });
+    const startAcceptRoutes = acceptTouched || mesh?.acceptRoutesConfigured != null || (!openLocalLAN && !advertiseExitNode && !acceptRemoteLAN)
+      ? acceptRemoteLAN
+      : true;
+    if (privacyMask) return onAction('ts-start', { mode, acceptRoutes: startAcceptRoutes });
     try {
       const payload = collectSavePayload();
       if (authKeyInput.trim() || clearAuthKey) {
@@ -127,7 +167,7 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
       }
       if (hasDraftChanges || authKeyInput.trim()) await clientApi.saveTailscaleMesh(payload);
     } catch (err) { return error((err as Error)?.message || '启动前保存配置失败'); }
-    onAction('ts-start', { mode, acceptRoutes: true });
+    onAction('ts-start', { mode, acceptRoutes: startAcceptRoutes });
   };
 
   const handlePokePeer = async (peer: TailscaleP2PPeerView) => {
@@ -166,11 +206,15 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
         </SectionCard>
       ) : (
         <>
-          <TailscaleRoleAuthCard ts={ts} tsCfg={tsCfg} p2p={mesh?.p2p} lanShieldActive={mesh?.lanShieldActive} mode={mode} busy={busy} meshLoading={meshLoading}
+          <TailscaleRoleAuthCard ts={ts} tsCfg={tsCfg} p2p={mesh?.p2p} lanShieldActive={mesh?.lanShieldActive}
+            openLocalLAN={openLocalLAN} acceptRemoteLAN={acceptRemoteLAN} advertiseExitNode={advertiseExitNode}
+            liveAcceptRemoteLAN={typeof mesh?.acceptRoutes === 'boolean' ? mesh.acceptRoutes : acceptRemoteLAN}
+            snatSubnetRoutes={snatSubnetRoutes} recommendedSnat={recommendedSnat}
+            busy={busy} meshLoading={meshLoading}
             privacyMask={privacyMask} isAuthOpen={isAuthOpen} authKeyInput={authKeyInput} clearAuthKey={clearAuthKey} savingAuthKey={isKeyBusy('saveAuth')}
-            onSelectRole={(nextRole) => {
-              markDirty(); setMode(nextRole);
-              if (nextRole === 'router' || nextRole === 'gateway') {
+            onToggleOpenLocalLAN={(next) => {
+              markDirty(); setOpenLocalLAN(next);
+              if (next) {
                 setSubnetDrafts((prev) => {
                   if (Object.values(prev).some((s) => s.selected)) return prev;
                   const first = mesh?.localNetworks?.[0]?.cidr || customSubnets[0];
@@ -178,6 +222,10 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
                 });
               }
             }}
+            onToggleAcceptRemoteLAN={(next) => { markDirty(); setAcceptRemoteLAN(next); setAcceptTouched(true); }}
+            onToggleAdvertiseExitNode={(next) => { markDirty(); setAdvertiseExitNode(next); }}
+            onSnatSubnetRoutesChange={(enabled) => { markDirty(); setSnatTouched(true); setSnatSubnetRoutes(enabled); }}
+            onResetSnatDefault={() => { markDirty(); setSnatSubnetRoutes(recommendedSnat); setSnatTouched(mesh?.snatSubnetRoutesConfigured != null); }}
             onToggleAuthOpen={() => setAuthExpanded(!isAuthOpen)} onAuthKeyInputChange={setAuthKeyInput}
             onClearAuthKeyChange={(c) => { setClearAuthKey(c); if (c) setAuthKeyInput(''); }}
             onSaveAuthKey={handleSaveAuthKey} onStartWithAutoSave={() => void handleStartWithAutoSave()}
@@ -193,12 +241,16 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
           )}
 
           {gatewayRole === 'side' && (
-            <InfoBanner tone="accent" icon={<Info className="w-4 h-4 text-sky-300" />} title="旁路由无需重复开启 Tailscale">
-              主路由开启即可覆盖全屋局域网；若仍需在本机启动，SingCtl 内核双通护盾（5260/5265）会自动防止局域网访问失联。
+            <InfoBanner tone={openLocalLAN ? (snatSubnetRoutes ? 'accent' : 'warn') : 'accent'} icon={<Info className="w-4 h-4 text-sky-300" />} title="旁路由模式">
+              {openLocalLAN
+                ? (snatSubnetRoutes
+                  ? '已自动开启旁路由回程兼容与防锁死护盾，无需在主路由配置静态路由。'
+                  : '已在高级选项中关闭旁路由回程 SNAT；若远端访问内网丢包可随时恢复默认。')
+                : '主路由开启即可覆盖全屋；若改由本机开放内网，开启「开放本机内网」将自动开启回程兼容。'}
             </InfoBanner>
           )}
 
-          {hasAnyBidirectionalPeer && mesh && !mesh.webPasswordConfigured && (
+          {openLocalLAN && hasAnyBidirectionalPeer && mesh && !mesh.webPasswordConfigured && (
             <form onSubmit={(e) => {
               e.preventDefault();
               if (newWebPassword.length < 6) return error('WebUI 访问口令至少需要 6 位字符');
@@ -209,7 +261,7 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
             }} className="p-3.5 rounded-2xl border border-amber-500/35 bg-amber-500/10 text-xs text-amber-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div className="flex items-start gap-2.5">
                 <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
-                <div><div className="font-semibold text-white">安全提醒：建议为 WebUI 启用访问口令</div><div className="text-amber-200/90 mt-0.5 leading-relaxed">已开启「互通（家庭网络）」，设置 6 位以上口令可避免对端设备免密误改路由器配置。</div></div>
+                <div><div className="font-semibold text-white">安全提醒：建议为 WebUI 启用访问口令</div><div className="text-amber-200/90 mt-0.5 leading-relaxed">已开启远端「允许互访」，设置 6 位以上口令可避免对端设备免密误改路由器配置。</div></div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <input type="password" autoComplete="new-password" value={newWebPassword} onChange={(e) => setNewWebPassword(e.target.value)} placeholder="输入 6 位以上口令" className="flex-1 sm:w-48 h-10 sm:h-8 px-3 rounded-lg bg-surface1 border border-amber-400/40 text-base sm:text-xs text-primary" />
@@ -218,24 +270,21 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
             </form>
           )}
 
-          <TailscaleMeshPanel mode={mode} localNetworks={mesh?.localNetworks || []} customSubnets={customSubnets} subnetDrafts={subnetDrafts}
+          <TailscaleMeshPanel openLocalLAN={openLocalLAN} acceptRemoteLAN={acceptRemoteLAN}
+            snatSubnetRoutes={snatSubnetRoutes} recommendedSnat={recommendedSnat}
+            localNetworks={mesh?.localNetworks || []} customSubnets={customSubnets} subnetDrafts={subnetDrafts}
             gatewayPeers={mesh?.gatewayPeers || []} personalDevices={mesh?.personalDevices || []} peerDrafts={peerDrafts}
             tsStatus={ts} p2pLiveEnabled={Boolean(mesh?.p2p?.config?.enabled)} pokingKey={pokingKey} privacyMask={privacyMask}
             onToggleSubnet={(cidr) => {
+              if (!openLocalLAN) return;
               markDirty();
-              setSubnetDrafts((prev) => {
-                const cur = prev[cidr] || { cidr, selected: false, scope: 'all' as TailscaleSubnetScope, devices: new Set<string>() };
-                const nextSel = !cur.selected, next = { ...prev, [cidr]: { ...cur, selected: nextSel } };
-                const count = Object.values(next).filter((s) => s.selected).length;
-                if (nextSel && (mode === 'client' || mode === 'exit')) setMode(mode === 'exit' ? 'gateway' : 'router');
-                else if (!nextSel && count === 0 && (mode === 'router' || mode === 'gateway')) setMode(mode === 'gateway' ? 'exit' : 'client');
-                return next;
-              });
+              const cur = subnetDrafts[cidr] || { cidr, selected: false, scope: 'all' as TailscaleSubnetScope, devices: new Set<string>() };
+              setSubnetDrafts({ ...subnetDrafts, [cidr]: { ...cur, selected: !cur.selected } });
             }}
             onAddCustomSubnet={(cidr) => {
+              if (!openLocalLAN) return;
               markDirty(); setCustomSubnets((p) => (p.includes(cidr) ? p : [...p, cidr]));
               setSubnetDrafts((p) => ({ ...p, [cidr]: { cidr, selected: true, scope: 'all', devices: new Set<string>() } }));
-              if (mode === 'client' || mode === 'exit') setMode(mode === 'exit' ? 'gateway' : 'router');
             }}
             onRemoveCustomSubnet={(cidr) => { markDirty(); setCustomSubnets((p) => p.filter((c) => c !== cidr)); setSubnetDrafts((p) => { const c = { ...p }; delete c[cidr]; return c; }); }}
             onChangeScope={(cidr, scope) => mutateSubnet(cidr, (c) => ({ ...c, scope }))}
@@ -244,8 +293,8 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
             onUpdatePeerPolicy={(k, patch) => { markDirty(); setPeerDrafts((p) => (p[k] ? { ...p, [k]: { ...p[k], ...patch } } : p)); }}
             onPokePeer={(p) => void handlePokePeer(p)} />
 
-          <TailscaleAdvancedDrawer p2pReport={mesh?.p2p} privacyMask={privacyMask} jitWindowSec={jitWindowSec} cooldownSec={cooldownSec}
-            sandboxUjail={sandboxUjail} downstreamAssist={downstreamAssist}
+          <TailscaleAdvancedDrawer p2pReport={mesh?.p2p} privacyMask={privacyMask}
+            jitWindowSec={jitWindowSec} cooldownSec={cooldownSec} sandboxUjail={sandboxUjail} downstreamAssist={downstreamAssist}
             onJitWindowChange={(v) => { markDirty(); setJitWindowSec(v); }} onCooldownChange={(v) => { markDirty(); setCooldownSec(v); }}
             onSandboxUjailChange={(v) => { markDirty(); setSandboxUjail(v); }} onDownstreamAssistChange={(v) => { markDirty(); setDownstreamAssist(v); }} />
 

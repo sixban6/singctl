@@ -398,6 +398,11 @@ func reconcileMainRouterVLANState(ctx context.Context, cfg *config.Config) {
 	if sideSpec.SideRouterIP != "" {
 		_ = vlan.ApplyRuntimeSideRoutes(ctx, sideSpec, nil)
 	}
+	if upgraded, err := vlan.ReconcileManagedIsolationRules(ctx, vlan.IsolationReconcileDeps{}); err != nil {
+		logger.Warn("[VLAN-Isolation] 自动升级既有托管隔离规则失败: %v", err)
+	} else if len(upgraded) > 0 {
+		logger.Info("[VLAN-Isolation] 已自动无感升级既有隔离网段规则至全私网+Tailscale (fw3/fw4 兼容): %s", strings.Join(upgraded, ", "))
+	}
 }
 
 const (

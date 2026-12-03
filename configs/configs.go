@@ -56,6 +56,8 @@ tailscale:                                      # (可选) Tailscale 部署配�
   auth_key: ""                                  # (可选) Tailscale 授权密钥。默认是: ""
   subnets: ""                                   # (可选) 配置通告的子网，默认为空，程序会自动获取
   use_build: false                              # (可选) 是否使用singbox内置的TailScale。默认：false, 不启用
+  # snat_subnet_routes: false                   # (可选) 子网回程 SNAT 伪装。留空自动按网关模式决定：旁路由(side)默认 true，主路由(main)默认 false
+  # accept_routes: false                        # (可选) 是否接收其他 Tailscale 节点通告的远端路由（--accept-routes）；纯应急 client 节点可显式设为 false
 
 watchdog:                                      # (可选) 看门狗守护进程配置 (singctl dm)
   interval: 180                                 # 检查间隔(秒), 默认 180

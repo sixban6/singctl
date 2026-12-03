@@ -167,6 +167,13 @@ func parseUCIValueTokens(rhs string) []string {
 	}
 	return tokens
 }
+const isolatedPrivateIPv6CIDR = "fc00::/7"
+
+var (
+	isolatedPrivateIPv4CIDRs = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"}
+	tailscaleCGNATPrefix     = netip.MustParsePrefix("100.64.0.0/10")
+)
+
 func quoteUCI(val string) string {
 	return "'" + strings.ReplaceAll(strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(val), "'", `'\''`) + "'"
 }
@@ -177,6 +184,13 @@ func uciSetCmds(pkg, ref, secType string, kvs ...string) []string {
 	}
 	for i := 0; i+1 < len(kvs); i += 2 {
 		cmds = append(cmds, fmt.Sprintf("set %s.%s.%s=%s", pkg, ref, kvs[i], quoteUCI(kvs[i+1])))
+	}
+	return cmds
+}
+func uciAddListCmds(pkg, ref, key string, vals []string) []string {
+	cmds := make([]string, 0, len(vals))
+	for _, v := range vals {
+		cmds = append(cmds, fmt.Sprintf("add_list %s.%s.%s=%s", pkg, ref, key, quoteUCI(v)))
 	}
 	return cmds
 }
@@ -526,7 +540,33 @@ func buildDeleteWirelessCommands(wUCI *UCIConfig, segID string) []string {
 	}
 	return cmds
 }
-func buildFirewallCommands(ov *Overview, fwUCI *UCIConfig, wanSubnet string, req SaveSegmentRequest) []string {
+func buildUpstreamIsolationCommands(fwUCI *UCIConfig, zoneName, segID string, enabled bool) []string {
+	refV4, refV6 := "singctl_block_up_"+segID, "singctl_block_up6_"+segID
+	var cmds []string
+	for _, ref := range []string{refV4, refV6} {
+		if fwUCI == nil {
+			if !enabled {
+				cmds = append(cmds, "delete firewall."+ref)
+			}
+			continue
+		}
+		if fwUCI.ByName(ref) != nil {
+			cmds = append(cmds, "delete firewall."+ref)
+		}
+	}
+	if !enabled {
+		return cmds
+	}
+	cmds = append(cmds, uciSetCmds("firewall", refV4, "rule",
+		"name", "SingCtl-Block-Upstream-"+segID, "src", zoneName, "dest", "wan",
+		"family", "ipv4", "proto", "all", "target", "REJECT")...)
+	cmds = append(cmds, uciAddListCmds("firewall", refV4, "dest_ip", isolatedPrivateIPv4CIDRs)...)
+	cmds = append(cmds, uciSetCmds("firewall", refV6, "rule",
+		"name", "SingCtl-Block-Upstream6-"+segID, "src", zoneName, "dest", "wan",
+		"family", "ipv6", "dest_ip", isolatedPrivateIPv6CIDR, "proto", "all", "target", "REJECT")...)
+	return cmds
+}
+func buildFirewallCommands(ov *Overview, fwUCI *UCIConfig, req SaveSegmentRequest) []string {
 	zoneName, zoneRef := req.ID, "singctl_zone_"+req.ID
 	if z := fwUCI.FindByType("zone", func(s *UCISection) bool {
 		return s.Opt("name") == zoneName || slices.Contains(s.List("network"), req.ID)
@@ -558,7 +598,7 @@ func buildFirewallCommands(ov *Overview, fwUCI *UCIConfig, wanSubnet string, req
 		}
 	}
 	cmds = append(cmds, dnsCmds...)
-	toggleRule(req.Policy.BlockUpstreamLAN && wanSubnet != "", "singctl_block_up_"+req.ID, "name", "SingCtl-Block-Upstream-"+req.ID, "src", zoneName, "dest", "wan", "dest_ip", wanSubnet, "proto", "all", "target", "REJECT")
+	cmds = append(cmds, buildUpstreamIsolationCommands(fwUCI, zoneName, req.ID, req.Policy.BlockUpstreamLAN)...)
 	for i, srcIP := range req.Policy.TrustedSourceIPs {
 		if s := strings.TrimSpace(srcIP); s != "" {
 			cmds = append(cmds, uciSetCmds("firewall", fmt.Sprintf("singctl_allow_trust_%s_%d", req.ID, i), "rule",
@@ -600,7 +640,7 @@ func buildDeleteFirewallCommands(fwUCI *UCIConfig, segID string) []string {
 	}
 	prefixes := []string{
 		"singctl_zone_" + segID, "singctl_fwd_wan_" + segID, "singctl_fwd_main_" + segID, "singctl_fwd_" + segID + "_",
-		"singctl_block_mgmt_" + segID, "singctl_block_up_" + segID, "singctl_allow_trust_" + segID + "_",
+		"singctl_block_mgmt_" + segID, "singctl_block_up_" + segID, "singctl_block_up6_" + segID, "singctl_allow_trust_" + segID + "_",
 		"singctl_allow_dns_" + segID + "_", "singctl_allow_mdns_" + segID, "singctl_side_iso_" + segID, "singctl_side_fwd_" + segID,
 	}
 	var cmds []string
@@ -704,6 +744,40 @@ func parseSegmentDHCP(dUCI *UCIConfig, segID string) (start, limit int, lease st
 	}
 	return
 }
+func isPrivateOrTailscalePrefix(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if slices.Contains(isolatedPrivateIPv4CIDRs, s) || strings.EqualFold(s, isolatedPrivateIPv6CIDR) {
+		return true
+	}
+	var addr netip.Addr
+	if pfx, err := netip.ParsePrefix(s); err == nil {
+		addr = pfx.Addr().Unmap()
+	} else if a, err := netip.ParseAddr(s); err == nil {
+		addr = a.Unmap()
+	} else {
+		return false
+	}
+	return addr.IsPrivate() || tailscaleCGNATPrefix.Contains(addr)
+}
+func isUpstreamIsolationRule(r *UCISection, segID, wanSubnet string) bool {
+	if r == nil {
+		return false
+	}
+	if r.Name == "singctl_block_up_"+segID || r.Name == "singctl_block_up6_"+segID {
+		return true
+	}
+	destIPs := r.List("dest_ip")
+	if len(destIPs) == 0 {
+		return false
+	}
+	if wanSubnet != "" && slices.Contains(destIPs, wanSubnet) {
+		return true
+	}
+	return slices.ContainsFunc(destIPs, isPrivateOrTailscalePrefix)
+}
 func parseSegmentFirewallPolicy(fwUCI *UCIConfig, segID, wanSubnet string) SecurityPolicy {
 	pol := SecurityPolicy{AllowWAN: segID == "lan"}
 	if fwUCI == nil {
@@ -726,7 +800,7 @@ func parseSegmentFirewallPolicy(fwUCI *UCIConfig, segID, wanSubnet string) Secur
 			if dst == "" && (strings.Contains(destPort, "22") || strings.Contains(destPort, "80") || strings.Contains(destPort, "8090")) {
 				pol.BlockRouterMgmt = true
 			}
-			if dst == "wan" && r.Opt("dest_ip") != "" && (wanSubnet == "" || r.Opt("dest_ip") == wanSubnet) {
+			if dst == "wan" && isUpstreamIsolationRule(r, segID, wanSubnet) {
 				pol.BlockUpstreamLAN = true
 			}
 		}
@@ -765,7 +839,7 @@ func buildRelationBadges(seg Segment) []RelationBadge {
 		}
 	}
 	add(seg.ProxyMode == ProxyModeSideRouter, "accent", "旁路由分流")
-	add(seg.Policy.BlockUpstreamLAN, "danger", "已隔离主网")
+	add(seg.Policy.BlockUpstreamLAN, "danger", "已隔离私网与组网")
 	add(seg.Policy.BlockRouterMgmt, "danger", "禁止访问路由后台")
 	add(seg.Policy.AllowFromMainLAN || len(seg.Policy.TrustedSourceIPs) > 0, "ok", "主网可单向控制")
 	for _, dst := range seg.Policy.AllowForwardTo {

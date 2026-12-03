@@ -270,6 +270,14 @@ func migrateTailscaleStage(mc *MigrationContext) {
 	}
 	ts := &mc.oldCfg.Tailscale
 	mc.copyStringsIf(oldTS, "tailscale", []migKV{{"auth_key", ts.AuthKey}, {"subnets", ts.Subnets}, {"use_build", strconv.FormatBool(ts.UseBuild)}}, false)
+	for _, bv := range []struct {
+		key string
+		val *bool
+	}{{"snat_subnet_routes", ts.SNATSubnetRoutes}, {"accept_routes", ts.AcceptRoutes}} {
+		if bv.val != nil && hasYAMLKey(oldTS, bv.key) {
+			mc.SetOrAddField("tailscale", bv.key, strconv.FormatBool(*bv.val))
+		}
+	}
 	if hasYAMLKey(oldTS, "p2p_assist") && !ts.P2PAssist.IsZero() {
 		mc.setOrAddMapping("tailscale", "p2p_assist", ts.P2PAssist)
 	}

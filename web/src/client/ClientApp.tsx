@@ -49,6 +49,7 @@ const ClientShell: React.FC = () => {
   }, { initialData: initialStatusSnap, pollMs: safeCommitFastPoll ? 3000 : 12000 });
 
   useEffect(() => { setSafeCommitFastPoll(Boolean(status?.safeCommit?.active)); }, [status?.safeCommit?.active]);
+  const handleRefreshStatus = useCallback(() => void refreshStatus(true), [refreshStatus]);
   const handleInjectSafeCommit = useCallback((sc: SafeCommitStatusReport) => { setSafeCommitFastPoll(Boolean(sc.active)); setStatus((p) => (p ? { ...p, safeCommit: sc } : p)); void refreshStatus(true); }, [setStatus, refreshStatus]);
 
   const [visitedTabs, setVisitedTabs] = useState<Set<ClientTab>>(() => new Set([tab]));
@@ -106,18 +107,18 @@ const ClientShell: React.FC = () => {
             {status?.authEnabled && <button type="button" onClick={() => void handleLogout()} title="退出登录" className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 text-rose-300 text-xs font-medium transition-all cursor-pointer"><LogOut className="w-3.5 h-3.5" /><span className="hidden sm:inline">退出</span></button>}
           </div>
         }
-        stickyBanner={<SafeCommitBanner safeCommit={status?.safeCommit} onRefreshStatus={() => void refreshStatus(true)} />}
+        stickyBanner={<SafeCommitBanner safeCommit={status?.safeCommit} onRefreshStatus={handleRefreshStatus} />}
         banner={<ClientTopbarBanners status={status} busy={busy} tsSwapBanner={tsSwapBanner} restartingBanner={restartingBanner} restartTimedOut={runner.restartTimedOut} onRepollTailscale={() => void runner.pollTailscaleUpgrade(false)} onDismissTsBanner={() => runner.setTsSwapBanner(null)} onReloadPage={runner.reloadWithCacheBust} onRestartDaemon={() => runner.requestAction('dm-restart')} />}
         extraCommandItems={extraCommands}>
         <ErrorBoundary resetKey={`${tab}:${sub || ''}`} onNavigateHome={() => navigate('dash')}>
           {tab === 'dash' && <DashPage status={status ?? null} statusLoading={statusLoading} statusError={statusError} busy={busy} onAction={runner.requestAction} onNavigate={navigateSafe} onRefreshStatus={() => void refreshStatus(false)} />}
-          {tab === 'sb' && <React.Suspense fallback={<CardSkeleton rows={4} />}><SingBoxPage status={status ?? null} busy={busy} initialSub={sub} onSubChange={(n) => navigate('sb', n === 'routing' ? undefined : n)} onAction={runner.requestAction} onNavigate={navigateSafe} onRefreshStatus={() => void refreshStatus(true)} /></React.Suspense>}
-          {visitedTabs.has('dns') && <div className={tab === 'dns' ? 'block' : 'hidden'} aria-hidden={tab !== 'dns'}><React.Suspense fallback={<CardSkeleton rows={4} />}><AdGuardPage active={tab === 'dns'} status={status ?? null} busy={busy} onAction={runner.requestAction} onRefreshStatus={() => void refreshStatus(true)} /></React.Suspense></div>}
-          {visitedTabs.has('audit') && <div className={tab === 'audit' ? 'block' : 'hidden'} aria-hidden={tab !== 'audit'}><React.Suspense fallback={<CardSkeleton rows={4} />}><AuditPage active={tab === 'audit'} status={status ?? null} onRefreshStatus={() => void refreshStatus(true)} /></React.Suspense></div>}
-          {tab === 'dm' && <React.Suspense fallback={<CardSkeleton rows={4} />}><WatchdogPage busy={busy} onAction={runner.requestAction} onRefreshStatus={() => void refreshStatus(true)} onOpenEventsLog={() => navigate('logs', 'events')} /></React.Suspense>}
-          {tab === 'net' && <React.Suspense fallback={<CardSkeleton rows={4} />}><NetworkHubPage status={status ?? null} busy={busy || Boolean(tsSwapBanner?.active)} initialSub={sub} onSubChange={(n) => navigate('net', n === 'gw' ? undefined : n)} onAction={runner.requestAction} onNavigate={navigateSafe} onRefreshStatus={() => void refreshStatus(true)} onSafeCommitUpdated={handleInjectSafeCommit} /></React.Suspense>}
+          {tab === 'sb' && <React.Suspense fallback={<CardSkeleton rows={4} />}><SingBoxPage status={status ?? null} busy={busy} initialSub={sub} onSubChange={(n) => navigate('sb', n === 'routing' ? undefined : n)} onAction={runner.requestAction} onNavigate={navigateSafe} onRefreshStatus={handleRefreshStatus} /></React.Suspense>}
+          {visitedTabs.has('dns') && <div className={tab === 'dns' ? 'block' : 'hidden'} aria-hidden={tab !== 'dns'}><React.Suspense fallback={<CardSkeleton rows={4} />}><AdGuardPage active={tab === 'dns'} status={status ?? null} busy={busy} onAction={runner.requestAction} onRefreshStatus={handleRefreshStatus} /></React.Suspense></div>}
+          {visitedTabs.has('audit') && <div className={tab === 'audit' ? 'block' : 'hidden'} aria-hidden={tab !== 'audit'}><React.Suspense fallback={<CardSkeleton rows={4} />}><AuditPage active={tab === 'audit'} status={status ?? null} onRefreshStatus={handleRefreshStatus} /></React.Suspense></div>}
+          {tab === 'dm' && <React.Suspense fallback={<CardSkeleton rows={4} />}><WatchdogPage busy={busy} onAction={runner.requestAction} onRefreshStatus={handleRefreshStatus} onOpenEventsLog={() => navigate('logs', 'events')} /></React.Suspense>}
+          {tab === 'net' && <React.Suspense fallback={<CardSkeleton rows={4} />}><NetworkHubPage status={status ?? null} busy={busy || Boolean(tsSwapBanner?.active)} initialSub={sub} onSubChange={(n) => navigate('net', n === 'gw' ? undefined : n)} onAction={runner.requestAction} onNavigate={navigateSafe} onRefreshStatus={handleRefreshStatus} onSafeCommitUpdated={handleInjectSafeCommit} /></React.Suspense>}
           {tab === 'logs' && <React.Suspense fallback={<CardSkeleton rows={4} />}><LogsPage initialLogName={sub} /></React.Suspense>}
-          {tab === 'sys' && <React.Suspense fallback={<CardSkeleton rows={4} />}><SystemPage status={status ?? null} busy={busy} initialSub={sub} onSubChange={(n) => navigate('sys', n === 'overview' ? undefined : n)} onAction={runner.requestAction} onRefreshStatus={() => void refreshStatus(true)} onRestored={() => { void refreshStatus(true); emitClientInvalidate('all'); }} /></React.Suspense>}
+          {tab === 'sys' && <React.Suspense fallback={<CardSkeleton rows={4} />}><SystemPage status={status ?? null} busy={busy} initialSub={sub} onSubChange={(n) => navigate('sys', n === 'overview' ? undefined : n)} onAction={runner.requestAction} onRefreshStatus={handleRefreshStatus} onRestored={() => { void refreshStatus(true); emitClientInvalidate('all'); }} /></React.Suspense>}
         </ErrorBoundary>
       </AppShell>
       <TaskConsoleDrawer open={drawerOpen} running={busy} title={runner.consoleTitle} cmd={runner.consoleCmd} lines={consoleLines} onClose={() => setDrawerOpen(false)} onClear={() => runner.setConsoleLines([])} onCopy={runner.handleCopyConsole} />

@@ -97,30 +97,85 @@ export const ClientTopbarBanners: React.FC<{
 
 const fmtCountdown = (s: number) => `${String(Math.floor(Math.max(0, Math.floor(s)) / 60)).padStart(2, '0')}:${String(Math.max(0, Math.floor(s)) % 60).padStart(2, '0')}`;
 
+const computeClampedRemaining = (localDeadlineMs: number, maxSec: number): number => {
+  const diffSec = (localDeadlineMs - Date.now()) / 1000;
+  if (diffSec <= 0) return 0;
+  return Math.min(maxSec, Math.max(1, Math.round(diffSec)));
+};
+
+export function useSafeCommitCountdown(
+  safeCommit?: Pick<SafeCommitStatusReport, 'active' | 'remainingSec' | 'state'> | null,
+  onExpired?: () => void | Promise<void>,
+): number {
+  const active = Boolean(safeCommit?.active);
+  const token = safeCommit?.state?.token ?? '';
+  const deadlineUnix = safeCommit?.state?.deadlineUnix ?? 0;
+  const serverRemaining = Math.max(0, Math.floor(safeCommit?.remainingSec ?? 0));
+  const ttlSec = Math.max(1, safeCommit?.state?.ttlSec ?? 180);
+
+  const anchorRef = useRef<{ token: string; deadlineUnix: number; lastServerRemaining: number; localDeadlineMs: number } | null>(null);
+  const expiredRef = useRef(false);
+  const onExpiredRef = useRef(onExpired);
+  onExpiredRef.current = onExpired;
+
+  const [remainingSec, setRemainingSec] = useState(() => (active ? Math.min(ttlSec, serverRemaining) : 0));
+
+  useEffect(() => {
+    if (!active) {
+      anchorRef.current = null;
+      expiredRef.current = false;
+      setRemainingSec(0);
+      return;
+    }
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    const cur = anchorRef.current;
+    if (!cur || cur.token !== token || cur.deadlineUnix !== deadlineUnix) {
+      const clocksAgree = deadlineUnix > 0 && Math.abs((deadlineUnix - serverRemaining) - nowSec) <= 30;
+      const localDeadlineMs = clocksAgree ? deadlineUnix * 1000 : nowMs + serverRemaining * 1000;
+      anchorRef.current = { token, deadlineUnix, lastServerRemaining: serverRemaining, localDeadlineMs };
+      expiredRef.current = false;
+      setRemainingSec(computeClampedRemaining(localDeadlineMs, ttlSec));
+      return;
+    }
+    if (serverRemaining < cur.lastServerRemaining) {
+      cur.lastServerRemaining = serverRemaining;
+      cur.localDeadlineMs = Math.min(cur.localDeadlineMs, nowMs + serverRemaining * 1000);
+      setRemainingSec((prev) => Math.min(prev, computeClampedRemaining(cur.localDeadlineMs, ttlSec)));
+    }
+  }, [active, token, deadlineUnix, serverRemaining, ttlSec]);
+
+  useEffect(() => {
+    if (!active) return;
+    let expireTimer: number | undefined;
+    const tick = () => {
+      const cur = anchorRef.current;
+      if (!cur) return;
+      const next = computeClampedRemaining(cur.localDeadlineMs, ttlSec);
+      setRemainingSec((prev) => (prev === next ? prev : Math.min(prev, next)));
+      if (next === 0 && !expiredRef.current) {
+        expiredRef.current = true;
+        expireTimer = window.setTimeout(() => void onExpiredRef.current?.(), 1500);
+      }
+    };
+    const timer = window.setInterval(tick, 1000);
+    return () => {
+      window.clearInterval(timer);
+      if (expireTimer !== undefined) window.clearTimeout(expireTimer);
+    };
+  }, [active, token, deadlineUnix, ttlSec]);
+
+  return active ? remainingSec : 0;
+}
+
 export const SafeCommitBanner: React.FC<{ safeCommit?: SafeCommitStatusReport | null; onRefreshStatus: () => void | Promise<void> }> = ({ safeCommit, onRefreshStatus }) => {
   const { success, error } = useToast();
   const [confirming, setConfirming] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
   const [rollbackDialogOpen, setRollbackDialogOpen] = useState(false);
-  const [remainingSec, setRemainingSec] = useState(0);
-  const skewRef = useRef(0), expiredRef = useRef(false);
-  const active = Boolean(safeCommit?.active), deadlineUnix = safeCommit?.state?.deadlineUnix ?? 0;
-  const serverRemaining = safeCommit?.remainingSec ?? 0, ttlSec = Math.max(1, safeCommit?.state?.ttlSec ?? 180);
+  const active = Boolean(safeCommit?.active), ttlSec = Math.max(1, safeCommit?.state?.ttlSec ?? 180);
   const token = safeCommit?.state?.token, reason = safeCommit?.state?.reason;
-
-  useEffect(() => {
-    if (!active) { setRemainingSec(0); expiredRef.current = false; return; }
-    const nowSec = Math.floor(Date.now() / 1000);
-    skewRef.current = deadlineUnix > 0 && serverRemaining >= 0 && Math.abs((deadlineUnix - serverRemaining) - nowSec) > 5 ? (deadlineUnix - serverRemaining) - nowSec : 0;
-    expiredRef.current = false;
-    const compute = () => deadlineUnix > 0 ? Math.max(0, deadlineUnix - (Math.floor(Date.now() / 1000) + skewRef.current)) : Math.max(0, serverRemaining);
-    setRemainingSec(compute());
-    const timer = window.setInterval(() => {
-      const next = compute(); setRemainingSec(next);
-      if (next === 0 && !expiredRef.current) { expiredRef.current = true; window.setTimeout(() => void onRefreshStatus(), 1500); }
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [active, deadlineUnix, serverRemaining, onRefreshStatus]);
+  const remainingSec = useSafeCommitCountdown(safeCommit, onRefreshStatus);
 
   if (!active) return null;
   const urgent = remainingSec <= 30, pct = Math.min(100, Math.max(0, Math.round((remainingSec / ttlSec) * 100)));

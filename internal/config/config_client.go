@@ -402,10 +402,19 @@ func (c TailscaleP2PAssistConfig) EffectivePayloadFilter() bool {
 func (c TailscaleP2PAssistConfig) EffectiveListenPort() int { return validPortOr(c.ListenPort, 41641) }
 
 type TailscaleConfig struct {
-	AuthKey   string                   `yaml:"auth_key"`
-	UseBuild  bool                     `yaml:"use_build"`
-	Subnets   string                   `yaml:"subnets"`
-	P2PAssist TailscaleP2PAssistConfig `yaml:"p2p_assist,omitempty" json:"p2p_assist,omitzero"`
+	AuthKey          string                   `yaml:"auth_key"`
+	UseBuild         bool                     `yaml:"use_build"`
+	Subnets          string                   `yaml:"subnets"`
+	SNATSubnetRoutes *bool                    `yaml:"snat_subnet_routes,omitempty" json:"snat_subnet_routes,omitempty"`
+	AcceptRoutes     *bool                    `yaml:"accept_routes,omitempty" json:"accept_routes,omitempty"`
+	P2PAssist        TailscaleP2PAssistConfig `yaml:"p2p_assist,omitempty" json:"p2p_assist,omitzero"`
+}
+
+func (c TailscaleConfig) EffectiveSNATSubnetRoutes(gatewayMode string) bool {
+	if c.SNATSubnetRoutes != nil {
+		return *c.SNATSubnetRoutes
+	}
+	return strings.EqualFold(strings.TrimSpace(gatewayMode), "side")
 }
 
 var (

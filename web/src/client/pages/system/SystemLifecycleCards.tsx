@@ -6,6 +6,7 @@ import {
 import { Badge, Button, ConfirmDialog, InfoBanner, SectionCard, SELECT_CLS, ToggleSwitch, useToast } from '../../../ui';
 import { errorMessage, useAsyncAction } from '../../../hooks';
 import { clientApi } from '../../api';
+import { useSafeCommitCountdown } from '../../shell/ClientShellViews';
 import type {
   AutoUpdateComponentID, ClientAutoStartStatus, ClientAutoUpdateComponentItem,
   ClientAutoUpdateSaveRequest, ClientAutoUpdateStatus, SafeCommitStatusReport, SafeCommitStatusResponse,
@@ -142,6 +143,7 @@ export const SafeCommitCard: React.FC<{
   useEffect(() => { if (liveSafeCommit) setData((p) => (p ? { ...p, ...liveSafeCommit } : p)); }, [liveSafeCommit]);
 
   const loading = isKeyBusy('load'), active = Boolean(data?.active), oom = data?.tailscaleOom, lastRollback = data?.lastRollback;
+  const liveRemainingSec = useSafeCommitCountdown(data ?? liveSafeCommit, onRefreshStatus);
   const clampedTtl = Math.min(600, Math.max(60, Math.round(defaultTtlSec)));
 
   return (
@@ -155,7 +157,7 @@ export const SafeCommitCard: React.FC<{
             <div className="p-3.5 rounded-xl bg-surface2 border border-subtle flex flex-col justify-between gap-3">
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-center gap-2"><Timer className={`w-4 h-4 ${active ? 'text-amber-400' : 'text-emerald-400'}`} /><span className="text-xs sm:text-sm font-semibold text-primary">Safe Commit 保险丝状态</span></div>
-                <Badge tone={active ? 'warn' : 'neutral'} dot={active} pulse={active}>{active ? `剩余 ${data?.remainingSec ?? 0}s` : '未激活'}</Badge>
+                <Badge tone={active ? 'warn' : 'neutral'} dot={active} pulse={active}>{active ? (liveRemainingSec > 0 ? `剩余 ${liveRemainingSec}s` : '正在自动回滚…') : '未激活'}</Badge>
               </div>
               {active && data?.state ? (
                 <div className="space-y-1.5 text-xs">

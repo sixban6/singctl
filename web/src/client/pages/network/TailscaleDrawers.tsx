@@ -1,43 +1,64 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, Cpu, Download, ExternalLink, HardDrive,
-  KeyRound, Play, Power, RefreshCw, Save, Share2, ShieldCheck, Terminal, Wrench,
+  AlertTriangle, ArrowLeftRight, CheckCircle2, ChevronDown, ChevronUp, Cpu, Download, ExternalLink, HardDrive,
+  KeyRound, Play, Power, RefreshCw, RotateCcw, Save, Share2, ShieldCheck, SlidersHorizontal, Terminal, Wrench,
 } from 'lucide-react';
-import { Badge, Button, InfoBanner, KeyValueGrid, SectionCard, SlideDrawer, ToggleRow, formatBytes } from '../../../ui';
+import { Badge, Button, InfoBanner, KeyValueGrid, SectionCard, SlideDrawer, ToggleRow, ToggleSwitch, formatBytes } from '../../../ui';
 import { maskFullIP, redactInlineSensitive } from '../../../lib/privacyMask';
 import { clientApi } from '../../api';
 import { ClientTailscaleStatus, TailscaleConfigResponse, TailscaleP2PReport, TailscaleUpgradePreflight } from '../../types';
 
-export const TS_MODES = [
-  { value: 'client', title: '默认客户端', desc: '仅加入组网，不广播本地路由' },
-  { value: 'router', title: '子网路由器', desc: '开放所选内网，软路由首选' },
-  { value: 'exit', title: '出口节点', desc: '将本机设为全网流量出口' },
-  { value: 'gateway', title: '全能网关', desc: '同时开放内网 + 流量出口' },
-];
 export const normalizeTSMode = (raw?: string): string =>
   raw === 'client' || raw === 'router' || raw === 'exit' || raw === 'gateway' ? raw : 'router';
 
 export const TailscaleRoleAuthCard: React.FC<{
   ts?: ClientTailscaleStatus; tsCfg?: TailscaleConfigResponse; p2p?: TailscaleP2PReport;
-  lanShieldActive?: boolean; mode: string; busy: boolean; meshLoading: boolean;
+  lanShieldActive?: boolean; openLocalLAN: boolean; acceptRemoteLAN: boolean; advertiseExitNode: boolean;
+  liveAcceptRemoteLAN?: boolean; snatSubnetRoutes: boolean; recommendedSnat: boolean;
+  busy: boolean; meshLoading: boolean;
   privacyMask: boolean; isAuthOpen: boolean; authKeyInput: string; clearAuthKey: boolean; savingAuthKey: boolean;
-  onSelectRole: (role: string) => void; onToggleAuthOpen: () => void;
+  onToggleOpenLocalLAN: (next: boolean) => void; onToggleAcceptRemoteLAN: (next: boolean) => void;
+  onToggleAdvertiseExitNode: (next: boolean) => void;
+  onSnatSubnetRoutesChange: (enabled: boolean) => void; onResetSnatDefault: () => void;
+  onToggleAuthOpen: () => void;
   onAuthKeyInputChange: (val: string) => void; onClearAuthKeyChange: (checked: boolean) => void;
   onSaveAuthKey: (e?: React.FormEvent) => void; onStartWithAutoSave: () => void;
   onRefreshAll: () => void; onOpenUpgrade: () => void; onRequestStop: () => void; onFixTun: () => void;
 }> = ({
-  ts, tsCfg, p2p, lanShieldActive, mode, busy, meshLoading, privacyMask, isAuthOpen, authKeyInput,
-  clearAuthKey, savingAuthKey, onSelectRole, onToggleAuthOpen, onAuthKeyInputChange, onClearAuthKeyChange,
-  onSaveAuthKey, onStartWithAutoSave, onRefreshAll, onOpenUpgrade, onRequestStop, onFixTun,
+  ts, tsCfg, p2p, lanShieldActive, openLocalLAN, acceptRemoteLAN, advertiseExitNode, liveAcceptRemoteLAN,
+  snatSubnetRoutes, recommendedSnat, busy, meshLoading, privacyMask, isAuthOpen, authKeyInput, clearAuthKey, savingAuthKey,
+  onToggleOpenLocalLAN, onToggleAcceptRemoteLAN, onToggleAdvertiseExitNode,
+  onSnatSubnetRoutesChange, onResetSnatDefault, onToggleAuthOpen,
+  onAuthKeyInputChange, onClearAuthKeyChange, onSaveAuthKey, onStartWithAutoSave,
+  onRefreshAll, onOpenUpgrade, onRequestStop, onFixTun,
 }) => {
-  const activeModeLabel = TS_MODES.find((m) => m.value === normalizeTSMode(ts?.mode || mode))?.title || mode;
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const derivedMode = openLocalLAN && advertiseExitNode ? 'gateway' : openLocalLAN ? 'router' : advertiseExitNode ? 'exit' : 'client';
+  const liveMode = normalizeTSMode(ts?.mode || derivedMode);
+  const liveOpenLocal = liveMode === 'router' || liveMode === 'gateway';
+  const liveExit = liveMode === 'exit' || liveMode === 'gateway';
+  const liveAccept = typeof ts?.acceptRoutes === 'boolean' ? ts.acceptRoutes : Boolean(liveAcceptRemoteLAN ?? acceptRemoteLAN);
+  const activeTags = [
+    ...(liveOpenLocal ? ['开放内网'] : []),
+    ...(liveAccept ? ['访问远端'] : []),
+    ...(liveExit ? ['上网出口'] : []),
+  ];
+  const activeCapabilityLabel = activeTags.length > 0 ? activeTags.join(' · ') : '仅连本机';
   const openPinholes = p2p?.openPinholes ?? 0;
+  const snatCustomized = openLocalLAN && snatSubnetRoutes !== recommendedSnat;
+
+  const capabilitySwitches = [
+    { key: 'local', title: '开放本机内网', desc: '外部设备可连进我家局域网', checked: openLocalLAN, onChange: onToggleOpenLocalLAN },
+    { key: 'remote', title: '访问远端内网', desc: '家里设备可访问别家局域网', checked: acceptRemoteLAN, onChange: onToggleAcceptRemoteLAN },
+    { key: 'exit', title: '作为上网出口', desc: '外出设备可借我家宽带上网', checked: advertiseExitNode, onChange: onToggleAdvertiseExitNode },
+  ];
+
   return (
     <>
       <div className="console-card rounded-2xl px-3.5 sm:px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 text-xs">
           <Badge tone={ts?.running ? 'ok' : 'neutral'} dot={Boolean(ts?.running)}>{ts?.running ? `运行中 (${ts.state || 'Running'})` : '服务未启动'}</Badge>
-          {ts?.running && <Badge tone="accent">{activeModeLabel}</Badge>}
+          {ts?.running && <Badge tone="accent">{activeCapabilityLabel}</Badge>}
           {ts?.selfIp && <Badge tone="neutral">{maskFullIP(ts.selfIp, privacyMask)}</Badge>}
           {p2p && <Badge tone={openPinholes > 0 ? 'warn' : 'ok'}>{openPinholes > 0 ? `瞬时放行 ${openPinholes} IP` : '0 暴露 · JIT'}</Badge>}
           {lanShieldActive && <Badge tone="ok">防锁死护盾</Badge>}
@@ -66,17 +87,71 @@ export const TailscaleRoleAuthCard: React.FC<{
         </InfoBanner>
       )}
 
-      <SectionCard title="运行角色与认证接入" icon={<Share2 className="w-4 h-4" />} subtitle="选定本机在组网中承担的角色，并配置自动登录所需的授权密钥（auth_key）">
+      <SectionCard
+        title="运行角色与认证接入"
+        icon={<Share2 className="w-4 h-4" />}
+        subtitle="按需开启本机承担的组网功能（全关即仅连本机），并配置授权密钥（auth_key）"
+        actions={
+          <button
+            type="button"
+            onClick={() => setAdvancedOpen((v) => !v)}
+            aria-expanded={advancedOpen}
+            className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+              advancedOpen
+                ? 'bg-surface2 border-[var(--accent)]/60 text-primary'
+                : 'bg-surface2/70 border-subtle text-secondary hover:text-primary hover:border-strong'
+            }`}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+            <span>高级选项</span>
+            {snatCustomized && <Badge tone="warn">已自定义</Badge>}
+            {advancedOpen ? <ChevronUp className="w-3.5 h-3.5 shrink-0" /> : <ChevronDown className="w-3.5 h-3.5 shrink-0" />}
+          </button>
+        }
+      >
         <div className="space-y-3.5">
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3">
-            {TS_MODES.map((m) => (
-              <button key={m.value} type="button" onClick={() => onSelectRole(m.value)} style={mode === m.value ? { backgroundColor: 'var(--accent-soft)', borderColor: 'var(--accent)' } : undefined}
-                className={`p-2.5 sm:p-3.5 rounded-xl border text-left transition-all cursor-pointer active:scale-[0.99] ${mode === m.value ? '' : 'bg-surface2 border-subtle hover:border-strong'}`}>
-                <div className="text-xs sm:text-sm font-semibold text-primary">{m.title}</div>
-                <div className="text-[11px] text-secondary mt-1 leading-snug">{m.desc}</div>
-              </button>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3">
+            {capabilitySwitches.map((item) => (
+              <div key={item.key} onClick={() => !privacyMask && item.onChange(!item.checked)}
+                style={item.checked ? { backgroundColor: 'var(--accent-soft)', borderColor: 'var(--accent)' } : undefined}
+                className={`p-3 sm:p-3.5 rounded-xl border text-left transition-all select-none ${privacyMask ? 'cursor-default opacity-80' : 'cursor-pointer active:scale-[0.99]'} ${item.checked ? '' : 'bg-surface2 border-subtle hover:border-strong'}`}>
+                <div className="flex items-center justify-between gap-2.5">
+                  <span className="text-xs sm:text-sm font-semibold text-primary">{item.title}</span>
+                  <span onClick={(e) => e.stopPropagation()}>
+                    <ToggleSwitch checked={item.checked} disabled={privacyMask} label={item.title} onChange={item.onChange} />
+                  </span>
+                </div>
+                <div className="text-[11px] text-secondary mt-1.5 leading-snug">{item.desc}</div>
+              </div>
             ))}
           </div>
+          {advancedOpen && (
+            <div className="rounded-xl border border-subtle bg-surface2/70 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-secondary">
+                <span className="inline-flex flex-wrap items-center gap-1.5">
+                  <ArrowLeftRight className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                  <strong className="text-xs font-semibold text-primary">子网回程 NAT</strong>
+                  <Badge tone={snatCustomized ? 'warn' : 'neutral'}>{snatCustomized ? '已自定义' : '自动'}</Badge>
+                  <span>· {recommendedSnat ? '旁路由默认开启' : '主路由默认关闭'}</span>
+                </span>
+                <Button type="button" size="xs" variant="ghost" disabled={privacyMask || !openLocalLAN || !snatCustomized} onClick={onResetSnatDefault} icon={<RotateCcw className="w-3.5 h-3.5" />}>
+                  恢复默认
+                </Button>
+              </div>
+              <ToggleRow
+                title={<>子网回程 SNAT 伪装（<code className="font-mono text-[11px] text-slate-300">--snat-subnet-routes</code>）</>}
+                badge={<Badge tone={!openLocalLAN ? 'neutral' : recommendedSnat ? (snatSubnetRoutes ? 'ok' : 'warn') : 'neutral'}>{!openLocalLAN ? '未开放内网' : recommendedSnat ? '旁路由推荐开启' : '主路由默认关闭'}</Badge>}
+                description={!openLocalLAN
+                  ? '需先开启上方「开放本机内网」后，子网回程 SNAT 伪装才会生效。'
+                  : recommendedSnat
+                    ? '自动对经 Tailscale 进入本机子网的流量做 SNAT 伪装，无需在主路由配置回程静态路由，避免外部访问主路由/内网设备时回包丢包。'
+                    : '关闭可保留远端真实源 IP（主路由为默认网关无需伪装）；如存在非对称路由可手动开启。'}
+                checked={snatSubnetRoutes}
+                disabled={privacyMask || !openLocalLAN}
+                onChange={onSnatSubnetRoutesChange}
+              />
+            </div>
+          )}
           <div className="rounded-xl border border-subtle bg-surface2/70 overflow-hidden">
             <button type="button" onClick={onToggleAuthOpen} className="w-full min-h-[44px] px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-surface2 transition-colors cursor-pointer">
               <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-primary">
@@ -104,8 +179,8 @@ export const TailscaleRoleAuthCard: React.FC<{
           </div>
           {!ts?.running && (
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-subtle text-xs">
-              <span className="text-secondary">选好上方角色、填写密钥（或网页登录）并勾好下方网段后，点击启动即可一键接入。</span>
-              <Button size="sm" variant="primary" disabled={busy} icon={<Play className="w-3.5 h-3.5" />} onClick={onStartWithAutoSave}>按所选角色启动</Button>
+              <span className="text-secondary">选好上方功能开关、填写密钥（或网页登录）并勾好下方网段后，点击启动即可一键接入。</span>
+              <Button size="sm" variant="primary" disabled={busy} icon={<Play className="w-3.5 h-3.5" />} onClick={onStartWithAutoSave}>按所选配置启动</Button>
             </div>
           )}
         </div>

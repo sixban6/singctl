@@ -330,6 +330,7 @@ func NewTailscaleCmd(configPath string) *cobra.Command {
 		exitNode, _ := cmd.Flags().GetBool(constant.ExitNode)
 		mainRouter, _ := cmd.Flags().GetBool(constant.MainRouter)
 		acceptRoutes, _ := cmd.Flags().GetBool(constant.AcceptRoutes)
+		acceptRoutesChanged := cmd.Flags().Changed(constant.AcceptRoutes)
 		reconfigure, _ := cmd.Flags().GetBool("reconfigure")
 		mode, _ := cmd.Flags().GetString(constant.TailscaleMode)
 		if mode = strings.ToLower(strings.TrimSpace(mode)); mode != "" {
@@ -345,15 +346,21 @@ func NewTailscaleCmd(configPath string) *cobra.Command {
 				mainRouter, exitNode = false, true
 			case "gateway":
 				mainRouter, exitNode = true, true
-				if !cmd.Flags().Changed(constant.AcceptRoutes) {
+				if !acceptRoutesChanged && cfg.Tailscale.AcceptRoutes == nil {
 					acceptRoutes = true
+					acceptRoutesChanged = true
 				}
 			default:
 				return fmt.Errorf("invalid --%s: %q (supported: client, router, exit, gateway)", constant.TailscaleMode, mode)
 			}
 		}
+		var acceptOverride *bool
+		if acceptRoutesChanged || cfg.Tailscale.AcceptRoutes == nil {
+			acceptOverride = &acceptRoutes
+		}
 		return tailscale.New(cfg.GitHub.MirrorURL, &cfg.Tailscale).StartWithOptions(tailscale.StartOptions{
-			AdvertiseExitNode: exitNode, IsMainRouter: mainRouter, AcceptRoutesOverride: &acceptRoutes, Reconfigure: reconfigure,
+			AdvertiseExitNode: exitNode, IsMainRouter: mainRouter, AcceptRoutesOverride: acceptOverride,
+			Reconfigure: reconfigure, GatewayMode: cfg.Gateway.EffectiveMode(),
 		})
 	})
 	startCmd.Example = "  singctl ts start\n  singctl ts start --router --exit-node\n  singctl ts start --mode gateway"

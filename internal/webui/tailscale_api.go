@@ -31,6 +31,8 @@ type TailscaleP2PTestHooks struct {
 	NeighText        string
 	MeshSync         func(ctx context.Context, subnetsCSV string, acceptRoutes bool) error
 	MeshSyncWithMode func(ctx context.Context, mode, subnetsCSV string, acceptRoutes, exitNode bool) error
+	MeshSyncFull     func(ctx context.Context, opts tailscale.SyncLiveMeshOptions, mode string) error
+	SNATSync         func(ctx context.Context, enabled bool, subnetsCSV string) error
 	DaemonRunning    func() bool
 	FallbackInterval time.Duration
 }
@@ -171,6 +173,8 @@ func (s *Server) handleTailscaleMeshPut(r *http.Request, body struct {
 	CooldownSec      *int                              `json:"cooldown_sec,omitempty"`
 	SandboxUjail     *bool                             `json:"sandbox_ujail,omitempty"`
 	DownstreamAssist *bool                             `json:"downstream_assist,omitempty"`
+	SNATSubnetRoutes *bool                             `json:"snat_subnet_routes,omitempty"`
+	AcceptRoutes     *bool                             `json:"accept_routes,omitempty"`
 }) (any, error) {
 	reqMode := strings.ToLower(strings.TrimSpace(body.Mode))
 	if reqMode != "" && !slices.Contains([]string{"client", "router", "exit", "gateway"}, reqMode) {
@@ -200,16 +204,23 @@ func (s *Server) handleTailscaleMeshPut(r *http.Request, body struct {
 		p2pReq.SandboxUjail = *body.SandboxUjail
 	}
 	if body.DownstreamAssist != nil {
-		v := *body.DownstreamAssist
-		p2pReq.DownstreamAssist = &v
+		p2pReq.DownstreamAssist = new(*body.DownstreamAssist)
 	}
 	normalizedP2P, err := tailscale.NormalizeAndValidateP2PAssistConfig(p2pReq)
 	if err != nil {
 		return nil, httpx.BadRequest(err.Error())
 	}
-	var prevP2P config.TailscaleP2PAssistConfig
-	var appliedLive bool
-	var applyMode string
+	var (
+		prevP2P          config.TailscaleP2PAssistConfig
+		prevSubnets      string
+		prevRoleMode     string
+		prevSNAT         bool
+		prevAcceptRoutes bool
+		effectiveSNAT    bool
+		effectiveAccept  bool
+		appliedLive      bool
+		applyMode        string
+	)
 	cfg, txErr := s.updateConfigTx(configTxOptions{
 		LiveApply: func(*config.Config) error {
 			shouldApplyFW := (runtime.GOOS == "linux" && s.fw4Available()) || s.opts.TailscaleP2PForTest != nil
@@ -222,15 +233,30 @@ func (s *Server) handleTailscaleMeshPut(r *http.Request, body struct {
 				}
 				appliedLive, applyMode = true, snap.ApplyMode
 			}
-			if err := s.applyMeshRuntimeRouting(ctx, reqMode, subnetsCSV, hasGatewaysOrBidir); err != nil {
+			prevLiveSubnets, _ := resolveLiveModeTargets(prevRoleMode, prevSubnets, "")
+			nextLiveSubnets, _ := resolveLiveModeTargets(reqMode, subnetsCSV, "")
+			prevSNATActive := prevSNAT && prevLiveSubnets != ""
+			nextSNATActive := effectiveSNAT && nextLiveSubnets != ""
+			rollbackP2P := func() {
 				if shouldApplyFW {
 					_, _ = s.tailscaleP2PController().Reconcile(ctx, prevP2P)
 				}
+			}
+			if err := s.applyMeshRuntimeRouting(ctx, reqMode, subnetsCSV, effectiveAccept, effectiveSNAT); err != nil {
+				rollbackP2P()
 				return httpx.Internal("同步运行中 Tailscale 路由失败（已自动回滚）: " + err.Error())
+			}
+			if err := s.applyMeshSubnetSNAT(ctx, nextSNATActive, nextLiveSubnets); err != nil {
+				_ = s.applyMeshRuntimeRouting(ctx, prevRoleMode, prevSubnets, prevAcceptRoutes, prevSNAT)
+				_ = s.applyMeshSubnetSNAT(ctx, prevSNATActive, prevLiveSubnets)
+				rollbackP2P()
+				return httpx.Internal("同步 OpenWrt 子网回程 SNAT 规则失败（已自动回滚）: " + err.Error())
 			}
 			if prevP2P.SandboxUjail != normalizedP2P.SandboxUjail {
 				if uErr := s.applyTailscaleUjailSandbox(ctx, normalizedP2P.SandboxUjail); uErr != nil {
-					_, _ = s.tailscaleP2PController().Reconcile(ctx, prevP2P)
+					_ = s.applyMeshSubnetSNAT(ctx, prevSNATActive, prevLiveSubnets)
+					_ = s.applyMeshRuntimeRouting(ctx, prevRoleMode, prevSubnets, prevAcceptRoutes, prevSNAT)
+					rollbackP2P()
 					return httpx.Internal("切换 ujail 沙盒失败（已自动回滚）: " + uErr.Error())
 				}
 			}
@@ -238,10 +264,28 @@ func (s *Server) handleTailscaleMeshPut(r *http.Request, body struct {
 		},
 	}, func(cfg *config.Config) error {
 		prevP2P = cfg.Tailscale.P2PAssist
+		prevSubnets = strings.TrimSpace(cfg.Tailscale.Subnets)
+		prevRoleMode = strings.ToLower(strings.TrimSpace(cfg.Tailscale.P2PAssist.RoleMode))
+		prevSNAT = cfg.Tailscale.EffectiveSNATSubnetRoutes(cfg.Gateway.Mode)
+		prevAcceptRoutes = len(cfg.Tailscale.P2PAssist.Peers) > 0
+		if cfg.Tailscale.AcceptRoutes != nil {
+			prevAcceptRoutes = *cfg.Tailscale.AcceptRoutes
+		}
 		if subnetsCSV != "" || (reqMode != "client" && reqMode != "exit") {
 			cfg.Tailscale.Subnets = subnetsCSV
 		}
+		if body.SNATSubnetRoutes != nil {
+			cfg.Tailscale.SNATSubnetRoutes = new(*body.SNATSubnetRoutes)
+		}
+		if body.AcceptRoutes != nil {
+			cfg.Tailscale.AcceptRoutes = new(*body.AcceptRoutes)
+		}
 		cfg.Tailscale.P2PAssist = normalizedP2P
+		effectiveSNAT = cfg.Tailscale.EffectiveSNATSubnetRoutes(cfg.Gateway.Mode)
+		effectiveAccept = hasGatewaysOrBidir
+		if cfg.Tailscale.AcceptRoutes != nil {
+			effectiveAccept = *cfg.Tailscale.AcceptRoutes
+		}
 		return nil
 	})
 	if txErr != nil {
@@ -270,7 +314,7 @@ func resolveLiveModeTargets(reqMode, subnetsCSV, currentLiveMode string) (string
 	}
 }
 
-func (s *Server) applyMeshRuntimeRouting(ctx context.Context, reqMode, subnetsCSV string, acceptRoutes bool) error {
+func (s *Server) applyMeshRuntimeRouting(ctx context.Context, reqMode, subnetsCSV string, acceptRoutes, snatSubnetRoutes bool) error {
 	if hooks := s.opts.TailscaleP2PForTest; hooks != nil {
 		liveSubnets, exitActive := resolveLiveModeTargets(reqMode, subnetsCSV, "")
 		if hooks.MeshSync != nil {
@@ -279,7 +323,18 @@ func (s *Server) applyMeshRuntimeRouting(ctx context.Context, reqMode, subnetsCS
 			}
 		}
 		if hooks.MeshSyncWithMode != nil {
-			return hooks.MeshSyncWithMode(ctx, reqMode, liveSubnets, acceptRoutes, exitActive)
+			if err := hooks.MeshSyncWithMode(ctx, reqMode, liveSubnets, acceptRoutes, exitActive); err != nil {
+				return err
+			}
+		}
+		if hooks.MeshSyncFull != nil {
+			return hooks.MeshSyncFull(ctx, tailscale.SyncLiveMeshOptions{
+				SubnetsCSV:        liveSubnets,
+				AcceptRoutes:      acceptRoutes,
+				SNATSubnetRoutes:  snatSubnetRoutes,
+				IsOpenWrt:         hooks.FW4Available,
+				AdvertiseExitNode: new(exitActive),
+			}, reqMode)
 		}
 		return nil
 	}
@@ -297,7 +352,8 @@ func (s *Server) applyMeshRuntimeRouting(ctx context.Context, reqMode, subnetsCS
 	isOW := isOpenWrtSystem()
 	liveSubnets, exitActive := resolveLiveModeTargets(reqMode, subnetsCSV, bs.Mode)
 	if err := tailscale.SyncLiveTailscaleMesh(ctx, tailscale.SyncLiveMeshOptions{
-		BinPath: bin, SubnetsCSV: liveSubnets, AcceptRoutes: acceptRoutes, IsOpenWrt: isOW, AdvertiseExitNode: &exitActive,
+		BinPath: bin, SubnetsCSV: liveSubnets, AcceptRoutes: acceptRoutes,
+		SNATSubnetRoutes: snatSubnetRoutes, IsOpenWrt: isOW, AdvertiseExitNode: &exitActive,
 	}); err != nil {
 		return err
 	}
@@ -311,6 +367,23 @@ func (s *Server) applyMeshRuntimeRouting(ctx context.Context, reqMode, subnetsCS
 	return tailscale.SyncLANCoexistenceShield(ctx, tailscale.LANShieldOptions{
 		BinPath: bin, LocalCIDRs: shieldCIDRs, LocalLANIP: lanIPv4(),
 		AdvertiseLocalLAN: liveSubnets != "", IsOpenWrt: isOW, EnsureNetfilterOff: isOW,
+	})
+}
+
+func (s *Server) applyMeshSubnetSNAT(ctx context.Context, enabled bool, subnetsCSV string) error {
+	if hooks := s.opts.TailscaleP2PForTest; hooks != nil {
+		if hooks.SNATSync != nil {
+			return hooks.SNATSync(ctx, enabled, subnetsCSV)
+		}
+		return nil
+	}
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	return tailscale.SyncSubnetSNAT(ctx, tailscale.SubnetSNATOptions{
+		Enabled:    enabled,
+		SubnetsCSV: subnetsCSV,
+		IsOpenWrt:  isOpenWrtSystem(),
 	})
 }
 
@@ -328,7 +401,21 @@ func normalizeMeshSubnetsAndPolicy(rawSubnets []string, peers []config.Tailscale
 		if err != nil {
 			return "", false, httpx.BadRequest("通告子网格式无效 " + p + "（示例: 192.168.1.0/24）")
 		}
-		norm := netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()).Masked().String()
+		addr, bits := pfx.Addr(), pfx.Bits()
+		if addr.Is4In6() {
+			if bits < 96 {
+				return "", false, httpx.BadRequest("通告子网格式无效 " + p + "（示例: 192.168.1.0/24）")
+			}
+			addr, bits = addr.Unmap(), bits-96
+		}
+		normPfx := netip.PrefixFrom(addr, bits).Masked()
+		if !normPfx.IsValid() {
+			return "", false, httpx.BadRequest("通告子网格式无效 " + p + "（示例: 192.168.1.0/24）")
+		}
+		if normPfx.Bits() == 0 {
+			return "", false, httpx.BadRequest("组网范围仅允许填写本地私网 CIDR（出口节点请直接选择「出口节点」或「全能网关」）")
+		}
+		norm := normPfx.String()
 		if _, dup := seen[norm]; !dup {
 			seen[norm] = struct{}{}
 			out = append(out, norm)
@@ -376,6 +463,19 @@ func buildDeviceNicknamesMap(cfg *config.Config) map[string]string {
 	return out
 }
 
+func effectiveMeshAcceptRoutes(cfg *config.Config, liveAcceptRoutes, liveStatusRunning bool) bool {
+	if cfg != nil && cfg.Tailscale.AcceptRoutes != nil {
+		return *cfg.Tailscale.AcceptRoutes
+	}
+	if cfg != nil && len(cfg.Tailscale.P2PAssist.Peers) > 0 {
+		return true
+	}
+	if liveStatusRunning {
+		return liveAcceptRoutes
+	}
+	return false
+}
+
 func (s *Server) buildTailscaleMeshPayload(ctx context.Context, cfg *config.Config) map[string]any {
 	if cfg == nil {
 		cfg = &config.Config{}
@@ -383,12 +483,15 @@ func (s *Server) buildTailscaleMeshPayload(ctx context.Context, cfg *config.Conf
 	tsStatus := s.tailscaleStatus(configPathFor(s))
 	liveSubnets, _ := tsStatus["liveSubnets"].(string)
 	tsRunning, _ := tsStatus["running"].(bool)
+	tsStatusRunning := tsRunning
+	tsAcceptRoutes, _ := tsStatus["acceptRoutes"].(bool)
 	var routeOut, leaseText, neighText string
 	if h := s.opts.TailscaleP2PForTest; h != nil {
 		liveSubnets = cmp.Or(liveSubnets, strings.TrimSpace(h.LiveSubnets))
 		routeOut, leaseText, neighText = h.RouteOutput, h.LeaseText, h.NeighText
 	}
 	roleMode := strings.ToLower(strings.TrimSpace(cfg.Tailscale.P2PAssist.RoleMode))
+	gwMode := strings.ToLower(strings.TrimSpace(cfg.Gateway.Mode))
 	localNets := tailscale.DiscoverLocalNetworks(ctx, tailscale.DiscoverOptions{
 		PrimaryLANCIDR: s.defaultLANCIDR(), ConfiguredSubnets: cfg.Tailscale.Subnets, LiveAdvertisedSubnets: liveSubnets,
 		ExplicitEmptySubnets: roleMode == "client" || roleMode == "exit", SelfLANIP: lanIPv4(),
@@ -414,9 +517,15 @@ func (s *Server) buildTailscaleMeshPayload(ctx context.Context, cfg *config.Conf
 		}
 	}
 	return map[string]any{
-		"gatewayRole": cfg.Gateway.EffectiveMode(), "roleMode": roleMode, "webPasswordConfigured": s.currentPassword() != "",
-		"lanShieldActive": tsRunning && (runtime.GOOS == "linux" || s.opts.TailscaleP2PForTest != nil),
-		"tailscaleStatus": tsStatus, "config": tailscaleConfigResponse(cfg), "localNetworks": localNets,
+		"gatewayRole": cfg.Gateway.EffectiveMode(), "gatewayMode": gwMode, "roleMode": roleMode,
+		"snatSubnetRoutes":           cfg.Tailscale.EffectiveSNATSubnetRoutes(cfg.Gateway.Mode),
+		"snatSubnetRoutesConfigured": cfg.Tailscale.SNATSubnetRoutes,
+		"recommendedSnat":            strings.EqualFold(gwMode, "side"),
+		"acceptRoutes":               effectiveMeshAcceptRoutes(cfg, tsAcceptRoutes, tsStatusRunning),
+		"acceptRoutesConfigured":     cfg.Tailscale.AcceptRoutes,
+		"webPasswordConfigured":      s.currentPassword() != "",
+		"lanShieldActive":            tsRunning && (runtime.GOOS == "linux" || s.opts.TailscaleP2PForTest != nil),
+		"tailscaleStatus":            tsStatus, "config": tailscaleConfigResponse(cfg), "localNetworks": localNets,
 		"cloudAcl": tailscale.SummarizeCloudACL(localNets, pfSnap), "p2p": p2pReport,
 		"gatewayPeers": gatewayPeers, "personalDevices": personalDevices,
 	}

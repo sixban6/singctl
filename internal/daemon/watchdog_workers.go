@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"singctl/internal/audit"
 	"singctl/internal/common/fsx"
+	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/logger"
@@ -190,6 +191,56 @@ func (d *Daemon) maybeReconcileAuditThrottlesAsync(force bool) {
 		})
 	}
 }
+func (d *Daemon) ReconcileTailscaleSNATOnce(ctx context.Context) {
+	if d == nil {
+		return
+	}
+	isOW := sysinfo.IsOpenWrt
+	if d.isOpenWrtFn != nil {
+		isOW = d.isOpenWrtFn
+	}
+	if !isOW() {
+		return
+	}
+	cfg := d.currentConfig()
+	if cfg == nil {
+		return
+	}
+	roleMode := strings.ToLower(strings.TrimSpace(cfg.Tailscale.P2PAssist.RoleMode))
+	advertiseRole := roleMode != "client" && roleMode != "exit"
+	wantSNAT := advertiseRole && cfg.Tailscale.EffectiveSNATSubnetRoutes(cfg.Gateway.Mode)
+	subnetsCSV := ""
+	if wantSNAT {
+		subnetsCSV = strings.TrimSpace(cfg.Tailscale.Subnets)
+		if subnetsCSV == "" && d.syncSubnetSNAT == nil && runtime.GOOS == "linux" {
+			_, e1 := os.Stat("/var/run/tailscale/tailscaled.sock")
+			_, e2 := os.Stat("/run/tailscale/tailscaled.sock")
+			if e1 == nil || e2 == nil {
+				if bin := tailscale.FindInstalledTailscaleBin(); bin != "" {
+					subnetsCSV = strings.TrimSpace(tailscale.QueryBackendStatus(ctx, bin, nil).LiveSubnets)
+				}
+			}
+		}
+	}
+	syncFn := tailscale.SyncSubnetSNAT
+	if d.syncSubnetSNAT != nil {
+		syncFn = d.syncSubnetSNAT
+	}
+	if err := syncFn(ctx, tailscale.SubnetSNATOptions{
+		Enabled:    wantSNAT && subnetsCSV != "",
+		SubnetsCSV: subnetsCSV,
+		IsOpenWrt:  true,
+	}); err != nil {
+		logger.Warn("[Tailscale-SNAT] 同步 OpenWrt 子网回程 SNAT 规则表失败: %v", err)
+	}
+}
+func (d *Daemon) maybeReconcileTailscaleSNATAsync() {
+	if runtime.GOOS != "linux" && d.syncSubnetSNAT == nil {
+		return
+	}
+	d.runAsyncBounded(&d.tsSNATReconciling, 8*time.Second, func(ctx context.Context) { d.ReconcileTailscaleSNATOnce(ctx) })
+}
+
 func (d *Daemon) ReconcileTailscaleP2POnce(ctx context.Context, force bool) {
 	if d == nil || d.p2pCtrl == nil {
 		return
