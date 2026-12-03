@@ -240,6 +240,53 @@ func (d *Daemon) maybeReconcileTailscaleSNATAsync() {
 	}
 	d.runAsyncBounded(&d.tsSNATReconciling, 8*time.Second, func(ctx context.Context) { d.ReconcileTailscaleSNATOnce(ctx) })
 }
+func isTailscaleActiveOrEnabledOnHost() bool {
+	if _, err := os.Stat("/var/run/tailscale/tailscaled.sock"); err == nil {
+		return true
+	}
+	if _, err := os.Stat("/run/tailscale/tailscaled.sock"); err == nil {
+		return true
+	}
+	matches, err := filepath.Glob("/etc/rc.d/S[0-9][0-9]tailscale")
+	return err == nil && len(matches) > 0
+}
+func (d *Daemon) ReconcileTailscaleDropbearSSHOnce(ctx context.Context) {
+	if d == nil {
+		return
+	}
+	isOW := sysinfo.IsOpenWrt
+	if d.isOpenWrtFn != nil {
+		isOW = d.isOpenWrtFn
+	}
+	if !isOW() {
+		return
+	}
+	tsActive := isTailscaleActiveOrEnabledOnHost
+	if d.tsActiveFn != nil {
+		tsActive = d.tsActiveFn
+	}
+	if !tsActive() {
+		return
+	}
+	syncFn := tailscale.SyncTailscaleDropbearSSH
+	if d.syncDropbearSSH != nil {
+		syncFn = d.syncDropbearSSH
+	}
+	if res, err := syncFn(ctx, tailscale.DropbearSSHOptions{
+		Enabled:   true,
+		IsOpenWrt: true,
+	}); err != nil {
+		logger.Warn("[Tailscale-SSH] 同步 OpenWrt 应急 Dropbear SSH 监听失败（非致命）: %v", err)
+	} else if res.Changed {
+		logger.Info("[Tailscale-SSH] 已自动同步仅绑定 tailscale0 的应急 Dropbear SSH 监听: action=%s port=%d", res.Action, res.Port)
+	}
+}
+func (d *Daemon) maybeReconcileTailscaleDropbearSSHAsync() {
+	if runtime.GOOS != "linux" && d.syncDropbearSSH == nil {
+		return
+	}
+	d.runAsyncBounded(&d.tsDropbearReconciling, 8*time.Second, func(ctx context.Context) { d.ReconcileTailscaleDropbearSSHOnce(ctx) })
+}
 
 func (d *Daemon) ReconcileTailscaleP2POnce(ctx context.Context, force bool) {
 	if d == nil || d.p2pCtrl == nil {

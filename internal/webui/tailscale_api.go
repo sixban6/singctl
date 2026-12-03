@@ -33,6 +33,7 @@ type TailscaleP2PTestHooks struct {
 	MeshSyncWithMode func(ctx context.Context, mode, subnetsCSV string, acceptRoutes, exitNode bool) error
 	MeshSyncFull     func(ctx context.Context, opts tailscale.SyncLiveMeshOptions, mode string) error
 	SNATSync         func(ctx context.Context, enabled bool, subnetsCSV string) error
+	DropbearSSHSync  func(ctx context.Context, enabled bool) error
 	DaemonRunning    func() bool
 	FallbackInterval time.Duration
 }
@@ -78,7 +79,10 @@ func (s *Server) tailscaleP2PController() *tailscale.P2PAssistController {
 	s.tsP2PMu.Lock()
 	defer s.tsP2PMu.Unlock()
 	if s.tsP2PCtrl == nil {
-		s.tsP2PCtrl = &tailscale.P2PAssistController{DefaultLANCIDR: s.effectiveProtectedLANCIDRs}
+		s.tsP2PCtrl = &tailscale.P2PAssistController{
+			FW4:            &tailscale.FW4Manager{},
+			DefaultLANCIDR: s.effectiveProtectedLANCIDRs,
+		}
 	}
 	return s.tsP2PCtrl
 }
@@ -260,6 +264,7 @@ func (s *Server) handleTailscaleMeshPut(r *http.Request, body struct {
 					return httpx.Internal("切换 ujail 沙盒失败（已自动回滚）: " + uErr.Error())
 				}
 			}
+			s.syncMeshDropbearSSHBestEffort(ctx)
 			return nil
 		},
 	}, func(cfg *config.Config) error {
@@ -384,6 +389,30 @@ func (s *Server) applyMeshSubnetSNAT(ctx context.Context, enabled bool, subnetsC
 		Enabled:    enabled,
 		SubnetsCSV: subnetsCSV,
 		IsOpenWrt:  isOpenWrtSystem(),
+	})
+}
+
+func (s *Server) syncMeshDropbearSSHBestEffort(ctx context.Context) {
+	if hooks := s.opts.TailscaleP2PForTest; hooks != nil {
+		if hooks.DropbearSSHSync != nil {
+			_ = hooks.DropbearSSHSync(ctx, true)
+		}
+		return
+	}
+	if runtime.GOOS != "linux" || !isOpenWrtSystem() {
+		return
+	}
+	bin := tailscale.FindInstalledTailscaleBin()
+	if bin == "" {
+		return
+	}
+	bs := tailscale.QueryBackendStatus(ctx, bin, nil)
+	if !bs.Running || !strings.EqualFold(bs.State, "Running") {
+		return
+	}
+	_, _ = tailscale.SyncTailscaleDropbearSSH(ctx, tailscale.DropbearSSHOptions{
+		Enabled:   true,
+		IsOpenWrt: true,
 	})
 }
 

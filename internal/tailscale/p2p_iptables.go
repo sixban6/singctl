@@ -213,11 +213,14 @@ func writeFirewallUserFamily(b *strings.Builder, bin string, port int, jit, inAC
 }
 
 type IPTablesP2PManager struct {
-	Runner           CmdRunner
-	LookPath         func(file string) (string, error)
-	FirewallUserPath string
-	mu               sync.Mutex
-	lastDigest       string
+	Runner             CmdRunner
+	LookPath           func(file string) (string, error)
+	FirewallUserPath   string
+	Now                func() time.Time
+	LiveVerifyInterval time.Duration
+	mu                 sync.Mutex
+	lastDigest         string
+	lastLiveVerifyAt   time.Time
 }
 
 func (m *IPTablesP2PManager) run(ctx context.Context, stdin, name string, args ...string) ([]byte, error) {
@@ -234,9 +237,22 @@ func (m *IPTablesP2PManager) firewallUserPath() string {
 	}
 	return ""
 }
+func (m *IPTablesP2PManager) now() time.Time {
+	if m.Now != nil {
+		return m.Now()
+	}
+	return time.Now()
+}
+func (m *IPTablesP2PManager) verifyInterval() time.Duration {
+	if m.LiveVerifyInterval > 0 {
+		return m.LiveVerifyInterval
+	}
+	return defaultP2PLiveVerifyInterval
+}
 func (m *IPTablesP2PManager) Apply(ctx context.Context, rs IPTablesP2PRuleSet) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := m.now()
 	rs.ListenPort = effectiveListenPort(rs.ListenPort)
 	if len(rs.V4JIT) == 0 {
 		rs.V4JIT = buildTSJITRules(setTSJITAllow4, false, rs.PayloadFilter)
@@ -245,9 +261,15 @@ func (m *IPTablesP2PManager) Apply(ctx context.Context, rs IPTablesP2PRuleSet) (
 		rs.V6JIT = buildTSJITRules(setTSJITAllow6, true, rs.PayloadFilter)
 	}
 	digest := rs.Digest()
-	if m.lastDigest == digest && m.liveChainExists(ctx) {
-		_ = m.syncFirewallUserLocked(rs.RenderFirewallUserBlock())
-		return ApplyModeIPTablesIPSet, nil
+	if m.lastDigest == digest {
+		if !m.lastLiveVerifyAt.IsZero() && now.Sub(m.lastLiveVerifyAt) < m.verifyInterval() {
+			return ApplyModeIPTablesIPSet, nil
+		}
+		if m.liveChainExists(ctx) {
+			_ = m.syncFirewallUserLocked(rs.RenderFirewallUserBlock())
+			m.lastLiveVerifyAt = now
+			return ApplyModeIPTablesIPSet, nil
+		}
 	}
 	if out, err := m.run(ctx, "", "ipset", "create", setTSJITAllow4, "hash:ip", "family", "inet", "timeout", strconv.Itoa(defaultIPSetTimeoutSec), "-exist"); err != nil {
 		return "", fmt.Errorf("ipset create %s failed: %w (%s)", setTSJITAllow4, err, strings.TrimSpace(string(out)))
@@ -262,7 +284,7 @@ func (m *IPTablesP2PManager) Apply(ctx context.Context, rs IPTablesP2PRuleSet) (
 	if err := m.syncFirewallUserLocked(rs.RenderFirewallUserBlock()); err != nil {
 		return "", fmt.Errorf("persist %s: %w", m.firewallUserPath(), err)
 	}
-	m.lastDigest = digest
+	m.lastDigest, m.lastLiveVerifyAt = digest, now
 	return ApplyModeIPTablesIPSet, nil
 }
 func (m *IPTablesP2PManager) liveChainExists(ctx context.Context) bool {
@@ -355,7 +377,7 @@ func (m *IPTablesP2PManager) Remove(ctx context.Context) error {
 	if err := m.syncFirewallUserLocked(""); err != nil {
 		return err
 	}
-	m.lastDigest = ""
+	m.lastDigest, m.lastLiveVerifyAt = "", time.Time{}
 	return nil
 }
 func forEachIPSetPinhole(v4, v6 []netip.Addr, enforceFam bool, fn func(setName string, ip netip.Addr) error) error {
@@ -482,9 +504,11 @@ func (m *FW4Manager) iptablesBackend(lookPath func(string) (string, error)) *IPT
 		if fwUser == "" && strings.TrimSpace(m.BaseDir) != "" {
 			fwUser = m.BaseDir + string(os.PathSeparator) + "firewall.user"
 		}
-		m.iptMgr = &IPTablesP2PManager{Runner: m.Runner, LookPath: lp, FirewallUserPath: fwUser}
+		m.iptMgr = &IPTablesP2PManager{Runner: m.Runner, LookPath: lp, FirewallUserPath: fwUser, Now: m.Now, LiveVerifyInterval: m.LiveVerifyInterval}
 	} else {
 		m.iptMgr.Runner = m.Runner
+		m.iptMgr.Now = m.Now
+		m.iptMgr.LiveVerifyInterval = m.LiveVerifyInterval
 		if lp != nil {
 			m.iptMgr.LookPath = lp
 		}

@@ -47,6 +47,9 @@ const (
 	SmartDNSAuditLogPath = "/tmp/singctl-smartdns-audit.log"
 	SmartDNSServiceName  = "singctl-smartdns"
 
+	// DropbearTailscaleServiceName 为 OpenWrt 仅绑定 tailscale0 接口的应急 Dropbear SSH 托管服务名。
+	DropbearTailscaleServiceName = "dropbear-tailscale"
+
 	// Safe Commit 远端安全回滚保险丝权威路径与超时边界常量（单一权威归属）。
 	SafeCommitDir              = "/tmp/singctl-safecommit"
 	SafeCommitStateFile        = SafeCommitDir + "/state.json"

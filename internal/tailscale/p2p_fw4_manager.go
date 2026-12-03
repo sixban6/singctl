@@ -22,12 +22,29 @@ type FW4Manager struct {
 	BaseDir, FirewallUserPath string
 	Runner                    CmdRunner
 	LookPath                  func(file string) (string, error)
+	Now                       func() time.Time
+	LiveVerifyInterval        time.Duration
 	mu                        sync.Mutex
 	lastDigest, lastApplyMode string
+	lastLiveVerifyAt          time.Time
 	iptMgr                    *IPTablesP2PManager
 }
 type fw4DropInEntry struct{ path, content string }
 
+const defaultP2PLiveVerifyInterval = 60 * time.Second
+
+func (m *FW4Manager) now() time.Time {
+	if m.Now != nil {
+		return m.Now()
+	}
+	return time.Now()
+}
+func (m *FW4Manager) verifyInterval() time.Duration {
+	if m.LiveVerifyInterval > 0 {
+		return m.LiveVerifyInterval
+	}
+	return defaultP2PLiveVerifyInterval
+}
 func (m *FW4Manager) dropInEntries(d FW4DropIns) []fw4DropInEntry {
 	base := cmp.Or(strings.TrimSpace(m.BaseDir), DefaultNFTablesDDir)
 	j := func(parts ...string) string { return filepath.Join(append([]string{base}, parts...)...) }
@@ -119,6 +136,7 @@ func (m *FW4Manager) Apply(ctx context.Context, d FW4DropIns) (string, error) {
 func (m *FW4Manager) applyWithLookPath(ctx context.Context, d FW4DropIns, lookPath func(string) (string, error)) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := m.now()
 	if m.shouldUseIPTablesLocked(lookPath) {
 		rs := d.IPTables
 		rs.ListenPort, rs.JITWindowSec = cmp.Or(rs.ListenPort, d.ListenPort), cmp.Or(rs.JITWindowSec, d.JITWindowSec)
@@ -126,11 +144,12 @@ func (m *FW4Manager) applyWithLookPath(ctx context.Context, d FW4DropIns, lookPa
 		if err != nil {
 			return "", err
 		}
-		m.lastApplyMode, m.lastDigest = mode, rs.Digest()
+		m.lastApplyMode, m.lastDigest, m.lastLiveVerifyAt = mode, rs.Digest(), now
 		return mode, nil
 	}
-	if out, err := m.run(ctx, d.RenderDryRunCheckScript(), "nft", "-c", "-f", "-"); err != nil {
-		return "", fmt.Errorf("nft syntax self-check failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	digest := d.Digest()
+	if m.lastDigest == digest && m.lastApplyMode != "" && !m.lastLiveVerifyAt.IsZero() && now.Sub(m.lastLiveVerifyAt) < m.verifyInterval() {
+		return m.lastApplyMode, nil
 	}
 	entries := m.dropInEntries(d)
 	snaps := snapshotDropIns(entries)
@@ -138,9 +157,12 @@ func (m *FW4Manager) applyWithLookPath(ctx context.Context, d FW4DropIns, lookPa
 		s := snaps[e.path]
 		return (e.content == "" && s.existed) || (e.content != "" && (!s.existed || string(s.data) != e.content))
 	})
-	digest := d.Digest()
 	if filesMatch && m.lastDigest == digest && m.liveChainExists(ctx) {
+		m.lastLiveVerifyAt = now
 		return cmp.Or(m.lastApplyMode, ApplyModeFW4Reload), nil
+	}
+	if out, err := m.run(ctx, d.RenderDryRunCheckScript(), "nft", "-c", "-f", "-"); err != nil {
+		return "", fmt.Errorf("nft syntax self-check failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	if err := writeDropInFiles(entries); err != nil {
 		restoreFiles(snaps)
@@ -152,14 +174,14 @@ func (m *FW4Manager) applyWithLookPath(ctx context.Context, d FW4DropIns, lookPa
 			_, _ = m.run(ctx, "", "fw4", "reload")
 			return "", fmt.Errorf("fw4 reload failed: %w (%s)", reloadErr, strings.TrimSpace(string(out)))
 		}
-		m.lastDigest, m.lastApplyMode = digest, ApplyModeFW4Reload
+		m.lastDigest, m.lastApplyMode, m.lastLiveVerifyAt = digest, ApplyModeFW4Reload, now
 		return ApplyModeFW4Reload, nil
 	}
 	if err := m.applyNFTDirect(ctx, d); err != nil {
 		restoreFiles(snaps)
 		return "", err
 	}
-	m.lastDigest, m.lastApplyMode = digest, ApplyModeNFTDirect
+	m.lastDigest, m.lastApplyMode, m.lastLiveVerifyAt = digest, ApplyModeNFTDirect, now
 	return ApplyModeNFTDirect, nil
 }
 func (m *FW4Manager) liveChainExists(ctx context.Context) bool {
@@ -306,7 +328,7 @@ func (m *FW4Manager) removeWithLookPath(ctx context.Context, lookPath func(strin
 	defer m.mu.Unlock()
 	if m.shouldUseIPTablesLocked(lookPath) {
 		err := m.iptablesBackend(lookPath).Remove(ctx)
-		m.lastDigest, m.lastApplyMode = "", ""
+		m.lastDigest, m.lastApplyMode, m.lastLiveVerifyAt = "", "", time.Time{}
 		return err
 	}
 	entries := m.dropInEntries(FW4DropIns{})
@@ -324,7 +346,7 @@ func (m *FW4Manager) removeWithLookPath(ctx context.Context, lookPath func(strin
 				return fmt.Errorf("fw4 reload after remove failed: %w (%s)", reloadErr, strings.TrimSpace(string(out)))
 			}
 		}
-		m.lastDigest, m.lastApplyMode = "", ""
+		m.lastDigest, m.lastApplyMode, m.lastLiveVerifyAt = "", "", time.Time{}
 		return nil
 	}
 	if raw, err := m.run(ctx, "", "nft", "-a", "list", "table", "inet", "fw4"); err == nil {
@@ -342,7 +364,7 @@ func (m *FW4Manager) removeWithLookPath(ctx context.Context, lookPath func(strin
 			}
 		}
 	}
-	m.lastDigest, m.lastApplyMode = "", ""
+	m.lastDigest, m.lastApplyMode, m.lastLiveVerifyAt = "", "", time.Time{}
 	return nil
 }
 func (m *FW4Manager) mutatePinholes(ctx context.Context, v4, v6 []netip.Addr, op, elemSuffix string, ignoreMissing bool) error {

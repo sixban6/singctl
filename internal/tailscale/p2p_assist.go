@@ -78,7 +78,45 @@ type P2PAssistController struct {
 	nftUnavailableUntil    time.Time
 	nftUnavailableErr      string
 	nftUnavailableReported bool
+	lastPinholeProbeAt     time.Time
+	lastOpenCount          int
+	lastOpenIPs            []string
 	wg                     sync.WaitGroup
+}
+
+func (c *P2PAssistController) effectiveFW4() *FW4Manager {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.FW4 == nil {
+		c.FW4 = &FW4Manager{}
+	}
+	if c.FW4.Now == nil && c.Now != nil {
+		c.FW4.Now = c.Now
+	}
+	return c.FW4
+}
+
+func (c *P2PAssistController) countOpenPinholesCached(ctx context.Context, fw4 *FW4Manager, now time.Time) (int, []string) {
+	c.mu.Lock()
+	needProbe := c.lastPinholeProbeAt.IsZero() || c.lastOpenCount > 0 || now.Sub(c.lastPinholeProbeAt) >= fw4.verifyInterval()
+	if !needProbe {
+		for _, st := range c.peers {
+			if st != nil && (st.inFlight || st.pinholeOpen) {
+				needProbe = true
+				break
+			}
+		}
+	}
+	cachedCount, cachedIPs := c.lastOpenCount, slices.Clone(c.lastOpenIPs)
+	c.mu.Unlock()
+	if !needProbe {
+		return cachedCount, cachedIPs
+	}
+	openCount, openIPs := fw4.CountOpenPinholes(ctx)
+	c.mu.Lock()
+	c.lastOpenCount, c.lastOpenIPs, c.lastPinholeProbeAt = openCount, slices.Clone(openIPs), now
+	c.mu.Unlock()
+	return openCount, openIPs
 }
 
 func (c *P2PAssistController) ResetNFTUnavailableBackoff() {
@@ -179,7 +217,7 @@ func errStr(err error) string {
 	return err.Error()
 }
 func (c *P2PAssistController) Reconcile(ctx context.Context, cfg config.TailscaleP2PAssistConfig) (P2PRuntimeSnapshot, error) {
-	now, fw4 := c.now(), cmp.Or(c.FW4, &FW4Manager{})
+	now, fw4 := c.now(), c.effectiveFW4()
 	snapFor := func(enabled bool, lastErr string) P2PRuntimeSnapshot {
 		return P2PRuntimeSnapshot{Enabled: enabled, UpdatedAt: now.Format(time.DateTime), LastError: lastErr, PeerStates: c.PeerStates()}
 	}
@@ -190,6 +228,7 @@ func (c *P2PAssistController) Reconcile(ctx context.Context, cfg config.Tailscal
 			st.pinholeOpen = false
 		}
 		c.nftUnavailableUntil, c.nftUnavailableErr, c.nftUnavailableReported = time.Time{}, "", false
+		c.lastPinholeProbeAt, c.lastOpenCount, c.lastOpenIPs = time.Time{}, 0, nil
 		c.mu.Unlock()
 		return snapFor(false, errStr(err)), err
 	}
@@ -252,7 +291,7 @@ func (c *P2PAssistController) Reconcile(ctx context.Context, cfg config.Tailscal
 	if applyErr != nil && errors.Is(applyErr, exec.ErrNotFound) {
 		return c.nftUnavailableResult(now, applyErr)
 	}
-	openCount, openIPs := fw4.CountOpenPinholes(ctx)
+	openCount, openIPs := c.countOpenPinholesCached(ctx, fw4, now)
 	if applyErr == nil {
 		winTimeout, baseCtx := time.Duration(cfg.EffectiveJITWindowSec()+8)*time.Second, cmp.Or(c.BaseCtx, context.Background())
 		for _, cand := range candidates {
@@ -383,7 +422,7 @@ func (c *P2PAssistController) executeJITWindow(ctx context.Context, cfg config.T
 		c.mu.Unlock()
 	}
 	defer setOpen(false, false)
-	api, fw4 := c.EffectiveLocalAPI(), cmp.Or(c.FW4, &FW4Manager{})
+	api, fw4 := c.EffectiveLocalAPI(), c.effectiveFW4()
 	netmapSnap, _ := api.NetMap(ctx)
 	latestStatus, _ := api.Status(ctx)
 	endpoints := slices.Clone(initialPeer.Addrs)
@@ -649,7 +688,7 @@ func BuildP2PReport(ctx context.Context, opts P2PReportOptions) map[string]any {
 		}
 		selfIPs = ExtractSelfIPs(statusSnap, netmapSnap, selfIPsFn())
 	}
-	openCount, openIPs := cmp.Or(ctrl.FW4, &FW4Manager{}).CountOpenPinholes(ctx)
+	openCount, openIPs := ctrl.effectiveFW4().CountOpenPinholes(ctx)
 	merged := make(map[string]P2PPeerRuntimeState)
 	var runtimeSummary P2PRuntimeSnapshot
 	if opts.DaemonRuntime != nil {

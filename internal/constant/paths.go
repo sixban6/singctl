@@ -20,9 +20,13 @@ var (
 	SingBoxNftablesFile   string
 
 	// Tailscale paths
-	TailscaleSystemdService string
-	TailscaleInitdScript    string
-	TailscaleStateDir       string
+	TailscaleSystemdService      string
+	TailscaleInitdScript         string
+	TailscaleStateDir            string
+	DropbearConfigFile           string
+	DropbearBinPath              string
+	DropbearTailscaleInitdScript string
+	SysupgradeConfFile           string
 
 	// Firewall
 	FirewallSystemdService string
@@ -65,6 +69,10 @@ func init() {
 		TailscaleSystemdService = "/etc/systemd/system/tailscaled.service"
 		TailscaleInitdScript = "/etc/init.d/tailscale"
 		TailscaleStateDir = "/etc/tailscale"
+		DropbearConfigFile = "/etc/config/dropbear"
+		DropbearBinPath = "/usr/sbin/dropbear"
+		DropbearTailscaleInitdScript = "/etc/init.d/dropbear-tailscale"
+		SysupgradeConfFile = "/etc/sysupgrade.conf"
 
 		FirewallSystemdService = "/etc/systemd/system/singctl-firewall.service"
 		FirewallInitdScript = "/etc/init.d/singctl-firewall"

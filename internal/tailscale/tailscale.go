@@ -257,9 +257,24 @@ func (t *Tailscale) StartWithOptions(opts StartOptions) error {
 	if runtime.GOOS == "linux" {
 		t.syncLANShieldBestEffort(isOpenWrt, opts.IsMainRouter)
 		t.syncSubnetSNATBestEffort(isOpenWrt, opts.IsMainRouter && effectiveSNAT, lanSubnet)
+		t.syncDropbearSSHBestEffort(isOpenWrt, true)
 	}
 	logger.Success("Tailscale configured and started")
 	return nil
+}
+func (t *Tailscale) syncDropbearSSHBestEffort(isOpenWrt, enabled bool) {
+	if !isOpenWrt {
+		return
+	}
+	sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if res, err := SyncTailscaleDropbearSSH(sCtx, DropbearSSHOptions{
+		Enabled: enabled, IsOpenWrt: isOpenWrt,
+	}); err != nil {
+		logger.Warn("同步 Tailscale 应急 Dropbear SSH 监听失败（非致命）: %v", err)
+	} else if res.Changed {
+		logger.Info("已同步 OpenWrt Tailscale 应急 Dropbear SSH 监听: action=%s port=%d", res.Action, res.Port)
+	}
 }
 func (t *Tailscale) syncSubnetSNATBestEffort(isOpenWrt, enabled bool, subnetsCSV string) {
 	if !isOpenWrt {
@@ -303,6 +318,7 @@ func (t *Tailscale) Stop() error {
 		rCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = RemoveLANCoexistenceShield(rCtx, nil)
 		_ = SyncSubnetSNAT(rCtx, SubnetSNATOptions{Enabled: false, IsOpenWrt: t.OpenWrtCheck()})
+		_, _ = SyncTailscaleDropbearSSH(rCtx, DropbearSSHOptions{Enabled: false, IsOpenWrt: t.OpenWrtCheck()})
 		cancel()
 	}
 	mgr, svcName := t.serviceMgr(t.OpenWrtCheck())
@@ -468,6 +484,13 @@ func CreateInitScript(hasTun bool) error {
 	}
 	return nil
 }
+func ComputeServiceEnv(totalRAMBytes uint64) map[string]string {
+	env := map[string]string{"TS_FORCE_NOISE_443": "true"}
+	if mem := ComputeMemoryEnv(totalRAMBytes); len(mem) > 0 {
+		maps.Copy(env, mem)
+	}
+	return env
+}
 func ComputeMemoryEnv(totalRAMBytes uint64) map[string]string {
 	const mib uint64 = 1024 * 1024
 	switch {
@@ -512,7 +535,7 @@ start_service() {
     procd_close_instance
 }
 `, prep, constant.TailscaleStateDir, modeFlag, constant.TailscaleStateDir)
-	if env := ComputeMemoryEnv(totalRAMBytes); len(env) > 0 {
+	if env := ComputeServiceEnv(totalRAMBytes); len(env) > 0 {
 		if rendered, err := servicemgr.RenderProcdBody(servicemgr.UnitSpec{Name: "tailscale", ProcdBody: base, Env: env}); err == nil {
 			return rendered
 		}
@@ -546,7 +569,7 @@ Type=notify
 [Install]
 WantedBy=multi-user.target
 `, tunFlag)
-	if env := ComputeMemoryEnv(totalRAMBytes); len(env) > 0 {
+	if env := ComputeServiceEnv(totalRAMBytes); len(env) > 0 {
 		if rendered, err := servicemgr.RenderSystemdBody(servicemgr.UnitSpec{Name: "tailscaled", SystemdBody: base, Env: env}); err == nil {
 			return rendered
 		}
@@ -554,10 +577,10 @@ WantedBy=multi-user.target
 	return base
 }
 func EnsureLowMemServiceEnv(initdPath, systemdPath, rcdDir string, totalRAMBytes uint64) (bool, string, error) {
-	env := ComputeMemoryEnv(totalRAMBytes)
-	if len(env) == 0 {
+	if totalRAMBytes == 0 {
 		return false, "", nil
 	}
+	env := ComputeServiceEnv(totalRAMBytes)
 	rcCleaned := false
 	if strings.TrimSpace(rcdDir) != "" {
 		_, err99 := os.Lstat(filepath.Join(rcdDir, "S99tailscale"))
@@ -572,14 +595,18 @@ func EnsureLowMemServiceEnv(initdPath, systemdPath, rcdDir string, totalRAMBytes
 	}{
 		{initdPath, "procd", "procd_open_instance", 0755,
 			func(t string) bool {
-				return strings.HasPrefix(t, "procd_set_param env ") && strings.Contains(t, "GOMEMLIMIT=")
+				return (strings.HasPrefix(t, "procd_set_param env ") && (strings.Contains(t, "GOMEMLIMIT=") || strings.Contains(t, "TS_FORCE_NOISE_443="))) ||
+					(strings.HasPrefix(t, "procd_append_param env ") && strings.Contains(t, "TS_FORCE_NOISE_443="))
 			},
 			func(body string) (string, error) {
 				return servicemgr.RenderProcdBody(servicemgr.UnitSpec{Name: "tailscale", ProcdBody: body, Env: env})
 			}},
 		{systemdPath, "systemd", "[Service]", 0644,
 			func(t string) bool {
-				return strings.HasPrefix(t, `Environment="GOMEMLIMIT=`) || strings.HasPrefix(t, `Environment="GOGC=`) || strings.HasPrefix(t, `Environment="TS_NO_LOGS_NO_SUPPORT=`)
+				return strings.HasPrefix(t, `Environment="GOMEMLIMIT=`) ||
+					strings.HasPrefix(t, `Environment="GOGC=`) ||
+					strings.HasPrefix(t, `Environment="TS_NO_LOGS_NO_SUPPORT=`) ||
+					strings.HasPrefix(t, `Environment="TS_FORCE_NOISE_443=`)
 			},
 			func(body string) (string, error) {
 				return servicemgr.RenderSystemdBody(servicemgr.UnitSpec{Name: "tailscaled", SystemdBody: body, Env: env})
@@ -604,7 +631,7 @@ func EnsureLowMemServiceEnv(initdPath, systemdPath, rcdDir string, totalRAMBytes
 			return rcCleaned, target.kind, rErr
 		}
 		if rendered != orig {
-			if wErr := os.WriteFile(target.path, []byte(rendered), target.perm); wErr != nil {
+			if wErr := fsx.WriteAtomic(target.path, []byte(rendered), target.perm); wErr != nil {
 				return rcCleaned, target.kind, wErr
 			}
 			return true, target.kind, nil

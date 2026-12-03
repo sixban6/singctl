@@ -91,6 +91,8 @@ type DaemonOptions struct {
 	AutoUpdater                                                             *ComponentAutoUpdater
 	WebUIGuardDeps                                                          *WebUIGuardDeps
 	SyncSubnetSNAT                                                          func(ctx context.Context, opts tailscale.SubnetSNATOptions) error
+	SyncDropbearSSH                                                         func(ctx context.Context, opts tailscale.DropbearSSHOptions) (tailscale.DropbearSSHResult, error)
+	TailscaleActiveForTest                                                  func() bool
 	IsOpenWrtForTest                                                        func() bool
 }
 
@@ -105,7 +107,7 @@ type Daemon struct {
 	logMu, lifecycleMu, ruleSetMu, subSyncMu, p2pSnapMu, webEmbeddedMu, oomGuardMu                           sync.Mutex
 	logFile                                                                                                  *os.File
 	reloading, ruleSetRefreshing, subSyncRunning, subSyncFailed, failoverRunning, sideGuardRunning           atomic.Bool
-	auditSampling, throttleReconciling, p2pReconciling, p2pLastActive, tsSNATReconciling, homeDomainReconciling, dnsTickRunning atomic.Bool
+	auditSampling, throttleReconciling, p2pReconciling, p2pLastActive, tsSNATReconciling, tsDropbearReconciling, homeDomainReconciling, dnsTickRunning atomic.Bool
 	driftPolicySyncing, watchdogUnhealthy, webuiUnhealthy, webuiRecoveredPending                             atomic.Bool
 	reloadCh                                                                                                 chan struct{}
 	lastRuleSetFailedAt, lastSubSyncCheckAt, lastDriftPolicySyncAt                                           time.Time
@@ -136,6 +138,8 @@ type Daemon struct {
 	webuiGuardDeps                                                                                           *WebUIGuardDeps
 	webuiLimiter                                                                                             *webuiHourlyLimiter
 	syncSubnetSNAT                                                                                           func(ctx context.Context, opts tailscale.SubnetSNATOptions) error
+	syncDropbearSSH                                                                                          func(ctx context.Context, opts tailscale.DropbearSSHOptions) (tailscale.DropbearSSHResult, error)
+	tsActiveFn                                                                                               func() bool
 	isOpenWrtFn                                                                                              func() bool
 }
 
@@ -174,6 +178,7 @@ func NewDaemonWithOptions(cfg *config.Config, opts DaemonOptions) *Daemon {
 		eventGate := NewP2PEventGate()
 		p2pCtrl = &tailscale.P2PAssistController{
 			BaseCtx: ctx,
+			FW4:     &tailscale.FW4Manager{},
 			DefaultLANCIDR: func() string {
 				if c := cfgStore.Get(); c != nil {
 					if rm := strings.ToLower(strings.TrimSpace(c.Tailscale.P2PAssist.RoleMode)); rm == "client" || rm == "exit" {
@@ -250,7 +255,7 @@ func NewDaemonWithOptions(cfg *config.Config, opts DaemonOptions) *Daemon {
 		telemetryDeps: opts.TelemetryDeps, resourceGuard: &resourceGuardState{}, auditGuard: &auditNotifyGuard{knownMACs: make(map[string]struct{})},
 		oomProcRoot: strings.TrimSpace(opts.OOMProcRoot), protectOOMFn: opts.ProtectOOMFunc,
 		webuiGuardDeps: opts.WebUIGuardDeps, webuiLimiter: newWebUIHourlyLimiter(cfg.Watchdog.MaxRestarts),
-		syncSubnetSNAT: opts.SyncSubnetSNAT, isOpenWrtFn: opts.IsOpenWrtForTest,
+		syncSubnetSNAT: opts.SyncSubnetSNAT, syncDropbearSSH: opts.SyncDropbearSSH, tsActiveFn: opts.TailscaleActiveForTest, isOpenWrtFn: opts.IsOpenWrtForTest,
 	}
 	failover.OnNotify = d.emitNotify
 	d.autoUpdater = opts.AutoUpdater
@@ -655,6 +660,18 @@ func calcIntervals(cfg *config.Config) (time.Duration, time.Duration) {
 	return wdInt, foInt
 }
 
+// P2PReconcileInterval 计算 Tailscale P2P 防线巡检间隔：存在 JIT 节点时 3 秒敏捷探测，否则降频至 60 秒低耗对账。
+func P2PReconcileInterval(cfg *config.Config) time.Duration {
+	if cfg != nil && cfg.Tailscale.P2PAssist.Enabled {
+		for _, peer := range cfg.Tailscale.P2PAssist.Peers {
+			if peer.JITEnabled {
+				return 3 * time.Second
+			}
+		}
+	}
+	return 60 * time.Second
+}
+
 type managedTicker struct {
 	ticker   *time.Ticker
 	running  bool
@@ -675,15 +692,16 @@ func (m *managedTicker) sync(cfg *config.Config, foInterval time.Duration, p2pLa
 func (d *Daemon) monitorLoop() error {
 	cfg := d.currentConfig()
 	curWDInterval, curFOInterval := calcIntervals(cfg)
-	watchdogTicker, failoverTicker, p2pAssistTicker := time.NewTicker(curWDInterval), time.NewTicker(curFOInterval), time.NewTicker(3*time.Second)
+	p2pInitInterval := P2PReconcileInterval(cfg)
+	watchdogTicker, failoverTicker, p2pAssistTicker := time.NewTicker(curWDInterval), time.NewTicker(curFOInterval), time.NewTicker(p2pInitInterval)
 	auditSampleTicker, throttleReconcileTicker, autoUpdateTicker := time.NewTicker(defaultAuditSampleInterval), time.NewTicker(defaultAuditThrottleReconcileInterval), time.NewTicker(autoUpdateTickerInterval)
 	initHealthTimer, initFailoverTimer, initRefreshTimer := time.NewTimer(2*time.Second), time.NewTimer(8*time.Second), time.NewTimer(30*time.Second)
 	managed := []*managedTicker{
 		{failoverTicker, true, curFOInterval, func(c *config.Config, fo time.Duration, _ bool) (bool, time.Duration) {
 			return c == nil || c.Watchdog.Failover.IsEnabled(), fo
 		}},
-		{p2pAssistTicker, true, 3 * time.Second, func(c *config.Config, _ time.Duration, active bool) (bool, time.Duration) {
-			return active || (c != nil && c.Tailscale.P2PAssist.Enabled), 3 * time.Second
+		{p2pAssistTicker, true, p2pInitInterval, func(c *config.Config, _ time.Duration, active bool) (bool, time.Duration) {
+			return active || (c != nil && c.Tailscale.P2PAssist.Enabled), P2PReconcileInterval(c)
 		}},
 		{throttleReconcileTicker, true, defaultAuditThrottleReconcileInterval, func(c *config.Config, _ time.Duration, _ bool) (bool, time.Duration) {
 			return c != nil && len(c.Audit.Throttles) > 0, defaultAuditThrottleReconcileInterval
@@ -742,6 +760,7 @@ func (d *Daemon) monitorLoop() error {
 			d.maybePatrolGroupFailoverAsync()
 			d.maybeReconcileTailscaleP2PAsync(true)
 			d.maybeReconcileTailscaleSNATAsync()
+			d.maybeReconcileTailscaleDropbearSSHAsync()
 			d.maybeReconcileAuditThrottlesAsync(true)
 			d.maybeSyncDriftPoliciesAsync(true)
 			if !d.skipSignalSetup && d.homeDomainWorker != nil {
@@ -752,6 +771,7 @@ func (d *Daemon) monitorLoop() error {
 			d.recordHealthResult(NewMonitor(d.currentConfig()).CheckHealth())
 			d.maybeReconcileTailscaleP2PAsync(true)
 			d.maybeReconcileTailscaleSNATAsync()
+			d.maybeReconcileTailscaleDropbearSSHAsync()
 			d.maybeReconcileAuditThrottlesAsync(true)
 			d.maybeSyncDriftPoliciesAsync(true)
 		case <-p2pAssistTicker.C:

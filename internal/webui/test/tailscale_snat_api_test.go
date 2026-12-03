@@ -194,3 +194,49 @@ func TestTailscaleMeshAPI_SideRouterSNAT_Rollback_And_EmergencyClient(t *testing
 		chk(t, m["gatewayMode"] == "side", m["gatewayMode"])
 	})
 }
+
+func TestTailscaleMeshAPI_EmergencyDropbearSSHSyncBestEffort(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var sshCalls []bool
+	var failSSH atomic.Bool
+	cfgPath := testkit.NewTempConfigYAML(t, "subs:\n  - name: main\n    url: https://example.com/sub\ngateway:\n  mode: main\ntailscale:\n  subnets: 192.168.1.0/24\n")
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	ctrl := newTestP2PCtrl(t, &stubTSLocalAPI{
+		statusFn: func(int) (*tailscale.StatusSnapshot, error) {
+			return &tailscale.StatusSnapshot{
+				BackendState: "Running",
+				Self:         tailscale.PeerStatus{ID: "nSelf", HostName: "router", ShortName: "router", TailscaleIPs: []string{"100.64.0.10"}},
+			}, nil
+		},
+		netMap: &tailscale.NetMapSnapshot{SelfEndpoints: []string{"203.0.113.1:41641"}, PeerEndpoints: map[string][]string{}},
+	}, newTestMeshFW4(t, nil, nil), now)
+	srv := newUI(t, func(o *webui.Options) {
+		o.ConfigPath, o.Version = cfgPath, "v1.14.244-test"
+		o.TailscaleP2PForTest = &webui.TailscaleP2PTestHooks{
+			Controller: ctrl, FW4Available: true, Now: func() time.Time { return now },
+			DefaultLANCIDR: "192.168.1.0/24",
+			MeshSyncFull:   func(context.Context, tailscale.SyncLiveMeshOptions, string) error { return nil },
+			SNATSync:       func(context.Context, bool, string) error { return nil },
+			DropbearSSHSync: func(_ context.Context, enabled bool) error {
+				mu.Lock()
+				sshCalls = append(sshCalls, enabled)
+				mu.Unlock()
+				if failSSH.Load() {
+					return errors.New("non-fatal dropbear sync error")
+				}
+				return nil
+			},
+		}
+	})
+
+	mustCode(t, srv, http.MethodPut, "/api/tailscale/mesh", `{"mode":"client","subnets":[],"peers":[],"accept_routes":false}`, http.StatusOK)
+	failSSH.Store(true)
+	mustCode(t, srv, http.MethodPut, "/api/tailscale/mesh", `{"mode":"router","subnets":["192.168.1.0/24"],"peers":[],"accept_routes":false}`, http.StatusOK)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sshCalls) != 2 || !sshCalls[0] || !sshCalls[1] {
+		t.Fatalf("expected 2 DropbearSSHSync(true) best-effort calls, got %v", sshCalls)
+	}
+}
