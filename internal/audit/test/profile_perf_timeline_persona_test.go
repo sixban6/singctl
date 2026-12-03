@@ -134,41 +134,49 @@ func TestProfileTimeline_ResetsToBrandNewDayAfterMidnight(t *testing.T) {
 	chk(t, pDay1.HourlyTimeline[10].ForegroundMinutes == 15 && pDay1.HourlyTimeline[10].Bytes > 0, "day1 hour 10 local alignment", pDay1.HourlyTimeline[10])
 	chk(t, pDay1.HourlyTimeline[15].ForegroundMinutes == 15 && pDay1.HourlyTimeline[15].Bytes > 0, "day1 hour 15 local alignment", pDay1.HourlyTimeline[15])
 
-	// 场景 A：刚跨过 0 点（Day 2 00:01 CST），新一天尚无任何活动 -> 24 小时时间轴应完全清空为全新一天
+	// 场景 A：刚跨过 0 点（Day 2 00:01 CST），新一天尚无任何活动：
+	// - today 模式时间轴必须严格清空为全新一天
+	// - 24h 模式时间轴与 KPI 一致，保留近 24 小时滚动窗口内的昨日活动小时
 	setNow(day2.Add(1 * time.Minute))
-	for _, rng := range []audit.DeviceProfileRange{audit.ProfileRangeToday, audit.ProfileRange24h} {
-		pIdle := c.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.90", rng)
-		chk(t, len(pIdle.HourlyTimeline) == 24 && len(pIdle.SessionsTimeline) == 0, "midnight idle must clear 24h timeline", rng, pIdle.SessionsTimeline)
-		for h := range 24 {
-			chk(t, pIdle.HourlyTimeline[h].ForegroundMinutes == 0 && pIdle.HourlyTimeline[h].Bytes == 0, "midnight idle hour must be zero", rng, h, pIdle.HourlyTimeline[h])
-		}
-		if rng == audit.ProfileRange24h {
-			chk(t, pIdle.TotalForegroundMinutes == 35 && len(pIdle.TopApps) == 3, "24h rolling KPIs preserved after midnight", pIdle.TotalForegroundMinutes, pIdle.TopApps)
-		}
+	pTodayIdle := c.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.90", audit.ProfileRangeToday)
+	chk(t, len(pTodayIdle.HourlyTimeline) == 24 && len(pTodayIdle.SessionsTimeline) == 0, "midnight idle must clear today timeline", pTodayIdle.SessionsTimeline)
+	for h := range 24 {
+		chk(t, pTodayIdle.HourlyTimeline[h].ForegroundMinutes == 0 && pTodayIdle.HourlyTimeline[h].Bytes == 0, "midnight idle today hour must be zero", h, pTodayIdle.HourlyTimeline[h])
 	}
+	p24Idle := c.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.90", audit.ProfileRange24h)
+	chk(t, len(p24Idle.HourlyTimeline) == 24 && len(p24Idle.SessionsTimeline) == 0, "midnight idle 24h timeline shape", p24Idle.SessionsTimeline)
+	chk(t, p24Idle.TotalForegroundMinutes == 35 && len(p24Idle.TopApps) == 3, "24h rolling KPIs preserved after midnight", p24Idle.TotalForegroundMinutes, p24Idle.TopApps)
+	chk(t, p24Idle.HourlyTimeline[10].ForegroundMinutes == 15 && p24Idle.HourlyTimeline[10].Bytes > 0, "24h rolling hour 10 preserved after midnight", p24Idle.HourlyTimeline[10])
+	chk(t, p24Idle.HourlyTimeline[15].ForegroundMinutes == 15 && p24Idle.HourlyTimeline[15].Bytes > 0, "24h rolling hour 15 preserved after midnight", p24Idle.HourlyTimeline[15])
+	chk(t, p24Idle.HourlyTimeline[23].ForegroundMinutes == 5 && p24Idle.HourlyTimeline[23].Bytes > 0, "24h rolling hour 23 preserved after midnight", p24Idle.HourlyTimeline[23])
+	chk(t, p24Idle.HourlyTimeline[0].ForegroundMinutes == 0, "24h rolling hour 0 zero before new activity", p24Idle.HourlyTimeline[0])
 
 	// 场景 B：跨零点连续会话（Day 2 00:00–00:03 继续使用 GitHub，随后 00:05 查看）
 	emitProfileMinutes(t, setNow, setConns, c, day2, 0, 4, "192.168.1.90", "api.github.com", true, 16*1024, 96*1024)
 	setNow(day2.Add(5 * time.Minute))
 
-	for _, rng := range []audit.DeviceProfileRange{audit.ProfileRangeToday, audit.ProfileRange24h} {
-		pNew := c.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.90", rng)
-		chk(t, pNew.HourlyTimeline[0].ForegroundMinutes == 4 && pNew.HourlyTimeline[0].Bytes > 0, "day2 hour 0 active", rng, pNew.HourlyTimeline[0])
-		for h := 1; h < 24; h++ {
-			chk(t, pNew.HourlyTimeline[h].ForegroundMinutes == 0 && pNew.HourlyTimeline[h].Bytes == 0, "day2 future hours must be strictly zero", rng, h, pNew.HourlyTimeline[h])
-		}
-		chk(t, len(pNew.SessionsTimeline) == 1 && pNew.SessionsTimeline[0].StartMin == 0 && pNew.SessionsTimeline[0].StartLabel == "00:00" && pNew.SessionsTimeline[0].EndMin <= 10, "sessions clipped cleanly at 00:00", rng, pNew.SessionsTimeline)
-		if rng == audit.ProfileRange24h {
-			chk(t, pNew.TotalForegroundMinutes >= 39 && len(pNew.TopApps) == 3, "24h app stats still include rolling window", pNew.TotalForegroundMinutes, pNew.TopApps)
-		}
-	}
-
-	// 全屋概览在 24h 模式下，24h 火花条与全屋作息矩阵同样只展示当天 00:00–24:00
-	ov := c.BuildHouseProfileOverview(t.Context(), &config.Config{}, audit.ProfileRange24h)
-	chk(t, len(ov.Devices) == 1 && ov.Devices[0].HourlySparkline[0] == 4, "house sparkline hour 0", ov.Devices)
+	pTodayNew := c.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.90", audit.ProfileRangeToday)
+	chk(t, pTodayNew.HourlyTimeline[0].ForegroundMinutes == 4 && pTodayNew.HourlyTimeline[0].Bytes > 0, "day2 today hour 0 active", pTodayNew.HourlyTimeline[0])
 	for h := 1; h < 24; h++ {
-		chk(t, ov.Devices[0].HourlySparkline[h] == 0 && ov.HourlyMatrix[0].Hours[h] == 0, "house timeline future hours must be zero", h)
+		chk(t, pTodayNew.HourlyTimeline[h].ForegroundMinutes == 0 && pTodayNew.HourlyTimeline[h].Bytes == 0, "day2 today future hours must be strictly zero", h, pTodayNew.HourlyTimeline[h])
 	}
+	chk(t, len(pTodayNew.SessionsTimeline) == 1 && pTodayNew.SessionsTimeline[0].StartMin == 0 && pTodayNew.SessionsTimeline[0].StartLabel == "00:00" && pTodayNew.SessionsTimeline[0].EndMin <= 10, "sessions clipped cleanly at 00:00", pTodayNew.SessionsTimeline)
+
+	p24New := c.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.90", audit.ProfileRange24h)
+	chk(t, p24New.HourlyTimeline[0].ForegroundMinutes == 4 && p24New.HourlyTimeline[0].Bytes > 0, "day2 24h hour 0 active", p24New.HourlyTimeline[0])
+	chk(t, p24New.HourlyTimeline[10].ForegroundMinutes == 15 && p24New.HourlyTimeline[15].ForegroundMinutes == 15 && p24New.HourlyTimeline[23].ForegroundMinutes == 5, "day2 24h rolling yesterday hours preserved", p24New.HourlyTimeline)
+	chk(t, len(p24New.SessionsTimeline) == 1 && p24New.SessionsTimeline[0].StartMin == 0 && p24New.SessionsTimeline[0].StartLabel == "00:00" && p24New.SessionsTimeline[0].EndMin <= 10, "24h today sessions clipped cleanly at 00:00", p24New.SessionsTimeline)
+	chk(t, p24New.TotalForegroundMinutes >= 39 && len(p24New.TopApps) == 3, "24h app stats still include rolling window", p24New.TotalForegroundMinutes, p24New.TopApps)
+
+	// 全屋概览：today 模式仅展示当天 00:00–24:00；24h 模式展示完整近 24 小时滚动分布（与 TotalMins 一致）
+	ovToday := c.BuildHouseProfileOverview(t.Context(), &config.Config{}, audit.ProfileRangeToday)
+	chk(t, len(ovToday.Devices) == 1 && ovToday.Devices[0].HourlySparkline[0] == 4, "house today sparkline hour 0", ovToday.Devices)
+	for h := 1; h < 24; h++ {
+		chk(t, ovToday.Devices[0].HourlySparkline[h] == 0 && ovToday.HourlyMatrix[0].Hours[h] == 0, "house today future hours must be zero", h)
+	}
+	ov24 := c.BuildHouseProfileOverview(t.Context(), &config.Config{}, audit.ProfileRange24h)
+	chk(t, len(ov24.Devices) == 1 && ov24.Devices[0].HourlySparkline[0] == 4 && ov24.Devices[0].HourlySparkline[10] == 15 && ov24.Devices[0].HourlySparkline[15] == 15 && ov24.Devices[0].HourlySparkline[23] == 5, "house 24h sparkline includes rolling 24h hours", ov24.Devices[0].HourlySparkline)
+	chk(t, ov24.HourlyMatrix[0].Hours == ov24.Devices[0].HourlySparkline && ov24.HourlyMatrix[0].TotalMins >= 39, "house 24h matrix matches rolling 24h total", ov24.HourlyMatrix[0])
 }
 
 func TestHouseProfileOverview_CoOccurrenceZeroSharedAppsNeverSerializesNullSlices(t *testing.T) {

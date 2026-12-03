@@ -93,6 +93,7 @@ type DeviceProfileReport struct {
 	DeviceIP               string                     `json:"deviceIp"`
 	AssociatedIPs          []string                   `json:"associatedIps,omitempty"`
 	MergedPeers            []DeviceMergedPeer         `json:"mergedPeers,omitempty"`
+	Person                 *DevicePersonBinding       `json:"person,omitempty"`
 	DeviceName             string                     `json:"deviceName"`
 	DeviceMAC              string                     `json:"deviceMac,omitempty"`
 	DeviceRole             string                     `json:"deviceRole"`
@@ -290,6 +291,7 @@ func (c *Collector) buildDeviceProfileInternalLocked(env *profileBuildEnv, devic
 	name, mac, role, devProf, assoc, peers := resolveDeviceProfileState(env, cluster, normIP)
 	rep.DeviceName, rep.DeviceMAC, rep.DeviceRole = name, mac, role
 	rep.AssociatedIPs, rep.MergedPeers = assoc, peers
+	rep.Person = c.resolveDevicePersonBindingLocked(env, normIP, assoc)
 	rep.IsNatSubRouter = isLikelyNatSubRouter(role, normIP, env, devProf)
 
 	windowStartMin := max(int64(0), env.curMin-(profileDayMinutes-1))
@@ -465,19 +467,23 @@ func populateProfileFromWindowFast(
 	if devProf == nil {
 		return nil
 	}
-	// 24h 时间轴小时流量桶严格展示当天 00:00..当前小时（跨零点后自动焕新为全新一天）
+	// 按查询窗口对齐 24 小时时间轴：today 仅展示今日 00:00..当前小时，24h 展示近 24 小时滚动窗口（与 TotalForegroundMinutes 一致）
 	if devProf.HourEpoch > 0 {
-		sumValidHours(devProf.HourEpoch, env.todayStartLocalHour, env.curLocalHour, func(s int) {
-			rep.HourlyTimeline[s].Bytes = int64(devProf.HourlyKB[s]) * 1024
-		})
 		sumValidHours(devProf.HourEpoch, windowStartLocalHour, env.curLocalHour, func(s int) {
+			rep.HourlyTimeline[s].Bytes = int64(devProf.HourlyKB[s]) * 1024
 			rep.Shadow.OffScreenUploadBytes += devProf.HourlyShadowUpBytes[s]
 			rep.Shadow.OffScreenDownloadBytes += devProf.HourlyShadowDownBytes[s]
 		})
-	} else if devProf.EpochMinute >= env.todayStartMin {
-		curH := env.now.Hour()
-		for h := 0; h <= curH && h < 24; h++ {
-			rep.HourlyTimeline[h].Bytes = int64(devProf.HourlyKB[h]) * 1024
+	} else if devProf.EpochMinute >= windowStartMin {
+		if windowStartLocalHour == env.todayStartLocalHour {
+			curH := env.now.Hour()
+			for h := 0; h <= curH && h < 24; h++ {
+				rep.HourlyTimeline[h].Bytes = int64(devProf.HourlyKB[h]) * 1024
+			}
+		} else {
+			for h := range 24 {
+				rep.HourlyTimeline[h].Bytes = int64(devProf.HourlyKB[h]) * 1024
+			}
 		}
 	}
 
@@ -508,7 +514,7 @@ func populateProfileFromWindowFast(
 		}
 	}
 
-	var winUnion, todayUnion [profileBitsetWords]uint64
+	var winUnion [profileBitsetWords]uint64
 	var allTodayBlocks []DeviceSessionBlock
 	needDetail := !rep.summaryOnly
 	if needDetail {
@@ -519,7 +525,7 @@ func populateProfileFromWindowFast(
 		scan := scanAppWindowSinglePass(
 			app, windowStartMin, env.todayStartMin, env.curMin,
 			env.tzOffMin, env.useFastTZ, env.loc,
-			&winUnion, &todayUnion, scratch, appIdx,
+			&winUnion, scratch, appIdx,
 			needDetail, needDetail, &allTodayBlocks, &rep.todayBounds,
 		)
 		upB, downB, appProxyB, appDirectB, bgMins := appWindowStats(app, windowStartMin, windowStartLocalHour, env.curLocalHour)
@@ -560,7 +566,7 @@ func populateProfileFromWindowFast(
 			rep.TopApps = append(rep.TopApps, stat)
 		}
 	}
-	populateHourlyFgFromBitset(rep.HourlyTimeline, &todayUnion, env.todayStartMin, env.curMin, env.tzOffMin, env.useFastTZ, env.loc)
+	populateHourlyFgFromBitset(rep.HourlyTimeline, &winUnion, windowStartMin, env.curMin, env.tzOffMin, env.useFastTZ, env.loc)
 	rep.TotalForegroundMinutes = popcountBitset(&winUnion)
 	tot := devProxySum + devDirectSum
 	if rep.UploadBytes+rep.DownloadBytes == 0 && tot > 0 {

@@ -280,38 +280,6 @@ func populateHourlyFgFromBitset(hourly []DeviceHourStat, union *[profileBitsetWo
 	})
 }
 
-func compute24hRollingHourVector(devProf *persistedDeviceProfile, windowStartMin, curMin int64, tzOffMin int, useFastTZ bool, loc *time.Location) [24]int {
-	var vec [24]int
-	if devProf == nil {
-		return vec
-	}
-	var union [profileBitsetWords]uint64
-	hasAny := false
-	for _, app := range devProf.Apps {
-		if app == nil || app.IsInfra || app.EpochMinute == 0 {
-			continue
-		}
-		endMin := min(curMin, app.EpochMinute)
-		if endMin < windowStartMin {
-			continue
-		}
-		forEachActiveBitInRange(&app.Bits, windowStartMin, endMin, func(m int64) {
-			setBitSlot(&union, m)
-			hasAny = true
-		})
-	}
-	if !hasAny {
-		return vec
-	}
-	forEachActiveBitInRange(&union, windowStartMin, curMin, func(m int64) {
-		h := localMinOfDayFast(m, tzOffMin, useFastTZ, loc) / 60
-		if vec[h] < 60 {
-			vec[h]++
-		}
-	})
-	return vec
-}
-
 type appScanResult struct {
 	fgMins      int
 	sessions    int
@@ -369,7 +337,6 @@ func scanAppWindowSinglePass(
 	useFastTZ bool,
 	loc *time.Location,
 	winUnion *[profileBitsetWords]uint64,
-	todayUnion *[profileBitsetWords]uint64,
 	scratch *behavioralWindowScratch,
 	appIdx uint8,
 	needTodayBlocks bool,
@@ -455,9 +422,6 @@ func scanAppWindowSinglePass(
 				}
 			}
 			if m >= todayStartMin {
-				if todayUnion != nil {
-					setBitSlot(todayUnion, m)
-				}
 				if needTodayBlocks || needSessionLabels || bounds != nil {
 					if !hasTodaySess {
 						todaySessStart, todayPrev, todayActive, hasTodaySess = m, m, 1, true
@@ -547,7 +511,7 @@ func profileCfgFingerprint(cfg *config.Config) string {
 	if cfg == nil {
 		return "nil"
 	}
-	if cfg.HomeDomain.Suffix == "" && len(cfg.HomeDomain.Devices) == 0 && len(cfg.Audit.DirectDevices) == 0 && cfg.Audit.ProfileMerge.IsEmpty() {
+	if cfg.HomeDomain.Suffix == "" && len(cfg.HomeDomain.Devices) == 0 && len(cfg.Audit.DirectDevices) == 0 && cfg.Audit.ProfileMerge.IsEmpty() && len(cfg.Audit.Persons) == 0 {
 		return "#"
 	}
 	var b strings.Builder
@@ -569,6 +533,16 @@ func profileCfgFingerprint(cfg *config.Config) string {
 	}
 	if !cfg.Audit.ProfileMerge.IsEmpty() {
 		fmt.Fprintf(&b, "|pm=%v:%d:%v:%d", cfg.Audit.ProfileMerge.IsEnabled(), cfg.Audit.ProfileMerge.EffectiveAutoThreshold(), cfg.Audit.ProfileMerge.IsPolicyFollowEnabled(), cfg.Audit.ProfileMerge.EffectivePolicyThreshold())
+	}
+	for _, p := range cfg.Audit.Persons {
+		b.WriteString("|pg=")
+		b.WriteString(p.ID)
+		b.WriteByte(':')
+		b.WriteString(p.Name)
+		for _, ip := range p.DeviceIPs {
+			b.WriteByte(',')
+			b.WriteString(ip)
+		}
 	}
 	return b.String()
 }

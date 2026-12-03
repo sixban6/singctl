@@ -21,6 +21,7 @@ const (
 	natSubRouterMinFlows           = 120
 	natSubRouterMinDevices         = 3
 	natSubRouterFlowShare          = 0.85
+	natSubRouterMinEcoFlows        = 3
 )
 
 // DeviceMergedPeer 描述已与当前终端自动或手动合并的历史漂移 IP 记录。
@@ -160,6 +161,50 @@ func isCommonMegaTarget(domainLower string) bool {
 	return root == "" || commonMegaHostRoots[root]
 }
 
+// classifyNatOSEcosystem 仅匹配强操作系统底座遥测/推送域，排除跨平台 App SDK（如 iOS 端米家 App、Google Firebase SDK）。
+func classifyNatOSEcosystem(domain string) int {
+	l := strings.ToLower(strings.TrimSpace(domain))
+	if l == "" {
+		return -1
+	}
+	switch {
+	case strings.Contains(l, "apple.com") || strings.Contains(l, "icloud.com") || strings.Contains(l, "aaplimg.com"):
+		return 0
+	case strings.Contains(l, "windowsupdate.com") || strings.Contains(l, "windows.com") || strings.Contains(l, "windows.net") ||
+		strings.Contains(l, "events.data.microsoft.com") || strings.Contains(l, "telemetry.microsoft.com") ||
+		strings.Contains(l, "update.microsoft.com") || strings.Contains(l, "msftconnecttest.com") || strings.Contains(l, "msftncsi.com"):
+		return 1
+	case strings.Contains(l, "miui.com") || strings.Contains(l, "xmpush.xiaomi.com") ||
+		strings.Contains(l, "account.xiaomi.com") || strings.Contains(l, "tracking.miui.com"):
+		return 2
+	case strings.Contains(l, "hicloud.com") || strings.Contains(l, "dbankcloud.") || strings.Contains(l, "harmonyos"):
+		return 3
+	case strings.Contains(l, "android.clients.google.com") || strings.Contains(l, "android.googleapis.com") ||
+		strings.Contains(l, "connectivitycheck.gstatic.com") || strings.Contains(l, "connectivitycheck.android.com") ||
+		strings.Contains(l, "mtalk.google.com") || strings.Contains(l, "ota.googlezip.net") || strings.Contains(l, ".android.com"):
+		return 4
+	default:
+		return -1
+	}
+}
+
+func isPersonalEndpointOUI(mac string) bool {
+	macNorm := strings.ToLower(strings.TrimSpace(mac))
+	if len(macNorm) < 8 {
+		return false
+	}
+	meta, ok := builtinOUITable[macNorm[:8]]
+	if !ok {
+		return false
+	}
+	switch meta.Vendor {
+	case "Apple", "Samsung", "OPPO / OnePlus", "vivo", "Nintendo", "Sony":
+		return true
+	default:
+		return false
+	}
+}
+
 // isLikelyNatSubRouter 在无误伤重度单一移动设备的前提下精准判定下级 NAT 汇聚路由。
 func isLikelyNatSubRouter(role, normIP string, env *profileBuildEnv, devProf *persistedDeviceProfile) bool {
 	if role == "router" {
@@ -168,6 +213,22 @@ func isLikelyNatSubRouter(role, normIP string, env *profileBuildEnv, devProf *pe
 	if role != "unknown" || env == nil || env.flowIdx == nil {
 		return false
 	}
+	if devProf != nil {
+		if r := InferDeviceRole(devProf.DeviceName); r != "unknown" && r != "router" {
+			return false
+		}
+		if isPersonalEndpointOUI(devProf.DeviceMAC) {
+			return false
+		}
+	}
+	if info, ok := env.devDir[normIP]; ok {
+		if r := InferDeviceRole(info.Name); r != "unknown" && r != "router" {
+			return false
+		}
+		if isPersonalEndpointOUI(info.MAC) {
+			return false
+		}
+	}
 	if env.flowIdx.totalFlows < natSubRouterMinFlows || len(env.flowIdx.ipFlowCounts) < natSubRouterMinDevices {
 		return false
 	}
@@ -175,41 +236,18 @@ func isLikelyNatSubRouter(role, normIP string, env *profileBuildEnv, devProf *pe
 	if share < natSubRouterFlowShare {
 		return false
 	}
-	// 仅当高占比未知终端同时呈现出 2 个及以上互异操作系统底座生态信号时，才确认为下级多用户 NAT 路由。
-	var ecoFlags uint8
-	markEco := func(s string) {
-		l := strings.ToLower(s)
-		switch {
-		case strings.Contains(l, "apple") || strings.Contains(l, "icloud"):
-			ecoFlags |= 1 << 0
-		case strings.Contains(l, "microsoft") || strings.Contains(l, "windows"):
-			ecoFlags |= 1 << 1
-		case strings.Contains(l, "xiaomi") || strings.Contains(l, "米家") || strings.Contains(l, ".mi.com"):
-			ecoFlags |= 1 << 2
-		case strings.Contains(l, "huawei") || strings.Contains(l, "harmony") || strings.Contains(l, "hicloud"):
-			ecoFlags |= 1 << 3
-		case strings.Contains(l, "android") || strings.Contains(l, "google"):
-			ecoFlags |= 1 << 4
-		}
-	}
-	if devProf != nil {
-		for _, app := range devProf.Apps {
-			if app != nil && (app.UploadBytes+app.DownloadBytes > 0 || app.EpochMinute > 0) {
-				markEco(app.AppName)
-				for _, tgt := range app.SampleTargets {
-					markEco(tgt)
-				}
+	// 仅当高占比未知终端同时呈现出 2 个及以上互异操作系统底座遥测生态信号（且各自达到最小流数门槛）时，才确认为下级多用户 NAT 路由。
+	var ecoHits [5]int
+	for _, it := range env.flowIdx.byIP[normIP] {
+		if it != nil {
+			if eco := classifyNatOSEcosystem(it.targetLower); eco >= 0 {
+				ecoHits[eco]++
 			}
 		}
 	}
-	for _, it := range env.flowIdx.byIP[normIP] {
-		if it != nil {
-			markEco(it.targetLower)
-		}
-	}
 	ecoCnt := 0
-	for b := range 5 {
-		if ecoFlags&(1<<b) != 0 {
+	for _, hits := range ecoHits {
+		if hits >= natSubRouterMinEcoFlows {
 			ecoCnt++
 		}
 	}
@@ -789,8 +827,13 @@ func (c *Collector) resolveIdentityClustersLocked(env *profileBuildEnv) *identit
 				mutated = true
 				continue
 			}
-			// 并发冲突检测：若 auto 合并连边的两端同时在线或 24h 前台重叠 >= 2 分钟，自动拆除并永久拉入排除表，同时入队可逆策略撤销
+			// 并发冲突或已配置为同人多台独立终端检测：若 auto 合并连边的两端同时在线、24h 前台重叠 >= 2 分钟或同属手动同人分组，自动拆除
 			if lk.Source == "auto" {
+				if areSamePersonConfiguredDevices(env.cfg, a, b) {
+					enqueuePolicyRevocations(&hist.PendingPolicyRevocations, lk.PolicyGrants, "same_person_devices", nowUnix)
+					mutated = true
+					continue
+				}
 				fa, fb := features[a], features[b]
 				if fa != nil && fb != nil && ((fa.onlineNow && fb.onlineNow) || countBitsetOverlap(&fa.fgUnion, &fb.fgUnion) >= 2) {
 					upsertIdentityExclusion(&hist.IdentityExclusions, a, b, "concurrent_active", nowUnix)
@@ -863,7 +906,7 @@ func (c *Collector) resolveIdentityClustersLocked(env *profileBuildEnv) *identit
 	for i := 0; i < len(featIPs); i++ {
 		for j := i + 1; j < len(featIPs); j++ {
 			ipA, ipB := featIPs[i], featIPs[j]
-			if roots[ipA] == roots[ipB] || pairInExclusions(excl, ipA, ipB) {
+			if roots[ipA] == roots[ipB] || pairInExclusions(excl, ipA, ipB) || areSamePersonConfiguredDevices(env.cfg, ipA, ipB) {
 				continue
 			}
 			sc := scoreIPDriftCandidate(features[ipA], features[ipB], rareDomainDF, rareRootDF)
@@ -884,7 +927,7 @@ func (c *Collector) resolveIdentityClustersLocked(env *profileBuildEnv) *identit
 			continue
 		}
 		if mergeEnabled && sc.score >= threshold && hist != nil {
-			if !hasOverlapBetweenClusters(groups[rOld], groups[rNew], features, excl) {
+			if !hasOverlapBetweenClusters(groups[rOld], groups[rNew], features, excl) && !clustersContainSamePersonPair(env.cfg, groups[rOld], groups[rNew]) {
 				hist.IdentityLinks = append(hist.IdentityLinks, profileIdentityLink{
 					PrimaryIP:    sc.newDev.ip,
 					AliasIP:      sc.oldDev.ip,

@@ -1,7 +1,7 @@
 import {
   AuditAIConfig, AuditAIModelsResponse, AuditAIReview, AuditAppCatalogMutationResult, AuditAppCatalogUpsertRequest,
   AuditAppCatalogView, AuditBlockBatchItem, AuditBlockBatchResult, AuditDeviceAccessResult, AuditDeviceProfile,
-  AuditDeviceProfileAISummary, AuditDeviceProfileRange, AuditFlowRecord, AuditHouseProfileOverview, AuditReport,
+  AuditDeviceProfileAISummary, AuditDeviceProfileRange, AuditFlowRecord, AuditHouseProfileOverview, AuditPersonGroup, AuditReport,
   AuditRouteRuleDeleteRequest, AuditRouteRuleResponse, AuditRouteRuleUpsertRequest,
 } from '../types';
 import { clientHttp, request, sendJson } from './session';
@@ -41,6 +41,12 @@ export const auditApi = {
       '/api/audit/profiles/merge-config',
       { enabled, autoThreshold, ...(policyFollow !== undefined ? { policyFollow } : {}) },
     ),
+  upsertAuditPerson: (payload: { id?: string; name: string; deviceIps: string[] }) =>
+    sendJson<{ ok: boolean; person: AuditPersonGroup; persons: AuditPersonGroup[]; message: string }>('POST', '/api/audit/profiles/persons', payload),
+  linkAuditPersonDevices: (payload: { ipA: string; ipB: string; name?: string }) =>
+    sendJson<{ ok: boolean; person: AuditPersonGroup; persons: AuditPersonGroup[]; message: string }>('POST', '/api/audit/profiles/persons/link', payload),
+  deleteAuditPerson: (payload: { id?: string; deviceIp?: string; associatedIps?: string[] }) =>
+    sendJson<{ ok: boolean; removed?: boolean; persons: AuditPersonGroup[]; message: string }>('DELETE', '/api/audit/profiles/persons', payload),
   getAuditAppCatalog: (signal?: AbortSignal) =>
     request<AuditAppCatalogView>('/api/audit/app-catalog', { timeoutMs: 6000, ...(signal ? { signal } : {}) }),
   upsertAuditAppCatalog: (payload: AuditAppCatalogUpsertRequest) =>

@@ -154,12 +154,19 @@ func (m AuditProfileMergeConfig) IsEmpty() bool {
 	return m.Enabled == nil && m.AutoThreshold == 0 && m.PolicyFollow == nil && m.PolicyThreshold == 0
 }
 
+type AuditPersonGroup struct {
+	ID        string   `yaml:"id" json:"id"`
+	Name      string   `yaml:"name" json:"name"`
+	DeviceIPs []string `yaml:"device_ips" json:"deviceIps"`
+}
+
 type AuditConfig struct {
 	Whitelist     []string                `yaml:"whitelist,omitempty" json:"whitelist,omitempty"`
 	PCDNBlock     *bool                   `yaml:"pcdn_block,omitempty" json:"pcdn_block,omitempty"`
 	DirectDevices []string                `yaml:"direct_devices,omitempty" json:"direct_devices,omitempty"`
 	Throttles     []AuditThrottleRule     `yaml:"throttles,omitempty" json:"throttles,omitempty"`
 	ProfileMerge  AuditProfileMergeConfig `yaml:"profile_merge,omitempty" json:"profileMerge,omitzero"`
+	Persons       []AuditPersonGroup      `yaml:"persons,omitempty" json:"persons,omitempty"`
 	AI            AuditAIConfig           `yaml:"ai,omitempty" json:"ai,omitempty"`
 }
 
@@ -211,7 +218,7 @@ func (a AuditConfig) IsPCDNBlockEnabled() bool   { return boolPtrOrTrue(a.PCDNBl
 func (a *AuditConfig) SetPCDNBlock(enabled bool) { setDefaultTrueBoolPtr(&a.PCDNBlock, enabled) }
 func (a AuditConfig) IsEmpty() bool {
 	return len(a.Whitelist) == 0 && a.PCDNBlock == nil && len(a.DirectDevices) == 0 && len(a.Throttles) == 0 &&
-		a.ProfileMerge.IsEmpty() && !a.AI.Enabled && allBlankStrings(a.AI.Endpoint, a.AI.APIKey, a.AI.Model)
+		a.ProfileMerge.IsEmpty() && len(a.Persons) == 0 && !a.AI.Enabled && allBlankStrings(a.AI.Endpoint, a.AI.APIKey, a.AI.Model)
 }
 
 type AuditAIConfig struct {

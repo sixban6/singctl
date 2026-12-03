@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Activity, Clock, Cpu, Flame, Home, Laptop, Link2, Moon, RefreshCw, Search, ShieldAlert, Tag, Users, X } from 'lucide-react';
+import { Activity, Clock, Cpu, Flame, Home, Laptop, Link2, Moon, RefreshCw, Search, ShieldAlert, Tag, UserPlus, Users, X } from 'lucide-react';
 import {
   Badge, Button, CardSkeleton, ErrorRetryBanner, FIELD_CLS, InfoBanner, SectionCard, SegmentedTabs, StatTile, formatBytes as fmtBytes,
 } from '../../../../ui';
@@ -7,6 +7,7 @@ import {
   AuditDeviceDriftSuggestion, AuditDeviceProfileRange, AuditHouseDeviceProfileCard, AuditHouseProfileOverview,
 } from '../../../types';
 import { ProfileDriftSuggestionsBanner, ProfileMergeModeBar } from './ProfileDriftMergePanel';
+import { HousePersonsSection } from './ProfilePersonPanel';
 import { CATEGORY_COLORS, fmtLiveBps, formatDwellMinutes } from './profileUtils';
 
 type HouseSortMode = 'duration' | 'bytes' | 'gaming' | 'video' | 'risk';
@@ -37,9 +38,15 @@ export const HouseProfileView: React.FC<{
   onMergeDrift?: (s: AuditDeviceDriftSuggestion) => void;
   onDismissDrift?: (s: AuditDeviceDriftSuggestion) => void;
   onUpdateMergeConfig?: (enabled: boolean, autoThreshold: number, policyFollow: boolean) => void;
+  personBusy?: boolean;
+  onUpsertPerson?: (payload: { id?: string; name: string; deviceIps: string[] }) => Promise<boolean>;
+  onLinkPersonDevices?: (ipA: string, ipB: string, name?: string) => Promise<boolean>;
+  onUnbindPersonDevice?: (deviceIp: string, associatedIps?: string[]) => Promise<void>;
+  onDeletePerson?: (id: string) => Promise<void>;
 }> = ({
   overview, loading, errorMsg, range, onRangeChange, onRefresh, onOpenDevice, onClassifyDomain, onOpenCatalog,
   mergeBusy, onMergeDrift, onDismissDrift, onUpdateMergeConfig,
+  personBusy, onUpsertPerson, onLinkPersonDevices, onUnbindPersonDevice, onDeletePerson,
 }) => {
   const [sortBy, setSortBy] = useState<HouseSortMode>('duration');
   const [searchTerm, setSearchTerm] = useState('');
@@ -57,7 +64,7 @@ export const HouseProfileView: React.FC<{
     const list = (overview?.devices || []).filter((d) => {
       if (!q) return true;
       const haystack = [
-        d.deviceName, d.deviceIp, d.vendor, d.codename, d.occupation, d.ageBracket,
+        d.deviceName, d.deviceIp, d.personName, d.vendor, d.codename, d.occupation, d.ageBracket,
         d.personalityType, d.jungArchetype,
         ...(d.topApps || []).map((a) => a.appName),
       ].filter(Boolean).join(' ').toLowerCase();
@@ -81,6 +88,17 @@ export const HouseProfileView: React.FC<{
   }, [overview?.hourlyMatrix]);
 
   const findCardByIP = (ip: string) => (overview?.devices || []).find((d) => d.deviceIp === ip);
+
+  const openDeviceByIp = (ip: string, fallbackName?: string, fallbackRole?: string) => {
+    const card = findCardByIP(ip);
+    if (card) return onOpenDevice(card);
+    onOpenDevice({
+      deviceIp: ip, deviceName: fallbackName || ip, deviceRole: fallbackRole || 'lan',
+      allowOverseas: true, onlineNow: false, foregroundMinutes: 0, baselineAvgMinutes: 0, deltaPct: 0,
+      uploadBytes: 0, downloadBytes: 0, proxySharePct: 0, nightMinutes: 0, gamingMinutes: 0, videoMinutes: 0,
+      maxRiskScore: 0, highRiskCount: 0, suspiciousCount: 0, topApps: [], hourlySparkline: [], peakHourLabel: '', personaTags: [],
+    });
+  };
 
   return (
     <div className="space-y-4">
@@ -194,6 +212,18 @@ export const HouseProfileView: React.FC<{
             />
           )}
 
+          {onUpsertPerson && onUnbindPersonDevice && onDeletePerson && (
+            <HousePersonsSection
+              persons={overview.persons || []}
+              devices={overview.devices || []}
+              busy={personBusy}
+              onOpenDeviceByIp={openDeviceByIp}
+              onUpsertPerson={onUpsertPerson}
+              onUnbindDevice={onUnbindPersonDevice}
+              onDeletePerson={onDeletePerson}
+            />
+          )}
+
           {/* 设备侧写排行卡 */}
           <SectionCard title="全屋终端侧写排行" subtitle="支持按设备名 / 职业 / MBTI / 原型 / 应用快速筛选 · 点击打开侧写档案" icon={<Laptop className="w-4 h-4" />}
             actions={
@@ -201,7 +231,7 @@ export const HouseProfileView: React.FC<{
                 <div className="relative flex-1 sm:w-48">
                   <Search className="w-3.5 h-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input type="text" value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)}
-                    placeholder="搜设备/职业/MBTI/应用..."
+                    placeholder="搜设备/成员/职业/MBTI/应用..."
                     className={`${FIELD_CLS} !py-1 !pl-8 !pr-7 !text-xs !rounded-lg`} />
                   {searchTerm && (
                     <button type="button" onClick={() => setSearchTerm('')} aria-label="清除搜索"
@@ -233,6 +263,11 @@ export const HouseProfileView: React.FC<{
                           <div className="flex items-center gap-1.5 flex-wrap">
                             {d.onlineNow && <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" title="此刻在线活跃" />}
                             <span className="text-xs font-semibold text-primary truncate group-hover:text-accent">{d.deviceName}</span>
+                            {d.personName && (
+                              <Badge tone="accent" className="!bg-violet-500/18 !text-violet-200 !border-violet-400/35" title={`同人多端归属：${d.personName}`}>
+                                {d.personName}
+                              </Badge>
+                            )}
                             {d.vendor && <Badge tone="neutral">{d.vendor}</Badge>}
                             {(d.mergedPeers || []).length > 0 && (
                               <Badge tone="accent" title={`已整合 ${(d.mergedPeers || []).map((p) => p.ip).join(', ')}`}>
@@ -355,9 +390,20 @@ export const HouseProfileView: React.FC<{
                 <div className="space-y-2">
                   {(overview.coOccurrences || []).map((co, i) => (
                     <div key={`${co.deviceAIp}-${co.deviceBIp}-${i}`} className="rounded-lg bg-surface1/75 border border-subtle/70 p-2.5 space-y-1 text-xs">
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
                         <span className="font-semibold text-primary truncate">{co.deviceAName} ↔ {co.deviceBName}</span>
-                        <Badge tone="accent">同频度 {co.similarityPct}%</Badge>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <Badge tone="accent">同频度 {co.similarityPct}%</Badge>
+                          {co.confirmedPersonName ? (
+                            <Badge tone="ok">已归属 · {co.confirmedPersonName}</Badge>
+                          ) : onLinkPersonDevices ? (
+                            <Button size="xs" variant="secondary" loading={personBusy}
+                              icon={<UserPlus className="w-3 h-3 text-violet-400" />}
+                              onClick={() => void onLinkPersonDevices(co.deviceAIp, co.deviceBIp)}>
+                              设为同一人
+                            </Button>
+                          ) : null}
+                        </div>
                       </div>
                       <p className="text-[11px] text-secondary">{co.hypothesis}</p>
                       {(co.sharedApps || []).length > 0 && (

@@ -28,6 +28,7 @@ type DeviceMiddayRest struct {
 type HouseDevicePresence struct {
 	DeviceIP       string  `json:"deviceIp"`
 	DeviceName     string  `json:"deviceName"`
+	PersonName     string  `json:"personName,omitempty"`
 	Status         string  `json:"status"` // at_home | away | returned | sleeping
 	LeaveHomeTime  string  `json:"leaveHomeTime,omitempty"`
 	ReturnHomeTime string  `json:"returnHomeTime,omitempty"`
@@ -647,9 +648,14 @@ func computeHousePresenceSummary(env *profileBuildEnv, items []housePresenceDevi
 			status = "at_home"
 			atHome++
 		}
+		var personName string
+		if rep.Person != nil {
+			personName = rep.Person.PersonName
+		}
 		portable = append(portable, HouseDevicePresence{
 			DeviceIP:       rep.DeviceIP,
 			DeviceName:     rep.DeviceName,
+			PersonName:     personName,
 			Status:         status,
 			LeaveHomeTime:  leaveTime,
 			ReturnHomeTime: returnTime,

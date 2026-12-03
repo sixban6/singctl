@@ -93,6 +93,12 @@ export function setCachedDeviceProfile(ip: string, range: AuditDeviceProfileRang
 export function invalidateDeviceProfileCache(ip?: string): void {
   if (!ip) {
     profileMemCache.clear();
+    try {
+      for (let i = sessionStorage.length - 1; i >= 0; i -= 1) {
+        const k = sessionStorage.key(i);
+        if (k && k.startsWith('sc_prof_')) sessionStorage.removeItem(k);
+      }
+    } catch { /* ignore */ }
     return;
   }
   for (const k of Array.from(profileMemCache.keys())) {

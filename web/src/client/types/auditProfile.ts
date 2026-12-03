@@ -400,10 +400,46 @@ export interface AuditDeviceFactualMetrics {
   ipv6Conns: number;
 }
 
+export interface AuditDevicePersonPeer {
+  deviceIp: string;
+  deviceName: string;
+  deviceRole: string;
+  onlineNow: boolean;
+}
+
+export interface AuditDevicePersonBinding {
+  personId: string;
+  personName: string;
+  peers: AuditDevicePersonPeer[];
+}
+
+export interface AuditPersonGroup {
+  id: string;
+  name: string;
+  deviceIps: string[];
+}
+
+export interface AuditHousePersonProfile {
+  personId: string;
+  personName: string;
+  deviceIps: string[];
+  devices: AuditDevicePersonPeer[];
+  onlineNow: boolean;
+  presenceStatus?: 'at_home' | 'away' | 'returned' | 'sleeping' | string;
+  totalForegroundMinutes: number;
+  uploadBytes: number;
+  downloadBytes: number;
+  hourlySparkline?: number[];
+  wakeTime?: string;
+  sleepTime?: string;
+  topApps?: AuditDeviceAppStat[];
+}
+
 export interface AuditDeviceProfile {
   deviceIp: string;
   associatedIps?: string[];
   mergedPeers?: AuditDeviceMergedPeer[];
+  person?: AuditDevicePersonBinding;
   deviceName: string;
   deviceMac?: string;
   deviceRole: string;
@@ -466,6 +502,8 @@ export interface AuditHouseDeviceProfileCard {
   deviceIp: string;
   associatedIps?: string[];
   mergedPeers?: AuditDeviceMergedPeer[];
+  personId?: string;
+  personName?: string;
   deviceName: string;
   deviceMac?: string;
   deviceRole: string;
@@ -534,6 +572,8 @@ export interface AuditDeviceCoOccurrence {
   similarityPct: number;
   sharedApps: string[];
   hypothesis: string;
+  confirmedPersonId?: string;
+  confirmedPersonName?: string;
 }
 
 export interface AuditHouseUnknownDomain {
@@ -548,6 +588,7 @@ export interface AuditHouseUnknownDomain {
 export interface AuditHouseDevicePresence {
   deviceIp: string;
   deviceName: string;
+  personName?: string;
   status: 'at_home' | 'away' | 'returned' | 'sleeping' | string;
   leaveHomeTime?: string;
   returnHomeTime?: string;
@@ -575,6 +616,7 @@ export interface AuditHouseProfileOverview {
   nightActiveDevices: string[];
   unknownDomainCount: number;
   presence?: AuditHousePresenceSummary;
+  persons?: AuditHousePersonProfile[];
   devices: AuditHouseDeviceProfileCard[];
   hourlyMatrix: AuditHouseDeviceHourRow[];
   topApps: AuditHouseAppDistribution[];

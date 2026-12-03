@@ -44,6 +44,7 @@ export const AuditPage: React.FC<{ active?: boolean; status?: ClientStatusRespon
   const [houseLoading, setHouseLoading] = useState(false);
   const [houseError, setHouseError] = useState<string | null>(null);
   const [mergeBusy, setMergeBusy] = useState(false);
+  const [personBusy, setPersonBusy] = useState(false);
 
   const [catalogModalOpen, setCatalogModalOpen] = useState(false);
   const [catalogDomain, setCatalogDomain] = useState('');
@@ -197,6 +198,71 @@ export const AuditPage: React.FC<{ active?: boolean; status?: ClientStatusRespon
     finally { setMergeBusy(false); }
   };
 
+  const refreshAfterPersonMutation = () => {
+    invalidateDeviceProfileCache();
+    setProfileRefreshSeq((n) => n + 1);
+    if (mainView === 'house' || houseOverview) void loadHouseOverview(houseRange, true);
+  };
+
+  const handleUpsertPerson = async (payload: { id?: string; name: string; deviceIps: string[] }): Promise<boolean> => {
+    setPersonBusy(true);
+    try {
+      const res = await auditApi.upsertAuditPerson(payload);
+      success(res.message || `已保存成员分组「${res.person?.name || payload.name}」`);
+      refreshAfterPersonMutation();
+      return true;
+    } catch (e) { error((e as Error)?.message || '保存成员分组失败'); return false; }
+    finally { setPersonBusy(false); }
+  };
+
+  const handleLinkPersonDevices = async (ipA: string, ipB: string, name?: string): Promise<boolean> => {
+    setPersonBusy(true);
+    try {
+      const res = await auditApi.linkAuditPersonDevices({ ipA, ipB, ...(name ? { name } : {}) });
+      success(res.message || `已关联为同一成员「${res.person?.name || ''}」`);
+      refreshAfterPersonMutation();
+      return true;
+    } catch (e) { error((e as Error)?.message || '关联同人设备失败'); return false; }
+    finally { setPersonBusy(false); }
+  };
+
+  const handleUnbindPersonDevice = async (deviceIp: string, associatedIps?: string[]) => {
+    setPersonBusy(true);
+    try {
+      const res = await auditApi.deleteAuditPerson({ deviceIp, ...(associatedIps?.length ? { associatedIps } : {}) });
+      success(res.message || '已解除该设备的同人归属');
+      refreshAfterPersonMutation();
+    } catch (e) { error((e as Error)?.message || '解除归属失败'); }
+    finally { setPersonBusy(false); }
+  };
+
+  const handleDeletePerson = async (id: string) => {
+    setPersonBusy(true);
+    try {
+      const res = await auditApi.deleteAuditPerson({ id });
+      success(res.message || '已解散成员分组');
+      refreshAfterPersonMutation();
+    } catch (e) { error((e as Error)?.message || '解散成员分组失败'); }
+    finally { setPersonBusy(false); }
+  };
+
+  const drawerDevicesList = useMemo<AuditDeviceSummary[]>(() => {
+    const byIp = new Map<string, AuditDeviceSummary>();
+    for (const d of ctrl.report?.devices || []) byIp.set(d.deviceIp.toLowerCase(), d);
+    for (const c of houseOverview?.devices || []) {
+      const k = c.deviceIp.toLowerCase();
+      if (!byIp.has(k)) {
+        byIp.set(k, {
+          deviceIp: c.deviceIp, deviceName: c.deviceName, deviceMac: c.deviceMac, deviceRole: c.deviceRole,
+          flowCount: 0, uploadBytes: c.uploadBytes, downloadBytes: c.downloadBytes, uploadRatio: 0,
+          suspiciousCount: c.suspiciousCount, highRiskCount: c.highRiskCount,
+          maxRiskScore: c.maxRiskScore, maxSecurityScore: c.maxRiskScore, maxPrivacyScore: 0, allowOverseas: c.allowOverseas,
+        });
+      }
+    }
+    return Array.from(byIp.values());
+  }, [ctrl.report?.devices, houseOverview?.devices]);
+
   const blockCount = ctrl.report?.blockedCount ?? ctrl.report?.blockRules?.length ?? 0;
   const whitelist = ctrl.report?.whitelist || [], whitelistCount = ctrl.report?.whitelistCount ?? whitelist.length;
   const pcdnOn = ctrl.report?.pcdnBlockEnabled ?? true, customRoutesCount = routeCtrl.routingReport?.customRules?.length ?? 0;
@@ -235,7 +301,12 @@ export const AuditPage: React.FC<{ active?: boolean; status?: ClientStatusRespon
           mergeBusy={mergeBusy}
           onMergeDrift={(sg) => void handleMergeDrift(sg)}
           onDismissDrift={(sg) => void handleDismissDrift(sg)}
-          onUpdateMergeConfig={(en, th, pf) => void handleUpdateMergeConfig(en, th, pf)} />
+          onUpdateMergeConfig={(en, th, pf) => void handleUpdateMergeConfig(en, th, pf)}
+          personBusy={personBusy}
+          onUpsertPerson={handleUpsertPerson}
+          onLinkPersonDevices={handleLinkPersonDevices}
+          onUnbindPersonDevice={handleUnbindPersonDevice}
+          onDeletePerson={handleDeletePerson} />
       ) : (
         <>
           <AuditDevicesAndBanners report={ctrl.report} loading={ctrl.loading} selectedDevice={ctrl.selectedDevice} onSelectDevice={selectDevice}
@@ -284,7 +355,7 @@ export const AuditPage: React.FC<{ active?: boolean; status?: ClientStatusRespon
       <DeviceEditDrawer open={renameDrawerOpen} suffix={renameSuffix} saving={renameSaving} initial={renameInit} onClose={() => setRenameDrawerOpen(false)} onSubmit={handleSubmitRenameDevice} />
       <AppCatalogModal open={catalogModalOpen} initialDomain={catalogDomain} onClose={() => setCatalogModalOpen(false)} onUpdated={handleCatalogMutated} />
 
-      <AuditDeviceProfileDrawer device={profileDevice} devicesList={ctrl.report?.devices || []} onSelectProfileDevice={setProfileDevice}
+      <AuditDeviceProfileDrawer device={profileDevice} devicesList={drawerDevicesList} onSelectProfileDevice={setProfileDevice}
         onClose={() => setProfileDevice(null)}
         onFilterByDevice={(dev) => { ctrl.setSearchQuery(''); selectDevice(dev); }}
         onFilterByApp={(dev, appName) => { ctrl.setSearchQuery(appName); selectDevice(dev); }}
@@ -298,6 +369,9 @@ export const AuditPage: React.FC<{ active?: boolean; status?: ClientStatusRespon
         onClassifyDomain={(dom) => { setCatalogDomain(dom); setCatalogModalOpen(true); }}
         onProfileMutated={handleCatalogMutated}
         onSplitMergedPeer={handleSplitMergedPeer}
+        personBusy={personBusy}
+        onLinkPersonDevices={handleLinkPersonDevices}
+        onUnbindPersonDevice={handleUnbindPersonDevice}
         refreshSignal={profileRefreshSeq} />
 
       <AuditFlowDetailDrawer detailFlow={ctrl.detailFlow} detailIndex={ctrl.detailIndex} totalCount={ctrl.processedFlows.length}

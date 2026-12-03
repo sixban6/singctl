@@ -17,6 +17,8 @@ type HouseDeviceProfileCard struct {
 	DeviceIP           string             `json:"deviceIp"`
 	AssociatedIPs      []string           `json:"associatedIps,omitempty"`
 	MergedPeers        []DeviceMergedPeer `json:"mergedPeers,omitempty"`
+	PersonID           string             `json:"personId,omitempty"`
+	PersonName         string             `json:"personName,omitempty"`
 	DeviceName         string             `json:"deviceName"`
 	DeviceMAC          string             `json:"deviceMac,omitempty"`
 	DeviceRole         string             `json:"deviceRole"`
@@ -87,8 +89,10 @@ type DeviceCoOccurrence struct {
 	DeviceBIP     string   `json:"deviceBIp"`
 	DeviceBName   string   `json:"deviceBName"`
 	SimilarityPct float64  `json:"similarityPct"`
-	SharedApps    []string `json:"sharedApps"`
-	Hypothesis    string   `json:"hypothesis"`
+	SharedApps          []string `json:"sharedApps"`
+	Hypothesis          string   `json:"hypothesis"`
+	ConfirmedPersonID   string   `json:"confirmedPersonId,omitempty"`
+	ConfirmedPersonName string   `json:"confirmedPersonName,omitempty"`
 }
 
 // HouseUnknownDomain 描述全屋高频但尚未被应用词典收录的未知域名。
@@ -121,6 +125,7 @@ type HouseProfileOverview struct {
 	DriftSuggestions       []DeviceDriftSuggestion  `json:"driftSuggestions"`
 	MergeConfig            ProfileMergeSettings     `json:"mergeConfig"`
 	Presence               *HousePresenceSummary    `json:"presence,omitempty"`
+	Persons                []HousePersonProfile     `json:"persons"`
 }
 
 func collectCandidateDeviceIPs(state *persistedAuditState, hist *persistedProfileHistory, plan *identityResolutionPlan) []string {
@@ -189,6 +194,7 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 		CoOccurrences:      []DeviceCoOccurrence{},
 		UnknownDomains:     []HouseUnknownDomain{},
 		DriftSuggestions:   []DeviceDriftSuggestion{},
+		Persons:            []HousePersonProfile{},
 	}
 	if env.identityPlan != nil {
 		ov.MergeConfig = env.identityPlan.settings
@@ -213,7 +219,6 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 		devLabels []string
 	})
 	var proxyWeightedSum, totalTraffic int64
-	rollingStartMin := max(int64(0), env.curMin-(profileDayMinutes-1))
 
 	for _, ip := range candIPs {
 		rep := c.buildDeviceProfileInternalLocked(env, ip, rng, true)
@@ -239,25 +244,12 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 		}
 
 		var spark [24]int
-		sparkTotal := 0
 		for _, h := range rep.HourlyTimeline {
 			if h.Hour >= 0 && h.Hour < 24 {
 				spark[h.Hour] = h.ForegroundMinutes
-				sparkTotal += h.ForegroundMinutes
 			}
 		}
 		simHours := spark
-		if rng == ProfileRange24h && sparkTotal < 15 && state != nil {
-			var devProf *persistedDeviceProfile
-			if cl := env.identityPlan.clusterForIP(rep.DeviceIP); cl != nil {
-				devProf = synthesizeMergedPersistedProfile(state.Profiles, cl, env.curMin, env.curLocalHour)
-			} else {
-				devProf = findPersistedDeviceProfile(state.Profiles, rep.DeviceIP, rep.DeviceMAC)
-			}
-			if devProf != nil {
-				simHours = compute24hRollingHourVector(devProf, rollingStartMin, env.curMin, env.tzOffMin, env.useFastTZ, env.loc)
-			}
-		}
 		var gMins, vMins int
 		for _, cat := range rep.Categories {
 			switch cat.Category {
@@ -306,6 +298,10 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 			PersonaTags:        tags3,
 			PersonalityType:    rep.DeepPersona.Personality.MBTITendency,
 			TechSavviness:      rep.DeepPersona.Socioeconomic.TechSavviness,
+		}
+		if rep.Person != nil {
+			card.PersonID = rep.Person.PersonID
+			card.PersonName = rep.Person.PersonName
 		}
 		if rep.DeepPersona.DataQuality != "insufficient" && rep.DeepPersona.DataQuality != "non_human" {
 			if g := rep.DeepPersona.Gender.Label; g == "男" || g == "女" {
@@ -383,9 +379,11 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 		ov.ProxySharePct = math.Round((float64(proxyWeightedSum)/float64(totalTraffic))*1000) / 10
 	}
 	presInputs := make([]housePresenceDeviceInput, 0, len(pairs))
+	personPairs := make([]housePersonDevicePair, 0, len(pairs))
 	for i, p := range pairs {
 		ov.Devices = append(ov.Devices, p.card)
 		presInputs = append(presInputs, housePresenceDeviceInput{rep: p.rep})
+		personPairs = append(personPairs, housePersonDevicePair{card: p.card, rep: p.rep})
 		if i < 16 {
 			ov.HourlyMatrix = append(ov.HourlyMatrix, HouseDeviceHourRow{
 				DeviceIP:   p.card.DeviceIP,
@@ -397,6 +395,7 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 		}
 	}
 	ov.Presence = computeHousePresenceSummary(env, presInputs)
+	ov.Persons = buildHousePersonProfiles(env, rng, personPairs, ov.Presence)
 
 	// 全屋 Top App 分布
 	for _, dist := range appAgg {
@@ -480,7 +479,7 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 				if len(shared) >= 2 || simPct >= 75 {
 					hyp = fmt.Sprintf("高度同频且共享 %d 款常用应用，疑似同一用户多终端协同", len(shared))
 				}
-				ov.CoOccurrences = append(ov.CoOccurrences, DeviceCoOccurrence{
+				co := DeviceCoOccurrence{
 					DeviceAIP:     pa.card.DeviceIP,
 					DeviceAName:   pa.card.DeviceName,
 					DeviceBIP:     pb.card.DeviceIP,
@@ -488,7 +487,12 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 					SimilarityPct: simPct,
 					SharedApps:    shared,
 					Hypothesis:    hyp,
-				})
+				}
+				if pa.rep.Person != nil && pb.rep.Person != nil && pa.rep.Person.PersonID == pb.rep.Person.PersonID {
+					co.ConfirmedPersonID = pa.rep.Person.PersonID
+					co.ConfirmedPersonName = pa.rep.Person.PersonName
+				}
+				ov.CoOccurrences = append(ov.CoOccurrences, co)
 			}
 		}
 	}

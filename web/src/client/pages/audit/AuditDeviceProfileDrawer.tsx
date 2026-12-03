@@ -18,6 +18,7 @@ import { formatDeviceRoleLabel, isProtectedBootstrapTarget } from './auditHelper
 import { ProfileAppGovernanceTab } from './profile/ProfileAppGovernanceTab';
 import { ProfileMergedPeersStrip } from './profile/ProfileDriftMergePanel';
 import { ProfileOverviewTab } from './profile/ProfileOverviewTab';
+import { ProfilePersonStrip } from './profile/ProfilePersonPanel';
 import { ProfilePsycheTab } from './profile/ProfilePsycheTab';
 import { ProfileShadowTab } from './profile/ProfileShadowTab';
 import { ProfileTimelineCharts } from './profile/ProfileTimelineCharts';
@@ -43,11 +44,15 @@ export const AuditDeviceProfileDrawer: React.FC<{
   onClassifyDomain?: (domain: string) => void;
   onProfileMutated?: () => void;
   onSplitMergedPeer?: (ipA: string, ipB: string) => Promise<void>;
+  personBusy?: boolean;
+  onLinkPersonDevices?: (ipA: string, ipB: string, name?: string) => Promise<boolean>;
+  onUnbindPersonDevice?: (deviceIp: string, associatedIps?: string[]) => Promise<void>;
   refreshSignal?: number;
 }> = ({
   device, devicesList = [], onSelectProfileDevice, onClose, onFilterByDevice, onFilterByApp,
   onRenameDevice, isAuditOnlyMode = false, routingReport = null, onUpsertRouteRule, onBlockBatchItems,
-  onThrottleTarget, onClassifyDomain, onProfileMutated, onSplitMergedPeer, refreshSignal = 0,
+  onThrottleTarget, onClassifyDomain, onProfileMutated, onSplitMergedPeer,
+  personBusy = false, onLinkPersonDevices, onUnbindPersonDevice, refreshSignal = 0,
 }) => {
   const { success, error, toast } = useToast();
   const [range, setRange] = useState<AuditDeviceProfileRange>('24h');
@@ -234,6 +239,16 @@ export const AuditDeviceProfileDrawer: React.FC<{
     success('已导出 Markdown 行为侧写档案');
   };
 
+  const handleJumpToPeerDevice = (ip: string, fallbackName?: string, fallbackRole?: string) => {
+    if (!onSelectProfileDevice) return;
+    const hit = devicesList.find((d) => d.deviceIp.toLowerCase() === ip.toLowerCase());
+    onSelectProfileDevice(hit || {
+      deviceIp: ip, deviceName: fallbackName || ip, deviceRole: fallbackRole || 'lan',
+      flowCount: 0, uploadBytes: 0, downloadBytes: 0, uploadRatio: 0,
+      suspiciousCount: 0, highRiskCount: 0, maxRiskScore: 0, maxSecurityScore: 0, maxPrivacyScore: 0,
+    });
+  };
+
   const handleClearHistory = async () => {
     if (!device?.deviceIp) return;
     setClearing(true);
@@ -340,6 +355,17 @@ export const AuditDeviceProfileDrawer: React.FC<{
                 peers={profile.mergedPeers || []}
                 busy={govBusy}
                 onSplit={(ipA, ipB) => void onSplitMergedPeer(ipA, ipB)}
+              />
+            )}
+
+            {onLinkPersonDevices && onUnbindPersonDevice && (
+              <ProfilePersonStrip
+                profile={profile}
+                devicesList={devicesList}
+                busy={personBusy || govBusy}
+                onJumpToDevice={handleJumpToPeerDevice}
+                onLinkDevices={onLinkPersonDevices}
+                onUnbindDevice={onUnbindPersonDevice}
               />
             )}
 

@@ -692,7 +692,7 @@ func shannonEntropyPrimaryLabel(domain string) float64 {
 var (
 	routerRoleKeywords  = []string{"immortalwrt", "openwrt", "istoreos", "router", "ikuai", "mikrotik", "routeros", "padavan", "asuswrt", "merlin", "gl-inet", "glinet"}
 	desktopRoleKeywords = []string{"macbook", "imac", "mac-mini", "pc", "desktop", "thinkpad", "ubuntu", "debian", "win"}
-	mobileRoleKeywords  = []string{"iphone", "ipad", "android", "redmi", "pixel", "galaxy", "mate", "pura"}
+	mobileRoleKeywords  = []string{"iphone", "ipad", "ipados", "ipod", "android", "redmi", "pixel", "galaxy", "mate", "pura"}
 )
 
 var (
@@ -718,7 +718,7 @@ func InferDeviceRole(deviceName string) string {
 		role = "iot"
 	case matchesAnyKeyword(s, desktopRoleKeywords):
 		role = "desktop"
-	case matchesAnyKeyword(s, mobileRoleKeywords):
+	case matchesAnyKeyword(s, mobileRoleKeywords) || isIOSNameToken(strings.ToLower(s)):
 		role = "mobile"
 	}
 	deviceRoleCacheSz.Lock()

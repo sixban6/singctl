@@ -289,6 +289,32 @@ func mergeProfileAppBitset(dst, src *persistedAppBitset) {
 	}
 }
 
+func reconcileCanonicalDeviceKey[V comparable](m map[string]V, val V, key, devIP, macNorm, existingMAC string) (string, V) {
+	effectiveMAC := cmp.Or(macNorm, strings.ToLower(strings.TrimSpace(existingMAC)))
+	curKey := ""
+	for k, v := range m {
+		if v == val {
+			curKey = k
+			break
+		}
+	}
+	if effectiveMAC != "" {
+		macKey := profileDeviceKey(devIP, effectiveMAC)
+		if curKey != "" && curKey != macKey {
+			if existing, ok := m[macKey]; ok && existing != val {
+				return macKey, existing
+			}
+			delete(m, curKey)
+			m[macKey] = val
+		}
+		return macKey, val
+	}
+	if curKey != "" {
+		return curKey, val
+	}
+	return key, val
+}
+
 func getOrCreateDeviceProfileLocked(state *persistedAuditState, devIP, devName, devMAC string, devDir map[string]lanDeviceInfo, nowUnix int64) (string, *persistedDeviceProfile) {
 	if state.Profiles == nil {
 		state.Profiles = make(map[string]*persistedDeviceProfile)
@@ -299,17 +325,10 @@ func getOrCreateDeviceProfileLocked(state *persistedAuditState, devIP, devName, 
 	}
 	key := profileDeviceKey(devIP, macNorm)
 	prof := state.Profiles[key]
-	// 检查是否存在以 IP 为键或相同 MAC 的历史条目，无缝迁移到 mac:<mac> 主键下
+	// 检查是否存在以 IP 为键或相同 MAC 的历史条目，无缝迁移到 mac:<mac> 主键下；绝不因无 MAC 样本降级已有 mac:<mac> 键
 	if prof == nil {
-		prof = findPersistedDeviceProfile(state.Profiles, devIP, macNorm)
-		if prof != nil {
-			for k, v := range state.Profiles {
-				if v == prof && k != key {
-					delete(state.Profiles, k)
-					state.Profiles[key] = prof
-					break
-				}
-			}
+		if found := findPersistedDeviceProfile(state.Profiles, devIP, macNorm); found != nil {
+			key, prof = reconcileCanonicalDeviceKey(state.Profiles, found, key, devIP, macNorm, found.DeviceMAC)
 		}
 	} else if macNorm != "" {
 		if ipLegacy, exists := state.Profiles[devIP]; exists && ipLegacy != nil && ipLegacy != prof && (ipLegacy.DeviceMAC == "" || strings.EqualFold(ipLegacy.DeviceMAC, macNorm)) {
@@ -326,6 +345,8 @@ func getOrCreateDeviceProfileLocked(state *persistedAuditState, devIP, devName, 
 			mergeDeviceOnlineBits(prof, ipLegacy, max(prof.EpochMinute, ipLegacy.EpochMinute))
 			delete(state.Profiles, devIP)
 		}
+	} else if strings.TrimSpace(prof.DeviceMAC) != "" {
+		key, prof = reconcileCanonicalDeviceKey(state.Profiles, prof, key, devIP, macNorm, prof.DeviceMAC)
 	}
 	if prof == nil {
 		prof = &persistedDeviceProfile{DeviceIP: devIP, Apps: make(map[string]*persistedAppBitset)}
@@ -349,16 +370,11 @@ func getOrCreateDailyDeviceLocked(snap *dailyProfileSnapshot, devIP, devName, de
 	key := profileDeviceKey(devIP, macNorm)
 	dr := snap.Devices[key]
 	if dr == nil {
-		dr = findDailyDeviceRollup(snap.Devices, devIP, macNorm)
-		if dr != nil {
-			for k, v := range snap.Devices {
-				if v == dr && k != key {
-					delete(snap.Devices, k)
-					snap.Devices[key] = dr
-					break
-				}
-			}
+		if found := findDailyDeviceRollup(snap.Devices, devIP, macNorm); found != nil {
+			key, dr = reconcileCanonicalDeviceKey(snap.Devices, found, key, devIP, macNorm, found.DeviceMAC)
 		}
+	} else if macNorm == "" && strings.TrimSpace(dr.DeviceMAC) != "" {
+		key, dr = reconcileCanonicalDeviceKey(snap.Devices, dr, key, devIP, macNorm, dr.DeviceMAC)
 	}
 	if dr == nil {
 		dr = &dailyDeviceRollup{DeviceIP: devIP, Apps: make(map[string]*dailyAppRollup)}
@@ -413,6 +429,9 @@ type touchedAppKey struct {
 }
 
 type touchedAppSampleMeta struct {
+	histKey      string
+	devProf      *persistedDeviceProfile
+	histDev      *dailyDeviceRollup
 	hasNonBeacon bool
 	deltaUp      int64
 	deltaDown    int64
@@ -443,7 +462,7 @@ func (c *Collector) recordProfileSamplesLocked(state *persistedAuditState, sampl
 	for _, s := range samples {
 		devKey, devProf := getOrCreateDeviceProfileLocked(state, s.DeviceIP, s.DeviceName, s.DeviceMAC, devDir, nowUnix)
 		advanceDeviceHourBuckets(devProf, curMin, curLocalHour)
-		_, histDev := getOrCreateDailyDeviceLocked(todaySnap, s.DeviceIP, devProf.DeviceName, devProf.DeviceMAC, devProf.DeviceRole)
+		histKey, histDev := getOrCreateDailyDeviceLocked(todaySnap, s.DeviceIP, devProf.DeviceName, devProf.DeviceMAC, devProf.DeviceRole)
 
 		totalDelta := s.DeltaUp + s.DeltaDown
 		directOB := isDirectOutbound(s.Outbound)
@@ -548,6 +567,9 @@ func (c *Collector) recordProfileSamplesLocked(state *persistedAuditState, sampl
 			meta = &touchedAppSampleMeta{}
 			touched[tk] = meta
 		}
+		meta.histKey = histKey
+		meta.devProf = devProf
+		meta.histDev = histDev
 		meta.deltaUp += s.DeltaUp
 		meta.deltaDown += s.DeltaDown
 		if !(s.ArrivalCount >= 4 && s.IntervalCV < 0.15 && totalDelta < 64*1024) {
@@ -562,7 +584,8 @@ func (c *Collector) recordProfileSamplesLocked(state *persistedAuditState, sampl
 
 	devFgNow := make(map[string]bool, len(touched))
 	for tk, meta := range touched {
-		devProf, histDev := state.Profiles[tk.devKey], todaySnap.Devices[tk.devKey]
+		devProf := cmp.Or(state.Profiles[tk.devKey], meta.devProf)
+		histDev := cmp.Or(todaySnap.Devices[cmp.Or(meta.histKey, tk.devKey)], meta.histDev)
 		if devProf == nil || devProf.Apps[tk.app] == nil {
 			continue
 		}
@@ -637,7 +660,8 @@ func (c *Collector) recordProfileSamplesLocked(state *persistedAuditState, sampl
 
 	// 记录无任何前台交互分钟产生的息屏暗流（仅统计设备该分钟完全无人操作的情况）
 	for tk, meta := range touched {
-		devProf, histDev := state.Profiles[tk.devKey], todaySnap.Devices[tk.devKey]
+		devProf := cmp.Or(state.Profiles[tk.devKey], meta.devProf)
+		histDev := cmp.Or(todaySnap.Devices[cmp.Or(meta.histKey, tk.devKey)], meta.histDev)
 		if devProf == nil || devProf.Apps[tk.app] == nil {
 			continue
 		}
