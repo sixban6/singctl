@@ -205,7 +205,7 @@ func (s *Server) handleTailscaleMeshPut(r *http.Request, body struct {
 		p2pReq.CooldownSec = *body.CooldownSec
 	}
 	if body.SandboxUjail != nil {
-		p2pReq.SandboxUjail = *body.SandboxUjail
+		p2pReq.SandboxUjail = new(*body.SandboxUjail)
 	}
 	if body.DownstreamAssist != nil {
 		p2pReq.DownstreamAssist = new(*body.DownstreamAssist)
@@ -256,8 +256,9 @@ func (s *Server) handleTailscaleMeshPut(r *http.Request, body struct {
 				rollbackP2P()
 				return httpx.Internal("同步 OpenWrt 子网回程 SNAT 规则失败（已自动回滚）: " + err.Error())
 			}
-			if prevP2P.SandboxUjail != normalizedP2P.SandboxUjail {
-				if uErr := s.applyTailscaleUjailSandbox(ctx, normalizedP2P.SandboxUjail); uErr != nil {
+			prevUjail, nextUjail := prevP2P.EffectiveSandboxUjail(), normalizedP2P.EffectiveSandboxUjail()
+			if s.ujailAvailable() && (prevUjail != nextUjail || nextUjail) {
+				if uErr := s.applyTailscaleUjailSandbox(ctx, nextUjail); uErr != nil {
 					_ = s.applyMeshSubnetSNAT(ctx, prevSNATActive, prevLiveSubnets)
 					_ = s.applyMeshRuntimeRouting(ctx, prevRoleMode, prevSubnets, prevAcceptRoutes, prevSNAT)
 					rollbackP2P()
@@ -587,8 +588,9 @@ func (s *Server) handleTailscaleP2PPut(r *http.Request, req config.TailscaleP2PA
 				return httpx.Internal("应用防火墙防线规则失败（已自动回滚配置）: " + applyErr.Error())
 			}
 			appliedLive, applyMode = true, snap.ApplyMode
-			if prevP2P.SandboxUjail != normalized.SandboxUjail || (normalized.SandboxUjail && s.opts.TailscaleP2PForTest == nil) {
-				if uErr := s.applyTailscaleUjailSandbox(ctx, normalized.SandboxUjail); uErr != nil {
+			prevUjail, nextUjail := prevP2P.EffectiveSandboxUjail(), normalized.EffectiveSandboxUjail()
+			if s.ujailAvailable() && (prevUjail != nextUjail || nextUjail) {
+				if uErr := s.applyTailscaleUjailSandbox(ctx, nextUjail); uErr != nil {
 					_, _ = s.tailscaleP2PController().Reconcile(ctx, prevP2P)
 					return httpx.Internal("切换 ujail 沙盒失败（已自动回滚）: " + uErr.Error())
 				}

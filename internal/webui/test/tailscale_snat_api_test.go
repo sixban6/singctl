@@ -240,3 +240,48 @@ func TestTailscaleMeshAPI_EmergencyDropbearSSHSyncBestEffort(t *testing.T) {
 		t.Fatalf("expected 2 DropbearSSHSync(true) best-effort calls, got %v", sshCalls)
 	}
 }
+
+func TestTailscaleMeshAPI_DefaultSandboxUjailTrueAndExplicitToggle(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var ujailCalls []bool
+	cfgPath := testkit.NewTempConfigYAML(t, "subs:\n  - name: main\n    url: https://example.com/sub\ngateway:\n  mode: main\ntailscale:\n  subnets: 192.168.1.0/24\n")
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	ctrl := newTestP2PCtrl(t, &stubTSLocalAPI{
+		statusFn: func(int) (*tailscale.StatusSnapshot, error) {
+			return &tailscale.StatusSnapshot{
+				BackendState: "Running",
+				Self:         tailscale.PeerStatus{ID: "nSelf", HostName: "router", ShortName: "router", TailscaleIPs: []string{"100.64.0.10"}},
+			}, nil
+		},
+		netMap: &tailscale.NetMapSnapshot{SelfEndpoints: []string{"203.0.113.1:41641"}, PeerEndpoints: map[string][]string{}},
+	}, newTestMeshFW4(t, nil, nil), now)
+	srv := newUI(t, func(o *webui.Options) {
+		o.ConfigPath, o.Version = cfgPath, "v1.14.246-test"
+		o.TailscaleP2PForTest = &webui.TailscaleP2PTestHooks{
+			Controller: ctrl, FW4Available: true, UjailAvailable: true, Now: func() time.Time { return now },
+			DefaultLANCIDR: "192.168.1.0/24",
+			MeshSyncFull:   func(context.Context, tailscale.SyncLiveMeshOptions, string) error { return nil },
+			SNATSync:       func(context.Context, bool, string) error { return nil },
+			UjailApply: func(_ context.Context, enable bool) (bool, error) {
+				mu.Lock()
+				ujailCalls = append(ujailCalls, enable)
+				mu.Unlock()
+				return true, nil
+			},
+		}
+	})
+
+	// 1. Omitting sandbox_ujail in PUT /api/tailscale/mesh must default to true & apply ujail
+	mustCode(t, srv, http.MethodPut, "/api/tailscale/mesh", `{"mode":"router","subnets":["192.168.1.0/24"],"peers":[],"accept_routes":false}`, http.StatusOK)
+	// 2. Saving again with sandbox_ujail still true must still reconcile (idempotent ApplyUjail handles no-op when V2 marker present)
+	mustCode(t, srv, http.MethodPut, "/api/tailscale/mesh", `{"mode":"router","subnets":["192.168.1.0/24"],"peers":[],"accept_routes":false}`, http.StatusOK)
+	// 3. Explicit sandbox_ujail: false must disable ujail
+	mustCode(t, srv, http.MethodPut, "/api/tailscale/mesh", `{"mode":"router","subnets":["192.168.1.0/24"],"peers":[],"accept_routes":false,"sandbox_ujail":false}`, http.StatusOK)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ujailCalls) != 3 || !ujailCalls[0] || !ujailCalls[1] || ujailCalls[2] {
+		t.Fatalf("expected ujail calls [true, true, false], got %v", ujailCalls)
+	}
+}

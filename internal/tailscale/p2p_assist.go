@@ -369,12 +369,41 @@ func (c *P2PAssistController) PokePeer(ctx context.Context, cfg config.Tailscale
 		}
 	}
 	if foundRule == nil {
-		return nil, fmt.Errorf("未在 P2P 防线纳管列表中找到节点 %q", targetKey)
+		// 对当前 Tailnet 中已在线但尚未写入 p2p_assist.peers 的节点，允许手动即时「测直连」临时开孔，避免新上线网关首次点击报 400。
+		for i := range statusSnap.Peers {
+			p := &statusSnap.Peers[i]
+			if p.ID != "" && statusSnap.Self.ID != "" && p.ID == statusSnap.Self.ID {
+				continue
+			}
+			dnsShort := strings.TrimSuffix(strings.Split(strings.TrimSpace(p.DNSName), ".")[0], ".")
+			ipMatch := false
+			for _, ip := range p.TailscaleIPs {
+				if strings.EqualFold(strings.TrimSpace(ip), targetTrim) {
+					ipMatch = true
+					break
+				}
+			}
+			if strings.EqualFold(p.ID, targetTrim) || strings.EqualFold(p.ShortName, targetTrim) ||
+				strings.EqualFold(p.HostName, targetTrim) || (dnsShort != "" && strings.EqualFold(dnsShort, targetTrim)) || ipMatch {
+				ephemeral := config.TailscaleP2PPeerConfig{
+					ID:          p.ID,
+					Name:        cmp.Or(strings.TrimSpace(p.ShortName), strings.TrimSpace(p.HostName), targetTrim),
+					TailscaleIP: pickTSIP(p.TailscaleIPs),
+					JITEnabled:  true,
+					AccessMode:  config.TailscaleAccessOutboundOnly,
+				}
+				foundRule, matchedPeer = &ephemeral, p
+				break
+			}
+		}
+		if foundRule == nil {
+			return nil, fmt.Errorf("未在当前 Tailnet 或 P2P 防线纳管列表中找到节点 %q", targetKey)
+		}
 	}
 	if !foundRule.JITEnabled {
 		return nil, fmt.Errorf("节点 %s 未开启 JIT 瞬时打洞授权", foundRule.Name)
 	}
-	if matchedPeer == nil {
+	if matchedPeer == nil || !matchedPeer.Online {
 		return nil, fmt.Errorf("节点 %s 当前未在线或尚未加入 Tailnet", foundRule.Name)
 	}
 	if matchedPeer.CurAddr != "" {
@@ -577,10 +606,10 @@ func NormalizeAndValidateP2PAssistConfig(raw config.TailscaleP2PAssistConfig) (c
 	if !slices.Contains([]string{"", "client", "router", "exit", "gateway"}, roleMode) {
 		return config.TailscaleP2PAssistConfig{}, fmt.Errorf("运行角色 %q 无效（仅支持 client / router / exit / gateway）", raw.RoleMode)
 	}
-	pf, da := true, raw.EffectiveDownstreamAssist()
+	pf, da, su := true, raw.EffectiveDownstreamAssist(), raw.EffectiveSandboxUjail()
 	out := config.TailscaleP2PAssistConfig{
 		Enabled: true, RoleMode: roleMode, JITWindowSec: min(max(3, cmp.Or(raw.JITWindowSec, 5)), 10),
-		CooldownSec: min(max(30, cmp.Or(raw.CooldownSec, 300)), 3600), SandboxUjail: raw.SandboxUjail,
+		CooldownSec: min(max(30, cmp.Or(raw.CooldownSec, 300)), 3600), SandboxUjail: &su,
 		ListenPort: raw.EffectiveListenPort(), PayloadFilter: &pf, DownstreamAssist: &da,
 	}
 	ruleSeen := make(map[string]struct{}, len(raw.LocalRules))

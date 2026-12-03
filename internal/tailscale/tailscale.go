@@ -258,9 +258,23 @@ func (t *Tailscale) StartWithOptions(opts StartOptions) error {
 		t.syncLANShieldBestEffort(isOpenWrt, opts.IsMainRouter)
 		t.syncSubnetSNATBestEffort(isOpenWrt, opts.IsMainRouter && effectiveSNAT, lanSubnet)
 		t.syncDropbearSSHBestEffort(isOpenWrt, true)
+		t.syncUjailSandboxBestEffort(isOpenWrt)
 	}
 	logger.Success("Tailscale configured and started")
 	return nil
+}
+func (t *Tailscale) syncUjailSandboxBestEffort(isOpenWrt bool) {
+	if !isOpenWrt || !IsUjailAvailable() {
+		return
+	}
+	wantUjail := t.config == nil || t.config.P2PAssist.EffectiveSandboxUjail()
+	uCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if changed, err := ApplyUjailSandbox(uCtx, wantUjail, UjailOptions{}); err != nil {
+		logger.Warn("同步 Tailscale Layer 3 ujail 沙盒隔离失败（非致命，已保持运行）: %v", err)
+	} else if changed {
+		logger.Info("已同步 OpenWrt Tailscale Layer 3 ujail 沙盒隔离: enabled=%v", wantUjail)
+	}
 }
 func (t *Tailscale) syncDropbearSSHBestEffort(isOpenWrt, enabled bool) {
 	if !isOpenWrt {

@@ -376,7 +376,7 @@ type TailscaleP2PAssistConfig struct {
 	CooldownSec      int                        `yaml:"cooldown_sec,omitempty" json:"cooldown_sec,omitempty"`
 	PayloadFilter    *bool                      `yaml:"payload_filter,omitempty" json:"payload_filter,omitempty"`
 	DownstreamAssist *bool                      `yaml:"downstream_assist,omitempty" json:"downstream_assist,omitempty"`
-	SandboxUjail     bool                       `yaml:"sandbox_ujail,omitempty" json:"sandbox_ujail,omitempty"`
+	SandboxUjail     *bool                      `yaml:"sandbox_ujail,omitempty" json:"sandbox_ujail,omitempty"`
 	ListenPort       int                        `yaml:"listen_port,omitempty" json:"listen_port,omitempty"`
 	LocalRules       []TailscaleLocalSubnetRule `yaml:"local_rules,omitempty" json:"local_rules,omitempty"`
 	Peers            []TailscaleP2PPeerConfig   `yaml:"peers,omitempty" json:"peers,omitempty"`
@@ -385,9 +385,12 @@ type TailscaleP2PAssistConfig struct {
 func (c TailscaleP2PAssistConfig) EffectiveDownstreamAssist() bool {
 	return boolPtrOrTrue(c.DownstreamAssist)
 }
+func (c TailscaleP2PAssistConfig) EffectiveSandboxUjail() bool {
+	return boolPtrOrTrue(c.SandboxUjail)
+}
 func (c TailscaleP2PAssistConfig) IsZero() bool {
 	return !c.Enabled && c.RoleMode == "" && c.JITWindowSec == 0 && c.CooldownSec == 0 &&
-		c.PayloadFilter == nil && c.DownstreamAssist == nil && !c.SandboxUjail && c.ListenPort == 0 &&
+		c.PayloadFilter == nil && c.DownstreamAssist == nil && c.SandboxUjail == nil && c.ListenPort == 0 &&
 		len(c.LocalRules) == 0 && len(c.Peers) == 0
 }
 func (c TailscaleP2PAssistConfig) EffectiveJITWindowSec() int {

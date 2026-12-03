@@ -288,6 +288,62 @@ func (d *Daemon) maybeReconcileTailscaleDropbearSSHAsync() {
 	d.runAsyncBounded(&d.tsDropbearReconciling, 8*time.Second, func(ctx context.Context) { d.ReconcileTailscaleDropbearSSHOnce(ctx) })
 }
 
+func isTailscaleRunningNowOnHost() bool {
+	if _, err := os.Stat("/var/run/tailscale/tailscaled.sock"); err == nil {
+		return true
+	}
+	_, err := os.Stat("/run/tailscale/tailscaled.sock")
+	return err == nil
+}
+
+// ReconcileTailscaleUjailOnce 在 OpenWrt 且 tailscaled 处于运行态时幂等对账 Layer 3 ujail 沙盒（默认启用，显式关闭时还原，绝不误拉已停止的 tailscaled）。
+func (d *Daemon) ReconcileTailscaleUjailOnce(ctx context.Context) {
+	if d == nil {
+		return
+	}
+	isOW := sysinfo.IsOpenWrt
+	if d.isOpenWrtFn != nil {
+		isOW = d.isOpenWrtFn
+	}
+	if !isOW() {
+		return
+	}
+	tsRunning := isTailscaleRunningNowOnHost
+	if d.tsRunningFn != nil {
+		tsRunning = d.tsRunningFn
+	}
+	if !tsRunning() {
+		return
+	}
+	ujailAvail := tailscale.IsUjailAvailable
+	if d.tsUjailAvailFn != nil {
+		ujailAvail = d.tsUjailAvailFn
+	}
+	if !ujailAvail() {
+		return
+	}
+	cfg := d.currentConfig()
+	wantEnable := cfg == nil || cfg.Tailscale.P2PAssist.EffectiveSandboxUjail()
+	syncFn := func(c context.Context, enable bool) (bool, error) {
+		return tailscale.ApplyUjailSandbox(c, enable, tailscale.UjailOptions{})
+	}
+	if d.syncTailscaleUjail != nil {
+		syncFn = d.syncTailscaleUjail
+	}
+	if changed, err := syncFn(ctx, wantEnable); err != nil {
+		logger.Warn("[Tailscale-Ujail] 同步 Layer 3 ujail 沙盒隔离失败（已自动回滚保持运行）: %v", err)
+	} else if changed {
+		logger.Info("[Tailscale-Ujail] 已自动同步 OpenWrt Tailscale Layer 3 ujail 沙盒隔离: enabled=%v", wantEnable)
+	}
+}
+
+func (d *Daemon) maybeReconcileTailscaleUjailAsync() {
+	if runtime.GOOS != "linux" && d.syncTailscaleUjail == nil {
+		return
+	}
+	d.runAsyncBounded(&d.tsUjailReconciling, 20*time.Second, func(ctx context.Context) { d.ReconcileTailscaleUjailOnce(ctx) })
+}
+
 func (d *Daemon) ReconcileTailscaleP2POnce(ctx context.Context, force bool) {
 	if d == nil || d.p2pCtrl == nil {
 		return

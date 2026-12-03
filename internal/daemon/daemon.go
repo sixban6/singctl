@@ -92,7 +92,10 @@ type DaemonOptions struct {
 	WebUIGuardDeps                                                          *WebUIGuardDeps
 	SyncSubnetSNAT                                                          func(ctx context.Context, opts tailscale.SubnetSNATOptions) error
 	SyncDropbearSSH                                                         func(ctx context.Context, opts tailscale.DropbearSSHOptions) (tailscale.DropbearSSHResult, error)
+	SyncTailscaleUjail                                                      func(ctx context.Context, enable bool) (bool, error)
 	TailscaleActiveForTest                                                  func() bool
+	TailscaleRunningForTest                                                 func() bool
+	TailscaleUjailAvailForTest                                              func() bool
 	IsOpenWrtForTest                                                        func() bool
 }
 
@@ -107,7 +110,7 @@ type Daemon struct {
 	logMu, lifecycleMu, ruleSetMu, subSyncMu, p2pSnapMu, webEmbeddedMu, oomGuardMu                           sync.Mutex
 	logFile                                                                                                  *os.File
 	reloading, ruleSetRefreshing, subSyncRunning, subSyncFailed, failoverRunning, sideGuardRunning           atomic.Bool
-	auditSampling, throttleReconciling, p2pReconciling, p2pLastActive, tsSNATReconciling, tsDropbearReconciling, homeDomainReconciling, dnsTickRunning atomic.Bool
+	auditSampling, throttleReconciling, p2pReconciling, p2pLastActive, tsSNATReconciling, tsDropbearReconciling, tsUjailReconciling, homeDomainReconciling, dnsTickRunning atomic.Bool
 	driftPolicySyncing, watchdogUnhealthy, webuiUnhealthy, webuiRecoveredPending                             atomic.Bool
 	reloadCh                                                                                                 chan struct{}
 	lastRuleSetFailedAt, lastSubSyncCheckAt, lastDriftPolicySyncAt                                           time.Time
@@ -139,7 +142,10 @@ type Daemon struct {
 	webuiLimiter                                                                                             *webuiHourlyLimiter
 	syncSubnetSNAT                                                                                           func(ctx context.Context, opts tailscale.SubnetSNATOptions) error
 	syncDropbearSSH                                                                                          func(ctx context.Context, opts tailscale.DropbearSSHOptions) (tailscale.DropbearSSHResult, error)
+	syncTailscaleUjail                                                                                       func(ctx context.Context, enable bool) (bool, error)
 	tsActiveFn                                                                                               func() bool
+	tsRunningFn                                                                                              func() bool
+	tsUjailAvailFn                                                                                           func() bool
 	isOpenWrtFn                                                                                              func() bool
 }
 
@@ -255,7 +261,8 @@ func NewDaemonWithOptions(cfg *config.Config, opts DaemonOptions) *Daemon {
 		telemetryDeps: opts.TelemetryDeps, resourceGuard: &resourceGuardState{}, auditGuard: &auditNotifyGuard{knownMACs: make(map[string]struct{})},
 		oomProcRoot: strings.TrimSpace(opts.OOMProcRoot), protectOOMFn: opts.ProtectOOMFunc,
 		webuiGuardDeps: opts.WebUIGuardDeps, webuiLimiter: newWebUIHourlyLimiter(cfg.Watchdog.MaxRestarts),
-		syncSubnetSNAT: opts.SyncSubnetSNAT, syncDropbearSSH: opts.SyncDropbearSSH, tsActiveFn: opts.TailscaleActiveForTest, isOpenWrtFn: opts.IsOpenWrtForTest,
+		syncSubnetSNAT: opts.SyncSubnetSNAT, syncDropbearSSH: opts.SyncDropbearSSH, syncTailscaleUjail: opts.SyncTailscaleUjail,
+		tsActiveFn: opts.TailscaleActiveForTest, tsRunningFn: opts.TailscaleRunningForTest, tsUjailAvailFn: opts.TailscaleUjailAvailForTest, isOpenWrtFn: opts.IsOpenWrtForTest,
 	}
 	failover.OnNotify = d.emitNotify
 	d.autoUpdater = opts.AutoUpdater
@@ -761,6 +768,7 @@ func (d *Daemon) monitorLoop() error {
 			d.maybeReconcileTailscaleP2PAsync(true)
 			d.maybeReconcileTailscaleSNATAsync()
 			d.maybeReconcileTailscaleDropbearSSHAsync()
+			d.maybeReconcileTailscaleUjailAsync()
 			d.maybeReconcileAuditThrottlesAsync(true)
 			d.maybeSyncDriftPoliciesAsync(true)
 			if !d.skipSignalSetup && d.homeDomainWorker != nil {
@@ -772,6 +780,7 @@ func (d *Daemon) monitorLoop() error {
 			d.maybeReconcileTailscaleP2PAsync(true)
 			d.maybeReconcileTailscaleSNATAsync()
 			d.maybeReconcileTailscaleDropbearSSHAsync()
+			d.maybeReconcileTailscaleUjailAsync()
 			d.maybeReconcileAuditThrottlesAsync(true)
 			d.maybeSyncDriftPoliciesAsync(true)
 		case <-p2pAssistTicker.C:

@@ -245,7 +245,7 @@ export const TailscaleMeshPanel: React.FC<{
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-primary"><Home className="w-4 h-4 text-[var(--accent)] shrink-0" /><span>远端组网节点</span></div>
               <p className="text-[11px] text-secondary mt-1 leading-relaxed">
-                {openLocalLAN ? '查看远端路由器连接状态、一键测直连，并按需控制是否允许其访问本机内网。' : '查看远端路由器在线与直连状态，随时一键测速打洞。'}
+                {openLocalLAN ? '查看远端路由器连接状态、一键测直连，并按需控制 P2P 自动打洞与入站访问权限。' : '查看远端路由器在线与直连状态，可随时一键测直连或开关后台 P2P 自动打洞。'}
               </p>
             </div>
             <Badge tone="neutral" className="shrink-0">{gatewayPeers.length} 个网关</Badge>
@@ -265,6 +265,7 @@ export const TailscaleMeshPanel: React.FC<{
                         <span className="text-xs sm:text-sm font-semibold text-primary truncate">{privacyMask ? `远端网关 #${idx + 1}` : peer.shortName || peer.name || peer.hostName || key}</span>
                         <Badge tone={peer.online ? 'ok' : 'neutral'} dot>{peer.online ? '在线' : '离线'}</Badge>
                         {peer.online && <Badge tone={isDirect ? 'ok' : 'warn'}>{isDirect ? 'P2P 直连' : `中继${!privacyMask && peer.relay ? ` (${peer.relay})` : ''}`}</Badge>}
+                        {!peer.configured && <Badge tone="warn" title="该远端网关尚未写入 p2p_assist.peers，点击页面底部「保存并立即生效」即可纳入后台 3 秒自动打洞防线">待保存纳管</Badge>}
                       </div>
                       <div className="text-[11px] font-mono text-secondary flex flex-wrap items-center gap-x-2.5 gap-y-1 break-all">
                         <span>{maskFullIP(peer.tailscaleIPs?.[0], privacyMask)}</span>
@@ -282,57 +283,72 @@ export const TailscaleMeshPanel: React.FC<{
                       {pokingKey === key ? '打洞中…' : '测直连'}
                     </Button>
                   </div>
-                  {openLocalLAN && (
-                    <div className="pt-2 border-t border-subtle/60 space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="text-[11px] text-secondary shrink-0">入站权限</span>
-                          <div className="inline-flex items-center p-0.5 rounded-lg bg-surface1 border border-subtle">
-                            <button
-                              type="button"
-                              disabled={privacyMask}
-                              title="允许该远端节点下的设备访问本机已开放内网"
-                              onClick={() => !privacyMask && onUpdatePeerPolicy(key, { accessMode: 'bidirectional' })}
-                              style={isBidir ? { backgroundColor: 'var(--accent-soft)', borderColor: 'var(--accent)' } : undefined}
-                              className={`h-7 px-2.5 rounded-md text-[11px] font-medium border transition-colors ${privacyMask ? 'cursor-default' : 'cursor-pointer'} ${isBidir ? 'text-primary' : 'border-transparent text-secondary hover:text-primary'}`}
-                            >
-                              允许互访
-                            </button>
-                            <button
-                              type="button"
-                              disabled={privacyMask}
-                              title="禁止该远端节点反向访问本机内网"
-                              onClick={() => !privacyMask && onUpdatePeerPolicy(key, { accessMode: 'outbound_only' })}
-                              style={!isBidir ? { backgroundColor: 'rgba(14,165,233,0.14)', borderColor: 'rgba(56,189,248,0.65)' } : undefined}
-                              className={`h-7 px-2.5 rounded-md text-[11px] font-medium border transition-colors ${privacyMask ? 'cursor-default' : 'cursor-pointer'} ${!isBidir ? 'text-sky-200' : 'border-transparent text-secondary hover:text-primary'}`}
-                            >
-                              仅限单向
-                            </button>
+                  <div className="pt-2 border-t border-subtle/60 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-3 min-w-0">
+                        <label
+                          className={`inline-flex items-center gap-1.5 text-[11px] select-none ${privacyMask ? 'cursor-default opacity-80' : 'cursor-pointer'}`}
+                          title="开启后由后台看门狗在活跃流量走中继时自动执行瞬时打洞（p2p_assist.peers[].jit_enabled）"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={draft.jitEnabled}
+                            disabled={privacyMask}
+                            onChange={() => !privacyMask && onUpdatePeerPolicy(key, { jitEnabled: !draft.jitEnabled })}
+                            className="accent-[var(--accent)] w-3.5 h-3.5 shrink-0"
+                          />
+                          <span className={draft.jitEnabled ? 'text-primary font-medium' : 'text-secondary'}>P2P 自动打洞</span>
+                        </label>
+                        {openLocalLAN && (
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-[11px] text-secondary shrink-0">入站权限</span>
+                            <div className="inline-flex items-center p-0.5 rounded-lg bg-surface1 border border-subtle">
+                              <button
+                                type="button"
+                                disabled={privacyMask}
+                                title="允许该远端节点下的设备访问本机已开放内网"
+                                onClick={() => !privacyMask && onUpdatePeerPolicy(key, { accessMode: 'bidirectional' })}
+                                style={isBidir ? { backgroundColor: 'var(--accent-soft)', borderColor: 'var(--accent)' } : undefined}
+                                className={`h-7 px-2.5 rounded-md text-[11px] font-medium border transition-colors ${privacyMask ? 'cursor-default' : 'cursor-pointer'} ${isBidir ? 'text-primary' : 'border-transparent text-secondary hover:text-primary'}`}
+                              >
+                                允许互访
+                              </button>
+                              <button
+                                type="button"
+                                disabled={privacyMask}
+                                title="禁止该远端节点反向访问本机内网"
+                                onClick={() => !privacyMask && onUpdatePeerPolicy(key, { accessMode: 'outbound_only' })}
+                                style={!isBidir ? { backgroundColor: 'rgba(14,165,233,0.14)', borderColor: 'rgba(56,189,248,0.65)' } : undefined}
+                                className={`h-7 px-2.5 rounded-md text-[11px] font-medium border transition-colors ${privacyMask ? 'cursor-default' : 'cursor-pointer'} ${!isBidir ? 'text-sky-200' : 'border-transparent text-secondary hover:text-primary'}`}
+                              >
+                                仅限单向
+                              </button>
+                            </div>
                           </div>
-                        </div>
-                        {isBidir && (
-                          <button
-                            type="button"
-                            onClick={() => setExpandedExceptions((p) => ({ ...p, [key]: !excOpen }))}
-                            className="inline-flex items-center gap-1 text-[11px] text-secondary hover:text-primary py-1 cursor-pointer shrink-0"
-                          >
-                            <SlidersHorizontal className="w-3 h-3" />
-                            <span>{excOpen ? '收起例外' : draft.allowedLanTargetsText.trim() ? '端口例外 · 已设' : '端口例外'}</span>
-                          </button>
                         )}
                       </div>
-                      {isBidir && excOpen && (
-                        <input
-                          type={privacyMask ? 'password' : 'text'}
-                          readOnly={privacyMask}
-                          value={draft.allowedLanTargetsText}
-                          onChange={(e) => onUpdatePeerPolicy(key, { allowedLanTargetsText: e.target.value })}
-                          placeholder={privacyMask ? '••••••••' : '留空跟随左侧范围；也可限定 tcp/192.168.31.10:8090'}
-                          className="w-full h-10 sm:h-8 px-2.5 rounded-lg bg-surface1 border border-subtle text-base sm:text-xs font-mono text-primary focus:outline-none focus:border-strong"
-                        />
+                      {openLocalLAN && isBidir && (
+                        <button
+                          type="button"
+                          onClick={() => setExpandedExceptions((p) => ({ ...p, [key]: !excOpen }))}
+                          className="inline-flex items-center gap-1 text-[11px] text-secondary hover:text-primary py-1 cursor-pointer shrink-0"
+                        >
+                          <SlidersHorizontal className="w-3 h-3" />
+                          <span>{excOpen ? '收起例外' : draft.allowedLanTargetsText.trim() ? '端口例外 · 已设' : '端口例外'}</span>
+                        </button>
                       )}
                     </div>
-                  )}
+                    {openLocalLAN && isBidir && excOpen && (
+                      <input
+                        type={privacyMask ? 'password' : 'text'}
+                        readOnly={privacyMask}
+                        value={draft.allowedLanTargetsText}
+                        onChange={(e) => onUpdatePeerPolicy(key, { allowedLanTargetsText: e.target.value })}
+                        placeholder={privacyMask ? '••••••••' : '留空跟随左侧范围；也可限定 tcp/192.168.1.10:8090'}
+                        className="w-full h-10 sm:h-8 px-2.5 rounded-lg bg-surface1 border border-subtle text-base sm:text-xs font-mono text-primary focus:outline-none focus:border-strong"
+                      />
+                    )}
+                  </div>
                 </div>
               );
             })}

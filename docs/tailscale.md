@@ -150,7 +150,7 @@ singctl ts update --timeout 30 --no-wait
 
 - **JIT 瞬时打洞（Layer 1）**：闲置与已直连期间 `TS_JIT_ALLOW4` / `TS_JIT_ALLOW6` 保持空集；仅当已授权节点处于活跃转发且走 DERP 中继时，瞬时放行候选公网 IP `3~10` 秒并触发 DISCO 探活，升级直连后毫秒级撤销集合条目（由 Linux `nf_conntrack` 五元组维持已建立会话）。若连续 2 次失败则自动进入 DERP 冷却退避（默认 300 秒）。
 - **内核载荷魔法头过滤（Layer 2）**：可选开启 DISCO / WireGuard (Type 1–4) / STUN (RFC 5389) 魔法字节与长度校验 + `300/second` 限速。
-- **可选 `ujail` 沙盒（Layer 3）**：在支持 `/sbin/ujail` 的 OpenWrt 设备上可选启用 `sandbox_ujail: true`。
+- **`ujail` 沙盒（Layer 3，默认开启）**：在支持 `/sbin/ujail` 的 OpenWrt 设备上默认自动启用 `sandbox_ujail: true`（由启动流程与守护进程幂等对账，启动异常自动回滚；也可显式设为 `false` 关闭）。
 - **3 态零信任双向控制与网段/单设备权限（Layer 4）**：
   - 支持对本机各网段（主 LAN / 多 VLAN / 下级静态路由子网）分别设置 `all`（全部设备）、`allowlist`（仅指定设备）或 `denylist`（排除个别设备），在 `nftables` 与 `iptables` 同步强制进出双向隔离；
   - 针对远端纳管网关支持 `outbound_only`（单向·公共网络）、`bidirectional_timed`（限时双向）与 `bidirectional`（互通·家庭网络）；未纳入限制的个人随身终端不受限。
@@ -171,7 +171,7 @@ tailscale:
     cooldown_sec: 300
     payload_filter: true
     downstream_assist: true                   # 默认 true，主路由未跑 Tailscale 时协助下游路由/NAS 零暴露打洞
-    sandbox_ujail: false
+    sandbox_ujail: true                       # 默认 true，支持 /sbin/ujail 的 OpenWrt 自动启用 Layer 3 沙盒隔离
     local_rules:
       - cidr: "192.168.1.0/24"
         scope: "allowlist"                    # all | allowlist | denylist

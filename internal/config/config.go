@@ -489,7 +489,7 @@ func (c *Config) Clone() *Config {
 	out.DNS.Rewrites, out.DNS.DisabledAdRuleSets, out.DNS.SmartDNSFilters = slices.Clone(c.DNS.Rewrites), slices.Clone(c.DNS.DisabledAdRuleSets), slices.Clone(c.DNS.SmartDNSFilters)
 	out.DNS.BypassGuard = c.DNS.BypassGuard.Clone()
 	out.Tailscale.SNATSubnetRoutes, out.Tailscale.AcceptRoutes = cloneBoolPtr(c.Tailscale.SNATSubnetRoutes), cloneBoolPtr(c.Tailscale.AcceptRoutes)
-	out.Tailscale.P2PAssist.PayloadFilter, out.Tailscale.P2PAssist.DownstreamAssist = cloneBoolPtr(c.Tailscale.P2PAssist.PayloadFilter), cloneBoolPtr(c.Tailscale.P2PAssist.DownstreamAssist)
+	out.Tailscale.P2PAssist.PayloadFilter, out.Tailscale.P2PAssist.DownstreamAssist, out.Tailscale.P2PAssist.SandboxUjail = cloneBoolPtr(c.Tailscale.P2PAssist.PayloadFilter), cloneBoolPtr(c.Tailscale.P2PAssist.DownstreamAssist), cloneBoolPtr(c.Tailscale.P2PAssist.SandboxUjail)
 	out.Tailscale.P2PAssist.LocalRules = cloneSliceWith(c.Tailscale.P2PAssist.LocalRules, func(r TailscaleLocalSubnetRule) TailscaleLocalSubnetRule {
 		r.Devices = slices.Clone(r.Devices)
 		return r

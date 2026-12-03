@@ -53,7 +53,7 @@ tailscale:                                      # (可选) Tailscale 部署配�
   #   cooldown_sec: 300                         # 连续失败退避冷却（秒，默认 300；退避期间继续经 DERP 转发）
   #   payload_filter: true                      # Layer 2 内核 DISCO/WireGuard/STUN 魔法头校验
   #   downstream_assist: true                   # 主路由未跑 Tailscale 时，为下游路由/NAS 提供出站触发式 5s 边界动态微窗（默认 true）
-  #   sandbox_ujail: false                      # (可选) Layer 3 OpenWrt ujail 沙盒隔离
+  #   sandbox_ujail: true                       # (可选) Layer 3 OpenWrt ujail 沙盒隔离（默认 true，支持 /sbin/ujail 的 OpenWrt 自动启用）
   #   local_rules:                              # (可选) 按网段与单台设备精细管控进出组网权限
   #     - cidr: "192.168.1.0/24"
   #       scope: "all"                          # all | allowlist | denylist

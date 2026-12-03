@@ -92,3 +92,55 @@ func TestDaemon_P2PReconcileInterval(t *testing.T) {
 		})
 	}
 }
+
+func TestDaemon_ReconcileTailscaleUjailOnce(t *testing.T) {
+	t.Parallel()
+	falseVal := false
+	trueVal := true
+	for _, tc := range []struct {
+		name       string
+		isOpenWrt  bool
+		tsRunning  bool
+		ujailAvail bool
+		cfgVal     *bool
+		wantCalled bool
+		wantEnable bool
+	}{
+		{name: "default_nil_enables_ujail_when_running", isOpenWrt: true, tsRunning: true, ujailAvail: true, cfgVal: nil, wantCalled: true, wantEnable: true},
+		{name: "explicit_true_enables_ujail", isOpenWrt: true, tsRunning: true, ujailAvail: true, cfgVal: &trueVal, wantCalled: true, wantEnable: true},
+		{name: "explicit_false_disables_ujail", isOpenWrt: true, tsRunning: true, ujailAvail: true, cfgVal: &falseVal, wantCalled: true, wantEnable: false},
+		{name: "stopped_tailscaled_skips_never_starts", isOpenWrt: true, tsRunning: false, ujailAvail: true, cfgVal: nil, wantCalled: false},
+		{name: "no_ujail_binary_skips", isOpenWrt: true, tsRunning: true, ujailAvail: false, cfgVal: nil, wantCalled: false},
+		{name: "non_openwrt_skips", isOpenWrt: false, tsRunning: true, ujailAvail: true, cfgVal: nil, wantCalled: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var calls []bool
+			cfg := &config.Config{}
+			cfg.Tailscale.P2PAssist.SandboxUjail = tc.cfgVal
+			d, _ := newTestDaemon(t, cfg, func(o *daemon.DaemonOptions) {
+				o.IsOpenWrtForTest = func() bool { return tc.isOpenWrt }
+				o.TailscaleRunningForTest = func() bool { return tc.tsRunning }
+				o.TailscaleUjailAvailForTest = func() bool { return tc.ujailAvail }
+				o.SyncTailscaleUjail = func(_ context.Context, enable bool) (bool, error) {
+					mu.Lock()
+					calls = append(calls, enable)
+					mu.Unlock()
+					return true, nil
+				}
+			})
+			d.ReconcileTailscaleUjailOnce(t.Context())
+			mu.Lock()
+			defer mu.Unlock()
+			if !tc.wantCalled {
+				if len(calls) != 0 {
+					t.Fatalf("expected 0 ujail calls, got %v", calls)
+				}
+				return
+			}
+			if len(calls) != 1 || calls[0] != tc.wantEnable {
+				t.Fatalf("expected [enable=%v], got %v", tc.wantEnable, calls)
+			}
+		})
+	}
+}

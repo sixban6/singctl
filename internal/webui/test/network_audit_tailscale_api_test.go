@@ -715,7 +715,7 @@ func TestTailscaleMesh_P2P_CloudACL_And_UpgradeAPIs(t *testing.T) {
 		p2pGet["supported"] == true && p2pGet["fw4Available"] == true && p2pGet["peers"].([]any)[0].(map[string]any)["candidatePublicCount"].(float64) == 1 &&
 		pwTok != "" && pwRec.Result().Cookies()[0].Name == webui.SessionCookieName && alOK && len(modeCalls) >= 2 && modeCalls[len(modeCalls)-2] == "gateway|192.168.31.0/24|exit=true" &&
 		modeCalls[len(modeCalls)-1] == "exit||exit=true" && cEnd.Tailscale.Subnets == "192.168.31.0/24" && cEnd.Tailscale.P2PAssist.JITWindowSec == 5 &&
-		cEnd.Tailscale.P2PAssist.EffectivePayloadFilter() && !cEnd.Tailscale.P2PAssist.SandboxUjail, "mesh/p2p")
+		cEnd.Tailscale.P2PAssist.EffectivePayloadFilter() && !cEnd.Tailscale.P2PAssist.EffectiveSandboxUjail(), "mesh/p2p")
 	buildACL := func(pf *tailscale.PacketFilterSnapshot) *webui.Server {
 		c := newTestP2PCtrl(t, &stubTSLocalAPI{statusFn: func(int) (*tailscale.StatusSnapshot, error) {
 			return &tailscale.StatusSnapshot{BackendState: "Running", Self: tailscale.PeerStatus{ID: "nSelf", HostName: "n60pro", ShortName: "n60pro", TailscaleIPs: []string{"100.64.0.10"}}}, nil

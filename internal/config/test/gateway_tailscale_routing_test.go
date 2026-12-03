@@ -87,7 +87,7 @@ func TestGateway_ModeWorkModeDelegatedAndSingBoxEnabled(t *testing.T) {
 func TestTailscaleP2PAssist_And_TrafficRoutingRules(t *testing.T) {
 	t.Parallel()
 	var def config.TailscaleP2PAssistConfig
-	if def.EffectiveJITWindowSec() != 5 || def.EffectiveCooldownSec() != 300 || !def.EffectivePayloadFilter() || def.EffectiveListenPort() != 41641 || !def.EffectiveDownstreamAssist() {
+	if def.EffectiveJITWindowSec() != 5 || def.EffectiveCooldownSec() != 300 || !def.EffectivePayloadFilter() || def.EffectiveListenPort() != 41641 || !def.EffectiveDownstreamAssist() || !def.EffectiveSandboxUjail() {
 		t.Fatal("TailscaleP2PAssist defaults mismatch")
 	}
 	low, high := config.TailscaleP2PAssistConfig{JITWindowSec: 1, CooldownSec: 5}, config.TailscaleP2PAssistConfig{JITWindowSec: 99, CooldownSec: 9999, ListenPort: 51820, PayloadFilter: boolPtr(false)}
@@ -124,7 +124,7 @@ func TestTailscaleP2PAssist_And_TrafficRoutingRules(t *testing.T) {
 
 	cfg, path := loadFromYAML(t, "subs:\n  - name: \"main\"\n    url: \"https://example.com/sub\"\ntailscale:\n  subnets: \"192.168.31.0/24\"\n  p2p_assist:\n    enabled:true\n    jit_window_sec:6\n    cooldown_sec:180\n    payload_filter:false\n    sandbox_ujail:true\n    listen_port:41641\n    role_mode:\"gateway\"\n    downstream_assist:false\n    local_rules:\n      - cidr:\"192.168.31.0/24\"\n        scope:\"allowlist\"\n        devices: [\"192.168.31.88\"]\n    peers:\n      - id:\"nPeer111CNTRL\"\n        name:\"router-remote\"\n        tailscale_ip:\"100.64.200.2\"\n        jit_enabled:true\n        access_mode:\"bidirectional_timed\"\n        bidirectional_until:\"2026-11-30T00:00:00Z\"\n        allowed_lan_targets: [\"192.168.180.10:8445\"]\n")
 	p2p := cfg.Tailscale.P2PAssist
-	if !p2p.Enabled || p2p.EffectiveJITWindowSec() != 6 || p2p.EffectiveCooldownSec() != 180 || p2p.EffectivePayloadFilter() || !p2p.SandboxUjail || p2p.RoleMode != "gateway" || p2p.EffectiveDownstreamAssist() || len(p2p.LocalRules) != 1 || len(p2p.Peers) != 1 || p2p.Peers[0].ID != "nPeer111CNTRL" {
+	if !p2p.Enabled || p2p.EffectiveJITWindowSec() != 6 || p2p.EffectiveCooldownSec() != 180 || p2p.EffectivePayloadFilter() || !p2p.EffectiveSandboxUjail() || p2p.RoleMode != "gateway" || p2p.EffectiveDownstreamAssist() || len(p2p.LocalRules) != 1 || len(p2p.Peers) != 1 || p2p.Peers[0].ID != "nPeer111CNTRL" {
 		t.Fatalf("loaded P2PAssist: %+v", p2p)
 	}
 	cl := cfg.Clone()

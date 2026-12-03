@@ -52,7 +52,7 @@ function buildDraftFromMesh(mesh: TailscaleMeshTopologyResponse) {
     subnetDrafts, custom, peers, snatSubnetRoutes,
     jitWindowSec: p2pCfg?.jit_window_sec && p2pCfg.jit_window_sec > 0 ? p2pCfg.jit_window_sec : 5,
     cooldownSec: p2pCfg?.cooldown_sec && p2pCfg.cooldown_sec > 0 ? p2pCfg.cooldown_sec : 300,
-    sandboxUjail: mesh.p2p?.ujailAvailable ? (!p2pCfg?.enabled ? true : Boolean(p2pCfg?.sandbox_ujail)) : false,
+    sandboxUjail: mesh.p2p?.ujailAvailable ? (p2pCfg?.sandbox_ujail === undefined ? true : Boolean(p2pCfg.sandbox_ujail)) : false,
     downstreamAssist: p2pCfg?.downstream_assist === undefined ? true : Boolean(p2pCfg.downstream_assist),
   };
 }
@@ -165,7 +165,7 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
         await clientApi.saveTailscaleConfig({ authKey: authKeyInput.trim(), clearAuthKey, subnets: payload.subnets.join(',') });
         setAuthKeyInput(''); setClearAuthKey(false);
       }
-      if (hasDraftChanges || authKeyInput.trim()) await clientApi.saveTailscaleMesh(payload);
+      if (hasDraftChanges || hasUnconfiguredGatewayPeers || authKeyInput.trim()) await clientApi.saveTailscaleMesh(payload);
     } catch (err) { return error((err as Error)?.message || '启动前保存配置失败'); }
     onAction('ts-start', { mode, acceptRoutes: startAcceptRoutes });
   };
@@ -180,6 +180,7 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
 
   const isAuthOpen = authExpanded ?? (!tsCfg?.authKeySet || !ts?.running || Boolean(ts?.needsLogin));
   const hasAnyBidirectionalPeer = useMemo(() => Object.values(peerDrafts).some((d) => d.accessMode === 'bidirectional'), [peerDrafts]);
+  const hasUnconfiguredGatewayPeers = useMemo(() => (mesh?.gatewayPeers || []).some((p) => !p.configured), [mesh?.gatewayPeers]);
   const savingMesh = isKeyBusy('saveMesh');
 
   return (
@@ -298,10 +299,10 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
             onJitWindowChange={(v) => { markDirty(); setJitWindowSec(v); }} onCooldownChange={(v) => { markDirty(); setCooldownSec(v); }}
             onSandboxUjailChange={(v) => { markDirty(); setSandboxUjail(v); }} onDownstreamAssistChange={(v) => { markDirty(); setDownstreamAssist(v); }} />
 
-          <div className={`console-card rounded-2xl px-3.5 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 transition-all ${hasDraftChanges ? 'sticky bottom-[calc(4.5rem+env(safe-area-inset-bottom,0px))] md:bottom-4 z-30 shadow-2xl border-[var(--accent)]/70 backdrop-blur-xl' : ''}`}>
+          <div className={`console-card rounded-2xl px-3.5 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 transition-all ${hasDraftChanges || hasUnconfiguredGatewayPeers ? 'sticky bottom-[calc(4.5rem+env(safe-area-inset-bottom,0px))] md:bottom-4 z-30 shadow-2xl border-[var(--accent)]/70 backdrop-blur-xl' : ''}`}>
             <div className="text-xs text-secondary flex flex-wrap items-center gap-2 min-w-0">
-              {hasDraftChanges ? <Badge tone="warn" dot>有未生效的组网修改</Badge> : <Badge tone="ok" dot>配置与实时防线已同步</Badge>}
-              <span className="hidden sm:inline">保存将同步写入 0600 配置、更新进出双向设备防火墙并无断流生效。</span>
+              {hasDraftChanges ? <Badge tone="warn" dot>有未生效的组网修改</Badge> : hasUnconfiguredGatewayPeers ? <Badge tone="warn" dot>发现新网关节点待纳入 P2P 防线</Badge> : <Badge tone="ok" dot>配置与实时防线已同步</Badge>}
+              <span className="hidden sm:inline">{hasUnconfiguredGatewayPeers && !hasDraftChanges ? '点击右侧「保存并立即生效」即可将新发现的远端网关写入 P2P 自动打洞防线。' : '保存将同步写入 0600 配置、更新进出双向设备防火墙并无断流生效。'}</span>
             </div>
             <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
               {hasDraftChanges && mesh && <Button type="button" size="sm" variant="ghost" disabled={savingMesh} onClick={() => applyMeshHydration(mesh)} icon={<RotateCcw className="w-3.5 h-3.5" />}>撤销</Button>}
