@@ -3,7 +3,12 @@ package tailscale_test
 
 import (
 	"context"
+	"errors"
 	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -152,5 +157,160 @@ func TestPokePeer_AllowsOnlineUnconfiguredTailnetPeer(t *testing.T) {
 	// 3. Unknown peer not in cfg.Peers nor status.Peers must return error
 	if _, err := ctrl.PokePeer(t.Context(), cfg, "nDoesNotExist"); err == nil {
 		t.Fatalf("expected PokePeer to reject unknown peer")
+	}
+}
+
+func TestParseUjailHelpSupportsEnv(t *testing.T) {
+	t.Parallel()
+
+	help2512 := "ujail <options> -- <binary> <params ...>\n  -C <file>\tcapabilities drop config\n  -e <var>\timport environment variable\n  -E\t\tfail if jail cannot be setup\n"
+	help2102 := "ujail <options> -- <binary> <params ...>\n  -C <file>\tcapabilities drop config\n  -c\t\tset PR_SET_NO_NEW_PRIVS\n  -E\t\tfail if jail cannot be setup\n"
+	if !tailscale.ParseUjailHelpSupportsEnv(help2512) {
+		t.Fatalf("expected OpenWrt 25.12 ujail -h to support -e")
+	}
+	if tailscale.ParseUjailHelpSupportsEnv(help2102) {
+		t.Fatalf("expected OpenWrt 21.02 ujail -h NOT to support -e")
+	}
+	if !tailscale.ParseUjailHelpSupportsEnv("") {
+		t.Fatalf("expected empty help output to conservatively assume env pass support")
+	}
+}
+
+func TestApplyUjailSandbox_OpenWrt2102EnvWrapper(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	ujBin := filepath.Join(dir, "ujail")
+	envBin := filepath.Join(dir, "env")
+	_ = os.WriteFile(ujBin, []byte("#!/bin/sh\n"), 0755)
+	_ = os.WriteFile(envBin, []byte("#!/bin/sh\n"), 0755)
+
+	orig2102 := `#!/bin/sh /etc/rc.common
+USE_PROCD=1
+START=99
+STOP=10
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /usr/sbin/tailscaled
+    procd_append_param command --state=/etc/tailscale/tailscaled.state
+    procd_set_param env GOGC=25 GOMEMLIMIT=14MiB TS_FORCE_NOISE_443=true BAD='1;rm'
+    procd_close_instance
+}
+`
+	initPath := filepath.Join(dir, "tailscale")
+	bakPath := filepath.Join(dir, "tailscale.bak")
+	capsPath := filepath.Join(dir, "caps.json")
+	_ = os.WriteFile(initPath, []byte(orig2102), 0755)
+
+	var running atomic.Bool
+	running.Store(true)
+	opts2102 := tailscale.UjailOptions{
+		InitScriptPath:    initPath,
+		BackupPath:        bakPath,
+		CapsFilePath:      capsPath,
+		UjailBin:          ujBin,
+		EnvBin:            envBin,
+		CapabilitiesProbe: func(context.Context, string) bool { return true },
+		EnvPassProbe:      func(context.Context, string) bool { return false },
+		ServiceRunner: func(_ context.Context, _, action string) error {
+			running.Store(action != "stop")
+			return nil
+		},
+		ProbeFunc: func(context.Context, string) error {
+			if !running.Load() {
+				return errors.New("stopped")
+			}
+			return nil
+		},
+		ReadyTimeout: time.Second,
+	}
+
+	// Case A: fresh 21.02 script wraps command with envBin and safe env pairs only (drops injection payload)
+	changed, err := tailscale.ApplyUjailSandbox(t.Context(), true, opts2102)
+	if err != nil || !changed {
+		t.Fatalf("ApplyUjailSandbox(21.02 fresh) = (%v, %v)", changed, err)
+	}
+	got, _ := os.ReadFile(initPath)
+	gotStr := string(got)
+	wantCmd := "procd_set_param command " + envBin + " GOGC=25 GOMEMLIMIT=14MiB TS_FORCE_NOISE_443=true /usr/sbin/tailscaled"
+	if !strings.Contains(gotStr, wantCmd) {
+		t.Fatalf("expected wrapped command %q in:\n%s", wantCmd, gotStr)
+	}
+	if strings.Contains(gotStr, "BAD='1;rm' /usr/sbin/tailscaled") || strings.Contains(gotStr, ";rm /usr/sbin/tailscaled") {
+		t.Fatalf("unsafe env token leaked into command wrapper:\n%s", gotStr)
+	}
+	if !strings.Contains(gotStr, envBin) || !strings.Contains(gotStr, "procd_add_jail_mount") {
+		t.Fatalf("expected envBin mount in ujail script:\n%s", gotStr)
+	}
+	if out, shErr := exec.Command("sh", "-n", initPath).CombinedOutput(); shErr != nil {
+		t.Fatalf("generated 21.02 ujail init script invalid sh syntax: %v (%s)", shErr, out)
+	}
+
+	// Idempotent second call
+	if ch2, err := tailscale.ApplyUjailSandbox(t.Context(), true, opts2102); err != nil || ch2 {
+		t.Fatalf("expected idempotent 21.02 enable, got (%v, %v)", ch2, err)
+	}
+
+	// Case B: upgrade existing V2 script lacking env wrapper (like v1.14.246 -> v1.14.247 on 21.02)
+	v2Unwrapped := `#!/bin/sh /etc/rc.common
+start_service() {
+    procd_open_instance
+    procd_set_param command /usr/sbin/tailscaled
+    procd_append_param command --state=/etc/tailscale/tailscaled.state
+    # SINGCTL_UJAIL_SANDBOX_V2
+    procd_add_jail tailscale log procfs sysfs ronly
+    for _singctl_ro in /etc/ssl/certs /bin/busybox; do
+        [ -e "$_singctl_ro" ] && procd_add_jail_mount "$_singctl_ro"
+    done
+    procd_add_jail_mount_rw /etc/tailscale /var/run/tailscale /var/lib/tailscale /dev/net/tun
+    procd_set_param env GOGC=25 GOMEMLIMIT=14MiB TS_FORCE_NOISE_443=true
+    procd_close_instance
+}
+`
+	_ = os.WriteFile(initPath, []byte(v2Unwrapped), 0755)
+	if chUpg, err := tailscale.ApplyUjailSandbox(t.Context(), true, opts2102); err != nil || !chUpg {
+		t.Fatalf("expected V2 in-place env wrap upgrade on 21.02, got (%v, %v)", chUpg, err)
+	}
+	upgBytes, _ := os.ReadFile(initPath)
+	if !strings.Contains(string(upgBytes), wantCmd) || !strings.Contains(string(upgBytes), envBin+" /bin/busybox") && !strings.Contains(string(upgBytes), "procd_add_jail_mount \""+envBin+"\"") && !strings.Contains(string(upgBytes), envBin+";") && !strings.Contains(string(upgBytes), envBin+" ") {
+		t.Fatalf("V2 upgrade did not wrap command + mount envBin:\n%s", upgBytes)
+	}
+	if chUpg2, err := tailscale.ApplyUjailSandbox(t.Context(), true, opts2102); err != nil || chUpg2 {
+		t.Fatalf("expected idempotent after V2 env wrap upgrade, got (%v, %v)", chUpg2, err)
+	}
+
+	// Case E: env update in script refreshes wrapped command
+	updatedEnv := strings.Replace(string(upgBytes), "procd_set_param env GOGC=25 GOMEMLIMIT=14MiB", "procd_set_param env GOGC=25 GOMEMLIMIT=22MiB", 1)
+	_ = os.WriteFile(initPath, []byte(updatedEnv), 0755)
+	if chEnv, err := tailscale.ApplyUjailSandbox(t.Context(), true, opts2102); err != nil || !chEnv {
+		t.Fatalf("expected env refresh on 21.02, got (%v, %v)", chEnv, err)
+	}
+	afterEnv, _ := os.ReadFile(initPath)
+	if !strings.Contains(string(afterEnv), "GOMEMLIMIT=22MiB TS_FORCE_NOISE_443=true /usr/sbin/tailscaled") {
+		t.Fatalf("expected refreshed GOMEMLIMIT=22MiB in wrapper:\n%s", afterEnv)
+	}
+
+	// Disable restores clean backup
+	if chDis, err := tailscale.ApplyUjailSandbox(t.Context(), false, opts2102); err != nil || !chDis {
+		t.Fatalf("disable 21.02 ujail = (%v, %v)", chDis, err)
+	}
+	if restored, _ := os.ReadFile(initPath); string(restored) != orig2102 {
+		t.Fatalf("disable did not restore original unwrapped script:\n%s", restored)
+	}
+
+	// Case C: OpenWrt 25.12 (EnvPassProbe == true) must NOT wrap command with envBin
+	init2512 := filepath.Join(dir, "tailscale-2512")
+	_ = os.WriteFile(init2512, []byte(orig2102), 0755)
+	opts2512 := opts2102
+	opts2512.InitScriptPath = init2512
+	opts2512.BackupPath = init2512 + ".bak"
+	opts2512.EnvPassProbe = func(context.Context, string) bool { return true }
+	if ch, err := tailscale.ApplyUjailSandbox(t.Context(), true, opts2512); err != nil || !ch {
+		t.Fatalf("ApplyUjailSandbox(25.12) = (%v, %v)", ch, err)
+	}
+	got2512, _ := os.ReadFile(init2512)
+	if strings.Contains(string(got2512), "procd_set_param command "+envBin) {
+		t.Fatalf("OpenWrt 25.12 must not wrap command with envBin:\n%s", got2512)
 	}
 }

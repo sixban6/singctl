@@ -317,12 +317,13 @@ func MatchConfiguredPeer(rule config.TailscaleP2PPeerConfig, peers []PeerStatus,
 }
 
 type UjailOptions struct {
-	InitScriptPath, BackupPath, CapsFilePath, UjailBin, SocketPath string
-	LookPath                                                       func(file string) (string, error)
-	CapabilitiesProbe                                              func(ctx context.Context, ujailBin string) bool
-	ServiceRunner                                                  func(ctx context.Context, script, action string) error
-	ProbeFunc                                                      func(ctx context.Context, sockPath string) error
-	ReadyTimeout                                                   time.Duration
+	InitScriptPath, BackupPath, CapsFilePath, UjailBin, EnvBin, SocketPath string
+	LookPath                                                               func(file string) (string, error)
+	CapabilitiesProbe                                                      func(ctx context.Context, ujailBin string) bool
+	EnvPassProbe                                                           func(ctx context.Context, ujailBin string) bool
+	ServiceRunner                                                          func(ctx context.Context, script, action string) error
+	ProbeFunc                                                              func(ctx context.Context, sockPath string) error
+	ReadyTimeout                                                           time.Duration
 }
 
 func (o UjailOptions) runService(ctx context.Context, script, action string) error {
@@ -384,18 +385,105 @@ func ResolveUjailBin(explicit string, lookPath func(string) (string, error)) (st
 	}
 	return "", fmt.Errorf("ujail binary not found in /sbin/ujail, /usr/sbin/ujail or PATH")
 }
-func ParseUjailHelpSupportsCaps(helpText string) bool {
+func parseUjailHelpHasFlag(helpText, flag string) bool {
 	trimmed := strings.TrimSpace(helpText)
 	if trimmed == "" || (!strings.Contains(strings.ToLower(trimmed), "usage") && !strings.Contains(strings.ToLower(trimmed), "ujail")) {
 		return true
 	}
 	for line := range strings.SplitSeq(trimmed, "\n") {
 		lt := strings.TrimSpace(line)
-		if strings.HasPrefix(lt, "-C ") || strings.HasPrefix(lt, "-C\t") || strings.Contains(lt, " -C ") || strings.Contains(lt, "\t-C ") {
+		if strings.HasPrefix(lt, flag+" ") || strings.HasPrefix(lt, flag+"\t") || strings.Contains(lt, " "+flag+" ") || strings.Contains(lt, "\t"+flag+" ") {
 			return true
 		}
 	}
 	return false
+}
+func ParseUjailHelpSupportsCaps(helpText string) bool { return parseUjailHelpHasFlag(helpText, "-C") }
+func ParseUjailHelpSupportsEnv(helpText string) bool  { return parseUjailHelpHasFlag(helpText, "-e") }
+
+func isSafeProcdEnvPair(tok string) bool {
+	k, v, ok := strings.Cut(tok, "=")
+	if !ok || k == "" || v == "" {
+		return false
+	}
+	for i := range len(k) {
+		c := k[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || (i > 0 && c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	for i := range len(v) {
+		c := v[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || c == ':' || c == '+' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func extractProcdEnvPairs(script string) []string {
+	var order []string
+	vals := make(map[string]string)
+	for line := range strings.SplitSeq(script, "\n") {
+		lt := strings.TrimSpace(line)
+		var rest string
+		switch {
+		case strings.HasPrefix(lt, "procd_set_param env "):
+			rest = strings.TrimPrefix(lt, "procd_set_param env ")
+		case strings.HasPrefix(lt, "procd_append_param env "):
+			rest = strings.TrimPrefix(lt, "procd_append_param env ")
+		default:
+			continue
+		}
+		for _, tok := range strings.Fields(rest) {
+			if !isSafeProcdEnvPair(tok) {
+				continue
+			}
+			k, _, _ := strings.Cut(tok, "=")
+			if _, exists := vals[k]; !exists {
+				order = append(order, k)
+			}
+			vals[k] = tok
+		}
+	}
+	out := make([]string, 0, len(order))
+	for _, k := range order {
+		out = append(out, vals[k])
+	}
+	return out
+}
+
+func applyLegacyUjailEnvWrapper(script, envBin string, envPairs []string) string {
+	if strings.TrimSpace(envBin) == "" || len(envPairs) == 0 {
+		return script
+	}
+	lines := strings.Split(script, "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "procd_set_param command ") {
+			continue
+		}
+		idx := strings.Index(line, "/usr/sbin/tailscaled")
+		if idx < 0 {
+			continue
+		}
+		indentLen := len(line) - len(strings.TrimLeft(line, " \t"))
+		lines[i] = line[:indentLen] + "procd_set_param command " + envBin + " " + strings.Join(envPairs, " ") + " " + line[idx:]
+		break
+	}
+	res := strings.Join(lines, "\n")
+	mounted := strings.Contains(res, " "+envBin+" ") || strings.Contains(res, " "+envBin+";") || strings.Contains(res, fmt.Sprintf("procd_add_jail_mount %q", envBin))
+	if !mounted {
+		mountLine := fmt.Sprintf("    [ -e %q ] && procd_add_jail_mount %q\n", envBin, envBin)
+		if rwIdx := strings.Index(res, "procd_add_jail_mount_rw "); rwIdx >= 0 {
+			if lineStart := strings.LastIndex(res[:rwIdx], "\n"); lineStart >= 0 {
+				res = res[:lineStart+1] + mountLine + res[lineStart+1:]
+			} else {
+				res = mountLine + res
+			}
+		}
+	}
+	return res
 }
 func IsUjailAvailable() bool {
 	_, binErr := ResolveUjailBin("", exec.LookPath)
@@ -437,14 +525,19 @@ func ApplyUjailSandbox(ctx context.Context, enable bool, opts UjailOptions) (boo
 	if err != nil {
 		return false, err
 	}
-	var supportsCaps bool
-	if opts.CapabilitiesProbe != nil {
-		supportsCaps = opts.CapabilitiesProbe(ctx, resolvedBin)
-	} else {
+	var helpText string
+	if opts.CapabilitiesProbe == nil || opts.EnvPassProbe == nil {
 		pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		out, _ := exec.CommandContext(pCtx, resolvedBin, "-h").CombinedOutput()
 		cancel()
-		supportsCaps = ParseUjailHelpSupportsCaps(string(out))
+		helpText = string(out)
+	}
+	supportsCaps, supportsEnv := ParseUjailHelpSupportsCaps(helpText), ParseUjailHelpSupportsEnv(helpText)
+	if opts.CapabilitiesProbe != nil {
+		supportsCaps = opts.CapabilitiesProbe(ctx, resolvedBin)
+	}
+	if opts.EnvPassProbe != nil {
+		supportsEnv = opts.EnvPassProbe(ctx, resolvedBin)
 	}
 	if supportsCaps {
 		if err := os.MkdirAll(filepath.Dir(capsPath), 0755); err != nil {
@@ -456,41 +549,56 @@ func ApplyUjailSandbox(ctx context.Context, enable bool, opts UjailOptions) (boo
 	} else {
 		_ = os.Remove(capsPath)
 	}
+	envBin := cmp.Or(strings.TrimSpace(opts.EnvBin), "/usr/bin/env")
+	envPairs := extractProcdEnvPairs(cur)
+	_, envStatErr := os.Stat(envBin)
+	needEnvWrap := !supportsEnv && len(envPairs) > 0 && envStatErr == nil
+	var injected string
 	if hasV2 {
-		return false, nil
-	}
-	baseScript := cur
-	if hasMarker {
-		b, bErr := os.ReadFile(backupPath)
-		if bErr != nil || strings.Contains(string(b), DefaultUjailMarker) {
-			return false, fmt.Errorf("found legacy V1 ujail script without clean backup %s", backupPath)
+		if !needEnvWrap {
+			return false, nil
 		}
-		baseScript = string(b)
-	} else if _, err := os.Stat(backupPath); os.IsNotExist(err) {
-		if err := os.WriteFile(backupPath, raw, 0755); err != nil {
-			return false, fmt.Errorf("backup init script: %w", err)
+		injected = applyLegacyUjailEnvWrapper(cur, envBin, envPairs)
+		if injected == cur {
+			return false, nil
 		}
-	}
-	idx := strings.LastIndex(baseScript, "procd_close_instance")
-	if idx < 0 {
-		return false, fmt.Errorf("unexpected tailscale init script layout: missing procd_close_instance")
-	}
-	jailLines := []string{"    mkdir -p /etc/tailscale /var/run/tailscale /var/lib/tailscale", "    " + DefaultUjailMarkerV2, "    procd_add_jail tailscale log procfs sysfs ronly"}
-	if supportsCaps {
-		jailLines = append(jailLines, fmt.Sprintf("    [ -f %q ] && procd_set_param capabilities %q", capsPath, capsPath), "    procd_set_param no_new_privs 1")
-	}
-	jailLines = append(jailLines,
-		"    procd_add_jail_mount /usr/sbin/tailscaled /usr/sbin/tailscale /etc/ssl /etc/hosts /etc/resolv.conf",
-		"    for _singctl_ro in /etc/ssl/certs /etc/ssl/cert.pem /etc/protocols /etc/services /etc/TZ /tmp/resolv.conf.d /usr/sbin/nft /usr/sbin/iptables /usr/sbin/ip6tables /usr/sbin/ipset /sbin/ip /usr/libexec/ip-full /bin/busybox; do",
-		"        [ -e \"$_singctl_ro\" ] && procd_add_jail_mount \"$_singctl_ro\"",
-		"    done",
-		"    procd_add_jail_mount_rw /etc/tailscale /var/run/tailscale /var/lib/tailscale /dev/net/tun",
-	)
-	jailBlock, injected := strings.Join(jailLines, "\n")+"\n", ""
-	if lineStart := strings.LastIndex(baseScript[:idx], "\n"); lineStart >= 0 {
-		injected = baseScript[:lineStart+1] + jailBlock + baseScript[lineStart+1:]
 	} else {
-		injected = jailBlock + baseScript
+		baseScript := cur
+		if hasMarker {
+			b, bErr := os.ReadFile(backupPath)
+			if bErr != nil || strings.Contains(string(b), DefaultUjailMarker) {
+				return false, fmt.Errorf("found legacy V1 ujail script without clean backup %s", backupPath)
+			}
+			baseScript = string(b)
+		} else if _, err := os.Stat(backupPath); os.IsNotExist(err) {
+			if err := os.WriteFile(backupPath, raw, 0755); err != nil {
+				return false, fmt.Errorf("backup init script: %w", err)
+			}
+		}
+		idx := strings.LastIndex(baseScript, "procd_close_instance")
+		if idx < 0 {
+			return false, fmt.Errorf("unexpected tailscale init script layout: missing procd_close_instance")
+		}
+		jailLines := []string{"    mkdir -p /etc/tailscale /var/run/tailscale /var/lib/tailscale", "    " + DefaultUjailMarkerV2, "    procd_add_jail tailscale log procfs sysfs ronly"}
+		if supportsCaps {
+			jailLines = append(jailLines, fmt.Sprintf("    [ -f %q ] && procd_set_param capabilities %q", capsPath, capsPath), "    procd_set_param no_new_privs 1")
+		}
+		jailLines = append(jailLines,
+			"    procd_add_jail_mount /usr/sbin/tailscaled /usr/sbin/tailscale /etc/ssl /etc/hosts /etc/resolv.conf",
+			"    for _singctl_ro in /etc/ssl/certs /etc/ssl/cert.pem /etc/protocols /etc/services /etc/TZ /tmp/resolv.conf.d /usr/sbin/nft /usr/sbin/iptables /usr/sbin/ip6tables /usr/sbin/ipset /sbin/ip /usr/libexec/ip-full /bin/busybox /usr/bin/env; do",
+			"        [ -e \"$_singctl_ro\" ] && procd_add_jail_mount \"$_singctl_ro\"",
+			"    done",
+			"    procd_add_jail_mount_rw /etc/tailscale /var/run/tailscale /var/lib/tailscale /dev/net/tun",
+		)
+		jailBlock := strings.Join(jailLines, "\n") + "\n"
+		if lineStart := strings.LastIndex(baseScript[:idx], "\n"); lineStart >= 0 {
+			injected = baseScript[:lineStart+1] + jailBlock + baseScript[lineStart+1:]
+		} else {
+			injected = jailBlock + baseScript
+		}
+		if needEnvWrap {
+			injected = applyLegacyUjailEnvWrapper(injected, envBin, extractProcdEnvPairs(injected))
+		}
 	}
 	if err := os.WriteFile(initPath, []byte(injected), 0755); err != nil {
 		return false, fmt.Errorf("write ujail init script: %w", err)
