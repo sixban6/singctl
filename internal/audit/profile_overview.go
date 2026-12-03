@@ -226,7 +226,7 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 			continue
 		}
 		totBytes := rep.UploadBytes + rep.DownloadBytes
-		if rep.TotalForegroundMinutes == 0 && totBytes == 0 && len(rep.LiveNow) == 0 && rep.TotalBackgroundMinutes == 0 {
+		if rep.TotalForegroundMinutes == 0 && totBytes == 0 && (rng == ProfileRangeYesterday || len(rep.LiveNow) == 0) && rep.TotalBackgroundMinutes == 0 {
 			continue
 		}
 		ov.TotalForegroundMinutes += rep.TotalForegroundMinutes
@@ -394,7 +394,7 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 			})
 		}
 	}
-	ov.Presence = computeHousePresenceSummary(env, presInputs)
+	ov.Presence = computeHousePresenceSummary(env, rng, presInputs)
 	ov.Persons = buildHousePersonProfiles(env, rng, personPairs, ov.Presence)
 
 	// 全屋 Top App 分布
@@ -503,7 +503,7 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 		ov.CoOccurrences = ov.CoOccurrences[:6]
 	}
 	if c.houseOverviewCache == nil {
-		c.houseOverviewCache = make(map[DeviceProfileRange]*HouseProfileOverview, 3)
+		c.houseOverviewCache = make(map[DeviceProfileRange]*HouseProfileOverview, len(AllProfileRanges()))
 	}
 	c.houseOverviewCache[rng] = ov
 	return ov

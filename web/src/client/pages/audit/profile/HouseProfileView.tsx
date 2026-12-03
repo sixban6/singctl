@@ -8,7 +8,7 @@ import {
 } from '../../../types';
 import { ProfileDriftSuggestionsBanner, ProfileMergeModeBar } from './ProfileDriftMergePanel';
 import { HousePersonsSection } from './ProfilePersonPanel';
-import { CATEGORY_COLORS, fmtLiveBps, formatDwellMinutes } from './profileUtils';
+import { CATEGORY_COLORS, fmtLiveBps, formatDwellMinutes, isMultiDayProfileRange, yesterdayDateBadge } from './profileUtils';
 
 type HouseSortMode = 'duration' | 'bytes' | 'gaming' | 'video' | 'risk';
 
@@ -52,6 +52,10 @@ export const HouseProfileView: React.FC<{
   const [searchTerm, setSearchTerm] = useState('');
   const [expandedApp, setExpandedApp] = useState<string | null>(null);
   const [clockInfo, setClockInfo] = useState(() => parseOverviewHour(overview?.generatedAt));
+  const isMultiDay = isMultiDayProfileRange(range);
+  const isYesterday = range === 'yesterday';
+  const multiDayLabel = range === '7d' ? '7 天' : '14 天';
+  const yestBadge = useMemo(() => yesterdayDateBadge(overview?.generatedAt), [overview?.generatedAt]);
 
   useEffect(() => {
     setClockInfo(parseOverviewHour(overview?.generatedAt));
@@ -113,7 +117,12 @@ export const HouseProfileView: React.FC<{
             <ProfileMergeModeBar mergeConfig={overview?.mergeConfig} busy={mergeBusy} onChange={onUpdateMergeConfig} />
           )}
           <SegmentedTabs<AuditDeviceProfileRange> value={range} onChange={onRangeChange} className="w-full sm:w-auto"
-            items={[{ key: 'today', label: '今日' }, { key: '24h', label: '近 24h' }, { key: '7d', label: '近 7 天' }]} />
+            items={[
+              { key: 'today', label: '今日' },
+              { key: 'yesterday', label: '昨日' },
+              { key: '24h', label: '近 24h' },
+              { key: '14d', label: '近 14 天' },
+            ]} />
           <Button size="xs" variant="secondary" icon={<Tag className="w-3 h-3 text-accent" />} onClick={onOpenCatalog}>
             词典管理
           </Button>
@@ -142,7 +151,7 @@ export const HouseProfileView: React.FC<{
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
                     <Home className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    全屋在/离家状态
+                    {isYesterday ? '昨日在/离家回顾' : '全屋在/离家状态'}
                   </span>
                   <Badge tone="ok">在家 {overview.presence.atHomeCount}</Badge>
                   <Badge tone={overview.presence.awayCount > 0 ? 'warn' : 'neutral'}>外出 {overview.presence.awayCount}</Badge>
@@ -343,8 +352,16 @@ export const HouseProfileView: React.FC<{
           {/* 全屋当日 24h 群体作息热力矩阵 */}
           {(overview.hourlyMatrix || []).length > 0 && (
             <SectionCard
-              title={range === '7d' ? '全屋 7 天累计分时作息热力矩阵' : `全屋今日 24h 群体作息热力矩阵（${clockInfo.dateBadge} · 00:00–24:00）`}
-              subtitle={range === '7d' ? '7 天各小时累计活跃密度 · 凌晨 01–05 为琥珀警示色 · 点击设备定位档案' : '严格展示当日 00:00–24:00（跨零点自动重置为全新一天）· 凌晨 01–05 为琥珀警示色'}
+              title={isMultiDay
+                ? `全屋 ${multiDayLabel}累计分时作息热力矩阵`
+                : isYesterday
+                  ? `全屋昨日 24h 群体作息热力矩阵（${yestBadge} · 00:00–24:00）`
+                  : `全屋今日 24h 群体作息热力矩阵（${clockInfo.dateBadge} · 00:00–24:00）`}
+              subtitle={isMultiDay
+                ? `${multiDayLabel}各小时累计活跃密度 · 凌晨 01–05 为琥珀警示色 · 点击设备定位档案`
+                : isYesterday
+                  ? '完整展示昨日 00:00–24:00 各小时活跃密度 · 凌晨 01–05 为琥珀警示色 · 点击设备定位档案'
+                  : '严格展示当日 00:00–24:00（跨零点自动重置为全新一天）· 凌晨 01–05 为琥珀警示色'}
               icon={<Clock className="w-4 h-4" />} collapsible defaultOpen>
               <div className="space-y-1.5 overflow-x-auto">
                 <div className="min-w-[560px] space-y-1">
@@ -362,7 +379,7 @@ export const HouseProfileView: React.FC<{
                       </button>
                       <div className="flex-1 grid grid-cols-[repeat(24,minmax(0,1fr))] gap-0.5">
                         {(row.hours || []).map((mins, h) => {
-                          const isFuture = range !== '7d' && h > clockInfo.hour && mins <= 0;
+                          const isFuture = !isMultiDay && !isYesterday && h > clockInfo.hour && mins <= 0;
                           const alpha = mins <= 0 ? 0 : Math.min(0.95, 0.2 + (mins / maxMatrixMin) * 0.75);
                           const isNight = h >= 1 && h <= 5;
                           const bg = isFuture

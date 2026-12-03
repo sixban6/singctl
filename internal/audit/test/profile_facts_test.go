@@ -336,10 +336,12 @@ func TestProfileFacts_All12MetricsAndBoundaries(t *testing.T) {
 		setConns(nil)
 		chk(t, c.SampleActiveConnections(t.Context()), "clear live")
 
-		for _, rng := range []audit.DeviceProfileRange{audit.ProfileRangeToday, audit.ProfileRange24h, audit.ProfileRange7d} {
+		for _, rng := range []audit.DeviceProfileRange{audit.ProfileRangeToday, audit.ProfileRange24h, audit.ProfileRange7d, audit.ProfileRange14d} {
 			ov := c.BuildHouseProfileOverview(t.Context(), &config.Config{}, rng)
-			chk(t, ov.Presence != nil && ov.Presence.AwayCount == 1 && ov.Presence.AtHomeCount == 0, rng, "presence must reflect live away status on all ranges", ov.Presence)
+			chk(t, ov.Presence != nil && ov.Presence.AwayCount == 1 && ov.Presence.AtHomeCount == 0, rng, "presence must reflect live away status on non-yesterday ranges", ov.Presence)
 			chk(t, len(ov.Presence.PortableDevices) == 1 && ov.Presence.PortableDevices[0].Status == "away" && ov.Presence.PortableDevices[0].LeaveHomeTime == "08:30" && ov.Presence.PortableDevices[0].ReturnHomeTime == "", rng, "portable device live away fields", ov.Presence.PortableDevices)
 		}
+		ovYest := c.BuildHouseProfileOverview(t.Context(), &config.Config{}, audit.ProfileRangeYesterday)
+		chk(t, ovYest.Presence != nil && ovYest.Presence.AwayCount == 0 && ovYest.Presence.AtHomeCount == 1 && len(ovYest.Presence.PortableDevices) == 1 && ovYest.Presence.PortableDevices[0].Status == "returned", "yesterday presence reflects historical returned", ovYest.Presence)
 	})
 }

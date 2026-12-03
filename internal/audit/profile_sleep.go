@@ -670,8 +670,11 @@ func computeDeviceSleepProfile(
 	needApps := !rep.summaryOnly
 
 	var completed []sleepNightResult
+	var completedInWindow []sleepNightResult
 	var latestPair sleepNightResult
+	var yesterdayPair sleepNightResult
 	var wakeSlots map[string]int
+	maxWinPairOff := rep.Range.multiDaySpan() - 1
 
 	for offset := profileRetentionDays - 1; offset >= 1; offset-- {
 		dateT := env.now.AddDate(0, 0, -offset).Format("2006-01-02")
@@ -693,6 +696,9 @@ func computeDeviceSleepProfile(
 		res := evaluateOvernightPair(dateT1, drT, drT1, isTodayPair, env.now, ovPtr, devProf, needApps)
 		if res.status == "completed" {
 			completed = append(completed, res)
+			if offset <= maxWinPairOff {
+				completedInWindow = append(completedInWindow, res)
+			}
 			if wakeSlots == nil {
 				wakeSlots = make(map[string]int, profileRetentionDays)
 			}
@@ -700,39 +706,45 @@ func computeDeviceSleepProfile(
 		}
 		if isTodayPair {
 			latestPair = res
+		} else if offset == 2 {
+			yesterdayPair = res
 		}
 	}
 
-	var avgHours float64
-	if len(completed) > 0 {
+	avgSleepOf := func(nights []sleepNightResult) float64 {
+		if len(nights) == 0 {
+			return 0
+		}
 		sumMins := 0
-		for _, n := range completed {
+		for _, n := range nights {
 			sumMins += n.sleepMins
 		}
-		avgHours = math.Round((float64(sumMins)/(60.0*float64(len(completed))))*10) / 10
+		return math.Round((float64(sumMins)/(60.0*float64(len(nights))))*10) / 10
 	}
+	avgHours := avgSleepOf(completed)
 
-	if rep.Range == ProfileRange7d {
-		if len(completed) > 0 {
-			beds := make([]int, len(completed))
-			wakes := make([]int, len(completed))
-			for i, n := range completed {
+	if rep.Range.isMultiDay() {
+		if len(completedInWindow) > 0 {
+			avgWin := avgSleepOf(completedInWindow)
+			beds := make([]int, len(completedInWindow))
+			wakes := make([]int, len(completedInWindow))
+			for i, n := range completedInWindow {
 				beds[i] = n.bedOff
 				wakes[i] = n.wakeOff
 			}
 			medBed := medianSignedInt(beds)
 			medWake := medianSignedInt(wakes)
 			medBedClock := ((medBed % profileDayMinutes) + profileDayMinutes) % profileDayMinutes
-			lastNight := completed[len(completed)-1]
+			lastNight := completedInWindow[len(completedInWindow)-1]
 			return deviceSleepSummary{
 				status:         "completed",
 				sleepDate:      lastNight.wakeDate,
 				sleepTime:      clockHHMM[medBedClock],
 				wakeTime:       clockHHMM[min(profileDayMinutes-1, max(0, medWake))],
-				estSleepHours:  avgHours,
+				estSleepHours:  avgWin,
 				bedtimeNextDay: medBed >= 0,
-				avgSleepHours:  avgHours,
-				sampleNights:   len(completed),
+				avgSleepHours:  avgWin,
+				sampleNights:   len(completedInWindow),
 				wakeApp:        lastNight.wakeApp,
 				bedtimeApp:     lastNight.bedtimeApp,
 				wakeSlots:      wakeSlots,
@@ -749,6 +761,30 @@ func computeDeviceSleepProfile(
 			}
 		}
 		return deviceSleepSummary{status: "insufficient", wakeSlots: wakeSlots}
+	}
+
+	if rep.Range == ProfileRangeYesterday {
+		if yesterdayPair.status == "completed" {
+			return deviceSleepSummary{
+				status:         "completed",
+				sleepDate:      yesterdayPair.wakeDate,
+				sleepTime:      yesterdayPair.sleepTime,
+				wakeTime:       yesterdayPair.wakeTime,
+				estSleepHours:  yesterdayPair.estHours,
+				bedtimeNextDay: yesterdayPair.bedtimeNextDay,
+				avgSleepHours:  avgHours,
+				sampleNights:   len(completed),
+				wakeApp:        yesterdayPair.wakeApp,
+				bedtimeApp:     yesterdayPair.bedtimeApp,
+				wakeSlots:      wakeSlots,
+			}
+		}
+		return deviceSleepSummary{
+			status:        "insufficient",
+			avgSleepHours: avgHours,
+			sampleNights:  len(completed),
+			wakeSlots:     wakeSlots,
+		}
 	}
 
 	// today / 24h 模式聚焦最近一个跨夜 (Yesterday -> Today)

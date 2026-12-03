@@ -468,8 +468,12 @@ func parseProfileRange(raw string) audit.DeviceProfileRange {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case string(audit.ProfileRangeToday):
 		return audit.ProfileRangeToday
+	case string(audit.ProfileRangeYesterday):
+		return audit.ProfileRangeYesterday
 	case string(audit.ProfileRange7d):
 		return audit.ProfileRange7d
+	case string(audit.ProfileRange14d):
+		return audit.ProfileRange14d
 	default:
 		return audit.ProfileRange24h
 	}
@@ -500,7 +504,7 @@ func (s *Server) handleAuditDeviceProfileDelete(r *http.Request, req struct {
 	s.invalidateAuditCache()
 	msg := "该设备暂无历史画像记录"
 	if cleared {
-		msg = "已清除该设备的画像与 7 天历史记录"
+		msg = "已清除该设备的画像与 14 天历史记录"
 	}
 	return map[string]any{"ok": true, "cleared": cleared, "deviceIp": rawIP, "message": msg}, nil
 }

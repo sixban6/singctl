@@ -298,7 +298,9 @@ func TestDeviceProfile_Denoising7dCapRaceAndAdvisor(t *testing.T) {
 		return col
 	}
 	_ = runSample("s1.json", 0, 2)
-	p7d := runSample("s2.json", 1, 2).BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.77", audit.ProfileRange7d)
+	colSample := runSample("s2.json", 1, 2)
+	p7d := colSample.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.77", audit.ProfileRange7d)
+	p14d := colSample.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.77", audit.ProfileRange14d)
 	capPath := filepath.Join(tmp, "capped.json")
 	colCap, _ := newTestCollector(t, &config.Config{}, []string{srv.URL}, "")
 	colCap.SetProfileHistoryPathForTest(capPath, 2048)
@@ -312,7 +314,7 @@ func TestDeviceProfile_Denoising7dCapRaceAndAdvisor(t *testing.T) {
 	colCap.FlushProfileHistory()
 	testkit.AssertPerm0600(t, capPath)
 	fi, err := os.Stat(capPath)
-	chk(t, p7d.Storage.RetentionDays == 7 && p7d.Storage.HistoryDays <= 7 && p7d.TotalForegroundMinutes == 93 && err == nil && fi.Size() <= 2048, p7d, err)
+	chk(t, p7d.Storage.RetentionDays == 14 && p7d.Storage.HistoryDays <= 14 && p7d.TotalForegroundMinutes == 93 && p14d.TotalForegroundMinutes == 138 && err == nil && fi.Size() <= 2048, p7d, p14d, err)
 	setConns([]mockConn{sMC("c1", "192.168.1.88", "203.0.113.10", "www.youtube.com", 10000, 250000, time.Now())})
 	colRace, tmpR := newTestCollector(t, &config.Config{}, []string{srv.URL}, "")
 	colRace.SetProfileHistoryPathForTest(filepath.Join(tmpR, "race.json"), 64<<10)

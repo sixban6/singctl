@@ -206,7 +206,48 @@ func computePersonUnionActivity(env *profileBuildEnv, rng DeviceProfileRange, me
 	if env == nil {
 		return 0, spark
 	}
-	if rng != ProfileRange7d {
+	if rng == ProfileRangeYesterday {
+		if env.hist != nil && env.hist.Days[env.yesterdayStr] != nil {
+			var dayHours [24]int
+			maxMemberFg := 0
+			for _, ip := range memberIPs {
+				var dr *dailyDeviceRollup
+				if cl := env.identityPlan.clusterForIP(ip); cl != nil {
+					dr = mergeDailyRollupsForCluster(env.hist.Days[env.yesterdayStr].Devices, cl)
+				} else {
+					_, mac, _ := resolveProfileDeviceIdentity(env.cfg, env.state, env.hist, env.devDir, ip)
+					dr = findDailyDeviceRollup(env.hist.Days[env.yesterdayStr].Devices, ip, mac)
+				}
+				if dr == nil {
+					continue
+				}
+				maxMemberFg = max(maxMemberFg, dr.FgMins)
+				for h := range 24 {
+					dayHours[h] = min(60, dayHours[h]+int(dr.HourlyActiveMins[h]))
+				}
+			}
+			daySum := 0
+			for h := range 24 {
+				daySum += dayHours[h]
+				spark[h] = dayHours[h]
+			}
+			if daySum == 0 && maxMemberFg > 0 {
+				daySum = maxMemberFg
+			}
+			return daySum, spark
+		}
+		total := 0
+		for h := range 24 {
+			sumH := 0
+			for _, mp := range memberPairs {
+				sumH += mp.card.HourlySparkline[h]
+			}
+			spark[h] = min(60, sumH)
+			total += spark[h]
+		}
+		return total, spark
+	}
+	if !rng.isMultiDay() {
 		windowStartMin := max(int64(0), env.curMin-(profileDayMinutes-1))
 		if rng == ProfileRangeToday {
 			windowStartMin = env.todayStartMin
@@ -261,14 +302,15 @@ func computePersonUnionActivity(env *profileBuildEnv, rng DeviceProfileRange, me
 		return total, spark
 	}
 
-	// 7d 模式：逐日按小时并集（单小时上限 60 分钟，今日优先采用精确分钟位图并集）
-	total7d := 0
-	for offset := profileRetentionDays - 1; offset >= 0; offset-- {
+	// 多日模式（7d / 14d）：逐日按小时并集（单小时上限 60 分钟，今日优先采用精确分钟位图并集）
+	totalMulti := 0
+	span := rng.multiDaySpan()
+	for offset := span - 1; offset >= 0; offset-- {
 		dStr := env.now.AddDate(0, 0, -offset).Format("2006-01-02")
 		if dStr == env.todayStr && env.state != nil {
 			dayFg, dayVec := computePersonUnionActivity(env, ProfileRangeToday, memberIPs, nil)
 			if dayFg > 0 {
-				total7d += dayFg
+				totalMulti += dayFg
 				for h := range 24 {
 					spark[h] += dayVec[h]
 				}
@@ -303,9 +345,9 @@ func computePersonUnionActivity(env *profileBuildEnv, rng DeviceProfileRange, me
 		if daySum == 0 && maxMemberFg > 0 {
 			daySum = maxMemberFg
 		}
-		total7d += daySum
+		totalMulti += daySum
 	}
-	return total7d, spark
+	return totalMulti, spark
 }
 
 func mergePersonPresenceStatus(statuses []string) string {

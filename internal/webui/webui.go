@@ -252,10 +252,10 @@ func New(opts Options) *Server {
 		return s.collectStatusSnapshot(ctx), nil
 	})
 	s.auditCache = swrcache.NewBounded(1500*time.Millisecond, 3500*time.Millisecond, s.collectDefaultAuditReport)
-	s.profileOverviewCaches = map[audit.DeviceProfileRange]*swrcache.Bounded[*audit.HouseProfileOverview]{
-		audit.ProfileRangeToday: swrcache.NewBounded(3*time.Second, 3500*time.Millisecond, s.makeProfileOverviewLoader(audit.ProfileRangeToday)),
-		audit.ProfileRange24h:   swrcache.NewBounded(3*time.Second, 3500*time.Millisecond, s.makeProfileOverviewLoader(audit.ProfileRange24h)),
-		audit.ProfileRange7d:    swrcache.NewBounded(3*time.Second, 3500*time.Millisecond, s.makeProfileOverviewLoader(audit.ProfileRange7d)),
+	profileRanges := audit.AllProfileRanges()
+	s.profileOverviewCaches = make(map[audit.DeviceProfileRange]*swrcache.Bounded[*audit.HouseProfileOverview], len(profileRanges))
+	for _, rng := range profileRanges {
+		s.profileOverviewCaches[rng] = swrcache.NewBounded(3*time.Second, 3500*time.Millisecond, s.makeProfileOverviewLoader(rng))
 	}
 	s.wifiCache = swrcache.NewBounded(3*time.Second, 2500*time.Millisecond, s.wifiOverviewLoader)
 	s.hostCapCache = swrcache.NewBounded(60*time.Second, 2*time.Second, func(ctx context.Context) (HostCapabilities, error) {

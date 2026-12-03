@@ -180,8 +180,8 @@ func computeDeviceFactualMetrics(
 		}
 	}
 
-	// #7a 7 日首现新应用（要求至少存在 1 天过往历史）
-	if digest != nil && digest.pastDaysCount >= 1 && rep.Range != ProfileRange7d {
+	// #7a 首现新应用（仅 today/24h 且至少存在 1 天过往历史）
+	if digest != nil && digest.pastDaysCount >= 1 && (rep.Range == ProfileRangeToday || rep.Range == ProfileRange24h) {
 		for _, a := range rep.TopApps {
 			if a.IsInfra || a.ForegroundMinutes == 0 || a.AppName == "" || a.AppName == defaultUnclassifiedWebsiteApp {
 				continue

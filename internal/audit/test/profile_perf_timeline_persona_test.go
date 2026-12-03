@@ -36,15 +36,15 @@ func TestProfileStorage_DoubledLimitsAcrossTiers(t *testing.T) {
 		MemTotalBytes: 224 * mib,
 	})
 
-	chk(t, audit.DefaultProfileHistoryMaxBytes == 256<<10, "default const must be 256KB", audit.DefaultProfileHistoryMaxBytes)
+	chk(t, audit.DefaultProfileHistoryMaxBytes == 512<<10, "default const must be 512KB", audit.DefaultProfileHistoryMaxBytes)
 	chk(t, audit.LowMemProfileHistoryMaxBytes == 128<<10, "lowmem const must be 128KB", audit.LowMemProfileHistoryMaxBytes)
 	chk(t, audit.UltraLowMemProfileHistoryMaxBytes == 96<<10, "ultralow const must be 96KB", audit.UltraLowMemProfileHistoryMaxBytes)
-	chk(t, cDefault.ProfileHistoryMaxBytes() == 256<<10, "default tier 256KB", cDefault.ProfileHistoryMaxBytes())
+	chk(t, cDefault.ProfileHistoryMaxBytes() == 512<<10, "default tier 512KB", cDefault.ProfileHistoryMaxBytes())
 	chk(t, cLow.ProfileHistoryMaxBytes() == 128<<10, "lowmem tier 128KB", cLow.ProfileHistoryMaxBytes())
 	chk(t, cUltra.ProfileHistoryMaxBytes() == 96<<10, "ultralow tier 96KB", cUltra.ProfileHistoryMaxBytes())
 
 	dir := t.TempDir()
-	histPath := filepath.Join(dir, "hist-256k.json")
+	histPath := filepath.Join(dir, "hist-512k.json")
 	tz := time.FixedZone("CST", 8*3600)
 	now := time.Date(2026, 11, 30, 14, 0, 0, 0, tz)
 	srv, setConns, _ := newMockClashServer(t, "")
@@ -53,10 +53,10 @@ func TestProfileStorage_DoubledLimitsAcrossTiers(t *testing.T) {
 	cDefault.SetProfileHistoryPathForTest(histPath, 0)
 	cDefault.SetNowFuncForTest(func() time.Time { return now })
 
-	// 写入约 ~185KB 的 6 天历史数据（介于旧上限 128KB 与新上限 256KB 之间），不应被过早淘汰。
-	buildSeed := func(devCount int) []byte {
-		days := make(map[string]any, 6)
-		for off := 6; off >= 1; off-- {
+	// 写入约 ~350KB 的 12 天历史数据（介于旧上限 256KB 与新上限 512KB 之间），不应被过早淘汰。
+	buildSeed := func(daysCount, devCount int) []byte {
+		days := make(map[string]any, daysCount)
+		for off := daysCount; off >= 1; off-- {
 			dStr := now.AddDate(0, 0, -off).Format("2006-01-02")
 			devs := make(map[string]any, devCount)
 			for i := range devCount {
@@ -82,29 +82,29 @@ func TestProfileStorage_DoubledLimitsAcrossTiers(t *testing.T) {
 		return raw
 	}
 
-	mediumSeed := buildSeed(30)
-	chk(t, len(mediumSeed) > 135<<10 && len(mediumSeed) < 245<<10, "medium seed size sanity", len(mediumSeed))
+	mediumSeed := buildSeed(12, 30)
+	chk(t, len(mediumSeed) > 280<<10 && len(mediumSeed) < 490<<10, "medium seed size sanity", len(mediumSeed))
 	testkit.WriteFile0600(t, histPath, mediumSeed)
 	setConns([]mockConn{sMC("cap-ok", "192.168.10.10", "203.0.113.10", "api.github.com", 16*1024, 96*1024, now)})
 	chk(t, cDefault.SampleActiveConnections(t.Context()), "sample medium")
 	cDefault.FlushProfileHistory()
 	fiMed, err := os.Stat(histPath)
-	chk(t, err == nil && fiMed.Size() > 135<<10 && fiMed.Size() <= 256<<10, "256KB cap must retain >135KB history without premature eviction", fiMed, err)
+	chk(t, err == nil && fiMed.Size() > 280<<10 && fiMed.Size() <= 512<<10, "512KB cap must retain >280KB history without premature eviction", fiMed, err)
 	testkit.AssertPerm0600(t, histPath)
 
-	rep := cDefault.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.10.10", audit.ProfileRange7d)
-	chk(t, rep.Storage.MaxHistoryBytes == 256<<10 && rep.Storage.HistoryBytes == int(fiMed.Size()), "storage report 256KB", rep.Storage)
+	rep := cDefault.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.10.10", audit.ProfileRange14d)
+	chk(t, rep.Storage.MaxHistoryBytes == 512<<10 && rep.Storage.HistoryBytes == int(fiMed.Size()), "storage report 512KB", rep.Storage)
 
-	// 写入超过 320KB 的历史并落盘，应被精确裁剪到 <= 256KB。
-	oversizeSeed := buildSeed(55)
-	chk(t, len(oversizeSeed) > 290<<10, "oversize seed sanity", len(oversizeSeed))
+	// 写入超过 600KB 的历史并落盘，应被精确裁剪到 <= 512KB。
+	oversizeSeed := buildSeed(13, 55)
+	chk(t, len(oversizeSeed) > 580<<10, "oversize seed sanity", len(oversizeSeed))
 	testkit.WriteFile0600(t, histPath, oversizeSeed)
 	cDefault.SetProfileHistoryPathForTest(histPath, 0)
 	setConns([]mockConn{sMC("cap-over", "192.168.10.10", "203.0.113.10", "api.github.com", 16*1024, 96*1024, now.Add(time.Minute))})
 	chk(t, cDefault.SampleActiveConnections(t.Context()), "sample oversize")
 	cDefault.FlushProfileHistory()
 	fiOver, err := os.Stat(histPath)
-	chk(t, err == nil && fiOver.Size() <= 256<<10 && fiOver.Size() > 150<<10, "oversize history trimmed to <= 256KB", fiOver, err)
+	chk(t, err == nil && fiOver.Size() <= 512<<10 && fiOver.Size() > 350<<10, "oversize history trimmed to <= 512KB", fiOver, err)
 	testkit.AssertPerm0600(t, histPath)
 }
 

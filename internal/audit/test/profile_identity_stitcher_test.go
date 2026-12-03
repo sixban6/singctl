@@ -102,9 +102,9 @@ func TestIdentityStitcher_AutoMergeHighConfidenceAndBidirectionalQuery(t *testin
 	chk(t, len(found.MergedPeers) == 1 && found.MergedPeers[0].IP == "192.168.1.146" && found.MergedPeers[0].Source == "auto" && found.MergedPeers[0].Confidence >= 88 && len(found.MergedPeers[0].Reasons) >= 2, "merged peer metadata", found.MergedPeers)
 	chk(t, found.ForegroundMinutes >= 68, "merged foreground minutes should sum cleanly", found.ForegroundMinutes)
 
-	// 从旧 IP 与新 IP 任意一个进入单设备详情（today / 24h / 7d），均应返回同一合并视图且零 null
+	// 从旧 IP 与新 IP 任意一个进入单设备详情（today / 24h / 7d / 14d），均应返回同一合并视图且零 null
 	for _, qIP := range []string{"192.168.1.146", "192.168.1.147"} {
-		for _, rng := range []audit.DeviceProfileRange{audit.ProfileRangeToday, audit.ProfileRange24h, audit.ProfileRange7d} {
+		for _, rng := range []audit.DeviceProfileRange{audit.ProfileRangeToday, audit.ProfileRange24h, audit.ProfileRange7d, audit.ProfileRange14d} {
 			p := c.BuildDeviceProfile(t.Context(), cfg, qIP, rng)
 			assertNoJSONNullsInValue(t, p)
 			chk(t, p.DeviceIP == "192.168.1.147" && p.DeviceName == "kid-ios.home" && p.TotalForegroundMinutes >= 68 && len(p.MergedPeers) == 1, qIP, rng, p.DeviceIP, p.DeviceName, p.TotalForegroundMinutes)

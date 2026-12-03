@@ -4,7 +4,7 @@ import { Badge, formatBytes as fmtBytes } from '../../../../ui';
 import {
   AuditDeviceAppStat, AuditDeviceDayStat, AuditDeviceHabitTransition, AuditDeviceHourStat, AuditDeviceSessionBlock,
 } from '../../../types';
-import { CATEGORY_COLORS, CATEGORY_HEX, formatDwellMinutes } from './profileUtils';
+import { CATEGORY_COLORS, CATEGORY_HEX, formatDwellMinutes, isMultiDayProfileRange, yesterdayDateBadge } from './profileUtils';
 
 function parseClockSnapshot(generatedAt?: string): { minOfDay: number; hour: number; dateBadge: string } {
   if (generatedAt && generatedAt.length >= 16) {
@@ -51,6 +51,15 @@ export const ProfileTimelineCharts: React.FC<{
     return () => window.clearInterval(timer);
   }, [generatedAt]);
 
+  useEffect(() => {
+    setSelectedDay(null);
+  }, [range]);
+
+  const isMultiDay = isMultiDayProfileRange(range);
+  const isYesterday = range === 'yesterday';
+  const yestBadge = useMemo(() => yesterdayDateBadge(generatedAt), [generatedAt]);
+  const multiDaySpanLabel = range === '7d' ? '7 天' : '14 天';
+
   const safeHourly = useMemo(() => hourlyTimeline || [], [hourlyTimeline]);
   const safeSessions = useMemo(() => sessionsTimeline || [], [sessionsTimeline]);
   const safeDaily = useMemo(() => dailyTrend || [], [dailyTrend]);
@@ -85,16 +94,18 @@ export const ProfileTimelineCharts: React.FC<{
 
   return (
     <div className="space-y-4">
-      {/* 当日 24h 1分钟级行为甘特泳道（跨零点重置为全新一天） */}
-      {range !== '7d' && (
+      {/* 单日 24h 1分钟级行为甘特泳道（今日跨零点焕新 / 昨日回看） */}
+      {!isMultiDay && (
         <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 flex-wrap">
               <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
                 <Layers className="w-3.5 h-3.5 text-accent" />
-                今日 24 小时行为时间轴（00:00–24:00 · 跨零点焕新）
+                {isYesterday
+                  ? '昨日 24 小时行为时间轴（00:00–24:00）'
+                  : '今日 24 小时行为时间轴（00:00–24:00 · 跨零点焕新）'}
               </span>
-              <Badge tone="neutral">今日 {nowClock.dateBadge}</Badge>
+              <Badge tone="neutral">{isYesterday ? `昨日 ${yestBadge}` : `今日 ${nowClock.dateBadge}`}</Badge>
             </div>
             {selectedHour !== null && (
               <button type="button" onClick={() => onSelectHour(null)} className="text-[11px] text-accent hover:underline cursor-pointer">
@@ -105,7 +116,9 @@ export const ProfileTimelineCharts: React.FC<{
 
           {!safeSessions.length ? (
             <p className="text-xs text-muted py-3 text-center">
-              今日（{nowClock.dateBadge} 00:00 起）暂无连续前台会话记录，跨过零点已自动开启全新一天时间轴
+              {isYesterday
+                ? `昨日（${yestBadge}）1 分钟级实时会话滑窗已归档至 15 分钟历史汇总，可结合下方昨日 24 小时分时柱图回看各时段活跃分布`
+                : `今日（${nowClock.dateBadge} 00:00 起）暂无连续前台会话记录，跨过零点已自动开启全新一天时间轴`}
             </p>
           ) : (
             <div className="space-y-1.5">
@@ -122,13 +135,15 @@ export const ProfileTimelineCharts: React.FC<{
                       <div className="absolute inset-y-0 bg-amber-500/8 border-x border-amber-500/15 pointer-events-none"
                         style={{ left: `${(60 / 1440) * 100}%`, width: `${(300 / 1440) * 100}%` }} />
                       {/* 今日未到时段阴影遮罩 */}
-                      {nowLeftPct < 100 && (
+                      {!isYesterday && nowLeftPct < 100 && (
                         <div className="absolute inset-y-0 right-0 bg-slate-950/35 pointer-events-none"
                           style={{ left: `${nowLeftPct}%` }} title="今日未到时段" />
                       )}
                       {/* 当前时刻线 */}
-                      <div className="absolute inset-y-0 w-px bg-rose-400/80 pointer-events-none z-10"
-                        style={{ left: `${nowLeftPct}%` }} />
+                      {!isYesterday && (
+                        <div className="absolute inset-y-0 w-px bg-rose-400/80 pointer-events-none z-10"
+                          style={{ left: `${nowLeftPct}%` }} />
+                      )}
                       {blocks.map((b, idx) => {
                         const leftPct = Math.max(0, Math.min(99, (b.startMin / 1440) * 100));
                         const widthPct = Math.max(0.8, Math.min(100 - leftPct, (b.durationMin / 1440) * 100));
@@ -168,7 +183,11 @@ export const ProfileTimelineCharts: React.FC<{
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
             <Clock className="w-3.5 h-3.5 text-accent" />
-            {range === '7d' ? '7 天累计分时作息热力' : `今日 24 小时分时活跃分布（${nowClock.dateBadge} · 00:00–24:00）`}
+            {isMultiDay
+              ? `${multiDaySpanLabel}累计分时作息热力`
+              : isYesterday
+                ? `昨日 24 小时分时活跃分布（${yestBadge} · 00:00–24:00）`
+                : `今日 24 小时分时活跃分布（${nowClock.dateBadge} · 00:00–24:00）`}
           </span>
           <div className="flex items-center gap-2 text-[11px] text-muted">
             {peakHourLabel && <span>高峰：{peakHourLabel}</span>}
@@ -179,7 +198,7 @@ export const ProfileTimelineCharts: React.FC<{
         </div>
         <div className="grid grid-cols-[repeat(24,minmax(0,1fr))] gap-[2px] sm:gap-1 items-end h-20 pt-1">
           {safeHourly.map((h) => {
-            const isFuture = range !== '7d' && h.hour > nowClock.hour && h.foregroundMinutes === 0;
+            const isFuture = !isMultiDay && !isYesterday && h.hour > nowClock.hour && h.foregroundMinutes === 0;
             const hPct = h.foregroundMinutes > 0 ? Math.max(12, Math.round((h.foregroundMinutes / hourlyMaxMins) * 100)) : 6;
             const active = selectedHour === h.hour;
             const isNight = h.hour >= 1 && h.hour <= 5;
@@ -209,38 +228,47 @@ export const ProfileTimelineCharts: React.FC<{
         </div>
       </div>
 
-      {/* 近 7 天日趋势（含均值参考线 & 点击单日钻取） */}
-      {range === '7d' && safeDaily.length > 0 && (
+      {/* 多日历史趋势（含均值参考线 & 点击单日钻取） */}
+      {isMultiDay && safeDaily.length > 0 && (
         <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold text-primary flex items-center gap-1.5">
               <Activity className="w-3.5 h-3.5 text-accent" />
-              近 7 天日使用趋势（点击日期柱条钻取当日 App）
+              近 {safeDaily.length} 天日使用趋势（点击日期柱条钻取当日 App）
             </span>
-            <span className="text-[11px] text-muted">7日活跃均值：{formatDwellMinutes(dailyAvgMins)}/天</span>
+            <span className="text-[11px] text-muted">{safeDaily.length}日活跃均值：{formatDwellMinutes(dailyAvgMins)}/天</span>
           </div>
-          <div className="relative grid grid-cols-7 gap-2 items-end h-28 pt-3">
-            {dailyAvgMins > 0 && (
-              <div className="absolute left-0 right-0 border-t border-dashed border-amber-400/50 pointer-events-none"
-                style={{ bottom: `${Math.min(90, Math.max(14, Math.round((dailyAvgMins / dailyMaxMins) * 78)))}px` }} />
-            )}
-            {safeDaily.map((d) => {
-              const pct = Math.max(6, Math.round((d.foregroundMinutes / dailyMaxMins) * 100));
-              const isSel = selectedDay === d.date;
-              return (
-                <button key={d.date} type="button"
-                  onClick={() => setSelectedDay(isSel ? null : d.date)}
-                  title={`${d.date} · 前台 ${formatDwellMinutes(d.foregroundMinutes)} · 流量 ${fmtBytes(d.uploadBytes + d.downloadBytes)}${d.topApp ? ` · 最常用: ${d.topApp} (${d.topAppMinutes || 0}m)` : ''}`}
-                  className={`flex flex-col items-center justify-end h-full gap-1 group cursor-pointer rounded-lg px-0.5 ${isSel ? 'bg-accent/12 ring-1 ring-accent/40' : ''}`}>
-                  <span className="text-[10px] font-mono tnum text-muted group-hover:text-primary">{d.foregroundMinutes > 0 ? `${d.foregroundMinutes}m` : '-'}</span>
-                  <div className="w-full max-w-[30px] flex-1 flex items-end">
-                    <div className={`w-full rounded-t-md transition-all ${d.foregroundMinutes > 0 ? (isSel ? 'bg-accent' : 'bg-accent/75 group-hover:bg-accent') : 'bg-surface2'}`}
-                      style={{ height: d.foregroundMinutes > 0 ? `${pct}%` : '4px' }} />
-                  </div>
-                  <span className="text-[10px] font-mono tnum text-muted">{d.date.slice(5)}</span>
-                </button>
-              );
-            })}
+          <div className={safeDaily.length > 7 ? 'overflow-x-auto -mx-1 px-1 pb-0.5' : ''}>
+            <div className={`relative grid items-end h-28 pt-3 ${
+              safeDaily.length > 7
+                ? 'grid-cols-[repeat(14,minmax(0,1fr))] gap-1 sm:gap-1.5 min-w-[460px]'
+                : 'grid-cols-7 gap-2'
+            }`}>
+              {dailyAvgMins > 0 && (
+                <div className="absolute left-0 right-0 border-t border-dashed border-amber-400/50 pointer-events-none"
+                  style={{ bottom: `${Math.min(90, Math.max(14, Math.round((dailyAvgMins / dailyMaxMins) * 78)))}px` }} />
+              )}
+              {safeDaily.map((d) => {
+                const pct = Math.max(6, Math.round((d.foregroundMinutes / dailyMaxMins) * 100));
+                const isSel = selectedDay === d.date;
+                const isCompact = safeDaily.length > 7;
+                return (
+                  <button key={d.date} type="button"
+                    onClick={() => setSelectedDay(isSel ? null : d.date)}
+                    title={`${d.date} · 前台 ${formatDwellMinutes(d.foregroundMinutes)} · 流量 ${fmtBytes(d.uploadBytes + d.downloadBytes)}${d.topApp ? ` · 最常用: ${d.topApp} (${d.topAppMinutes || 0}m)` : ''}`}
+                    className={`flex flex-col items-center justify-end h-full gap-1 group cursor-pointer rounded-lg ${isCompact ? 'px-0' : 'px-0.5'} ${isSel ? 'bg-accent/12 ring-1 ring-accent/40' : ''}`}>
+                    <span className={`${isCompact ? 'text-[9px] sm:text-[10px]' : 'text-[10px]'} font-mono tnum text-muted group-hover:text-primary whitespace-nowrap`}>
+                      {d.foregroundMinutes > 0 ? `${d.foregroundMinutes}m` : '-'}
+                    </span>
+                    <div className={`w-full ${isCompact ? 'max-w-[20px]' : 'max-w-[30px]'} flex-1 flex items-end`}>
+                      <div className={`w-full rounded-t-md transition-all ${d.foregroundMinutes > 0 ? (isSel ? 'bg-accent' : 'bg-accent/75 group-hover:bg-accent') : 'bg-surface2'}`}
+                        style={{ height: d.foregroundMinutes > 0 ? `${pct}%` : '4px' }} />
+                    </div>
+                    <span className={`${isCompact ? 'text-[9px] sm:text-[10px]' : 'text-[10px]'} font-mono tnum text-muted whitespace-nowrap`}>{d.date.slice(5)}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
           {selectedDay && (
             <div className="rounded-lg bg-surface1/80 border border-subtle p-2.5 space-y-1.5">

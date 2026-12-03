@@ -57,6 +57,21 @@ export const fmtLiveBps = (bps?: number): string => {
 const PROFILE_CACHE_TTL_MS = 12_000;
 const profileMemCache = new Map<string, { ts: number; data: AuditDeviceProfile }>();
 
+export const isMultiDayProfileRange = (range: string): boolean => range === '7d' || range === '14d';
+
+export function yesterdayDateBadge(generatedAt?: string): string {
+  if (generatedAt && generatedAt.length >= 10) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(generatedAt.trim());
+    if (m) {
+      const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) - 1);
+      return `${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+    }
+  }
+  const dt = new Date();
+  dt.setDate(dt.getDate() - 1);
+  return `${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
+}
+
 export function localDateKey(d = new Date()): string {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
@@ -105,7 +120,7 @@ export function invalidateDeviceProfileCache(ip?: string): void {
     if (k.startsWith(`${ip}|`)) profileMemCache.delete(k);
   }
   try {
-    for (const rng of ['today', '24h', '7d']) sessionStorage.removeItem(`sc_prof_${ip}|${rng}`);
+    for (const rng of ['today', 'yesterday', '24h', '7d', '14d']) sessionStorage.removeItem(`sc_prof_${ip}|${rng}`);
   } catch { /* ignore */ }
 }
 
@@ -114,10 +129,15 @@ export function formatCircadianSleepSpan(
   range: AuditDeviceProfileRange,
 ): string {
   if (!circadian?.sleepTime || !circadian?.wakeTime) return '';
-  if (range === '7d') {
+  if (isMultiDayProfileRange(range)) {
     return circadian.bedtimeNextDay
       ? `常规次日 ${circadian.sleepTime} 睡 → ${circadian.wakeTime} 醒`
       : `常规 ${circadian.sleepTime} → ${circadian.wakeTime}`;
+  }
+  if (range === 'yesterday') {
+    return circadian.bedtimeNextDay
+      ? `昨日 ${circadian.sleepTime} 睡 → 昨晨 ${circadian.wakeTime} 醒`
+      : `前晚 ${circadian.sleepTime} 睡 → 昨晨 ${circadian.wakeTime} 醒`;
   }
   return circadian.bedtimeNextDay
     ? `次日 ${circadian.sleepTime} 睡 → ${circadian.wakeTime} 醒`
@@ -125,7 +145,17 @@ export function formatCircadianSleepSpan(
 }
 
 export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditDeviceProfileAISummary | null): string {
-  const rangeName = prof.range === 'today' ? '今日' : prof.range === '7d' ? '近 7 天' : '近 24 小时';
+  const isMultiDay = isMultiDayProfileRange(prof.range);
+  const retentionDays = prof.storage?.retentionDays || 14;
+  const rangeName = prof.range === 'today'
+    ? '今日'
+    : prof.range === 'yesterday'
+      ? '昨日'
+      : prof.range === '14d'
+        ? '近 14 天'
+        : prof.range === '7d'
+          ? '近 7 天'
+          : '近 24 小时';
   const circ = prof.circadian;
   const sleepStatus = circ?.sleepStatus;
   const hasCompletedSleep = sleepStatus === 'completed' || (!sleepStatus && (circ?.estSleepHours ?? 0) > 0);
@@ -146,7 +176,7 @@ export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditD
   const awayHoursVal = circ?.awayHours ?? 0;
   let awaySummary = '暂无离家/回家记录';
   if (awayStatus === 'returned' && circ?.leaveHomeTime && circ?.returnHomeTime) {
-    const sampleNote = prof.range === '7d' && (circ.awaySampleDays ?? 0) > 0
+    const sampleNote = isMultiDay && (circ.awaySampleDays ?? 0) > 0
       ? `（近 ${circ.awaySampleDays} 天中位${awayHoursVal > 0 ? `，日均外出 ${Number(awayHoursVal).toFixed(1)}h` : ''}）`
       : (awayHoursVal > 0 ? `（外出约 ${Number(awayHoursVal).toFixed(1)}h）` : '');
     awaySummary = `离家 ${circ.leaveHomeTime} → 回家 ${circ.returnHomeTime}${sampleNote}`;
@@ -206,7 +236,7 @@ export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditD
       lines.push('- **高频后台 / 夜间唤醒**：', ...fm.backgroundWakeups.slice(0, 5).map((w) => `  - **${w.appName || '后台服务'}** \`${w.target}\` — ${w.connCount} 次建连 · ${formatBytes(w.bytes)}${w.isNight ? ' [夜间]' : ''}`));
     }
     if (fm.firstSeenDirectIps?.length) {
-      lines.push('- **近 7 日首次现身异常直连 IP**：', ...fm.firstSeenDirectIps.map((ip) => `  - \`${ip.target}\` [${ip.outbound}] — ${ip.connCount} 连 · ${formatBytes(ip.bytes)}${ip.riskScore > 0 ? ` · 风险 ${ip.riskScore}` : ''}`));
+      lines.push(`- **近 ${retentionDays} 日首次现身异常直连 IP**：`, ...fm.firstSeenDirectIps.map((ip) => `  - \`${ip.target}\` [${ip.outbound}] — ${ip.connCount} 连 · ${formatBytes(ip.bytes)}${ip.riskScore > 0 ? ` · 风险 ${ip.riskScore}` : ''}`));
     }
   }
   if (prof.deepPersona) {

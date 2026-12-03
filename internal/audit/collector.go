@@ -34,7 +34,7 @@ const (
 	UltraLowMemDeviceRefreshInterval    = 3 * time.Minute
 	LowMemIPv6NeighRefreshInterval      = 3 * time.Minute
 	UltraLowMemIPv6NeighRefreshInterval = 5 * time.Minute
-	DefaultProfileHistoryMaxBytes       = 256 << 10
+	DefaultProfileHistoryMaxBytes       = 512 << 10
 	LowMemProfileHistoryMaxBytes        = 128 << 10
 	UltraLowMemProfileHistoryMaxBytes   = 96 << 10
 	auditReadPathSaveDebounceSec        = 30
@@ -283,7 +283,7 @@ func (c *Collector) SampleActiveConnectionsDebounced(ctx context.Context, minSav
 	return reachable
 }
 
-// Flush 将内存中尚未落盘的脏审计状态与画像 7 天历史立即原子刷盘（幂等、并发安全，供优雅退出使用）。
+// Flush 将内存中尚未落盘的脏审计状态与画像 14 天历史立即原子刷盘（幂等、并发安全，供优雅退出使用）。
 func (c *Collector) Flush() {
 	if c == nil {
 		return

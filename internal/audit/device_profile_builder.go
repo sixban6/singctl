@@ -1,4 +1,4 @@
-// 文件职责：定义设备画像数据模型、基于 24h 滑动环形桶与 7 天日汇总的报告构建器及实时流融合。
+// 文件职责：定义设备画像数据模型、基于 24h 滑动环形桶与 14 天日汇总的报告构建器及实时流融合。
 package audit
 
 import (
@@ -16,13 +16,40 @@ type DeviceProfileRange string
 
 const (
 	ProfileRangeToday      DeviceProfileRange = "today"
+	ProfileRangeYesterday  DeviceProfileRange = "yesterday"
 	ProfileRange24h        DeviceProfileRange = "24h"
 	ProfileRange7d         DeviceProfileRange = "7d"
-	profileRetentionDays                      = 7
+	ProfileRange14d        DeviceProfileRange = "14d"
+	profileRetentionDays                      = 14
 	profileBitsetWords                        = 23 // ceil(1440 / 64)
 	profileDayMinutes                         = 1440
 	sessionMergeGapMinutes                    = 3
 )
+
+func (r DeviceProfileRange) isMultiDay() bool {
+	return r == ProfileRange7d || r == ProfileRange14d
+}
+
+func (r DeviceProfileRange) multiDaySpan() int {
+	switch r {
+	case ProfileRange7d:
+		return 7
+	case ProfileRange14d:
+		return profileRetentionDays
+	default:
+		return 1
+	}
+}
+
+func AllProfileRanges() []DeviceProfileRange {
+	return []DeviceProfileRange{
+		ProfileRangeToday,
+		ProfileRangeYesterday,
+		ProfileRange24h,
+		ProfileRange7d,
+		ProfileRange14d,
+	}
+}
 
 type DeviceAppStat struct {
 	AppName           string             `json:"appName"`
@@ -244,7 +271,7 @@ type persistedProfileHistory struct {
 
 func normalizeProfileRange(rng DeviceProfileRange) DeviceProfileRange {
 	switch rng {
-	case ProfileRangeToday, ProfileRange7d:
+	case ProfileRangeToday, ProfileRangeYesterday, ProfileRange7d, ProfileRange14d:
 		return rng
 	default:
 		return ProfileRange24h
@@ -302,22 +329,26 @@ func (c *Collector) buildDeviceProfileInternalLocked(env *profileBuildEnv, devic
 	}
 
 	var scratch behavioralWindowScratch
-	var todayBlocks []DeviceSessionBlock
-	if rng == ProfileRange7d {
-		populateProfileFrom7dFast(rep, env, devProf, normIP, mac)
+	var sessionBlocks []DeviceSessionBlock
+	switch {
+	case rng.isMultiDay():
+		populateProfileFromMultiDayFast(rep, env, devProf, normIP, mac, rng.multiDaySpan())
 		if devProf != nil {
 			for _, app := range devProf.Apps {
-				todayBlocks = append(todayBlocks, extractTodaySessionBlocksOnly(app, env.todayStartMin, env.curMin, env.tzOffMin, env.useFastTZ, env.loc, &rep.todayBounds, !summaryOnly)...)
+				sessionBlocks = append(sessionBlocks, extractTodaySessionBlocksOnly(app, env.todayStartMin, env.curMin, env.tzOffMin, env.useFastTZ, env.loc, &rep.todayBounds, !summaryOnly)...)
 			}
 		}
-	} else {
+	case rng == ProfileRangeYesterday:
+		windowStartMin = env.yesterdayStartMin
+		sessionBlocks = populateProfileFromYesterdayFast(rep, env, devProf, normIP, mac, &scratch)
+	default:
 		scratch.windowStartMin = windowStartMin
 		scratch.windowLen = int(min(int64(profileDayMinutes), env.curMin-windowStartMin+1))
-		todayBlocks = populateProfileFromWindowFast(rep, env, devProf, windowStartMin, windowStartLocalHour, &scratch)
+		sessionBlocks = populateProfileFromWindowFast(rep, env, devProf, windowStartMin, windowStartLocalHour, &scratch)
 	}
 
 	c.enrichProfileLiveAndShadowFastLocked(env, rep, devProf, normIP, mac)
-	finalizeProfileMetricsFast(rep, env, devProf, normIP, mac, windowStartMin, &scratch, todayBlocks)
+	finalizeProfileMetricsFast(rep, env, devProf, normIP, mac, windowStartMin, &scratch, sessionBlocks)
 	if !summaryOnly {
 		c.storeCachedDeviceProfileLocked(normIP, rng, rep)
 	}
@@ -404,11 +435,15 @@ func resolveProfileDeviceIdentity(cfg *config.Config, state *persistedAuditState
 }
 
 func sumValidHours(hourEpoch, startLocalHour, curLocalHour int64, fn func(slot int)) {
+	sumValidHoursInRange(hourEpoch, curLocalHour, startLocalHour, curLocalHour, fn)
+}
+
+func sumValidHoursInRange(hourEpoch, ringCurLocalHour, startLocalHour, endLocalHour int64, fn func(slot int)) {
 	if hourEpoch == 0 {
 		return
 	}
-	fromH := max(startLocalHour, curLocalHour-23)
-	toH := min(curLocalHour, hourEpoch)
+	fromH := max(startLocalHour, ringCurLocalHour-23)
+	toH := min(endLocalHour, min(ringCurLocalHour, hourEpoch))
 	if toH < fromH {
 		return
 	}
@@ -418,12 +453,12 @@ func sumValidHours(hourEpoch, startLocalHour, curLocalHour int64, fn func(slot i
 	}
 }
 
-func appWindowStats(app *persistedAppBitset, windowStartMin, startLocalHour, curLocalHour int64) (up, down, proxyB, directB int64, bgMins int) {
+func appWindowStatsInRange(app *persistedAppBitset, windowStartMin, windowEndMin, ringCurLocalHour, startLocalHour, endLocalHour int64) (up, down, proxyB, directB int64, bgMins int) {
 	if app == nil {
 		return
 	}
 	if app.HourEpoch > 0 {
-		sumValidHours(app.HourEpoch, startLocalHour, curLocalHour, func(s int) {
+		sumValidHoursInRange(app.HourEpoch, ringCurLocalHour, startLocalHour, endLocalHour, func(s int) {
 			up += app.HourlyUpBytes[s]
 			down += app.HourlyDownBytes[s]
 			proxyB += app.HourlyProxyBytes[s]
@@ -432,7 +467,7 @@ func appWindowStats(app *persistedAppBitset, windowStartMin, startLocalHour, cur
 		})
 		return
 	}
-	if app.EpochMinute >= windowStartMin {
+	if app.EpochMinute >= windowStartMin && app.EpochMinute <= windowEndMin {
 		return app.UploadBytes, app.DownloadBytes, 0, 0, app.BgMinutes
 	}
 	return 0, 0, 0, 0, 0
@@ -464,17 +499,27 @@ func populateProfileFromWindowFast(
 	windowStartMin, windowStartLocalHour int64,
 	scratch *behavioralWindowScratch,
 ) []DeviceSessionBlock {
-	if devProf == nil {
+	return populateProfileFromWindowRangeFast(rep, env, devProf, windowStartMin, env.curMin, env.todayStartMin, windowStartLocalHour, env.curLocalHour, scratch)
+}
+
+func populateProfileFromWindowRangeFast(
+	rep *DeviceProfileReport,
+	env *profileBuildEnv,
+	devProf *persistedDeviceProfile,
+	windowStartMin, windowEndMin, sessionStartMin, windowStartLocalHour, windowEndLocalHour int64,
+	scratch *behavioralWindowScratch,
+) []DeviceSessionBlock {
+	if devProf == nil || windowEndMin < windowStartMin {
 		return nil
 	}
-	// 按查询窗口对齐 24 小时时间轴：today 仅展示今日 00:00..当前小时，24h 展示近 24 小时滚动窗口（与 TotalForegroundMinutes 一致）
+	// 按查询窗口对齐 24 小时时间轴：today 仅展示今日 00:00..当前小时，24h 展示近 24 小时滚动窗口，yesterday 回退仅展示昨日重叠小时
 	if devProf.HourEpoch > 0 {
-		sumValidHours(devProf.HourEpoch, windowStartLocalHour, env.curLocalHour, func(s int) {
+		sumValidHoursInRange(devProf.HourEpoch, env.curLocalHour, windowStartLocalHour, windowEndLocalHour, func(s int) {
 			rep.HourlyTimeline[s].Bytes = int64(devProf.HourlyKB[s]) * 1024
 			rep.Shadow.OffScreenUploadBytes += devProf.HourlyShadowUpBytes[s]
 			rep.Shadow.OffScreenDownloadBytes += devProf.HourlyShadowDownBytes[s]
 		})
-	} else if devProf.EpochMinute >= windowStartMin {
+	} else if devProf.EpochMinute >= windowStartMin && devProf.EpochMinute <= windowEndMin {
 		if windowStartLocalHour == env.todayStartLocalHour {
 			curH := env.now.Hour()
 			for h := 0; h <= curH && h < 24; h++ {
@@ -489,11 +534,11 @@ func populateProfileFromWindowFast(
 
 	var devProxySum, devDirectSum int64
 	if devProf.HourEpoch > 0 {
-		sumValidHours(devProf.HourEpoch, windowStartLocalHour, env.curLocalHour, func(s int) {
+		sumValidHoursInRange(devProf.HourEpoch, env.curLocalHour, windowStartLocalHour, windowEndLocalHour, func(s int) {
 			devProxySum += devProf.HourlyProxyBytes[s]
 			devDirectSum += devProf.HourlyDirectBytes[s]
 		})
-	} else if devProf.EpochMinute >= windowStartMin {
+	} else if devProf.EpochMinute >= windowStartMin && devProf.EpochMinute <= windowEndMin {
 		devProxySum, devDirectSum = devProf.ProxyBytes, devProf.DirectBytes
 	}
 
@@ -523,12 +568,12 @@ func populateProfileFromWindowFast(
 	for i, app := range appList {
 		appIdx := uint8(min(255, i))
 		scan := scanAppWindowSinglePass(
-			app, windowStartMin, env.todayStartMin, env.curMin,
+			app, windowStartMin, sessionStartMin, windowEndMin,
 			env.tzOffMin, env.useFastTZ, env.loc,
 			&winUnion, scratch, appIdx,
 			needDetail, needDetail, &allTodayBlocks, &rep.todayBounds,
 		)
-		upB, downB, appProxyB, appDirectB, bgMins := appWindowStats(app, windowStartMin, windowStartLocalHour, env.curLocalHour)
+		upB, downB, appProxyB, appDirectB, bgMins := appWindowStatsInRange(app, windowStartMin, windowEndMin, env.curLocalHour, windowStartLocalHour, windowEndLocalHour)
 		if scan.fgMins == 0 && bgMins == 0 && upB == 0 && downB == 0 {
 			continue
 		}
@@ -566,7 +611,7 @@ func populateProfileFromWindowFast(
 			rep.TopApps = append(rep.TopApps, stat)
 		}
 	}
-	populateHourlyFgFromBitset(rep.HourlyTimeline, &winUnion, windowStartMin, env.curMin, env.tzOffMin, env.useFastTZ, env.loc)
+	populateHourlyFgFromBitset(rep.HourlyTimeline, &winUnion, windowStartMin, windowEndMin, env.tzOffMin, env.useFastTZ, env.loc)
 	rep.TotalForegroundMinutes = popcountBitset(&winUnion)
 	tot := devProxySum + devDirectSum
 	if rep.UploadBytes+rep.DownloadBytes == 0 && tot > 0 {
@@ -576,163 +621,6 @@ func populateProfileFromWindowFast(
 		rep.ProxySharePct = math.Round((float64(devProxySum)/float64(tot))*1000) / 10
 	}
 	return allTodayBlocks
-}
-
-func mergeAggApp(agg map[string]*DeviceAppStat, a DeviceAppStat) {
-	cur := agg[a.AppName]
-	if cur == nil {
-		cp := a
-		cp.SampleTargets = slices.Clone(a.SampleTargets)
-		cp.Targets = slices.Clone(a.Targets)
-		agg[a.AppName] = &cp
-		return
-	}
-	cur.ForegroundMinutes, cur.BackgroundMinutes, cur.Sessions = cur.ForegroundMinutes+a.ForegroundMinutes, cur.BackgroundMinutes+a.BackgroundMinutes, cur.Sessions+max(0, a.Sessions)
-	cur.LongestSessionMin = max(cur.LongestSessionMin, a.LongestSessionMin)
-	cur.UploadBytes, cur.DownloadBytes, cur.PeakPeriod = cur.UploadBytes+a.UploadBytes, cur.DownloadBytes+a.DownloadBytes, cmp.Or(cur.PeakPeriod, a.PeakPeriod)
-	cur.PrimaryOutbound = cmp.Or(a.PrimaryOutbound, cur.PrimaryOutbound)
-	for _, t := range a.SampleTargets {
-		if t != "" && !slices.Contains(cur.SampleTargets, t) && len(cur.SampleTargets) < 8 {
-			cur.SampleTargets = append(cur.SampleTargets, t)
-		}
-	}
-}
-
-func populateProfileFrom7dFast(rep *DeviceProfileReport, env *profileBuildEnv, liveTodayDev *persistedDeviceProfile, ip, mac string) {
-	hist, now, todayStr := env.hist, env.now, env.todayStr
-	liveTodayAppFg := make(map[string]int)
-	liveAppTargets := make(map[string][]DeviceTargetStat)
-	if liveTodayDev != nil {
-		for _, app := range liveTodayDev.Apps {
-			if app == nil {
-				continue
-			}
-			if cnt := countActiveBitsInRange(app, env.todayStartMin, env.curMin); cnt > 0 {
-				liveTodayAppFg[app.AppName] = cnt
-			}
-			if len(app.TargetBytes) > 0 {
-				liveAppTargets[app.AppName] = buildTargetStatsFromMap(app.TargetBytes, app.AppName == defaultUnclassifiedWebsiteApp)
-			}
-		}
-	}
-	aggApps := make(map[string]*DeviceAppStat)
-	appProxyBytes := make(map[string]int64)
-	appDirectBytes := make(map[string]int64)
-	var proxySum, directSum int64
-	rep.DailyTrend = make([]DeviceDayStat, 0, profileRetentionDays)
-	rep.DailyAppBreakdown = make(map[string][]DeviceAppStat, profileRetentionDays)
-
-	for offset := profileRetentionDays - 1; offset >= 0; offset-- {
-		dStr := now.AddDate(0, 0, -offset).Format("2006-01-02")
-		dayStat := DeviceDayStat{Date: dStr}
-		var dr *dailyDeviceRollup
-		if hist != nil && hist.Days[dStr] != nil {
-			if cl := env.identityPlan.clusterForIP(ip); cl != nil {
-				dr = mergeDailyRollupsForCluster(hist.Days[dStr].Devices, cl)
-			} else {
-				dr = findDailyDeviceRollup(hist.Days[dStr].Devices, ip, mac)
-			}
-		}
-		var topDayApp string
-		var topDayMins int
-		var dayApps []DeviceAppStat
-		addApp := func(a DeviceAppStat, pB, dB int64) {
-			if !a.IsInfra && a.ForegroundMinutes > topDayMins {
-				topDayMins, topDayApp = a.ForegroundMinutes, a.AppName
-			}
-			appProxyBytes[a.AppName] += pB
-			appDirectBytes[a.AppName] += dB
-			mergeAggApp(aggApps, a)
-			if !a.IsInfra && (a.ForegroundMinutes > 0 || a.UploadBytes+a.DownloadBytes > 0) {
-				dayApps = append(dayApps, a)
-			}
-		}
-		if dr != nil {
-			dayStat.ForegroundMinutes, dayStat.UploadBytes, dayStat.DownloadBytes = dr.FgMins, dr.UploadBytes, dr.DownloadBytes
-			proxySum, directSum = proxySum+dr.ProxyBytes, directSum+dr.DirectBytes
-			rep.Shadow.OffScreenUploadBytes += dr.ShadowUpBytes
-			rep.Shadow.OffScreenDownloadBytes += dr.ShadowDownBytes
-			for h := range 24 {
-				rep.HourlyTimeline[h].ForegroundMinutes += int(dr.HourlyActiveMins[h])
-				rep.HourlyTimeline[h].Bytes += int64(dr.HourlyKB[h]) * 1024
-			}
-			for _, a := range dr.Apps {
-				if a == nil {
-					continue
-				}
-				fg := a.FgMins
-				if dStr == todayStr && liveTodayAppFg[a.AppName] > fg {
-					fg = liveTodayAppFg[a.AppName]
-				}
-				peakP := a.PeakPeriod
-				if a.PeriodMins != [4]uint16{} {
-					peakP = peakPeriodFromCounts(a.PeriodMins, 0)
-				}
-				stat := DeviceAppStat{
-					AppName: a.AppName, Category: a.Category, CategoryLabel: CategoryDisplayLabel(a.Category),
-					IsInfra: a.IsInfra, ForegroundMinutes: fg, BackgroundMinutes: a.BgMins, Sessions: max(0, a.Sessions),
-					LongestSessionMin: a.LongestMin, UploadBytes: a.UploadBytes, DownloadBytes: a.DownloadBytes,
-					PrimaryOutbound: a.LastOutbound, PeakPeriod: peakP, SampleTargets: slices.Clone(a.SampleTargets),
-				}
-				if a.ProxyBytes+a.DirectBytes > 0 {
-					stat.ProxySharePct = math.Round((float64(a.ProxyBytes)/float64(a.ProxyBytes+a.DirectBytes))*1000) / 10
-				}
-				addApp(stat, a.ProxyBytes, a.DirectBytes)
-			}
-			if dStr == todayStr && topDayMins > dayStat.ForegroundMinutes {
-				dayStat.ForegroundMinutes = topDayMins
-			}
-		} else if dStr == todayStr && liveTodayDev != nil {
-			tmpRep := DeviceProfileReport{HourlyTimeline: make([]DeviceHourStat, 24)}
-			populateProfileFromWindowFast(&tmpRep, env, liveTodayDev, env.todayStartMin, env.todayStartLocalHour, nil)
-			dayStat.ForegroundMinutes, dayStat.UploadBytes, dayStat.DownloadBytes = tmpRep.TotalForegroundMinutes, tmpRep.UploadBytes, tmpRep.DownloadBytes
-			rep.Shadow.OffScreenUploadBytes += tmpRep.Shadow.OffScreenUploadBytes
-			rep.Shadow.OffScreenDownloadBytes += tmpRep.Shadow.OffScreenDownloadBytes
-			for h := range 24 {
-				rep.HourlyTimeline[h].ForegroundMinutes += tmpRep.HourlyTimeline[h].ForegroundMinutes
-				rep.HourlyTimeline[h].Bytes += tmpRep.HourlyTimeline[h].Bytes
-			}
-			for _, list := range [][]DeviceAppStat{tmpRep.TopApps, tmpRep.SystemApps} {
-				for _, a := range list {
-					addApp(a, 0, 0)
-				}
-			}
-		}
-		dayStat.TopApp, dayStat.TopAppMinutes = topDayApp, topDayMins
-		rep.TotalForegroundMinutes, rep.UploadBytes, rep.DownloadBytes = rep.TotalForegroundMinutes+dayStat.ForegroundMinutes, rep.UploadBytes+dayStat.UploadBytes, rep.DownloadBytes+dayStat.DownloadBytes
-		rep.DailyTrend = append(rep.DailyTrend, dayStat)
-		if len(dayApps) > 0 {
-			sortDeviceAppStats(dayApps)
-			if len(dayApps) > 6 {
-				dayApps = dayApps[:6]
-			}
-			rep.DailyAppBreakdown[dStr] = dayApps
-		}
-	}
-	for _, stat := range aggApps {
-		if stat.Sessions > 0 && stat.ForegroundMinutes > 0 {
-			stat.AvgSessionMin = max(1, int(math.Round(float64(stat.ForegroundMinutes)/float64(stat.Sessions))))
-		}
-		if pB, dB := appProxyBytes[stat.AppName], appDirectBytes[stat.AppName]; pB+dB > 0 {
-			stat.ProxySharePct = math.Round((float64(pB)/float64(pB+dB))*1000) / 10
-		}
-		if len(liveAppTargets[stat.AppName]) > 0 {
-			stat.Targets = liveAppTargets[stat.AppName]
-		} else if len(stat.SampleTargets) > 0 {
-			for _, st := range stat.SampleTargets {
-				stat.Targets = append(stat.Targets, DeviceTargetStat{Target: st, IsUnknown: stat.AppName == defaultUnclassifiedWebsiteApp})
-			}
-		}
-		rep.TotalBackgroundMinutes += stat.BackgroundMinutes
-		if stat.IsInfra || stat.ForegroundMinutes == 0 {
-			rep.SystemApps = append(rep.SystemApps, *stat)
-		} else {
-			rep.TopApps = append(rep.TopApps, *stat)
-		}
-	}
-	if proxySum+directSum > 0 {
-		rep.ProxySharePct = math.Round((float64(proxySum)/float64(proxySum+directSum))*1000) / 10
-	}
 }
 
 func (c *Collector) enrichProfileLiveAndShadowFastLocked(

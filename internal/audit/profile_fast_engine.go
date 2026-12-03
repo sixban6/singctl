@@ -120,16 +120,19 @@ type profileBuildEnv struct {
 	flowIdx             *profileFlowIndex
 	now                 time.Time
 	loc                 *time.Location
-	curMin              int64
-	todayStartMin       int64
-	curLocalHour        int64
-	todayStartLocalHour int64
-	tzOffMin            int
-	useFastTZ           bool
-	isLiveWindow        bool
-	todayStr            string
-	generatedAt         string
-	stamp               profileCacheStamp
+	curMin                  int64
+	todayStartMin           int64
+	yesterdayStartMin       int64
+	curLocalHour            int64
+	todayStartLocalHour     int64
+	yesterdayStartLocalHour int64
+	tzOffMin                int
+	useFastTZ               bool
+	isLiveWindow            bool
+	todayStr                string
+	yesterdayStr            string
+	generatedAt             string
+	stamp                   profileCacheStamp
 }
 
 func (env *profileBuildEnv) lookupDeviceHistDigest(ip, mac string) *deviceHistDigest {
@@ -876,9 +879,11 @@ func (c *Collector) prepareProfileBuildEnvLocked(cfg *config.Config, now time.Ti
 	_, tzOffSec := now.Zone()
 	useFastTZ := tzOffSec%60 == 0
 	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	yesterdayStart := todayStart.AddDate(0, 0, -1)
 	curMin := now.Unix() / 60
 	isLiveWindow := !c.lastPollAt.IsZero() && now.Sub(c.lastPollAt) >= 0 && now.Sub(c.lastPollAt) <= 90*time.Second
 	todayStr := now.Format("2006-01-02")
+	yesterdayStr := yesterdayStart.Format("2006-01-02")
 	histDigest := c.ensureHistDigestLocked(hist, todayStr, loc)
 
 	stamp := profileCacheStamp{
@@ -917,14 +922,17 @@ func (c *Collector) prepareProfileBuildEnvLocked(cfg *config.Config, now time.Ti
 		flowIdx:             flowIdx,
 		now:                 now,
 		loc:                 loc,
-		curMin:              curMin,
-		todayStartMin:       todayStart.Unix() / 60,
-		curLocalHour:        localHourEpoch(now),
-		todayStartLocalHour: localHourEpoch(todayStart),
-		tzOffMin:            tzOffSec / 60,
-		useFastTZ:           useFastTZ,
-		isLiveWindow:        isLiveWindow,
-		todayStr:            todayStr,
+		curMin:                  curMin,
+		todayStartMin:           todayStart.Unix() / 60,
+		yesterdayStartMin:       yesterdayStart.Unix() / 60,
+		curLocalHour:            localHourEpoch(now),
+		todayStartLocalHour:     localHourEpoch(todayStart),
+		yesterdayStartLocalHour: localHourEpoch(yesterdayStart),
+		tzOffMin:                tzOffSec / 60,
+		useFastTZ:               useFastTZ,
+		isLiveWindow:            isLiveWindow,
+		todayStr:                todayStr,
+		yesterdayStr:            yesterdayStr,
 		generatedAt:         now.Format("2006-01-02 15:04:05"),
 		stamp:               stamp,
 	}

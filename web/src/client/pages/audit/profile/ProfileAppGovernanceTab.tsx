@@ -60,6 +60,8 @@ export const ProfileAppGovernanceTab: React.FC<{
   }, [routingReport]);
 
   const effectiveOutbound = routeTargetOutbound || routeOutbounds[1]?.tag || 'Proxy';
+  const retentionDays = profile.storage?.retentionDays || 14;
+  const sessionsLabel = profile.range === 'yesterday' ? '昨日会话时段：' : '今日会话时段：';
 
   return (
     <div className="space-y-3">
@@ -98,7 +100,7 @@ export const ProfileAppGovernanceTab: React.FC<{
                       <span className="text-[11px] font-mono tnum text-muted shrink-0">#{idx + 1}</span>
                       <span className="text-xs font-semibold text-primary truncate max-w-[10.5rem] sm:max-w-none group-hover:text-accent">{app.appName}</span>
                       <Badge tone="neutral">{app.categoryLabel}</Badge>
-                      {app.isFirstSeen && <Badge tone="warn">7日新现</Badge>}
+                      {app.isFirstSeen && <Badge tone="warn">{retentionDays}日新现</Badge>}
                       {(app.activeConns || 0) > 0 && (
                         <Badge tone="ok">{fmtLiveBps((app.liveDownloadBps || 0) + (app.liveUploadBps || 0))}</Badge>
                       )}
@@ -123,7 +125,7 @@ export const ProfileAppGovernanceTab: React.FC<{
                   <div className="px-3 pb-3 pt-2 border-t border-subtle/60 space-y-3 text-xs">
                     {app.sessionsList && app.sessionsList.length > 0 && (
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[11px] text-muted">今日会话时段：</span>
+                        <span className="text-[11px] text-muted">{sessionsLabel}</span>
                         {app.sessionsList.slice(0, 8).map((sl, sIdx) => (
                           <span key={sIdx} className="px-1.5 py-0.5 rounded bg-surface1 border border-subtle/70 font-mono text-[10.5px] text-secondary">{sl}</span>
                         ))}

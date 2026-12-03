@@ -1,4 +1,4 @@
-// 文件职责：实现 1 分钟环形位图前景活跃度追踪、24h 滑动字节桶、双栈 MAC 合并、7 天日汇总滚动清理与词典重分类。
+// 文件职责：实现 1 分钟环形位图前景活跃度追踪、24h 滑动字节桶、双栈 MAC 合并、14 天日汇总滚动清理与词典重分类。
 package audit
 
 import (
@@ -802,7 +802,18 @@ func marshalCappedProfileHistory(hist *persistedProfileHistory, todayStr string,
 	if err != nil || maxBytes <= 0 || len(encoded) <= maxBytes {
 		return encoded
 	}
-	for range 512 {
+	maxEvictions := 1024
+	totalItems := 0
+	for _, snap := range hist.Days {
+		totalItems++
+		if snap != nil {
+			totalItems += len(snap.Devices)
+		}
+	}
+	if totalItems > maxEvictions {
+		maxEvictions = totalItems
+	}
+	for range maxEvictions {
 		if len(encoded) <= maxBytes || !evictOneProfileItem(hist, todayStr) {
 			break
 		}
@@ -914,7 +925,7 @@ func (c *Collector) ReclassifyProfiles() int {
 	return reclassified
 }
 
-// ClearDeviceProfile 清除指定设备的实时及 7 天历史画像记录。
+// ClearDeviceProfile 清除指定设备的实时及 14 天历史画像记录。
 func (c *Collector) ClearDeviceProfile(deviceIP string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()

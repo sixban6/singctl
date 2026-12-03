@@ -63,10 +63,11 @@ func TestProfileV2_APIsOverviewCatalogAndClear(t *testing.T) {
 	})
 	tk := srv.SessionToken()
 
-	// 1. 单设备 today/24h/7d 档案含 FBI 侧写、荣格分析心理学（MBTI & 八维认知功能）、睡眠状态及精简人口学字段
-	for _, rng := range []string{"today", "24h", "7d"} {
+	// 1. 单设备 today/24h/7d/14d 档案含 FBI 侧写、荣格分析心理学（MBTI & 八维认知功能）、睡眠状态及精简人口学字段
+	for _, rng := range []string{"today", "24h", "7d", "14d"} {
 		prof := doJSON[audit.DeviceProfileReport](t, srv, http.MethodGet, "/api/audit/device-profile?ip=192.168.1.50&range="+rng, nil, tk)
 		psy := prof.DeepPersona.Psychodynamics
+		chk(t, string(prof.Range) == rng && prof.Storage.RetentionDays == 14, rng, prof.Range, prof.Storage)
 		chk(t, prof.Codename != "" && prof.Fingerprint.Vendor == "Apple" && len(prof.LiveNow) >= 1 && len(prof.SessionsTimeline) >= 1, rng, prof)
 		chk(t, prof.Circadian.SleepStatus != "" && prof.Circadian.AwayStatus != "", rng, prof.Circadian)
 		chk(t, prof.FactualMetrics != nil && prof.FactualMetrics.UploadRatioStatus != "" && len(prof.FactualMetrics.OutboundBreakdown) >= 1 && prof.FactualMetrics.Ecosystem != "", rng, prof.FactualMetrics)
@@ -79,8 +80,11 @@ func TestProfileV2_APIsOverviewCatalogAndClear(t *testing.T) {
 			chk(t, !strings.Contains(string(rawProf), forbidden), "forbidden legacy JSON field present", rng, forbidden)
 		}
 	}
+	// 1a. 单设备 yesterday 周期 API 路由与响应字段
+	profYest := doJSON[audit.DeviceProfileReport](t, srv, http.MethodGet, "/api/audit/device-profile?ip=192.168.1.50&range=yesterday", nil, tk)
+	chk(t, profYest.Range == audit.ProfileRangeYesterday && profYest.Storage.RetentionDays == 14 && len(profYest.HourlyTimeline) == 24, "yesterday API", profYest.Range, profYest.Storage)
 
-	// 1b. 默认采集器 7 天历史存储上限翻倍为 256KB
+	// 1b. 默认采集器 14 天历史存储上限为 512KB
 	defCol := audit.NewCollectorWithOptions(&config.Config{}, audit.CollectorOptions{LowMemory: new(false), MemTotalBytes: 2 << 30})
 	defCol.SetEndpointsForTest([]string{clashSrv.URL}, "", filepath.Join(dir, "def-state.json"))
 	defCol.SetLeaseFilesForTest([]string{leasePath}, filepath.Join(dir, "no-arp"), filepath.Join(dir, "no-hosts"))
@@ -92,7 +96,7 @@ func TestProfileV2_APIsOverviewCatalogAndClear(t *testing.T) {
 		o.AppCatalogStoreForTest = store
 	})
 	defProf := doJSON[audit.DeviceProfileReport](t, defSrv, http.MethodGet, "/api/audit/device-profile?ip=192.168.1.50&range=24h", nil, defSrv.SessionToken())
-	chk(t, defProf.Storage.MaxHistoryBytes == 256<<10, "default API maxHistoryBytes must be 256KB", defProf.Storage)
+	chk(t, defProf.Storage.MaxHistoryBytes == 512<<10, "default API maxHistoryBytes must be 512KB", defProf.Storage)
 
 	// 2. 结构化 AI 侧写（含 force）
 	ai1 := doJSON[audit.DeviceProfileAISummary](t, srv, http.MethodPost, "/api/audit/device-profile/ai", `{"deviceIp":"192.168.1.50","range":"24h"}`, tk)
@@ -100,12 +104,14 @@ func TestProfileV2_APIsOverviewCatalogAndClear(t *testing.T) {
 	aiForce := doJSON[audit.DeviceProfileAISummary](t, srv, http.MethodPost, "/api/audit/device-profile/ai", `{"deviceIp":"192.168.1.50","range":"24h","force":true}`, tk)
 	chk(t, ai1.OK && !ai1.Cached && ai2.Cached && !aiForce.Cached && len(ai1.Highlights) >= 1 && len(ai1.Suggestions) >= 1, ai1, ai2, aiForce)
 
-	// 3. 全屋全景概览（today / 24h / 7d 三周期缓存与数据一致性）
-	for _, ovRng := range []string{"today", "24h", "7d"} {
+	// 3. 全屋全景概览（today / 24h / 7d / 14d 缓存与数据一致性 + yesterday）
+	for _, ovRng := range []string{"today", "24h", "7d", "14d"} {
 		ov := doJSON[audit.HouseProfileOverview](t, srv, http.MethodGet, "/api/audit/profiles/overview?range="+ovRng, nil, tk)
-		chk(t, ov.ActiveDeviceCount >= 2 && ov.OnlineDeviceCount >= 2 && len(ov.Devices) >= 2 && len(ov.HourlyMatrix) >= 2 && len(ov.UnknownDomains) >= 1, ovRng, ov)
+		chk(t, string(ov.Range) == ovRng && ov.ActiveDeviceCount >= 2 && ov.OnlineDeviceCount >= 2 && len(ov.Devices) >= 2 && len(ov.HourlyMatrix) >= 2 && len(ov.UnknownDomains) >= 1, ovRng, ov)
 		chk(t, slices.ContainsFunc(ov.UnknownDomains, func(d audit.HouseUnknownDomain) bool { return d.Domain == "portal.mycloud.example.com" }), ovRng, ov.UnknownDomains)
 	}
+	ovYest := doJSON[audit.HouseProfileOverview](t, srv, http.MethodGet, "/api/audit/profiles/overview?range=yesterday", nil, tk)
+	chk(t, ovYest.Range == audit.ProfileRangeYesterday, "yesterday overview range", ovYest.Range)
 
 	// 4. 应用词典可视化查询、校验拦截、热写入重分类与删除
 	catView := doJSON[audit.AppCatalogView](t, srv, http.MethodGet, "/api/audit/app-catalog", nil, tk)
@@ -127,7 +133,7 @@ func TestProfileV2_APIsOverviewCatalogAndClear(t *testing.T) {
 	// 5. 单设备画像清除
 	mustCode(t, srv, http.MethodDelete, "/api/audit/device-profile", `{"deviceIp":"not-an-ip"}`, http.StatusBadRequest, tk)
 	clr := doMap(t, srv, http.MethodDelete, "/api/audit/device-profile", `{"deviceIp":"192.168.1.50"}`, tk)
-	chk(t, clr["ok"] == true && strings.Contains(clr["message"].(string), "清除"), clr)
+	chk(t, clr["ok"] == true && strings.Contains(clr["message"].(string), "14 天"), clr)
 	profCleared := doJSON[audit.DeviceProfileReport](t, srv, http.MethodGet, "/api/audit/device-profile?ip=192.168.1.50&range=24h", nil, tk)
 	chk(t, profCleared.TotalForegroundMinutes == 0 && len(profCleared.TopApps) == 0, profCleared)
 

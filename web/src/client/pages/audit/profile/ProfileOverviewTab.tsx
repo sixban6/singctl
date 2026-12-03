@@ -10,7 +10,7 @@ import { ProfileDeepPersonaCard } from './ProfileDeepPersonaCard';
 import { ProfileFactualMetricsCard } from './ProfileFactualMetricsCard';
 import { ProfileRadarChart } from './ProfileRadarChart';
 import {
-  CATEGORY_COLORS, fmtLiveBps, formatCircadianSleepSpan, formatDwellMinutes,
+  CATEGORY_COLORS, fmtLiveBps, formatCircadianSleepSpan, formatDwellMinutes, isMultiDayProfileRange,
 } from './profileUtils';
 
 export const ProfileOverviewTab: React.FC<{
@@ -30,9 +30,19 @@ export const ProfileOverviewTab: React.FC<{
   onTriggerAI, onExecuteSuggestion, onOpenPsycheTab, onPinDirectTarget, onSelectAppName,
 }) => {
   const { circadian, baselineDrift, liveNow } = profile;
-  const rangeLabel = profile.range === 'today' ? '今日累计' : profile.range === '7d' ? '过去 7 天合计' : '过去 24h 去重';
+  const isMultiDay = isMultiDayProfileRange(profile.range);
+  const rangeLabel = profile.range === 'today'
+    ? '今日累计'
+    : profile.range === 'yesterday'
+      ? '昨日全天'
+      : profile.range === '14d'
+        ? '过去 14 天合计'
+        : profile.range === '7d'
+          ? '过去 7 天合计'
+          : '过去 24h 去重';
+  const baselineLabel = profile.storage?.retentionDays ? `较${profile.storage.retentionDays}日均` : '较历史日均';
   const deltaStr = baselineDrift?.trend !== 'insufficient' && baselineDrift?.baselineAvgMinutes > 0
-    ? `较7日均 ${baselineDrift.deltaPct >= 0 ? '+' : ''}${baselineDrift.deltaPct.toFixed(0)}%`
+    ? `${baselineLabel} ${baselineDrift.deltaPct >= 0 ? '+' : ''}${baselineDrift.deltaPct.toFixed(0)}%`
     : '已自动剥离底座/心跳';
   const sleepStatus = circadian?.sleepStatus;
   const hasCompletedSleep = sleepStatus === 'completed' || (!sleepStatus && (circadian?.estSleepHours ?? 0) > 0);
@@ -159,7 +169,7 @@ export const ProfileOverviewTab: React.FC<{
                   <div className={`text-[10.5px] truncate ${awayStatus === 'away' ? 'text-amber-300' : 'text-secondary'}`}>
                     {awayStatus === 'away'
                       ? `当前外出中${awayHoursVal > 0 ? ` · 已离家 ${Number(awayHoursVal).toFixed(1)}h` : ''}`
-                      : profile.range === '7d' && awaySampleDays > 0
+                      : isMultiDay && awaySampleDays > 0
                         ? `近 ${awaySampleDays} 天中位${awayHoursVal > 0 ? ` · 日均外出 ${Number(awayHoursVal).toFixed(1)}h` : ''}`
                         : awayHoursVal > 0
                           ? `外出约 ${Number(awayHoursVal).toFixed(1)}h`
@@ -193,7 +203,7 @@ export const ProfileOverviewTab: React.FC<{
                 <>
                   <div className="font-mono tnum font-semibold text-primary mt-0.5">{circadian.returnHomeTime}</div>
                   <div className="text-[10.5px] text-accent truncate">
-                    {profile.range === '7d' && awaySampleDays > 0 ? `近 ${awaySampleDays} 天中位` : '已返回局域网'}
+                    {isMultiDay && awaySampleDays > 0 ? `近 ${awaySampleDays} 天中位` : '已返回局域网'}
                   </div>
                 </>
               ) : awayStatus === 'away' ? (
@@ -281,7 +291,7 @@ export const ProfileOverviewTab: React.FC<{
                   <div className="text-[10.5px] text-secondary truncate" title={`${stretch.startTime}–${stretch.endTime}${stretch.topApp ? ` · ${stretch.topApp}` : ''}`}>
                     {stretch.startTime}–{stretch.endTime}{stretch.topApp ? ` · ${stretch.topApp}` : ''}
                   </div>
-                  {profile.range === '7d' && stretch.date && (
+                  {isMultiDay && stretch.date && (
                     <div className="text-[10px] text-muted truncate font-mono tnum">{stretch.date}</div>
                   )}
                 </>

@@ -20,6 +20,7 @@ export const ProfileShadowTab: React.FC<{
   onSelectAppName, onPinDirectTarget,
 }) => {
   const { shadow, baselineDrift, systemApps, factualMetrics: fm } = profile;
+  const retentionDays = profile.storage?.retentionDays || 14;
   const retryStorms = fm?.retryStorms || [];
   const wakeups = fm?.backgroundWakeups || [];
   const firstSeenApps = Array.from(new Set([...(fm?.firstSeenApps || []), ...(baselineDrift?.newApps || [])]));
@@ -121,12 +122,12 @@ export const ProfileShadowTab: React.FC<{
         </div>
       )}
 
-      {/* #7 近 7 日首次现身新应用、异常直连 IP 与新域名 */}
+      {/* #7 近 N 日首次现身新应用、异常直连 IP 与新域名 */}
       {(firstSeenApps.length > 0 || firstSeenDirectIps.length > 0 || newDomains.length > 0) && (
         <div className="rounded-xl bg-surface2/45 border border-subtle p-3 space-y-2.5">
           <div className="text-xs font-semibold text-primary flex items-center gap-1.5">
             <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-            近 7 日首次现身应用与异常直连 IP（First-Seen）
+            近 {retentionDays} 日首次现身应用与异常直连 IP（First-Seen）
           </div>
           {firstSeenApps.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -160,7 +161,7 @@ export const ProfileShadowTab: React.FC<{
                   <div className="flex items-center gap-2 shrink-0">
                     <span className="font-mono tnum text-[11px] text-muted">{ip.connCount} 连 · {fmtBytes(ip.bytes)}</span>
                     <Button size="xs" variant="danger" disabled={busy}
-                      onClick={() => onBlockTarget(ip.target, '近 7 日首次现身异常直连 IP 按设备封禁')}>
+                      onClick={() => onBlockTarget(ip.target, `近 ${retentionDays} 日首次现身异常直连 IP 按设备封禁`)}>
                       按设备封禁
                     </Button>
                   </div>

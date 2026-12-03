@@ -112,7 +112,7 @@ type DeviceBehaviorAnomaly struct {
 	Metric   string `json:"metric,omitempty"`
 }
 
-// DeviceBaselineDrift 描述相对 7 日历史基线的用量偏移与首次现身新实体。
+// DeviceBaselineDrift 描述相对多日历史基线的用量偏移与首次现身新实体。
 type DeviceBaselineDrift struct {
 	BaselineAvgMinutes int                     `json:"baselineAvgMinutes"`
 	DeltaPct           float64                 `json:"deltaPct"`
@@ -283,7 +283,7 @@ func computeBehavioralInsights(
 	windowStartMin int64,
 ) {
 	// 1. 复用单次位图扫描产出的零分配栈数组统计多任务占比与 Markov 习惯转移链
-	if scratch == nil || (!scratch.hasData && rep.Range == ProfileRange7d && devProf != nil) {
+	if scratch == nil || (!scratch.hasData && rep.Range.isMultiDay() && devProf != nil) {
 		var localScratch behavioralWindowScratch
 		fillScratchFromDeviceProfile(devProf, windowStartMin, env.curMin, &localScratch)
 		scratch = &localScratch
@@ -433,11 +433,29 @@ func computeCircadianAndDrift(rep *DeviceProfileReport, env *profileBuildEnv, de
 	}
 
 	var fallbackWakeTime, fallbackSleepTime, fallbackWakeApp, fallbackBedtimeApp string
+	if rep.Range == ProfileRangeYesterday {
+		var cl *identityCluster
+		if env != nil {
+			cl = env.identityPlan.clusterForIP(ip)
+		}
+		if yestRollup := resolveRollupForDate(env, cl, env.yesterdayStr, ip, mac); yestRollup != nil {
+			fallbackWakeApp = yestRollup.FirstApp
+			fallbackBedtimeApp = yestRollup.LastApp
+			if yestRollup.FirstFgMin > 0 {
+				m := int(yestRollup.FirstFgMin - 1)
+				fallbackWakeTime = clockHHMM[min(profileDayMinutes-1, max(0, m))]
+			}
+			if yestRollup.LastFgMinOfDay > 0 {
+				m := int(yestRollup.LastFgMinOfDay - 1)
+				fallbackSleepTime = clockHHMM[min(profileDayMinutes-1, max(0, m))]
+			}
+		}
+	}
 	if rep.todayBounds.has {
-		fallbackWakeTime = clockHHMM[rep.todayBounds.firstMin]
-		fallbackWakeApp = rep.todayBounds.firstApp
-		fallbackSleepTime = clockHHMM[rep.todayBounds.lastEndMod]
-		fallbackBedtimeApp = rep.todayBounds.lastApp
+		fallbackWakeTime = cmp.Or(fallbackWakeTime, clockHHMM[rep.todayBounds.firstMin])
+		fallbackWakeApp = cmp.Or(fallbackWakeApp, rep.todayBounds.firstApp)
+		fallbackSleepTime = cmp.Or(fallbackSleepTime, clockHHMM[rep.todayBounds.lastEndMod])
+		fallbackBedtimeApp = cmp.Or(fallbackBedtimeApp, rep.todayBounds.lastApp)
 	} else if len(rep.SessionsTimeline) > 0 {
 		firstSess := rep.SessionsTimeline[0]
 		lastSess := rep.SessionsTimeline[0]
@@ -446,10 +464,10 @@ func computeCircadianAndDrift(rep *DeviceProfileReport, env *profileBuildEnv, de
 				lastSess = sess
 			}
 		}
-		fallbackWakeTime = firstSess.StartLabel
-		fallbackWakeApp = firstSess.AppName
-		fallbackSleepTime = lastSess.EndLabel
-		fallbackBedtimeApp = lastSess.AppName
+		fallbackWakeTime = cmp.Or(fallbackWakeTime, firstSess.StartLabel)
+		fallbackWakeApp = cmp.Or(fallbackWakeApp, firstSess.AppName)
+		fallbackSleepTime = cmp.Or(fallbackSleepTime, lastSess.EndLabel)
+		fallbackBedtimeApp = cmp.Or(fallbackBedtimeApp, lastSess.AppName)
 	}
 
 	var todayRollup *dailyDeviceRollup
@@ -472,7 +490,7 @@ func computeCircadianAndDrift(rep *DeviceProfileReport, env *profileBuildEnv, de
 		} else if nightMin >= 20 {
 			regularity = 42
 		}
-		if todayRollup != nil {
+		if todayRollup != nil && rep.Range != ProfileRangeYesterday {
 			if fallbackWakeApp == "" && todayRollup.FirstApp != "" {
 				fallbackWakeApp = todayRollup.FirstApp
 			}
@@ -557,7 +575,7 @@ func computeCircadianAndDrift(rep *DeviceProfileReport, env *profileBuildEnv, de
 	if pastDaysCount > 0 && baselineAvg > 0 {
 		drift.BaselineAvgMinutes = baselineAvg
 		cmpMins := rep.TotalForegroundMinutes
-		if rep.Range == ProfileRange7d {
+		if rep.Range.isMultiDay() {
 			cmpMins = max(1, rep.TotalForegroundMinutes/max(1, pastDaysCount+1))
 			if todayRollup != nil && todayRollup.FgMins > 0 {
 				cmpMins = todayRollup.FgMins
@@ -576,7 +594,7 @@ func computeCircadianAndDrift(rep *DeviceProfileReport, env *profileBuildEnv, de
 				drift.Anomalies = append(drift.Anomalies, DeviceBehaviorAnomaly{
 					ID:       "usage_surge",
 					Severity: "warn",
-					Title:    fmt.Sprintf("活跃时长较 7 日均值暴增 +%.0f%%", deltaPct),
+					Title:    fmt.Sprintf("活跃时长较 %d 日均值暴增 +%.0f%%", profileRetentionDays, deltaPct),
 					Detail:   fmt.Sprintf("当前 %d 分钟，显著高于历史日均 %d 分钟%s", cmpMins, baselineAvg, topDriver),
 					Metric:   fmt.Sprintf("+%.0f%%", deltaPct),
 				})
@@ -619,7 +637,7 @@ func computeCircadianAndDrift(rep *DeviceProfileReport, env *profileBuildEnv, de
 			drift.Anomalies = append(drift.Anomalies, DeviceBehaviorAnomaly{
 				ID:       "first_seen_apps",
 				Severity: "info",
-				Title:    fmt.Sprintf("近 7 日首次现身 %d 个新应用", len(drift.NewApps)),
+				Title:    fmt.Sprintf("近 %d 日首次现身 %d 个新应用", profileRetentionDays, len(drift.NewApps)),
 				Detail:   "新出现应用：" + strings.Join(drift.NewApps, "、"),
 				Metric:   fmt.Sprintf("%d 个", len(drift.NewApps)),
 			})

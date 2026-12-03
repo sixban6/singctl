@@ -9,7 +9,7 @@ export type AuditAppCategory =
   | 'system'
   | 'other';
 
-export type AuditDeviceProfileRange = 'today' | '24h' | '7d';
+export type AuditDeviceProfileRange = 'today' | 'yesterday' | '24h' | '7d' | '14d';
 
 export interface AuditDeviceTargetStat {
   target: string;

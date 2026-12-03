@@ -409,7 +409,22 @@ func computeDeviceAwayProfile(
 	live := buildLiveTodayPresence(devProf, env)
 	hasLiveNow := len(rep.LiveNow) > 0
 
-	if rep.Range != ProfileRange7d {
+	if rep.Range == ProfileRangeYesterday {
+		drYest := resolveRollupForDate(env, cl, env.yesterdayStr, ip, mac)
+		if drYest == nil {
+			return deviceAwaySummary{awayStatus: "insufficient"}
+		}
+		res := evaluateAwayDay(drYest, false, env.now, wakeSlots[env.yesterdayStr], nil, false)
+		out := deviceAwaySummary{awayStatus: res.status}
+		if res.status == "returned" {
+			out.leaveHomeTime = clockHHMM[min(profileDayMinutes-1, max(0, res.leaveMin))]
+			out.returnHomeTime = clockHHMM[min(profileDayMinutes-1, max(0, res.returnMin))]
+			out.awayHours = res.awayHours
+		}
+		return out
+	}
+
+	if !rep.Range.isMultiDay() {
 		drToday := resolveRollupForDate(env, cl, env.todayStr, ip, mac)
 		res := evaluateAwayDay(drToday, true, env.now, wakeSlots[env.todayStr], &live, hasLiveNow)
 		out := deviceAwaySummary{awayStatus: res.status}
@@ -425,10 +440,11 @@ func computeDeviceAwayProfile(
 		return out
 	}
 
-	// 7d 模式：汇总已完成的过往日与今日已返家外出记录
+	// 多日模式（7d / 14d）：汇总已完成的过往日与今日已返家外出记录
 	var trips []awayDayResult
 	activeDays := 0
-	for offset := profileRetentionDays - 1; offset >= 0; offset-- {
+	span := rep.Range.multiDaySpan()
+	for offset := span - 1; offset >= 0; offset-- {
 		dateStr := env.now.AddDate(0, 0, -offset).Format("2006-01-02")
 		isToday := offset == 0
 		dr := resolveRollupForDate(env, cl, dateStr, ip, mac)

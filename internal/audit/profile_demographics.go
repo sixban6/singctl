@@ -204,7 +204,7 @@ func computeDeepPersonaProfile(rep *DeviceProfileReport, digest *deviceHistDiges
 	fg := rep.TotalForegroundMinutes
 	var histFg, histDays int
 	var histApps []histAppAgg
-	if rep.Range != ProfileRange7d && digest != nil {
+	if !rep.Range.isMultiDay() && digest != nil {
 		histFg, histDays, histApps = digest.histFg, digest.histDaysWithFg, digest.histApps
 	}
 	if fg == 0 && histFg == 0 && isNonHumanDevice(rep) {
@@ -215,7 +215,7 @@ func computeDeepPersonaProfile(rep *DeviceProfileReport, digest *deviceHistDiges
 	blend := 0.0
 	effectiveMinutes := fg
 	historicalDaysUsed := 0
-	if rep.Range != ProfileRange7d && histFg > 0 {
+	if !rep.Range.isMultiDay() && histFg > 0 {
 		if fg < 30 {
 			blend = 0.80
 		} else {

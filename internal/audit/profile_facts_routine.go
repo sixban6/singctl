@@ -144,7 +144,16 @@ func computePostMidnightAndStreak(
 			if todayLive > mins {
 				mins = todayLive
 			}
-			if todayLive > 0 || rep.TotalForegroundMinutes > 0 {
+			if todayLive > 0 || (rep.Range != ProfileRangeYesterday && rep.TotalForegroundMinutes > 0) {
+				active = true
+			}
+		} else if offset == 1 && dr == nil && devProf != nil {
+			ovS := max(env.yesterdayStartMin+30, max(int64(0), env.curMin-(profileDayMinutes-1)))
+			ovE := min(env.yesterdayStartMin+299, env.curMin)
+			if yLive := livePostMidnightMinsRange(devProf, ovS, ovE, env); yLive > mins {
+				mins = yLive
+			}
+			if mins > 0 || (rep.Range == ProfileRangeYesterday && rep.TotalForegroundMinutes > 0) {
 				active = true
 			}
 		}
@@ -153,9 +162,10 @@ func computePostMidnightAndStreak(
 	}
 
 	switch rep.Range {
-	case ProfileRange7d:
+	case ProfileRange7d, ProfileRange14d:
 		sum, cnt := 0, 0
-		for i := range profileRetentionDays {
+		span := rep.Range.multiDaySpan()
+		for i := range span {
 			if dayActive[i] {
 				sum += dayMins[i]
 				cnt++
@@ -164,6 +174,8 @@ func computePostMidnightAndStreak(
 		if cnt > 0 {
 			postMin = int(math.Round(float64(sum) / float64(cnt)))
 		}
+	case ProfileRangeYesterday:
+		postMin = dayMins[1]
 	case ProfileRange24h:
 		winStart := max(int64(0), env.curMin-(profileDayMinutes-1))
 		postMin = livePostMidnightMinsRange(devProf, winStart, env.curMin, env)
@@ -176,9 +188,13 @@ func computePostMidnightAndStreak(
 
 	// 从最近一天倒推连续熬夜（00:30–05:00 >= 10m）；若今天尚在 05:00 前且未达 10m，不提前打断昨日延续的连胜
 	startOff := 0
-	nowMod := env.now.Hour()*60 + env.now.Minute()
-	if nowMod < 300 && dayMins[0] < 10 {
+	if rep.Range == ProfileRangeYesterday {
 		startOff = 1
+	} else {
+		nowMod := env.now.Hour()*60 + env.now.Minute()
+		if nowMod < 300 && dayMins[0] < 10 {
+			startOff = 1
+		}
 	}
 	for off := startOff; off < profileRetentionDays; off++ {
 		if dayMins[off] >= 10 {
@@ -309,7 +325,18 @@ func computeLongestContinuousStretch(
 	devProf *persistedDeviceProfile,
 	ip, mac string,
 ) *DeviceContinuousStretch {
-	if rep.Range != ProfileRange7d {
+	if rep.Range == ProfileRangeYesterday {
+		best := stretchFromRollupQM(env.yesterdayStr, resolveRollupForDate(env, cl, env.yesterdayStr, ip, mac))
+		ovStart := max(env.yesterdayStartMin, max(int64(0), env.curMin-(profileDayMinutes-1)))
+		ovEnd := min(env.todayStartMin-1, env.curMin)
+		if devProf != nil && ovEnd >= ovStart {
+			if st := stretchFromLiveRange(devProf, ovStart, ovEnd, env); st != nil && (best == nil || st.Minutes > best.Minutes) {
+				best = st
+			}
+		}
+		return best
+	}
+	if !rep.Range.isMultiDay() {
 		winStart := env.todayStartMin
 		if rep.Range == ProfileRange24h {
 			winStart = max(int64(0), env.curMin-(profileDayMinutes-1))
@@ -323,7 +350,8 @@ func computeLongestContinuousStretch(
 	if st := stretchFromLiveRange(devProf, env.todayStartMin, env.curMin, env); st != nil {
 		best = st
 	}
-	for offset := profileRetentionDays - 1; offset >= 0; offset-- {
+	span := rep.Range.multiDaySpan()
+	for offset := span - 1; offset >= 0; offset-- {
 		dStr := env.now.AddDate(0, 0, -offset).Format("2006-01-02")
 		dr := resolveRollupForDate(env, cl, dStr, ip, mac)
 		if st := stretchFromRollupQM(dStr, dr); st != nil {
@@ -507,12 +535,17 @@ func computeMiddayRest(
 	awayRes deviceAwaySummary,
 	ip, mac string,
 ) *DeviceMiddayRest {
-	if rep.Range != ProfileRange7d {
+	if rep.Range == ProfileRangeYesterday {
+		drYest := resolveRollupForDate(env, cl, env.yesterdayStr, ip, mac)
+		return detectMiddayRestDay(drYest, false, env.now, nil, env, awayRes)
+	}
+	if !rep.Range.isMultiDay() {
 		drToday := resolveRollupForDate(env, cl, env.todayStr, ip, mac)
 		return detectMiddayRestDay(drToday, true, env.now, devProf, env, awayRes)
 	}
 	var found []*DeviceMiddayRest
-	for offset := profileRetentionDays - 1; offset >= 0; offset-- {
+	span := rep.Range.multiDaySpan()
+	for offset := span - 1; offset >= 0; offset-- {
 		dStr := env.now.AddDate(0, 0, -offset).Format("2006-01-02")
 		dr := resolveRollupForDate(env, cl, dStr, ip, mac)
 		if rest := detectMiddayRestDay(dr, offset == 0, env.now, devProf, env, awayRes); rest != nil && rest.Detected {
@@ -566,14 +599,20 @@ type housePresenceDeviceInput struct {
 	rep *DeviceProfileReport
 }
 
-func computeHousePresenceSummary(env *profileBuildEnv, items []housePresenceDeviceInput) *HousePresenceSummary {
+func computeHousePresenceSummary(env *profileBuildEnv, rng DeviceProfileRange, items []housePresenceDeviceInput) *HousePresenceSummary {
 	if env == nil || len(items) == 0 {
 		return nil
 	}
 	var portable []HouseDevicePresence
-	var todayMasks [][qtrSlotsPerDay]bool
+	var dayMasks [][qtrSlotsPerDay]bool
 	atHome, away, sleeping := 0, 0, 0
+	isYesterday := rng == ProfileRangeYesterday
 	endSlot := min(qtrSlotsPerDay-1, (env.now.Hour()*60+env.now.Minute())/15)
+	targetDate := env.todayStr
+	if isYesterday {
+		endSlot = qtrSlotsPerDay - 1
+		targetDate = env.yesterdayStr
+	}
 
 	for _, it := range items {
 		rep := it.rep
@@ -586,13 +625,13 @@ func computeHousePresenceSummary(env *profileBuildEnv, items []housePresenceDevi
 		}
 
 		cl := env.identityPlan.clusterForIP(rep.DeviceIP)
-		drToday := resolveRollupForDate(env, cl, env.todayStr, rep.DeviceIP, rep.DeviceMAC)
+		drTarget := resolveRollupForDate(env, cl, targetDate, rep.DeviceIP, rep.DeviceMAC)
 		var mask [qtrSlotsPerDay]bool
-		if drToday != nil {
-			mask, _ = rollupToOnlineMask(drToday)
+		if drTarget != nil {
+			mask, _ = rollupToOnlineMask(drTarget)
 		}
 		var lp liveTodayPresence
-		if env.state != nil {
+		if !isYesterday && env.state != nil {
 			var devProf *persistedDeviceProfile
 			if cl != nil {
 				devProf = synthesizeMergedPersistedProfile(env.state.Profiles, cl, env.curMin, env.curLocalHour)
@@ -612,14 +651,14 @@ func computeHousePresenceSummary(env *profileBuildEnv, items []housePresenceDevi
 		leaveTime := rep.Circadian.LeaveHomeTime
 		returnTime := rep.Circadian.ReturnHomeTime
 		awayHours := rep.Circadian.AwayHours
-		if rep.Range == ProfileRange7d {
+		if !isYesterday && rep.Range.isMultiDay() {
 			todayWakeSlot := 0
 			if rep.Circadian.SleepStatus == "completed" && rep.Circadian.SleepDate == env.todayStr {
 				if wm := parseClockMinutes(rep.Circadian.WakeTime); wm >= 0 {
 					todayWakeSlot = wm / 15
 				}
 			}
-			todayAway := evaluateAwayDay(drToday, true, env.now, todayWakeSlot, &lp, len(rep.LiveNow) > 0)
+			todayAway := evaluateAwayDay(drTarget, true, env.now, todayWakeSlot, &lp, len(rep.LiveNow) > 0)
 			as = todayAway.status
 			leaveTime, returnTime, awayHours = "", "", 0
 			switch todayAway.status {
@@ -635,10 +674,10 @@ func computeHousePresenceSummary(env *profileBuildEnv, items []housePresenceDevi
 
 		status := "at_home"
 		switch {
-		case as == "away":
+		case !isYesterday && as == "away":
 			status = "away"
 			away++
-		case rep.Circadian.SleepStatus == "pending":
+		case !isYesterday && rep.Circadian.SleepStatus == "pending":
 			status = "sleeping"
 			sleeping++
 		case as == "returned":
@@ -664,7 +703,7 @@ func computeHousePresenceSummary(env *profileBuildEnv, items []housePresenceDevi
 
 		for q := awayMinStartSlot; q <= endSlot; q++ {
 			if mask[q] {
-				todayMasks = append(todayMasks, mask)
+				dayMasks = append(dayMasks, mask)
 				break
 			}
 		}
@@ -680,8 +719,8 @@ func computeHousePresenceSummary(env *profileBuildEnv, items []housePresenceDevi
 		PortableDevices: portable,
 	}
 
-	if len(todayMasks) > 0 && endSlot >= awayMinStartSlot {
-		n := len(todayMasks)
+	if len(dayMasks) > 0 && endSlot >= awayMinStartSlot {
+		n := len(dayMasks)
 		bestEmptyLen, bestEmptyS, bestEmptyE := 0, -1, -1
 		bestAllLen, bestAllS, bestAllE := 0, -1, -1
 		seenAny := false
@@ -689,7 +728,7 @@ func computeHousePresenceSummary(env *profileBuildEnv, items []housePresenceDevi
 		for q := awayMinStartSlot; q <= endSlot; q++ {
 			cnt := 0
 			for i := range n {
-				if todayMasks[i][q] {
+				if dayMasks[i][q] {
 					cnt++
 				}
 			}

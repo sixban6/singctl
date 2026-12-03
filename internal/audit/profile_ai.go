@@ -95,9 +95,11 @@ func buildOfflineDeviceProfileInsights(prof *DeviceProfileReport) (summary strin
 		return "当前统计周期内暂无足够的前景交互样本（仅有少量底层系统心跳或暂未产生主动上网行为）。", nil, nil, nil
 	}
 	windowLabel := map[DeviceProfileRange]string{
-		ProfileRangeToday: "今日",
-		ProfileRange24h:   "过去 24 小时",
-		ProfileRange7d:    "过去 7 天",
+		ProfileRangeToday:     "今日",
+		ProfileRangeYesterday: "昨日",
+		ProfileRange24h:       "过去 24 小时",
+		ProfileRange7d:        "过去 7 天",
+		ProfileRange14d:       "过去 14 天",
 	}[normalizeProfileRange(prof.Range)]
 	roleLabel := cmp.Or(map[string]string{"desktop": "桌面主机", "mobile": "移动设备", "iot": "智能家居终端", "router": "下级路由器"}[prof.DeviceRole], "局域网终端")
 

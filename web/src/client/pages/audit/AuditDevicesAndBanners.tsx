@@ -101,7 +101,7 @@ export const AuditDevicesAndBanners: React.FC<{
       const active = selectedDevice?.ip.toLowerCase() === d.deviceIp.toLowerCase();
       return (
         <div className="inline-flex items-center justify-end gap-1.5 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-          {onOpenProfile && <Button size="xs" variant="secondary" icon={<Activity className="w-3 h-3 text-accent" />} onClick={() => onOpenProfile(d)} title="查看该设备近 24h / 7 天偏好 App 与停留时长画像">画像</Button>}
+          {onOpenProfile && <Button size="xs" variant="secondary" icon={<Activity className="w-3 h-3 text-accent" />} onClick={() => onOpenProfile(d)} title="查看该设备今日 / 昨日 / 近 24h / 14 天偏好 App 与停留时长画像">画像</Button>}
           <Button size="xs" variant={active ? 'primary' : 'secondary'} icon={<Filter className="w-3 h-3" />} onClick={() => onSelectDevice(active ? null : { ip: d.deviceIp, label: d.deviceName || d.deviceIp, mac: d.deviceMac })}>{active ? '取消筛选' : '只看'}</Button>
         </div>
       );

@@ -550,10 +550,12 @@ func TestAuditRouteRulePCDNThrottleAndProfileAPIs(t *testing.T) {
 		{http.MethodPost, "/api/audit/throttle", `{"target":"iot-cloud.example.com","port":443,"rateKbps":0}`, 200, []string{`"action":"removed"`}}, {http.MethodGet, "/api/audit/device-profile", nil, 400, nil}, {http.MethodGet, "/api/audit/device-profile?ip=not-an-ip", nil, 400, nil},
 	})
 	testkit.AssertPerm0600(t, cP)
-	for _, q := range []string{"24h", "7d"} {
+	for _, q := range []string{"24h", "7d", "14d"} {
 		prof := doJSON[audit.DeviceProfileReport](t, sp, http.MethodGet, "/api/audit/device-profile?ip=192.168.1.50&range="+q, nil, tk)
-		chk(t, prof.DeviceIP == "192.168.1.50" && prof.TotalForegroundMinutes == 1 && prof.TopApps[0].AppName == "YouTube" && len(prof.HourlyTimeline) == 24 && prof.Storage.AutoCleanup && prof.Storage.RetentionDays == 7 && (q != "7d" || len(prof.DailyTrend) > 0), q)
+		chk(t, prof.DeviceIP == "192.168.1.50" && string(prof.Range) == q && prof.TotalForegroundMinutes == 1 && prof.TopApps[0].AppName == "YouTube" && len(prof.HourlyTimeline) == 24 && prof.Storage.AutoCleanup && prof.Storage.RetentionDays == 14 && (q == "24h" || len(prof.DailyTrend) > 0), q)
 	}
+	profY := doJSON[audit.DeviceProfileReport](t, sp, http.MethodGet, "/api/audit/device-profile?ip=192.168.1.50&range=yesterday", nil, tk)
+	chk(t, profY.DeviceIP == "192.168.1.50" && profY.Range == audit.ProfileRangeYesterday && profY.Storage.RetentionDays == 14, "yesterday range", profY)
 	chk(t, strings.Contains(readStr(t, sP), singbox.BuiltinPCDNRuleSetTag) && len(loadCfg(t, cP).Audit.Throttles) == 0 && doJSON[audit.DeviceProfileAISummary](t, sp, http.MethodPost, "/api/audit/device-profile/ai", `{"deviceIp":"192.168.1.50","range":"24h"}`, tk).OK, "pcdn/ai")
 }
 
