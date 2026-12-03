@@ -115,6 +115,7 @@ func ProbeQUICv1Certificates(ctx context.Context, ip string, port int, serverNam
 	_, _ = rand.Read(scid)
 	qconn := tls.QUICClient(&tls.QUICConfig{
 		TLSConfig: &tls.Config{
+			// 保持单包 1200B QUIC Initial 报文不超 MTU（ML-KEM 混合密钥交换 ClientHello 约 1500B 需多包分片，此处仅为只读证书探测）。
 			ServerName: serverName, NextProtos: []string{"h3"}, MinVersion: tls.VersionTLS13, CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256}, InsecureSkipVerify: true}})
 	defer qconn.Close()
 	qconn.SetTransportParameters(BuildClientTransportParameters(scid))

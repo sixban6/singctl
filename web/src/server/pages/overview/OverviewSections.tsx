@@ -47,7 +47,8 @@ export const CertHealthStrip: React.FC<{ certs?: CertHealthItem[]; onNavigate: (
       {certs.map((cert) => {
         const cls = cert.status === 'healthy' ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25' : cert.status === 'expiring' ? 'bg-amber-500/15 text-amber-300 border-amber-500/30 animate-pulse' : cert.status === 'expired' ? 'bg-rose-500/20 text-rose-300 border-rose-500/35 animate-pulse' : 'bg-slate-800/80 text-slate-400 border-slate-700';
         const txt = cert.status === 'healthy' ? `剩余 ${cert.daysRemaining} 天` : cert.status === 'expiring' ? `即将到期 (${cert.daysRemaining} 天)` : cert.status === 'expired' ? '已过期' : '待签发/外部反代';
-        return <button key={cert.domain} type="button" onClick={() => onNavigate('security')} title={cert.message || ''} className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-xs font-mono ${cls}`}><span className="font-semibold">{cert.domain}</span><span className="opacity-80">· {txt}</span></button>;
+        const pqcHint = cert.pqcReady ? ` · ${cert.tlsVersion || 'TLS 1.3'} ${cert.keyExchange || 'PQC'}` : '';
+        return <button key={cert.domain} type="button" onClick={() => onNavigate('security')} title={`${cert.message || ''}${pqcHint}`} className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-xs font-mono ${cls}`}><span className="font-semibold">{cert.domain}</span><span className="opacity-80">· {txt}</span>{cert.pqcReady && <span className="px-1.5 py-0.2 rounded bg-cyan-500/15 border border-cyan-400/30 text-[10px] text-cyan-200">PQC</span>}</button>;
       })}
     </div>
   </div>

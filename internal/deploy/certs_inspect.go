@@ -25,6 +25,9 @@ type CertHealth struct {
 	DaysRemaining int    `json:"daysRemaining"`
 	Source        string `json:"source,omitempty"`
 	Message       string `json:"message,omitempty"`
+	TLSVersion    string `json:"tlsVersion,omitempty"`
+	KeyExchange   string `json:"keyExchange,omitempty"`
+	PQCReady      bool   `json:"pqcReady,omitempty"`
 }
 type InspectCertOptions struct {
 	CertRoots    []string
@@ -89,15 +92,43 @@ func inspectSingleDomainCert(domain, role string, diskCerts map[string]*x509.Cer
 			leaf, source = cert, "caddy-disk"
 		}
 	}
-	if leaf == nil && !disableTLS {
-		if probed := probeLocalLoopbackCert(lower, loopbackAddr); probed != nil {
-			leaf, source = probed, "local-tls"
+	var (
+		probedState tls.ConnectionState
+		hasTLSState bool
+	)
+	if !disableTLS {
+		if probed, state, ok := probeLocalLoopbackTLS(lower, loopbackAddr); ok {
+			probedState, hasTLSState = state, true
+			if leaf == nil && probed != nil {
+				leaf, source = probed, "local-tls"
+			}
 		}
 	}
 	if leaf == nil {
 		return CertHealth{Domain: domain, Role: role, Status: "missing", Message: "暂未读取到本地 ACME 证书（可能仍在签发中或非本机终止 TLS）"}
 	}
-	return SummarizeX509Cert(domain, role, source, leaf, now)
+	res := SummarizeX509Cert(domain, role, source, leaf, now)
+	if hasTLSState {
+		res.TLSVersion, res.KeyExchange, res.PQCReady = FormatTLSHandshake(probedState)
+	}
+	return res
+}
+
+// FormatTLSHandshake 解析 TLS 连接协商版本、密钥交换算法及是否已启用后量子（ML-KEM）混合密钥交换。
+func FormatTLSHandshake(state tls.ConnectionState) (tlsVersion, keyExchange string, pqcReady bool) {
+	if state.Version != 0 {
+		tlsVersion = tls.VersionName(state.Version)
+	}
+	if state.CurveID != 0 {
+		keyExchange = state.CurveID.String()
+	}
+	if state.Version >= tls.VersionTLS13 {
+		switch state.CurveID {
+		case tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.MLKEM1024:
+			pqcReady = true
+		}
+	}
+	return tlsVersion, keyExchange, pqcReady
 }
 func SummarizeX509Cert(domain, role, source string, leaf *x509.Certificate, now time.Time) CertHealth {
 	rem := leaf.NotAfter.Sub(now)
@@ -158,20 +189,21 @@ func scanCaddyCertFiles(roots []string) map[string]*x509.Certificate {
 	}
 	return res
 }
-func probeLocalLoopbackCert(domain, loopbackAddr string) *x509.Certificate {
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 600 * time.Millisecond}, "tcp", loopbackAddr, &tls.Config{ServerName: domain, InsecureSkipVerify: true})
+func probeLocalLoopbackTLS(domain, loopbackAddr string) (*x509.Certificate, tls.ConnectionState, bool) {
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 400 * time.Millisecond}, "tcp", loopbackAddr, &tls.Config{ServerName: domain, InsecureSkipVerify: true})
 	if err != nil {
-		return nil
+		return nil, tls.ConnectionState{}, false
 	}
 	defer conn.Close()
-	certs := conn.ConnectionState().PeerCertificates
+	state := conn.ConnectionState()
+	certs := state.PeerCertificates
 	for _, cert := range certs {
 		if !cert.IsCA {
-			return cert
+			return cert, state, true
 		}
 	}
 	if len(certs) > 0 {
-		return certs[0]
+		return certs[0], state, true
 	}
-	return nil
+	return nil, state, true
 }

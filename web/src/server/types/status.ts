@@ -16,7 +16,7 @@ export interface SystemMetrics {
   loadAvg?: string; load1?: string; load5?: string; load15?: string; diskUsed?: string; diskTotal?: string; diskPercent?: string;
 }
 export interface ServiceDetail { running: boolean; version?: string; pid?: string; uptime?: string; id?: string; engine?: string; socksPort?: number; }
-export interface CertHealthItem { domain: string; role: string; status: 'healthy' | 'expiring' | 'expired' | 'missing' | string; issuer?: string; notAfter?: string; daysRemaining: number; source?: string; message?: string; }
+export interface CertHealthItem { domain: string; role: string; status: 'healthy' | 'expiring' | 'expired' | 'missing' | string; issuer?: string; notAfter?: string; daysRemaining: number; source?: string; message?: string; tlsVersion?: string; keyExchange?: string; pqcReady?: boolean; }
 export interface ServerStatusResponse {
   version: string; authEnabled: boolean; system: SystemMetrics;
   admin: { username: string; path: string; httpsUrl: string; port: number };

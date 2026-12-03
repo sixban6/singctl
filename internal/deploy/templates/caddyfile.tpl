@@ -24,6 +24,7 @@
         Permissions-Policy "camera=(), microphone=(), geolocation=()"
     }
     tls {
+        protocols tls1.3
         issuer acme {
             dns cloudflare {{.CFDNSKey}}
         }
@@ -264,6 +265,7 @@ https://{{.ServerIPFormatted}}:9445 {
         -Alt-Svc
     }
     tls {
+        protocols tls1.3
         issuer acme {
             profile shortlived
         }
@@ -281,6 +283,7 @@ https://{{.ServerIPFormatted}}:9445 {
         -Alt-Svc
     }
     tls internal {
+        protocols tls1.3
         on_demand
     }
     root * /var/www/mask-site

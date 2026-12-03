@@ -3,6 +3,7 @@ package terminal_test
 
 import (
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"singctl/internal/config"
@@ -39,5 +40,29 @@ func TestWebTerminal_SSHPortDetectionAndResolution(t *testing.T) {
 		terminal.ResolveWebTerminalSSHPort(&config.Config{}, func() int { return 2200 }) != 2200 ||
 		terminal.ResolveWebTerminalSSHPort(nil, func() int { return 0 }) != 22 {
 		t.Fatal("ResolveWebTerminalSSHPort mismatch")
+	}
+}
+
+func TestBuildMtlsOpenSSLStages_KeyStrength(t *testing.T) {
+	t.Parallel()
+
+	if terminal.MtlsCAKeyBits < 4096 {
+		t.Fatalf("expected MtlsCAKeyBits >= 4096, got %d", terminal.MtlsCAKeyBits)
+	}
+	if terminal.MtlsClientKeyBits < 3072 {
+		t.Fatalf("expected MtlsClientKeyBits >= 3072, got %d", terminal.MtlsClientKeyBits)
+	}
+	stages := terminal.BuildMtlsOpenSSLStages("/tmp/ca.key", "/tmp/ca.crt", "/tmp/client.key", "/tmp/client.csr", "/tmp/client.ext", "/tmp/client.crt")
+	if len(stages) != 5 {
+		t.Fatalf("expected 5 openssl stages, got %d", len(stages))
+	}
+	if !slices.Contains(stages[0].Args, "4096") {
+		t.Fatalf("CA keygen must use 4096-bit RSA, got %v", stages[0].Args)
+	}
+	if !slices.Contains(stages[2].Args, "3072") || slices.Contains(stages[2].Args, "2048") {
+		t.Fatalf("client leaf keygen must use 3072-bit RSA (not 2048), got %v", stages[2].Args)
+	}
+	if !slices.Contains(stages[1].Args, "-sha256") || !slices.Contains(stages[4].Args, "-sha256") {
+		t.Fatalf("expected SHA-256 signing in CA/client cert stages: %+v", stages)
 	}
 }

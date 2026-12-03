@@ -33,6 +33,8 @@ const (
 	DefaultMtlsCACert    = "/etc/singctl/mtls/ca.crt"
 	DefaultClientP12     = "/etc/singctl/mtls/client.p12"
 	DefaultClientCrt     = "/etc/singctl/mtls/client.crt"
+	MtlsCAKeyBits        = 4096
+	MtlsClientKeyBits    = 3072
 	DefaultClientKey     = "/etc/singctl/mtls/client.key"
 	GottyVersion         = "v1.5.0"
 	GottyBinaryPath      = "/usr/local/bin/gotty"
@@ -430,18 +432,9 @@ func generateMTLSCertificates(password string, force bool) error {
 	if err := os.WriteFile(clientExt, []byte("basicConstraints = CA:FALSE\nnsCertType = client\nnsComment = \"OpenSSL Generated Client Certificate\"\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid,issuer\nkeyUsage = critical, nonRepudiation, digitalSignature, keyEncipherment\nextendedKeyUsage = clientAuth\n"), 0644); err != nil {
 		return fmt.Errorf("写入 client.ext 失败: %w", err)
 	}
-	for _, st := range []struct {
-		label string
-		args  []string
-	}{
-		{"生成 CA 私钥", []string{"genrsa", "-out", caKey, "4096"}},
-		{"生成 CA 证书", []string{"req", "-x509", "-new", "-nodes", "-key", caKey, "-sha256", "-days", "3650", "-subj", "/O=PersonalOps/CN=OpsRootCA", "-out", caCrt}},
-		{"生成客户端私钥", []string{"genrsa", "-out", clientKey, "2048"}},
-		{"生成客户端 CSR", []string{"req", "-new", "-key", clientKey, "-subj", "/O=PersonalOps/CN=AdminClient", "-out", clientCsr}},
-		{"签发客户端证书", []string{"x509", "-req", "-in", clientCsr, "-CA", caCrt, "-CAkey", caKey, "-CAcreateserial", "-out", clientCrt, "-days", "3650", "-sha256", "-extfile", clientExt}},
-	} {
-		if err := runCmd("openssl", st.args...); err != nil {
-			return fmt.Errorf("%s失败: %w", st.label, err)
+	for _, st := range BuildMtlsOpenSSLStages(caKey, caCrt, clientKey, clientCsr, clientExt, clientCrt) {
+		if err := runCmd("openssl", st.Args...); err != nil {
+			return fmt.Errorf("%s失败: %w", st.Label, err)
 		}
 	}
 	baseP12 := []string{"-out", clientP12, "-inkey", clientKey, "-in", clientCrt, "-certfile", caCrt, "-passout", "pass:" + password}
@@ -479,4 +472,21 @@ func generateMTLSCertificates(password string, force bool) error {
 	}
 	logger.Success("mTLS 证书生成成功：主库 %s 与 Caddy 只读 ca.crt 已就绪。", deploy.MtlsVaultDir())
 	return nil
+}
+
+// MtlsOpenSSLStage 描述自建 mTLS PKI 签发流程中的单个 OpenSSL 命令阶段。
+type MtlsOpenSSLStage struct {
+	Label string
+	Args  []string
+}
+
+// BuildMtlsOpenSSLStages 生成 10 年期自建 mTLS PKI 的 OpenSSL 参数序列（根 CA 采用 RSA 4096，客户端叶子证书采用 RSA 3072 过渡强密钥）。
+func BuildMtlsOpenSSLStages(caKey, caCrt, clientKey, clientCsr, clientExt, clientCrt string) []MtlsOpenSSLStage {
+	return []MtlsOpenSSLStage{
+		{Label: "生成 CA 私钥", Args: []string{"genrsa", "-out", caKey, strconv.Itoa(MtlsCAKeyBits)}},
+		{Label: "生成 CA 证书", Args: []string{"req", "-x509", "-new", "-nodes", "-key", caKey, "-sha256", "-days", "3650", "-subj", "/O=PersonalOps/CN=OpsRootCA", "-out", caCrt}},
+		{Label: "生成客户端私钥", Args: []string{"genrsa", "-out", clientKey, strconv.Itoa(MtlsClientKeyBits)}},
+		{Label: "生成客户端 CSR", Args: []string{"req", "-new", "-key", clientKey, "-subj", "/O=PersonalOps/CN=AdminClient", "-out", clientCsr}},
+		{Label: "签发客户端证书", Args: []string{"x509", "-req", "-in", clientCsr, "-CA", caCrt, "-CAkey", caKey, "-CAcreateserial", "-out", clientCrt, "-days", "3650", "-sha256", "-extfile", clientExt}},
+	}
 }
