@@ -356,6 +356,7 @@ export const AuditPage: React.FC<{ active?: boolean; status?: ClientStatusRespon
       <AppCatalogModal open={catalogModalOpen} initialDomain={catalogDomain} onClose={() => setCatalogModalOpen(false)} onUpdated={handleCatalogMutated} />
 
       <AuditDeviceProfileDrawer device={profileDevice} devicesList={drawerDevicesList} onSelectProfileDevice={setProfileDevice}
+        initialRange={mainView === 'house' ? houseRange : undefined}
         onClose={() => setProfileDevice(null)}
         onFilterByDevice={(dev) => { ctrl.setSearchQuery(''); selectDevice(dev); }}
         onFilterByApp={(dev, appName) => { ctrl.setSearchQuery(appName); selectDevice(dev); }}

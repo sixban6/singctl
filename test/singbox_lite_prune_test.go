@@ -305,6 +305,26 @@ func TestTailscaleLitePruneScriptAndWorkflowGuards(t *testing.T) {
 	if !regexp.MustCompile(`(?s)arm64.*12897484|12897484.*arm64`).MatchString(wfText) {
 		t.Errorf("tailscale-release.yml missing arm64 hard ELF size gate (12897484 bytes)")
 	}
+
+	// Guard against Exit Node PeerAPI /dns-query HTTP 404 regression:
+	// DESIRED_FEATURES must include exact "dns" feature and CI must fail loudly if TAGS ever contains ts_omit_dns.
+	desiredMatch := regexp.MustCompile(`DESIRED_FEATURES="([^"]+)"`).FindStringSubmatch(wfText)
+	if len(desiredMatch) != 2 {
+		t.Fatalf("tailscale-release.yml missing DESIRED_FEATURES=\"...\" definition")
+	}
+	hasDNSFeature := false
+	for feat := range strings.SplitSeq(desiredMatch[1], ",") {
+		if strings.TrimSpace(feat) == "dns" {
+			hasDNSFeature = true
+			break
+		}
+	}
+	if !hasDNSFeature {
+		t.Errorf("tailscale-release.yml DESIRED_FEATURES=%q must include \"dns\" (required for Exit Node PeerAPI /dns-query)", desiredMatch[1])
+	}
+	if !regexp.MustCompile(`(?s)ts_omit_dns[^\n]*\n.{0,240}exit 1`).MatchString(wfText) {
+		t.Errorf("tailscale-release.yml missing build-tag guard failing loudly (exit 1) when TAGS contains ts_omit_dns")
+	}
 }
 
 func TestSingBoxLitePruneScriptRejectsInvalidArgs(t *testing.T) {

@@ -23,11 +23,14 @@ export const ProfileDeepPersonaCard: React.FC<{
   onOpenPsycheTab?: () => void;
   onExecuteSuggestion?: (s: AuditDeviceProfileSuggestion) => void;
 }> = ({ persona, onOpenPsycheTab, onExecuteSuggestion }) => {
-  const genderDisplay = persona?.gender?.label || '待判定';
-  const ageDisplay = persona?.ageBracket?.estimatedAge && persona.ageBracket.estimatedAge > 0
-    ? `${persona.ageBracket.estimatedAge} 岁`
-    : (persona?.ageBracket?.label || '待判定');
-  const occupationDisplay = persona?.occupation?.label || '待判定';
+  const isInsufficient = persona?.dataQuality === 'insufficient';
+  const genderDisplay = isInsufficient ? '待判定' : (persona?.gender?.label || '待判定');
+  const ageDisplay = isInsufficient
+    ? '待判定'
+    : (persona?.ageBracket?.estimatedAge && persona.ageBracket.estimatedAge > 0
+      ? `${persona.ageBracket.estimatedAge} 岁`
+      : (persona?.ageBracket?.label || '待判定'));
+  const occupationDisplay = isInsufficient ? '待判定' : (persona?.occupation?.label || '待判定');
 
   const dossierCopyText = useMemo(() => {
     if (!persona) return '';

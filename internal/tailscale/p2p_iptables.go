@@ -446,11 +446,14 @@ func ParseIPSetMembers(raw string) []string {
 	}
 	return out
 }
-func (m *IPTablesP2PManager) syncFirewallUserLocked(block string) error {
-	targetPath := m.firewallUserPath()
+var firewallUserMu sync.Mutex
+
+func syncManagedFirewallUserBlock(targetPath, beginMarker, endMarker, block string) error {
 	if targetPath == "" {
 		return nil
 	}
+	firewallUserMu.Lock()
+	defer firewallUserMu.Unlock()
 	raw, err := os.ReadFile(targetPath)
 	if err != nil {
 		if os.IsNotExist(err) && block == "" {
@@ -461,10 +464,13 @@ func (m *IPTablesP2PManager) syncFirewallUserLocked(block string) error {
 		}
 		return err
 	}
-	if updated := upsertManagedBlock(string(raw), tsFirewallUserBegin, tsFirewallUserEnd, block); updated != string(raw) {
+	if updated := upsertManagedBlock(string(raw), beginMarker, endMarker, block); updated != string(raw) {
 		return fsx.WriteAtomic0600(targetPath, []byte(updated))
 	}
 	return nil
+}
+func (m *IPTablesP2PManager) syncFirewallUserLocked(block string) error {
+	return syncManagedFirewallUserBlock(m.firewallUserPath(), tsFirewallUserBegin, tsFirewallUserEnd, block)
 }
 func upsertManagedBlock(existing, beginMarker, endMarker, newBlock string) string {
 	var kept []string

@@ -240,6 +240,49 @@ func (d *Daemon) maybeReconcileTailscaleSNATAsync() {
 	}
 	d.runAsyncBounded(&d.tsSNATReconciling, 8*time.Second, func(ctx context.Context) { d.ReconcileTailscaleSNATOnce(ctx) })
 }
+func (d *Daemon) ReconcileTailscaleExitNodeNAT66Once(ctx context.Context) {
+	if d == nil {
+		return
+	}
+	isOW := sysinfo.IsOpenWrt
+	if d.isOpenWrtFn != nil {
+		isOW = d.isOpenWrtFn
+	}
+	if !isOW() {
+		return
+	}
+	cfg := d.currentConfig()
+	if cfg == nil {
+		return
+	}
+	roleMode := strings.ToLower(strings.TrimSpace(cfg.Tailscale.P2PAssist.RoleMode))
+	wantExit6 := tailscale.IsExitNodeRole(roleMode)
+	if roleMode == "" {
+		if d.tsLiveExitNodeFn != nil {
+			wantExit6 = d.tsLiveExitNodeFn(ctx)
+		} else if d.syncExitNodeNAT66 == nil && runtime.GOOS == "linux" && isTailscaleRunningNowOnHost() {
+			if bin := tailscale.FindInstalledTailscaleBin(); bin != "" {
+				wantExit6 = tailscale.IsExitNodeRole(tailscale.QueryBackendStatus(ctx, bin, nil).Mode)
+			}
+		}
+	}
+	syncFn := tailscale.SyncExitNodeNAT66
+	if d.syncExitNodeNAT66 != nil {
+		syncFn = d.syncExitNodeNAT66
+	}
+	if err := syncFn(ctx, tailscale.ExitNodeNAT66Options{
+		Enabled:   wantExit6,
+		IsOpenWrt: true,
+	}); err != nil {
+		logger.Warn("[Tailscale-Exit6] 同步 OpenWrt 出口节点 IPv6 NAT66 伪装规则失败: %v", err)
+	}
+}
+func (d *Daemon) maybeReconcileTailscaleExitNodeNAT66Async() {
+	if runtime.GOOS != "linux" && d.syncExitNodeNAT66 == nil {
+		return
+	}
+	d.runAsyncBounded(&d.tsExit6Reconciling, 8*time.Second, func(ctx context.Context) { d.ReconcileTailscaleExitNodeNAT66Once(ctx) })
+}
 func isTailscaleActiveOrEnabledOnHost() bool {
 	if _, err := os.Stat("/var/run/tailscale/tailscaled.sock"); err == nil {
 		return true

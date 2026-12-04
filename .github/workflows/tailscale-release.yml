@@ -124,8 +124,8 @@ jobs:
           VERSION_LONG="${VERSION_LONG:-${TS_VERSION}}"
           echo "Embedded version: short=${VERSION_SHORT}, long=${VERSION_LONG}"
 
-          # 与当前 tailscale 源码支持的 feature list 取交集（省略 netstack/gro/iptables/portmapper/dns/bakedroots 等，由源码裁剪保留纯内核 TUN TCP/UDP GRO 并剥离 gVisor 与内置防火墙）
-          DESIRED_FEATURES="cli,osrouter,sdnotify,advertiseroutes,advertiseexitnode,useroutes,useexitnode,nattraversal,listenrawdisco,ipnbus,debug,cachenetmap,health"
+          # 与当前 tailscale 源码支持的 feature list 取交集（省略 netstack/gro/iptables/portmapper/bakedroots 等，保留 dns 以支持 Exit Node PeerAPI /dns-query，由源码裁剪保留纯内核 TUN TCP/UDP GRO 并剥离 gVisor 与内置防火墙）
+          DESIRED_FEATURES="cli,osrouter,sdnotify,advertiseroutes,advertiseexitnode,useroutes,useexitnode,dns,nattraversal,listenrawdisco,ipnbus,debug,cachenetmap,health"
           AVAILABLE_LIST=$(go run ./cmd/featuretags -list | awk -F: '{gsub(/^[ \t]+|[ \t]+$/, "", $1); if ($1 != "") print $1}')
           KEEP_FEATURES=""
           OLD_IFS="$IFS"
@@ -147,6 +147,22 @@ jobs:
           TAGS=$(go run ./cmd/featuretags --min --add="${KEEP_FEATURES}")
           echo "Keep features: ${KEEP_FEATURES}"
           echo "Resolved build tags: ${TAGS}"
+
+          echo "==> Build-Tag 回归门禁检查 (Exit Node PeerAPI DNS Gate)..."
+          case ",${KEEP_FEATURES}," in
+            *,dns,*) ;;
+            *)
+              echo "::error::KEEP_FEATURES missing required 'dns' feature (Exit Node PeerAPI /dns-query would return 404): ${KEEP_FEATURES}"
+              exit 1
+              ;;
+          esac
+          case ",${TAGS}," in
+            *,ts_omit_dns,*)
+              echo "::error::Resolved build tags unexpectedly contain ts_omit_dns (Exit Node PeerAPI /dns-query would return 404): ${TAGS}"
+              exit 1
+              ;;
+          esac
+          echo "  ✅ dns 特性已保留且未包含 ts_omit_dns！"
 
           echo "==> 执行 Tailscale 源码深度裁剪 (scripts/prune-tailscale-lite.sh)..."
           chmod +x ../scripts/prune-tailscale-lite.sh ../scripts/build-tiny-go-linker.py
@@ -272,7 +288,7 @@ jobs:
 
           - **上游版本**: [tailscale/tailscale v${TS_VERSION}](https://github.com/tailscale/tailscale/releases/tag/v${TS_VERSION})
           - **覆盖架构**: \`linux/amd64\`（ELF: \`${AMD64_SIZE}\`）、\`linux/arm64\`（ELF: \`${ARM64_SIZE}\`）
-          - **构建工艺**: 官方同版源码 \`featuretags --min\` + \`scripts/prune-tailscale-lite.sh\` 深度裁剪 + \`ts_include_cli\` 单二进制合体（\`tailscale -> tailscaled\` 软链接）；彻底移除 gVisor 用户态 \`netstack\`、内置 \`nftables/iptables\`（由 SingCtl 统一接管防火墙）、\`UPnP/pprof\` 与冗余 CLI 子命令，**完整保留 Linux 内核 \`/dev/net/tun\` 与内核 TUN TCP/UDP GRO、子网路由、Exit Node、DISCO/NAT 穿透、\`sdnotify\` 及 \`debug prefs/netmap\`**；采用控制面 \`-gcflags="all=-l"\` + 加密/WireGuard/magicsock 热路径 \`-l=4\` 与 \`.gopclntab\` 链接器瘦身（**未 UPX 加壳**，保留 Linux 内核 \`RssFile\` 代码页按需映射），并使用 \`dict=8MiB\` 单滤镜 LZMA2 流式 \`.tar.xz\` 归档（路由器零 \`/tmp\` 流式解压仅占 \`<=8 MiB\` 内存）
+          - **构建工艺**: 官方同版源码 \`featuretags --min\` + \`scripts/prune-tailscale-lite.sh\` 深度裁剪 + \`ts_include_cli\` 单二进制合体（\`tailscale -> tailscaled\` 软链接）；彻底移除 gVisor 用户态 \`netstack\`、内置 \`nftables/iptables\`（由 SingCtl 统一接管防火墙）、\`UPnP/pprof\` 与冗余 CLI 子命令，**完整保留 Linux 内核 \`/dev/net/tun\` 与内核 TUN TCP/UDP GRO、子网路由、Exit Node（含 PeerAPI \`/dns-query\`）、DISCO/NAT 穿透、\`sdnotify\` 及 \`debug prefs/netmap\`**；采用控制面 \`-gcflags="all=-l"\` + 加密/WireGuard/magicsock 热路径 \`-l=4\` 与 \`.gopclntab\` 链接器瘦身（**未 UPX 加壳**，保留 Linux 内核 \`RssFile\` 代码页按需映射），并使用 \`dict=8MiB\` 单滤镜 LZMA2 流式 \`.tar.xz\` 归档（路由器零 \`/tmp\` 流式解压仅占 \`<=8 MiB\` 内存）
           - **发布通道**: 独立固定 \`prerelease\` 通道（\`--latest=false\`），绝不影响 \`singctl\` 主程序 \`/releases/latest\`
 
           ### SHA256 Checksums

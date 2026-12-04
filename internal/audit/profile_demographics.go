@@ -178,67 +178,33 @@ type histAppAgg struct {
 	bytes    int64
 }
 
-func matchAppSignalRule(appName string, cat AppCategory) *appSignalRule {
-	if appName == "" || appName == defaultUnclassifiedWebsiteApp {
-		return nil
-	}
-	nameLow := strings.ToLower(appName)
-	for i := range appSignalMatrix {
-		rule := &appSignalMatrix[i]
-		for _, kw := range rule.keywords {
-			if strings.Contains(nameLow, kw) {
-				return rule
-			}
-		}
-	}
-	if fb, ok := categoryFallbackRules[cat]; ok {
-		return fb
-	}
-	return nil
-}
-
-func computeDeepPersonaProfile(rep *DeviceProfileReport, digest *deviceHistDigest) {
+func computeDeepPersonaProfile(rep *DeviceProfileReport, env *profileBuildEnv, devProf *persistedDeviceProfile, digest *deviceHistDigest, sleepRes deviceSleepSummary) {
 	if rep == nil {
 		return
 	}
 	fg := rep.TotalForegroundMinutes
-	var histFg, histDays int
-	var histApps []histAppAgg
-	if !rep.Range.isMultiDay() && digest != nil {
-		histFg, histDays, histApps = digest.histFg, digest.histDaysWithFg, digest.histApps
-	}
-	if fg == 0 && histFg == 0 && isNonHumanDevice(rep) {
+	corpus := buildPersonaCorpus(rep, env, devProf, digest, sleepRes)
+	if fg == 0 && corpus.effectiveMinutes == 0 && isNonHumanDevice(rep) {
 		rep.DeepPersona = buildNonHumanPersona(rep)
 		return
 	}
 
-	blend := 0.0
-	effectiveMinutes := fg
-	historicalDaysUsed := 0
-	if !rep.Range.isMultiDay() && histFg > 0 {
-		if fg < 30 {
-			blend = 0.80
-		} else {
-			blend = 0.35
-		}
-		effectiveMinutes = fg + int(math.Round(float64(histFg)*blend))
-		historicalDaysUsed = histDays
-	}
+	effectiveMinutes := corpus.effectiveMinutes
+	historicalDaysUsed := corpus.historicalDaysUsed
 
 	quality, maxConf, sampleNote := classifySampleQuality(rep, effectiveMinutes)
 	if !rep.summaryOnly && historicalDaysUsed > 0 && !rep.IsNatSubRouter {
-		sampleNote = fmt.Sprintf("已融合近 %d 天历史基线（本周期 %d 分钟 + 历史等效 %d 分钟），跨零点画像连续不失真", historicalDaysUsed, fg, effectiveMinutes)
+		sampleNote = fmt.Sprintf("已融合近 %d 天历史基线（本周期 %d 分钟 · 14 日累计 %d 分钟），跨周期与跨零点画像稳定一致", historicalDaysUsed, fg, effectiveMinutes)
 	}
-	totalWeight, weights, matched := collectAppSignals(rep, histApps, blend)
 
-	gender := inferGenderTrait(rep, effectiveMinutes, totalWeight, matched, maxConf)
-	age := inferAgeTrait(rep, effectiveMinutes, totalWeight, weights, maxConf)
-	occ := inferOccupationTrait(rep, effectiveMinutes, age.EstimatedAge, totalWeight, weights, matched, maxConf)
-	personality := inferPersonality(rep, totalWeight, weights, maxConf)
-	socio := inferSocioeconomic(rep, totalWeight, weights, occ.Label, maxConf)
+	gender := inferGenderTrait(&corpus, maxConf)
+	age := inferAgeTrait(&corpus, maxConf)
+	occ := inferOccupationTrait(rep, &corpus, age.EstimatedAge, maxConf)
+	personality := inferPersonality(rep, &corpus, maxConf)
+	socio := inferSocioeconomic(rep, &corpus, occ.Label, maxConf)
 	var interests []InterestAffinity
 	if !rep.summaryOnly {
-		interests = inferInterestsFromMatched(matched)
+		interests = inferInterestsFromMatched(corpus.matched)
 	}
 	lifeStage := inferLifeStage(rep, age.EstimatedAge, occ.Label, socio.Tier)
 
@@ -270,7 +236,7 @@ func computeDeepPersonaProfile(rep *DeviceProfileReport, digest *deviceHistDiges
 		Socioeconomic:      socio,
 		Interests:          interests,
 	}
-	dp.Psychodynamics = inferPsychodynamicTriad(rep, &dp, matched, maxConf)
+	dp.Psychodynamics = inferPsychodynamicTriad(rep, &dp, corpus.matched, maxConf)
 	if !rep.summaryOnly {
 		dp.KeyTakeaways = buildDeepPersonaTakeaways(rep, &dp)
 		dp.CareSuggestions = buildDeepPersonaCareSuggestions(rep, &dp)
@@ -364,83 +330,20 @@ func classifySampleQuality(rep *DeviceProfileReport, fg int) (string, int, strin
 	}
 }
 
-func collectAppSignals(rep *DeviceProfileReport, histApps []histAppAgg, blend float64) (float64, map[*appSignalRule]float64, []matchedAppSignal) {
-	weights := make(map[*appSignalRule]float64, min(16, len(rep.TopApps)+len(histApps)))
-	byName := make(map[string]int, len(rep.TopApps)+len(histApps))
-	matched := make([]matchedAppSignal, 0, len(rep.TopApps)+len(histApps))
-	total := 0.0
-
-	addSignal := func(name string, cat AppCategory, w, interestW float64) {
-		if w <= 0 || name == "" || name == defaultUnclassifiedWebsiteApp {
-			return
-		}
-		rule := matchAppSignalRule(name, cat)
-		if rule != nil {
-			weights[rule] += w
-			total += w
-		}
-		if idx, exists := byName[name]; exists {
-			matched[idx].weight += w
-			matched[idx].interestW += interestW
-			if matched[idx].rule == nil {
-				matched[idx].rule = rule
-			}
-			return
-		}
-		byName[name] = len(matched)
-		matched = append(matched, matchedAppSignal{
-			appName:   name,
-			category:  cat,
-			weight:    w,
-			interestW: interestW,
-			rule:      rule,
-		})
-	}
-
-	for _, a := range rep.TopApps {
-		if a.AppName == "" || a.AppName == defaultUnclassifiedWebsiteApp {
-			continue
-		}
-		w := float64(a.ForegroundMinutes)
-		if w <= 0 {
-			w = min(4.0, float64(a.UploadBytes+a.DownloadBytes)/(256*1024))
-		}
-		iw := max(1.0, float64(a.ForegroundMinutes)+float64(a.UploadBytes+a.DownloadBytes)/(1024*1024)*2)
-		addSignal(a.AppName, a.Category, w, iw)
-	}
-	if blend > 0 && len(histApps) > 0 {
-		for _, ha := range histApps {
-			rawW := float64(ha.fgMins)
-			if rawW <= 0 {
-				rawW = min(4.0, float64(ha.bytes)/(256*1024))
-			}
-			w := rawW * blend
-			iw := max(0.5, (float64(ha.fgMins)+float64(ha.bytes)/(1024*1024)*2)*blend)
-			addSignal(ha.appName, ha.category, w, iw)
-		}
-	}
-	if !rep.summaryOnly {
-		slices.SortFunc(matched, func(a, b matchedAppSignal) int {
-			return cmp.Or(cmp.Compare(b.weight, a.weight), cmp.Compare(a.appName, b.appName))
-		})
-	}
-	return total, weights, matched
-}
-
-func inferGenderTrait(rep *DeviceProfileReport, effectiveMins int, total float64, matched []matchedAppSignal, maxConf int) ProfileTraitInference {
-	if total <= 0 {
+func inferGenderTrait(corpus *personaCorpus, maxConf int) ProfileTraitInference {
+	if corpus == nil || corpus.totalWeight <= 0 || corpus.effectiveMinutes < 5 {
 		return ProfileTraitInference{Label: "待判定", Confidence: min(25, maxConf)}
 	}
 	var biasSum float64
-	for _, m := range matched {
+	for _, m := range corpus.matched {
 		if m.rule != nil && m.rule.maleBias != 0 {
 			biasSum += m.rule.maleBias * max(1.0, m.weight)
 		}
 	}
 	if math.Abs(biasSum) < 0.01 {
-		if rep.Radar.TechAI >= 25 || rep.ProxySharePct >= 35 {
+		if corpus.techAI >= 25 || corpus.proxySharePct >= 35 {
 			biasSum += 0.1
-		} else if rep.Radar.Social >= 45 {
+		} else if corpus.socialScore >= 45 {
 			biasSum -= 0.1
 		}
 	}
@@ -448,11 +351,8 @@ func inferGenderTrait(rep *DeviceProfileReport, effectiveMins int, total float64
 	if biasSum < 0 {
 		label = "女"
 	}
-	norm := math.Tanh(math.Abs(biasSum) / max(24.0, total*0.55))
+	norm := math.Tanh(math.Abs(biasSum) / max(24.0, corpus.totalWeight*0.55))
 	conf := 35 + int(norm*45)
-	if effectiveMins < 5 {
-		conf = min(conf, 30)
-	}
 	conf = min(maxConf, max(20, conf))
 	return ProfileTraitInference{Label: label, Confidence: conf}
 }
@@ -467,104 +367,22 @@ func parseHourFromClock(hhmm string) int {
 	return -1
 }
 
-func inferAgeTrait(rep *DeviceProfileReport, effectiveMins int, total float64, weights map[*appSignalRule]float64, maxConf int) ProfileTraitInference {
-	if total <= 0 {
+func inferOccupationTrait(rep *DeviceProfileReport, corpus *personaCorpus, estAge int, maxConf int) ProfileTraitInference {
+	if corpus == nil || corpus.totalWeight <= 0 || corpus.effectiveMinutes < 5 {
 		return ProfileTraitInference{Label: "待判定", Confidence: min(25, maxConf)}
 	}
-	var scores [6]float64
-	for r, w := range weights {
-		for idx := range 6 {
-			scores[idx] += r.ageWeights[idx] * w
-		}
-	}
-
-	// 使用跨零点睡眠引擎产出的准确 WakeTime/SleepTime 进行作息代际修正（绝不用凌晨 00:05 活动误判早起）
-	wakeH := parseHourFromClock(rep.Circadian.WakeTime)
-	sleepH := parseHourFromClock(rep.Circadian.SleepTime)
-	wakeTrusted := rep.Circadian.SleepStatus == "completed" || rep.Circadian.SleepStatus == "insufficient"
-	if wakeTrusted && wakeH >= 4 && wakeH <= 6 {
-		scores[4] += total * 0.25
-		scores[5] += total * 0.40
-	} else if (rep.Circadian.BedtimeNextDay && sleepH >= 1 && sleepH <= 4) || rep.Circadian.NightMinutes >= 15 {
-		scores[1] += total * 0.20
-		scores[2] += total * 0.16
-	}
-	if rep.Circadian.SleepStatus == "completed" && !rep.Circadian.BedtimeNextDay && sleepH >= 20 && sleepH <= 21 {
-		scores[4] += total * 0.15
-		scores[5] += total * 0.20
-	}
-	if rep.ProxySharePct >= 40 {
-		scores[1] += total * 0.10
-		scores[2] += total * 0.16
-	}
-
-	sum := 0.0
-	maxScore := 0.0
-	for _, s := range scores {
-		sum += s
-		maxScore = max(maxScore, s)
-	}
-	if sum <= 0 {
-		scores[2] = 1
-		sum, maxScore = 1, 1
-	}
-	weightedAge := 0.0
-	for i := range 6 {
-		weightedAge += (scores[i] / sum) * ageCohortAnchors[i]
-	}
-
-	// 精细确定性作息与行为修饰
-	if wakeTrusted && wakeH == 4 {
-		weightedAge += 5.0
-	} else if wakeTrusted && wakeH == 5 {
-		weightedAge += 4.0
-	} else if wakeTrusted && wakeH == 6 {
-		weightedAge += 2.0
-	}
-	if (rep.Circadian.BedtimeNextDay && sleepH >= 1 && sleepH <= 4) || rep.Circadian.NightMinutes >= 20 {
-		weightedAge -= 2.5
-	}
-	if seniorShare := (scores[4] + scores[5]) / sum; seniorShare >= 0.45 {
-		weightedAge += (seniorShare - 0.40) * 18.0
-	} else if youthShare := (scores[0] + scores[1]) / sum; youthShare >= 0.55 {
-		weightedAge -= (youthShare - 0.50) * 10.0
-	}
-	if rep.Radar.TechAI >= 50 {
-		if weightedAge > 33 {
-			weightedAge -= 1.5
-		} else if weightedAge < 25 {
-			weightedAge += 1.5
-		}
-	}
-
-	age := min(72, max(14, int(math.Round(weightedAge))))
-	topPct := (maxScore / sum) * 100
-	conf := min(maxConf, max(25, 32+int(topPct*0.95)))
-	if effectiveMins < 5 {
-		conf = min(conf, 30)
-	}
-	return ProfileTraitInference{
-		Label:        fmt.Sprintf("%d 岁", age),
-		EstimatedAge: age,
-		Confidence:   conf,
-	}
-}
-
-func inferOccupationTrait(rep *DeviceProfileReport, effectiveMins int, estAge int, total float64, weights map[*appSignalRule]float64, matched []matchedAppSignal, maxConf int) ProfileTraitInference {
-	if total <= 0 {
-		return ProfileTraitInference{Label: "待判定", Confidence: min(25, maxConf)}
-	}
+	total := corpus.totalWeight
 	occScores := make(map[string]float64, 12)
-	for r, w := range weights {
-		for occ, weight := range r.occWeights {
-			occScores[occ] += w * weight
+	for _, rw := range corpus.ruleWeights {
+		for occ, weight := range rw.rule.occWeights {
+			occScores[occ] += rw.weight * weight
 		}
 	}
-	if rep.ProxySharePct >= 45 {
+	if corpus.proxySharePct >= 45 {
 		occScores["跨境商务"] += total * 0.40
 		occScores["软件工程师"] += total * 0.20
 	}
-	if rep.Attention.FocusScore >= 70 {
+	if (corpus.historicalDaysUsed > 0 && corpus.techAI >= 40) || (corpus.historicalDaysUsed == 0 && rep.Attention.FocusScore >= 70) {
 		occScores["软件工程师"] += total * 0.20
 		occScores["AI 研发工程师"] += total * 0.20
 	}
@@ -592,37 +410,42 @@ func inferOccupationTrait(rep *DeviceProfileReport, effectiveMins int, estAge in
 	top := list[0]
 	topShare := (top.v / max(1e-6, sum)) * 100
 	conf := min(maxConf, max(28, 30+int(topShare*0.75)))
-	if effectiveMins < 5 {
-		conf = min(conf, 30)
-	}
 	if rep.summaryOnly {
 		return ProfileTraitInference{Label: top.k, Confidence: conf}
 	}
-	ev := make([]string, 0, min(3, len(matched)))
-	for i := 0; i < min(3, len(matched)); i++ {
-		ev = append(ev, matched[i].appName)
+	ev := make([]string, 0, min(3, len(corpus.matched)))
+	for i := 0; i < min(3, len(corpus.matched)); i++ {
+		ev = append(ev, corpus.matched[i].appName)
 	}
 	return ProfileTraitInference{Label: top.k, Confidence: conf, Evidence: ev}
 }
 
-func inferPersonality(rep *DeviceProfileReport, total float64, weights map[*appSignalRule]float64, maxConf int) PersonalityProfile {
+func inferPersonality(rep *DeviceProfileReport, corpus *personaCorpus, maxConf int) PersonalityProfile {
 	// 直接由行为、作息与注意力信号计算 MBTI 四个认知维度（不依赖大五人格）
 	eScore, nScore, tScore, jScore := 48.0, 50.0, 50.0, 52.0
-	if total > 0 {
-		for r, w := range weights {
-			ratio := w / total
-			eScore += r.mbtiAxes[0] * ratio * 1.35
-			nScore += r.mbtiAxes[1] * ratio * 1.35
-			tScore += r.mbtiAxes[2] * ratio * 1.35
-			jScore += r.mbtiAxes[3] * ratio * 1.35
+	if corpus != nil && corpus.totalWeight > 0 {
+		for _, rw := range corpus.ruleWeights {
+			ratio := rw.weight / corpus.totalWeight
+			eScore += rw.rule.mbtiAxes[0] * ratio * 1.35
+			nScore += rw.rule.mbtiAxes[1] * ratio * 1.35
+			tScore += rw.rule.mbtiAxes[2] * ratio * 1.35
+			jScore += rw.rule.mbtiAxes[3] * ratio * 1.35
 		}
+	}
+	avgNight := float64(rep.Circadian.NightMinutes)
+	proxyPct := rep.ProxySharePct
+	techAI := rep.Radar.TechAI
+	if corpus != nil {
+		avgNight = corpus.avgDailyNightMins
+		proxyPct = corpus.proxySharePct
+		techAI = corpus.techAI
 	}
 	jScore += float64(rep.Circadian.RegularityScore-55) * 0.35
 	jScore += float64(rep.Attention.FocusScore-55) * 0.25
-	jScore -= min(14, float64(rep.Circadian.NightMinutes)*0.35)
-	nScore += min(18, rep.ProxySharePct*0.22)
+	jScore -= min(14, avgNight*0.35)
+	nScore += min(18, proxyPct*0.22)
 	eScore -= min(14, float64(max(0, rep.Attention.FocusScore-65))*0.35)
-	tScore += float64(rep.Radar.TechAI) * 0.25
+	tScore += float64(techAI) * 0.25
 
 	var mbti [4]byte
 	if eScore >= 55 {
@@ -635,7 +458,7 @@ func inferPersonality(rep *DeviceProfileReport, total float64, weights map[*appS
 	} else {
 		mbti[1] = 'S'
 	}
-	if rep.Radar.TechAI >= 30 || tScore >= 54 {
+	if techAI >= 30 || tScore >= 54 {
 		mbti[2] = 'T'
 	} else {
 		mbti[2] = 'F'
@@ -685,24 +508,32 @@ func inferTierFromVendor(rep *DeviceProfileReport, tierScore float64) string {
 	}
 }
 
-func inferSocioeconomic(rep *DeviceProfileReport, total float64, weights map[*appSignalRule]float64, occLabel string, maxConf int) SocioeconomicProfile {
+func inferSocioeconomic(rep *DeviceProfileReport, corpus *personaCorpus, occLabel string, maxConf int) SocioeconomicProfile {
 	var tierSum, techBoost float64
-	if total > 0 {
-		for r, w := range weights {
-			ratio := w / total
-			tierSum += r.tierBoost * ratio
-			techBoost += r.techBoost * ratio
+	if corpus != nil && corpus.totalWeight > 0 {
+		for _, rw := range corpus.ruleWeights {
+			ratio := rw.weight / corpus.totalWeight
+			tierSum += rw.rule.tierBoost * ratio
+			techBoost += rw.rule.techBoost * ratio
 		}
 	}
-	tech := int(math.Round(min(99, max(10, float64(rep.Radar.TechAI)*0.55+techBoost*1.6+rep.ProxySharePct*0.25))))
-	global := int(math.Round(min(100, rep.ProxySharePct)))
-	night := int(math.Round(min(100, float64(rep.Circadian.NightMinutes)*2.2)))
+	techAI := rep.Radar.TechAI
+	proxyPct := rep.ProxySharePct
+	avgNight := float64(rep.Circadian.NightMinutes)
+	if corpus != nil {
+		techAI = corpus.techAI
+		proxyPct = corpus.proxySharePct
+		avgNight = corpus.avgDailyNightMins
+	}
+	tech := int(math.Round(min(99, max(10, float64(techAI)*0.55+techBoost*1.6+proxyPct*0.25))))
+	global := int(math.Round(min(100, proxyPct)))
+	night := int(math.Round(min(100, avgNight*2.2)))
 
 	wlb := "工作/生活切换均衡"
 	switch {
 	case rep.Circadian.WeekendShiftPct >= 45:
 		wlb = "工作日克制 · 周末娱乐明显放量"
-	case rep.Circadian.NightMinutes >= 25 && strings.Contains(occLabel, "工程"):
+	case avgNight >= 25 && strings.Contains(occLabel, "工程"):
 		wlb = "高强度研发 · 存在深夜加班/探索"
 	case rep.Circadian.RegularityScore >= 75:
 		wlb = "节律严谨 · 日常切换高度有序"
@@ -712,7 +543,7 @@ func inferSocioeconomic(rep *DeviceProfileReport, total float64, weights map[*ap
 		if rep.Fingerprint.Vendor != "" && rep.Fingerprint.Vendor != "未知厂商" {
 			ev = append(ev, "终端生态："+rep.Fingerprint.Vendor)
 		}
-		ev = append(ev, fmt.Sprintf("出海信息流占比 %.0f%%", rep.ProxySharePct))
+		ev = append(ev, fmt.Sprintf("出海信息流占比 %.0f%%", proxyPct))
 	}
 	return SocioeconomicProfile{
 		Tier:            inferTierFromVendor(rep, tierSum),

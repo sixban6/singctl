@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -284,4 +285,100 @@ func TestTailscaleMeshAPI_DefaultSandboxUjailTrueAndExplicitToggle(t *testing.T)
 	if len(ujailCalls) != 3 || !ujailCalls[0] || !ujailCalls[1] || ujailCalls[2] {
 		t.Fatalf("expected ujail calls [true, true, false], got %v", ujailCalls)
 	}
+}
+
+func TestTailscaleMeshAPI_ExitNodeNAT66_And_Rollback(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var exit6Calls []bool
+	var meshModes []string
+	var failExit6 atomic.Bool
+	var failUjail atomic.Bool
+	cfgPath := testkit.NewTempConfigYAML(t, "subs:\n  - name: main\n    url: https://example.com/sub\ngateway:\n  mode: main\ntailscale:\n  subnets: 192.168.1.0/24\n")
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	ctrl := newTestP2PCtrl(t, &stubTSLocalAPI{
+		statusFn: func(int) (*tailscale.StatusSnapshot, error) {
+			return &tailscale.StatusSnapshot{
+				BackendState: "Running",
+				Self:         tailscale.PeerStatus{ID: "nSelf", HostName: "router", ShortName: "router", TailscaleIPs: []string{"100.64.0.10"}},
+			}, nil
+		},
+		netMap: &tailscale.NetMapSnapshot{SelfEndpoints: []string{"203.0.113.1:41641"}, PeerEndpoints: map[string][]string{}},
+	}, newTestMeshFW4(t, nil, nil), now)
+	srv := newUI(t, func(o *webui.Options) {
+		o.ConfigPath, o.Version = cfgPath, "v1.14.247-test"
+		o.TailscaleP2PForTest = &webui.TailscaleP2PTestHooks{
+			Controller: ctrl, FW4Available: true, UjailAvailable: true, Now: func() time.Time { return now },
+			DefaultLANCIDR: "192.168.1.0/24",
+			MeshSyncFull: func(_ context.Context, _ tailscale.SyncLiveMeshOptions, mode string) error {
+				mu.Lock()
+				meshModes = append(meshModes, mode)
+				mu.Unlock()
+				return nil
+			},
+			SNATSync: func(context.Context, bool, string) error { return nil },
+			ExitNodeNAT66Sync: func(_ context.Context, enabled bool) error {
+				mu.Lock()
+				exit6Calls = append(exit6Calls, enabled)
+				mu.Unlock()
+				if failExit6.Load() {
+					return errors.New("exit6 nat apply failed")
+				}
+				return nil
+			},
+			UjailApply: func(context.Context, bool) (bool, error) {
+				if failUjail.Load() {
+					return false, errors.New("ujail failed")
+				}
+				return true, nil
+			},
+		}
+	})
+
+	// 1. Switch to exit -> enables NAT66.
+	mustCode(t, srv, http.MethodPut, "/api/tailscale/mesh", `{"mode":"exit","subnets":[],"peers":[]}`, http.StatusOK)
+	// 2. Switch to gateway -> keeps NAT66 enabled.
+	mustCode(t, srv, http.MethodPut, "/api/tailscale/mesh", `{"mode":"gateway","subnets":["192.168.1.0/24"],"peers":[]}`, http.StatusOK)
+	// 3. Switch to router -> disables NAT66.
+	mustCode(t, srv, http.MethodPut, "/api/tailscale/mesh", `{"mode":"router","subnets":["192.168.1.0/24"],"peers":[]}`, http.StatusOK)
+	// 4. Switch to client -> disables NAT66.
+	mustCode(t, srv, http.MethodPut, "/api/tailscale/mesh", `{"mode":"client","subnets":[],"peers":[]}`, http.StatusOK)
+
+	mu.Lock()
+	if !slices.Equal(exit6Calls, []bool{true, true, false, false}) {
+		mu.Unlock()
+		t.Fatalf("exit6Calls = %v, want [true true false false]", exit6Calls)
+	}
+	mu.Unlock()
+
+	// 5. Failure in ExitNodeNAT66Sync rolls back config RoleMode & live state to previous mode ("client").
+	failExit6.Store(true)
+	preExitCount := len(exit6Calls)
+	mustCode(t, srv, http.MethodPut, "/api/tailscale/mesh", `{"mode":"gateway","subnets":["192.168.1.0/24"],"peers":[]}`, http.StatusInternalServerError)
+	failExit6.Store(false)
+	if c := loadCfg(t, cfgPath); c.Tailscale.P2PAssist.RoleMode != "client" {
+		t.Fatalf("expected RoleMode rolled back to client, got %q", c.Tailscale.P2PAssist.RoleMode)
+	}
+	mu.Lock()
+	if len(exit6Calls) < preExitCount+2 || exit6Calls[len(exit6Calls)-1] {
+		mu.Unlock()
+		t.Fatalf("expected ExitNodeNAT66Sync rollback to false, calls=%v", exit6Calls[preExitCount:])
+	}
+	if len(meshModes) == 0 || meshModes[len(meshModes)-1] != "client" {
+		mu.Unlock()
+		t.Fatalf("expected MeshSync rollback to client, modes=%v", meshModes)
+	}
+	mu.Unlock()
+
+	// 6. Failure in UjailApply after ExitNodeNAT66Sync(true) also rolls back ExitNodeNAT66Sync to false.
+	failUjail.Store(true)
+	preExitCount = len(exit6Calls)
+	mustCode(t, srv, http.MethodPut, "/api/tailscale/mesh", `{"mode":"exit","subnets":[],"peers":[],"sandbox_ujail":true}`, http.StatusInternalServerError)
+	failUjail.Store(false)
+	mu.Lock()
+	if len(exit6Calls) < preExitCount+2 || !exit6Calls[preExitCount] || exit6Calls[len(exit6Calls)-1] {
+		mu.Unlock()
+		t.Fatalf("expected Ujail failure rollback of ExitNodeNAT66Sync [true -> false], calls=%v", exit6Calls[preExitCount:])
+	}
+	mu.Unlock()
 }

@@ -32,7 +32,21 @@ const (
 var (
 	nftHandleRe            = regexp.MustCompile(`#\s*handle\s+(\d+)\s*$`)
 	openBraceSelRe         = regexp.MustCompile(`^(set|map|chain)\s+([A-Za-z0-9_]+)\s*\{`)
-	tailscaleMagicMatchers = []string{"@th,64,48 0x5453f09f92ac", "@th,64,32 0x01000000 udp length 156", "@th,64,32 0x02000000 udp length 100", "@th,64,32 0x03000000 udp length 72", "@th,64,32 0x04000000 udp length >= 40"}
+	// Layer 2 协议指纹白名单（纯标量 nft 语法，兼容全版本 OpenWrt fw4）：
+	// DISCO、WireGuard 数据帧（热路径前置）、经典与后量子 ML-KEM-768 混合握手（156/1356、100/1204，含 Tailscale handshakeRetryMask 0x80000000）、Cookie Reply（72）。
+	tailscaleMagicMatchers = []string{
+		"@th,64,48 0x5453f09f92ac",
+		"@th,64,32 0x04000000 udp length >= 40",
+		"@th,64,32 0x01000000 udp length 156",
+		"@th,64,32 0x01000000 udp length 1356",
+		"@th,64,32 0x01000080 udp length 156",
+		"@th,64,32 0x01000080 udp length 1356",
+		"@th,64,32 0x02000000 udp length 100",
+		"@th,64,32 0x02000000 udp length 1204",
+		"@th,64,32 0x02000080 udp length 100",
+		"@th,64,32 0x02000080 udp length 1204",
+		"@th,64,32 0x03000000 udp length 72",
+	}
 )
 
 type CmdRunner func(ctx context.Context, stdin string, name string, args ...string) ([]byte, error)

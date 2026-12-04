@@ -376,7 +376,13 @@ func (env *profileBuildEnv) lookupClusterHistDigest(cl *identityCluster) *device
 	var vectors [][24]int
 	var pastSum, wdMins, wdCnt, weMins, weCnt int
 	appMap := make(map[string]*histAppAgg, 12)
-	for dStr, snap := range env.hist.Days {
+	dayKeys := make([]string, 0, len(env.hist.Days))
+	for dStr := range env.hist.Days {
+		dayKeys = append(dayKeys, dStr)
+	}
+	slices.Sort(dayKeys)
+	for _, dStr := range dayKeys {
+		snap := env.hist.Days[dStr]
 		if snap == nil {
 			continue
 		}
@@ -388,6 +394,8 @@ func (env *profileBuildEnv) lookupClusterHistDigest(cl *identityCluster) *device
 			out.todayRollup = dr
 			continue
 		}
+		out.histProxyBytes += dr.ProxyBytes
+		out.histDirectBytes += dr.DirectBytes
 		if dr.FgMins > 0 {
 			pastSum += dr.FgMins
 			out.pastDaysCount++
@@ -408,6 +416,9 @@ func (env *profileBuildEnv) lookupClusterHistDigest(cl *identityCluster) *device
 			vec[h] = int(dr.HourlyActiveMins[h])
 			if h >= 1 && h <= 5 {
 				out.pastNightTotal += vec[h]
+				if h <= 4 {
+					out.pastLateNightTotal += vec[h]
+				}
 			}
 		}
 		vectors = append(vectors, vec)
@@ -464,6 +475,9 @@ func (env *profileBuildEnv) lookupClusterHistDigest(cl *identityCluster) *device
 		for _, ha := range appMap {
 			out.histApps = append(out.histApps, *ha)
 		}
+		slices.SortFunc(out.histApps, func(a, b histAppAgg) int {
+			return cmp.Compare(a.appName, b.appName)
+		})
 	}
 	return &out
 }

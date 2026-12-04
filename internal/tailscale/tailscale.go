@@ -257,6 +257,7 @@ func (t *Tailscale) StartWithOptions(opts StartOptions) error {
 	if runtime.GOOS == "linux" {
 		t.syncLANShieldBestEffort(isOpenWrt, opts.IsMainRouter)
 		t.syncSubnetSNATBestEffort(isOpenWrt, opts.IsMainRouter && effectiveSNAT, lanSubnet)
+		t.syncExitNodeNAT66BestEffort(isOpenWrt, ResolveStartExitNodeNAT66(t.config, opts, alreadyRunning, st.Self.ExitNodeOption))
 		t.syncDropbearSSHBestEffort(isOpenWrt, true)
 		t.syncUjailSandboxBestEffort(isOpenWrt)
 	}
@@ -302,6 +303,18 @@ func (t *Tailscale) syncSubnetSNATBestEffort(isOpenWrt, enabled bool, subnetsCSV
 		logger.Warn("同步 Tailscale 子网回程 SNAT 规则表失败（非致命）: %v", err)
 	}
 }
+func (t *Tailscale) syncExitNodeNAT66BestEffort(isOpenWrt, enabled bool) {
+	if !isOpenWrt {
+		return
+	}
+	sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := SyncExitNodeNAT66(sCtx, ExitNodeNAT66Options{
+		Enabled: enabled, IsOpenWrt: isOpenWrt,
+	}); err != nil {
+		logger.Warn("同步 Tailscale 出口节点 IPv6 NAT66 伪装规则失败（非致命）: %v", err)
+	}
+}
 func (t *Tailscale) syncLANShieldBestEffort(isOpenWrt, advertiseLAN bool) {
 	sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -332,6 +345,7 @@ func (t *Tailscale) Stop() error {
 		rCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		_ = RemoveLANCoexistenceShield(rCtx, nil)
 		_ = SyncSubnetSNAT(rCtx, SubnetSNATOptions{Enabled: false, IsOpenWrt: t.OpenWrtCheck()})
+		_ = SyncExitNodeNAT66(rCtx, ExitNodeNAT66Options{Enabled: false, IsOpenWrt: t.OpenWrtCheck()})
 		_, _ = SyncTailscaleDropbearSSH(rCtx, DropbearSSHOptions{Enabled: false, IsOpenWrt: t.OpenWrtCheck()})
 		cancel()
 	}

@@ -19,23 +19,24 @@ import (
 )
 
 type TailscaleP2PTestHooks struct {
-	Controller       *tailscale.P2PAssistController
-	FW4Available     bool
-	UjailAvailable   bool
-	UjailApply       func(ctx context.Context, enable bool) (bool, error)
-	Now              func() time.Time
-	DefaultLANCIDR   string
-	LiveSubnets      string
-	RouteOutput      string
-	LeaseText        string
-	NeighText        string
-	MeshSync         func(ctx context.Context, subnetsCSV string, acceptRoutes bool) error
-	MeshSyncWithMode func(ctx context.Context, mode, subnetsCSV string, acceptRoutes, exitNode bool) error
-	MeshSyncFull     func(ctx context.Context, opts tailscale.SyncLiveMeshOptions, mode string) error
-	SNATSync         func(ctx context.Context, enabled bool, subnetsCSV string) error
-	DropbearSSHSync  func(ctx context.Context, enabled bool) error
-	DaemonRunning    func() bool
-	FallbackInterval time.Duration
+	Controller        *tailscale.P2PAssistController
+	FW4Available      bool
+	UjailAvailable    bool
+	UjailApply        func(ctx context.Context, enable bool) (bool, error)
+	Now               func() time.Time
+	DefaultLANCIDR    string
+	LiveSubnets       string
+	RouteOutput       string
+	LeaseText         string
+	NeighText         string
+	MeshSync          func(ctx context.Context, subnetsCSV string, acceptRoutes bool) error
+	MeshSyncWithMode  func(ctx context.Context, mode, subnetsCSV string, acceptRoutes, exitNode bool) error
+	MeshSyncFull      func(ctx context.Context, opts tailscale.SyncLiveMeshOptions, mode string) error
+	SNATSync          func(ctx context.Context, enabled bool, subnetsCSV string) error
+	ExitNodeNAT66Sync func(ctx context.Context, enabled bool) error
+	DropbearSSHSync   func(ctx context.Context, enabled bool) error
+	DaemonRunning     func() bool
+	FallbackInterval  time.Duration
 }
 
 type TailscaleUpgradeTestHooks struct {
@@ -237,8 +238,8 @@ func (s *Server) handleTailscaleMeshPut(r *http.Request, body struct {
 				}
 				appliedLive, applyMode = true, snap.ApplyMode
 			}
-			prevLiveSubnets, _ := resolveLiveModeTargets(prevRoleMode, prevSubnets, "")
-			nextLiveSubnets, _ := resolveLiveModeTargets(reqMode, subnetsCSV, "")
+			prevLiveSubnets, prevExitActive := resolveLiveModeTargets(prevRoleMode, prevSubnets, "")
+			nextLiveSubnets, nextExitActive := resolveLiveModeTargets(reqMode, subnetsCSV, prevRoleMode)
 			prevSNATActive := prevSNAT && prevLiveSubnets != ""
 			nextSNATActive := effectiveSNAT && nextLiveSubnets != ""
 			rollbackP2P := func() {
@@ -256,9 +257,17 @@ func (s *Server) handleTailscaleMeshPut(r *http.Request, body struct {
 				rollbackP2P()
 				return httpx.Internal("同步 OpenWrt 子网回程 SNAT 规则失败（已自动回滚）: " + err.Error())
 			}
+			if err := s.applyMeshExitNodeNAT66(ctx, nextExitActive); err != nil {
+				_ = s.applyMeshExitNodeNAT66(ctx, prevExitActive)
+				_ = s.applyMeshSubnetSNAT(ctx, prevSNATActive, prevLiveSubnets)
+				_ = s.applyMeshRuntimeRouting(ctx, prevRoleMode, prevSubnets, prevAcceptRoutes, prevSNAT)
+				rollbackP2P()
+				return httpx.Internal("同步 OpenWrt 出口节点 IPv6 NAT66 规则失败（已自动回滚）: " + err.Error())
+			}
 			prevUjail, nextUjail := prevP2P.EffectiveSandboxUjail(), normalizedP2P.EffectiveSandboxUjail()
 			if s.ujailAvailable() && (prevUjail != nextUjail || nextUjail) {
 				if uErr := s.applyTailscaleUjailSandbox(ctx, nextUjail); uErr != nil {
+					_ = s.applyMeshExitNodeNAT66(ctx, prevExitActive)
 					_ = s.applyMeshSubnetSNAT(ctx, prevSNATActive, prevLiveSubnets)
 					_ = s.applyMeshRuntimeRouting(ctx, prevRoleMode, prevSubnets, prevAcceptRoutes, prevSNAT)
 					rollbackP2P()
@@ -390,6 +399,22 @@ func (s *Server) applyMeshSubnetSNAT(ctx context.Context, enabled bool, subnetsC
 		Enabled:    enabled,
 		SubnetsCSV: subnetsCSV,
 		IsOpenWrt:  isOpenWrtSystem(),
+	})
+}
+
+func (s *Server) applyMeshExitNodeNAT66(ctx context.Context, enabled bool) error {
+	if hooks := s.opts.TailscaleP2PForTest; hooks != nil {
+		if hooks.ExitNodeNAT66Sync != nil {
+			return hooks.ExitNodeNAT66Sync(ctx, enabled)
+		}
+		return nil
+	}
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	return tailscale.SyncExitNodeNAT66(ctx, tailscale.ExitNodeNAT66Options{
+		Enabled:   enabled,
+		IsOpenWrt: isOpenWrtSystem(),
 	})
 }
 

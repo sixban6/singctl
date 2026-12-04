@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -652,5 +653,113 @@ func TestP2PFirewall_NFT_IPTables_And_Ujail(t *testing.T) {
 	}
 	if afterRB, _ := os.ReadFile(rbInit); string(afterRB) != origInit {
 		t.Fatal("rollback did not restore init script")
+	}
+}
+
+func TestRenderFW4DropIns_PostQuantumMLKEM768AndRetryHandshake(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	cfg := config.TailscaleP2PAssistConfig{
+		Enabled:          true,
+		JITWindowSec:     5,
+		PayloadFilter:    new(true),
+		DownstreamAssist: new(true),
+		ListenPort:       41641,
+	}
+	drop, err := tailscale.RenderFW4DropInsWithOptions(cfg, nil, "192.168.1.0/24", now, tailscale.FW4RenderOptions{LocalTailscaleRunning: false})
+	testkit.AssertNoErr(t, err)
+
+	requiredMatchers := []string{
+		"@th,64,48 0x5453f09f92ac",
+		"@th,64,32 0x04000000 udp length >= 40",
+		"@th,64,32 0x01000000 udp length 156",
+		"@th,64,32 0x01000000 udp length 1356",
+		"@th,64,32 0x01000080 udp length 156",
+		"@th,64,32 0x01000080 udp length 1356",
+		"@th,64,32 0x02000000 udp length 100",
+		"@th,64,32 0x02000000 udp length 1204",
+		"@th,64,32 0x02000080 udp length 100",
+		"@th,64,32 0x02000080 udp length 1204",
+		"@th,64,32 0x03000000 udp length 72",
+	}
+
+	chains := []struct {
+		name  string
+		rules []string
+	}{
+		{"singctl_ts_jit_guard", drop.JITGuardRules},
+		{"singctl_ts_lan_learn4", drop.LanLearn4Rules},
+		{"singctl_ts_lan_dnat4", drop.LanDNAT4Rules},
+		{"singctl_ts_lan_learn6", drop.LanLearn6Rules},
+		{"singctl_ts_lan_fwd", drop.LanFwdRules},
+	}
+	for _, ch := range chains {
+		joined := strings.Join(ch.rules, "\n")
+		for _, m := range requiredMatchers {
+			if !strings.Contains(joined, m) {
+				t.Errorf("chain %s missing required Layer 2 matcher %q\nrules:\n%s", ch.name, m, joined)
+			}
+		}
+		// Ensure handshake types 1/2/3 NEVER match open-ended lengths (would weaken Layer 2 filter against arbitrary payloads).
+		for _, r := range ch.rules {
+			for _, hsType := range []string{"0x01000000", "0x01000080", "0x02000000", "0x02000080", "0x03000000"} {
+				if strings.Contains(r, hsType) && (strings.Contains(r, ">=") || strings.Contains(r, "<=") || !strings.Contains(r, "udp length ")) {
+					t.Errorf("chain %s handshake rule %q must enforce exact udp length", ch.name, r)
+				}
+			}
+		}
+	}
+
+	// Verify default-deny drop tail in JIT guard and exact length discrimination for classical + ML-KEM-768 packets.
+	if len(drop.JITGuardRules) == 0 || drop.JITGuardRules[len(drop.JITGuardRules)-1] != "counter drop" {
+		t.Fatalf("JITGuardRules must end with default counter drop, got %v", drop.JITGuardRules)
+	}
+	matchesJIT := func(typeHex string, udpLen int) bool {
+		exact := "@th,64,32 " + typeHex + " udp length " + strconv.Itoa(udpLen) + " "
+		for _, r := range drop.JITGuardRules {
+			if strings.HasPrefix(r, exact) && strings.HasSuffix(r, "counter accept") {
+				return true
+			}
+		}
+		return false
+	}
+	for _, tc := range []struct {
+		typeHex string
+		udpLen  int
+		want    bool
+	}{
+		{"0x01000000", 156, true},
+		{"0x01000000", 1356, true},
+		{"0x01000080", 156, true},
+		{"0x01000080", 1356, true},
+		{"0x02000000", 100, true},
+		{"0x02000000", 1204, true},
+		{"0x02000080", 100, true},
+		{"0x02000080", 1204, true},
+		{"0x03000000", 72, true},
+		// Arbitrary / off-by-one lengths must be rejected.
+		{"0x01000000", 155, false},
+		{"0x01000000", 157, false},
+		{"0x01000000", 500, false},
+		{"0x01000000", 1355, false},
+		{"0x01000000", 1357, false},
+		{"0x02000000", 99, false},
+		{"0x02000000", 1203, false},
+		{"0x02000000", 1205, false},
+		{"0x01000001", 156, false},
+		{"0x02000001", 1204, false},
+	} {
+		if got := matchesJIT(tc.typeHex, tc.udpLen); got != tc.want {
+			t.Errorf("JIT matcher(%s, udpLen=%d) = %v, want %v", tc.typeHex, tc.udpLen, got, tc.want)
+		}
+	}
+
+	// Verify PayloadFilter=false disables @th matchers cleanly.
+	cfgNoPF := cfg
+	cfgNoPF.PayloadFilter = new(false)
+	dropNoPF, err := tailscale.RenderFW4DropIns(cfgNoPF, nil, "192.168.1.0/24", now)
+	testkit.AssertNoErr(t, err)
+	if strings.Contains(strings.Join(dropNoPF.JITGuardRules, "\n"), "@th,") {
+		t.Fatalf("PayloadFilter=false must not emit @th matchers: %v", dropNoPF.JITGuardRules)
 	}
 }

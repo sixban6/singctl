@@ -598,17 +598,20 @@ func evaluateOvernightPair(
 }
 
 type deviceSleepSummary struct {
-	status         string
-	sleepDate      string
-	sleepTime      string
-	wakeTime       string
-	estSleepHours  float64
-	bedtimeNextDay bool
-	avgSleepHours  float64
-	sampleNights   int
-	wakeApp        string
-	bedtimeApp     string
-	wakeSlots      map[string]int
+	status                 string
+	sleepDate              string
+	sleepTime              string
+	wakeTime               string
+	estSleepHours          float64
+	bedtimeNextDay         bool
+	avgSleepHours          float64
+	sampleNights           int
+	wakeApp                string
+	bedtimeApp             string
+	wakeSlots              map[string]int
+	personaCompletedNights int
+	personaMedWakeMin      int
+	personaMedBedOff       int
 }
 
 func isSleepNotApplicable(rep *DeviceProfileReport, digest *deviceHistDigest) bool {
@@ -722,6 +725,24 @@ func computeDeviceSleepProfile(
 		return math.Round((float64(sumMins)/(60.0*float64(len(nights))))*10) / 10
 	}
 	avgHours := avgSleepOf(completed)
+	var pNights, pMedWake, pMedBed int
+	if len(completed) > 0 {
+		pNights = len(completed)
+		allBeds := make([]int, pNights)
+		allWakes := make([]int, pNights)
+		for i, n := range completed {
+			allBeds[i] = n.bedOff
+			allWakes[i] = n.wakeOff
+		}
+		pMedBed = medianSignedInt(allBeds)
+		pMedWake = min(profileDayMinutes-1, max(0, medianSignedInt(allWakes)))
+	}
+	withPersona := func(s deviceSleepSummary) deviceSleepSummary {
+		s.personaCompletedNights = pNights
+		s.personaMedWakeMin = pMedWake
+		s.personaMedBedOff = pMedBed
+		return s
+	}
 
 	if rep.Range.isMultiDay() {
 		if len(completedInWindow) > 0 {
@@ -736,7 +757,7 @@ func computeDeviceSleepProfile(
 			medWake := medianSignedInt(wakes)
 			medBedClock := ((medBed % profileDayMinutes) + profileDayMinutes) % profileDayMinutes
 			lastNight := completedInWindow[len(completedInWindow)-1]
-			return deviceSleepSummary{
+			return withPersona(deviceSleepSummary{
 				status:         "completed",
 				sleepDate:      lastNight.wakeDate,
 				sleepTime:      clockHHMM[medBedClock],
@@ -748,24 +769,24 @@ func computeDeviceSleepProfile(
 				wakeApp:        lastNight.wakeApp,
 				bedtimeApp:     lastNight.bedtimeApp,
 				wakeSlots:      wakeSlots,
-			}
+			})
 		}
 		if latestPair.status == "pending" {
-			return deviceSleepSummary{
+			return withPersona(deviceSleepSummary{
 				status:         "pending",
 				sleepDate:      latestPair.wakeDate,
 				sleepTime:      latestPair.sleepTime,
 				bedtimeNextDay: latestPair.bedtimeNextDay,
 				bedtimeApp:     latestPair.bedtimeApp,
 				wakeSlots:      wakeSlots,
-			}
+			})
 		}
-		return deviceSleepSummary{status: "insufficient", wakeSlots: wakeSlots}
+		return withPersona(deviceSleepSummary{status: "insufficient", wakeSlots: wakeSlots})
 	}
 
 	if rep.Range == ProfileRangeYesterday {
 		if yesterdayPair.status == "completed" {
-			return deviceSleepSummary{
+			return withPersona(deviceSleepSummary{
 				status:         "completed",
 				sleepDate:      yesterdayPair.wakeDate,
 				sleepTime:      yesterdayPair.sleepTime,
@@ -777,20 +798,20 @@ func computeDeviceSleepProfile(
 				wakeApp:        yesterdayPair.wakeApp,
 				bedtimeApp:     yesterdayPair.bedtimeApp,
 				wakeSlots:      wakeSlots,
-			}
+			})
 		}
-		return deviceSleepSummary{
+		return withPersona(deviceSleepSummary{
 			status:        "insufficient",
 			avgSleepHours: avgHours,
 			sampleNights:  len(completed),
 			wakeSlots:     wakeSlots,
-		}
+		})
 	}
 
 	// today / 24h 模式聚焦最近一个跨夜 (Yesterday -> Today)
 	switch latestPair.status {
 	case "completed":
-		return deviceSleepSummary{
+		return withPersona(deviceSleepSummary{
 			status:         "completed",
 			sleepDate:      latestPair.wakeDate,
 			sleepTime:      latestPair.sleepTime,
@@ -802,9 +823,9 @@ func computeDeviceSleepProfile(
 			wakeApp:        latestPair.wakeApp,
 			bedtimeApp:     latestPair.bedtimeApp,
 			wakeSlots:      wakeSlots,
-		}
+		})
 	case "pending":
-		return deviceSleepSummary{
+		return withPersona(deviceSleepSummary{
 			status:         "pending",
 			sleepDate:      latestPair.wakeDate,
 			sleepTime:      latestPair.sleepTime,
@@ -813,13 +834,13 @@ func computeDeviceSleepProfile(
 			sampleNights:   len(completed),
 			bedtimeApp:     latestPair.bedtimeApp,
 			wakeSlots:      wakeSlots,
-		}
+		})
 	default:
-		return deviceSleepSummary{
+		return withPersona(deviceSleepSummary{
 			status:        "insufficient",
 			avgSleepHours: avgHours,
 			sampleNights:  len(completed),
 			wakeSlots:     wakeSlots,
-		}
+		})
 	}
 }

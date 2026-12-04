@@ -402,11 +402,11 @@ func computeBehavioralInsights(
 
 	// 3. 生物钟、睡眠推算与工作日 vs 周末分析
 	digest := env.lookupDeviceHistDigest(ip, mac)
-	computeCircadianAndDrift(rep, env, devProf, digest, ip, mac)
+	sleepRes := computeCircadianAndDrift(rep, env, devProf, digest, ip, mac)
 
 	// 4. 六维雷达、综合侧写代号、人格深度侧写与 12 项事实级网络遥测指标
 	computeRadarAndCodename(rep)
-	computeDeepPersonaProfile(rep, digest)
+	computeDeepPersonaProfile(rep, env, devProf, digest, sleepRes)
 	computeDeviceFactualMetrics(rep, env, digest, ip, mac)
 }
 
@@ -424,7 +424,7 @@ func cosineSim24(a, b [24]int) float64 {
 	return dot / (math.Sqrt(na) * math.Sqrt(nb))
 }
 
-func computeCircadianAndDrift(rep *DeviceProfileReport, env *profileBuildEnv, devProf *persistedDeviceProfile, digest *deviceHistDigest, ip, mac string) {
+func computeCircadianAndDrift(rep *DeviceProfileReport, env *profileBuildEnv, devProf *persistedDeviceProfile, digest *deviceHistDigest, ip, mac string) deviceSleepSummary {
 	nightMin := 0
 	for _, h := range rep.HourlyTimeline {
 		if h.Hour >= 1 && h.Hour <= 5 {
@@ -644,6 +644,7 @@ func computeCircadianAndDrift(rep *DeviceProfileReport, env *profileBuildEnv, de
 		}
 	}
 	rep.BaselineDrift = drift
+	return sleepRes
 }
 
 func computeRadarAndCodename(rep *DeviceProfileReport) {

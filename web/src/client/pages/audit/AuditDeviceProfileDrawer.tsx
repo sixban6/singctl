@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft, ChevronRight, Download, Filter, HardDrive, Laptop,
   Network, Pencil, RefreshCw, Trash2,
@@ -31,6 +31,7 @@ type ProfileTabKey = 'overview' | 'psyche' | 'timeline' | 'apps' | 'shadow';
 export const AuditDeviceProfileDrawer: React.FC<{
   device: AuditDeviceSummary | null;
   devicesList?: AuditDeviceSummary[];
+  initialRange?: AuditDeviceProfileRange;
   onSelectProfileDevice?: (device: AuditDeviceSummary) => void;
   onClose: () => void;
   onFilterByDevice: (device: AuditSelectedDevice) => void;
@@ -49,13 +50,17 @@ export const AuditDeviceProfileDrawer: React.FC<{
   onUnbindPersonDevice?: (deviceIp: string, associatedIps?: string[]) => Promise<void>;
   refreshSignal?: number;
 }> = ({
-  device, devicesList = [], onSelectProfileDevice, onClose, onFilterByDevice, onFilterByApp,
+  device, devicesList = [], initialRange, onSelectProfileDevice, onClose, onFilterByDevice, onFilterByApp,
   onRenameDevice, isAuditOnlyMode = false, routingReport = null, onUpsertRouteRule, onBlockBatchItems,
   onThrottleTarget, onClassifyDomain, onProfileMutated, onSplitMergedPeer,
   personBusy = false, onLinkPersonDevices, onUnbindPersonDevice, refreshSignal = 0,
 }) => {
   const { success, error, toast } = useToast();
-  const [range, setRange] = useState<AuditDeviceProfileRange>('24h');
+  const [range, setRange] = useState<AuditDeviceProfileRange>(initialRange || '24h');
+  const prevOpenRef = useRef(false);
+  const isOpen = Boolean(device?.deviceIp);
+  const effectiveRange: AuditDeviceProfileRange =
+    isOpen && !prevOpenRef.current && initialRange ? initialRange : range;
   const [activeTab, setActiveTab] = useState<ProfileTabKey>('overview');
   const [profile, setProfile] = useState<AuditDeviceProfile | null>(null);
   const [loading, setLoading] = useState(false);
@@ -86,6 +91,13 @@ export const AuditDeviceProfileDrawer: React.FC<{
   }, []);
 
   useEffect(() => {
+    if (isOpen && !prevOpenRef.current && initialRange && initialRange !== range) {
+      setRange(initialRange);
+    }
+    prevOpenRef.current = isOpen;
+  }, [isOpen, initialRange, range]);
+
+  useEffect(() => {
     if (!device?.deviceIp) {
       setProfile(null); setErrorMsg(null); setAiSummary(null); setAiError(null);
       setSelectedHour(null); setExpandedAppName(null);
@@ -93,9 +105,9 @@ export const AuditDeviceProfileDrawer: React.FC<{
     }
     setAiSummary(null); setAiError(null); setSelectedHour(null); setExpandedAppName(null);
     const ac = new AbortController();
-    void loadProfile(device.deviceIp, range, ac.signal, refreshSignal > 0);
+    void loadProfile(device.deviceIp, effectiveRange, ac.signal, refreshSignal > 0);
     return () => ac.abort();
-  }, [device?.deviceIp, range, refreshSignal, loadProfile]);
+  }, [device?.deviceIp, effectiveRange, refreshSignal, loadProfile]);
 
   useEffect(() => {
     if (!device?.deviceIp) return;
@@ -106,11 +118,11 @@ export const AuditDeviceProfileDrawer: React.FC<{
         lastDay = curDay;
         invalidateDeviceProfileCache();
         setSelectedHour(null);
-        void loadProfile(device.deviceIp, range, undefined, true);
+        void loadProfile(device.deviceIp, effectiveRange, undefined, true);
       }
     }, 30_000);
     return () => window.clearInterval(timer);
-  }, [device?.deviceIp, range, loadProfile]);
+  }, [device?.deviceIp, effectiveRange, loadProfile]);
 
   const currentIdx = useMemo(() => {
     if (!device?.deviceIp || !devicesList.length) return -1;
@@ -139,7 +151,7 @@ export const AuditDeviceProfileDrawer: React.FC<{
   const triggerAI = async (force = false) => {
     if (!device?.deviceIp) return;
     setAiLoading(true); setAiError(null);
-    try { setAiSummary(await auditApi.summarizeAuditDeviceProfile(device.deviceIp, range, force)); }
+    try { setAiSummary(await auditApi.summarizeAuditDeviceProfile(device.deviceIp, effectiveRange, force)); }
     catch (err) { setAiError((err as Error)?.message || 'AI 侧写请求失败'); }
     finally { setAiLoading(false); }
   };
@@ -172,7 +184,7 @@ export const AuditDeviceProfileDrawer: React.FC<{
           note: `画像治理: ${app.appName}`, closeConnections: true,
         });
       }
-      void loadProfile(device.deviceIp, range, undefined, true);
+      void loadProfile(device.deviceIp, effectiveRange, undefined, true);
     } finally { setGovBusy(false); }
   };
 
@@ -188,7 +200,7 @@ export const AuditDeviceProfileDrawer: React.FC<{
     try {
       if (await onBlockBatchItems(items)) {
         invalidateDeviceProfileCache(device.deviceIp);
-        void loadProfile(device.deviceIp, range, undefined, true);
+        void loadProfile(device.deviceIp, effectiveRange, undefined, true);
         onProfileMutated?.();
       }
     } finally { setGovBusy(false); }
@@ -209,7 +221,7 @@ export const AuditDeviceProfileDrawer: React.FC<{
         closeConnections: true,
       });
       invalidateDeviceProfileCache(device.deviceIp);
-      void loadProfile(device.deviceIp, range, undefined, true);
+      void loadProfile(device.deviceIp, effectiveRange, undefined, true);
       onProfileMutated?.();
     } finally { setGovBusy(false); }
   };
@@ -220,7 +232,7 @@ export const AuditDeviceProfileDrawer: React.FC<{
     try {
       if (await onBlockBatchItems([{ target, sourceIp: device.deviceIp !== '127.0.0.1' ? device.deviceIp : '', reason }])) {
         invalidateDeviceProfileCache(device.deviceIp);
-        void loadProfile(device.deviceIp, range, undefined, true);
+        void loadProfile(device.deviceIp, effectiveRange, undefined, true);
         onProfileMutated?.();
       }
     } finally { setGovBusy(false); }
@@ -257,7 +269,7 @@ export const AuditDeviceProfileDrawer: React.FC<{
       invalidateDeviceProfileCache(device.deviceIp);
       setClearConfirmOpen(false);
       success(res.message || '已清除设备画像历史');
-      void loadProfile(device.deviceIp, range, undefined, true);
+      void loadProfile(device.deviceIp, effectiveRange, undefined, true);
       onProfileMutated?.();
     } catch (err) { error((err as Error)?.message || '清除失败'); }
     finally { setClearing(false); }
@@ -303,7 +315,7 @@ export const AuditDeviceProfileDrawer: React.FC<{
                 </button>
               </div>
             )}
-            <SegmentedTabs<AuditDeviceProfileRange> value={range} onChange={setRange}
+            <SegmentedTabs<AuditDeviceProfileRange> value={effectiveRange} onChange={setRange}
               className="flex-1 sm:flex-initial min-w-0"
               items={[
                 { key: 'today', label: '今日' },
@@ -311,7 +323,7 @@ export const AuditDeviceProfileDrawer: React.FC<{
                 { key: '24h', label: '24h' },
                 { key: '14d', label: '14天' },
               ]} />
-            <Button size="xs" variant="secondary" loading={loading} icon={<RefreshCw className="w-3 h-3" />} onClick={() => void loadProfile(device.deviceIp, range, undefined, true)} title="刷新设备画像" className="shrink-0">
+            <Button size="xs" variant="secondary" loading={loading} icon={<RefreshCw className="w-3 h-3" />} onClick={() => void loadProfile(device.deviceIp, effectiveRange, undefined, true)} title="刷新设备画像" className="shrink-0">
               <span className="hidden sm:inline">刷新</span>
             </Button>
           </div>
@@ -344,7 +356,7 @@ export const AuditDeviceProfileDrawer: React.FC<{
         ) : undefined}>
 
         {loading && !profile && <CardSkeleton rows={5} />}
-        {errorMsg && <ErrorRetryBanner error={errorMsg} label="画像加载失败" onRetry={device ? () => void loadProfile(device.deviceIp, range, undefined, true) : undefined} />}
+        {errorMsg && <ErrorRetryBanner error={errorMsg} label="画像加载失败" onRetry={device ? () => void loadProfile(device.deviceIp, effectiveRange, undefined, true) : undefined} />}
 
         {profile && (
           <div className="space-y-4">

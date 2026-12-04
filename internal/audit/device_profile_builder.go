@@ -365,49 +365,88 @@ func profileMatchesDevice(itemIP, itemMAC string, assocIPs []string, wantIP, wan
 	return wantIP != "" && slices.Contains(assocIPs, wantIP)
 }
 
-func findByIPOrMAC[V comparable](m map[string]V, ip, mac string, getIP, getMAC func(V) string) V {
+func comparePersistedProfile(a, b *persistedDeviceProfile) int {
+	return cmp.Or(
+		cmp.Compare(a.UpdatedUnix, b.UpdatedUnix),
+		cmp.Compare(a.EpochMinute, b.EpochMinute),
+		cmp.Compare(len(a.Apps), len(b.Apps)),
+		cmp.Compare(a.ProxyBytes+a.DirectBytes, b.ProxyBytes+b.DirectBytes),
+	)
+}
+
+func compareDailyRollup(a, b *dailyDeviceRollup) int {
+	return cmp.Or(
+		cmp.Compare(a.FgMins, b.FgMins),
+		cmp.Compare(a.LastFgMinute, b.LastFgMinute),
+		cmp.Compare(a.UploadBytes+a.DownloadBytes, b.UploadBytes+b.DownloadBytes),
+		cmp.Compare(len(a.Apps), len(b.Apps)),
+	)
+}
+
+func findByIPOrMAC[V comparable](m map[string]V, ip, mac string, getIP, getMAC func(V) string, cmpBetter func(a, b V) int) V {
 	var zero V
 	if len(m) == 0 {
 		return zero
 	}
-	if mac != "" {
-		if v := m["mac:"+strings.ToLower(strings.TrimSpace(mac))]; v != zero {
+	macNorm := strings.ToLower(strings.TrimSpace(mac))
+	if macNorm != "" {
+		if v := m["mac:"+macNorm]; v != zero {
 			return v
 		}
 	}
 	if v := m[ip]; v != zero {
 		return v
 	}
-	for _, v := range m {
-		if v != zero && (getIP(v) == ip || (mac != "" && strings.EqualFold(getMAC(v), mac))) {
-			return v
+	var best V
+	var bestKey string
+	var bestMACMatch, found bool
+	for k, v := range m {
+		if v == zero {
+			continue
+		}
+		macMatch := macNorm != "" && strings.EqualFold(getMAC(v), macNorm)
+		if !macMatch && getIP(v) != ip {
+			continue
+		}
+		if !found || (macMatch && !bestMACMatch) || (macMatch == bestMACMatch && (cmpBetter(v, best) > 0 || (cmpBetter(v, best) == 0 && k < bestKey))) {
+			best, bestKey, bestMACMatch, found = v, k, macMatch, true
 		}
 	}
-	return zero
+	return best
 }
 
 func findPersistedDeviceProfile(profiles map[string]*persistedDeviceProfile, ip, mac string) *persistedDeviceProfile {
-	if p := findByIPOrMAC(profiles, ip, mac, func(p *persistedDeviceProfile) string { return p.DeviceIP }, func(p *persistedDeviceProfile) string { return p.DeviceMAC }); p != nil {
+	if p := findByIPOrMAC(profiles, ip, mac, func(p *persistedDeviceProfile) string { return p.DeviceIP }, func(p *persistedDeviceProfile) string { return p.DeviceMAC }, comparePersistedProfile); p != nil {
 		return p
 	}
-	for _, p := range profiles {
-		if p != nil && slices.Contains(p.AssociatedIPs, ip) {
-			return p
+	var best *persistedDeviceProfile
+	var bestKey string
+	for k, p := range profiles {
+		if p == nil || !slices.Contains(p.AssociatedIPs, ip) {
+			continue
+		}
+		if best == nil || comparePersistedProfile(p, best) > 0 || (comparePersistedProfile(p, best) == 0 && k < bestKey) {
+			best, bestKey = p, k
 		}
 	}
-	return nil
+	return best
 }
 
 func findDailyDeviceRollup(devices map[string]*dailyDeviceRollup, ip, mac string) *dailyDeviceRollup {
-	if d := findByIPOrMAC(devices, ip, mac, func(d *dailyDeviceRollup) string { return d.DeviceIP }, func(d *dailyDeviceRollup) string { return d.DeviceMAC }); d != nil {
+	if d := findByIPOrMAC(devices, ip, mac, func(d *dailyDeviceRollup) string { return d.DeviceIP }, func(d *dailyDeviceRollup) string { return d.DeviceMAC }, compareDailyRollup); d != nil {
 		return d
 	}
-	for _, d := range devices {
-		if d != nil && slices.Contains(d.AssociatedIPs, ip) {
-			return d
+	var best *dailyDeviceRollup
+	var bestKey string
+	for k, d := range devices {
+		if d == nil || !slices.Contains(d.AssociatedIPs, ip) {
+			continue
+		}
+		if best == nil || compareDailyRollup(d, best) > 0 || (compareDailyRollup(d, best) == 0 && k < bestKey) {
+			best, bestKey = d, k
 		}
 	}
-	return nil
+	return best
 }
 
 func resolveProfileDeviceIdentity(cfg *config.Config, state *persistedAuditState, hist *persistedProfileHistory, devDir map[string]lanDeviceInfo, ip string) (string, string, string) {
@@ -420,8 +459,14 @@ func resolveProfileDeviceIdentity(cfg *config.Config, state *persistedAuditState
 			rawName, mac = cmp.Or(rawName, dp.DeviceName), cmp.Or(mac, strings.ToLower(strings.TrimSpace(dp.DeviceMAC)))
 		}
 	}
-	if (rawName == "" || mac == "") && hist != nil {
-		for _, snap := range hist.Days {
+	if (rawName == "" || mac == "") && hist != nil && len(hist.Days) > 0 {
+		dayKeys := make([]string, 0, len(hist.Days))
+		for dStr := range hist.Days {
+			dayKeys = append(dayKeys, dStr)
+		}
+		slices.SortFunc(dayKeys, func(a, b string) int { return cmp.Compare(b, a) })
+		for _, dStr := range dayKeys {
+			snap := hist.Days[dStr]
 			if snap == nil {
 				continue
 			}

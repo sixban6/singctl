@@ -169,6 +169,7 @@ func collectCandidateDeviceIPs(state *persistedAuditState, hist *persistedProfil
 			}
 		}
 	}
+	slices.Sort(ips)
 	return ips
 }
 
@@ -418,7 +419,7 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 		var bestIP, bestName string
 		var bestB int64 = -1
 		for ip, b := range u.devBytes {
-			if b > bestB {
+			if b > bestB || (b == bestB && ip < bestIP) {
 				bestB, bestIP, bestName = b, ip, u.devNames[ip]
 			}
 		}

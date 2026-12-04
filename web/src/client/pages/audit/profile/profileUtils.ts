@@ -241,14 +241,19 @@ export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditD
   }
   if (prof.deepPersona) {
     const dp = prof.deepPersona;
-    const ageDisplay = dp.ageBracket?.estimatedAge && dp.ageBracket.estimatedAge > 0
-      ? `${dp.ageBracket.estimatedAge} 岁`
-      : (dp.ageBracket?.label || '—');
+    const isInsufficient = dp.dataQuality === 'insufficient';
+    const genderDisplay = isInsufficient ? '待判定' : (dp.gender?.label || '—');
+    const ageDisplay = isInsufficient
+      ? '待判定'
+      : (dp.ageBracket?.estimatedAge && dp.ageBracket.estimatedAge > 0
+        ? `${dp.ageBracket.estimatedAge} 岁`
+        : (dp.ageBracket?.label || '—'));
+    const occDisplay = isInsufficient ? '待判定' : (dp.occupation?.label || '—');
     lines.push(
       '',
       '## 人格侧写',
       `- **综合置信度**：${dp.confidenceOverall ?? 0}%${dp.historicalDaysUsed ? `（已融合近 ${dp.historicalDaysUsed} 天历史基线，等效 ${dp.effectiveMinutes ?? prof.totalForegroundMinutes} 分钟）` : ''}`,
-      `- **性别 / 年龄 / 职业**：${dp.gender?.label || '—'} · ${ageDisplay} · ${dp.occupation?.label || '—'}`,
+      `- **性别 / 年龄 / 职业**：${genderDisplay} · ${ageDisplay} · ${occDisplay}`,
       `- **人格倾向**：${dp.personality?.mbtiTendency || '—'}`,
     );
     if (dp.keyTakeaways?.length) {
