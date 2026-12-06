@@ -78,6 +78,10 @@ export interface AuditDeviceCircadianProfile {
   postMidnightMinutes?: number;
   lateNightStreakDays?: number;
   middayRest?: AuditDeviceMiddayRest;
+  lastInteractionTime?: string;
+  lastInteractionApp?: string;
+  lastInteractionDate?: string;
+  lastInteractionUnix?: number;
   wakeApp?: string;
   bedtimeApp?: string;
   regularityScore: number;
@@ -216,6 +220,8 @@ export interface AuditProfileTraitInference {
   label: string;
   subLabel?: string;
   estimatedAge?: number;
+  ageMin?: number;
+  ageMax?: number;
   confidence: number;
   evidence?: string[];
   candidates?: AuditProfileCandidate[];

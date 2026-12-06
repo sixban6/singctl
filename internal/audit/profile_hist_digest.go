@@ -17,6 +17,16 @@ type deviceHistDigest struct {
 	weekdayAvg         int
 	weekendAvg         int
 	weekendShiftPct    float64
+	wdDays             int
+	weDays             int
+	wdMins             int
+	weMins             int
+	wdAwayObsDays      int
+	wdAwayHits         int
+	middayObsDays      int
+	middayNapDays      int
+	histSessions       int
+	histSessionFg      int
 	pastNightTotal     int
 	pastLateNightTotal int // 01:00..04:59 深夜熬夜累计分钟（不含 05:00 早起时段）
 	todayRollup        *dailyDeviceRollup
@@ -26,6 +36,7 @@ type deviceHistDigest struct {
 	histProxyBytes     int64
 	histDirectBytes    int64
 	histApps           []histAppAgg
+	histTargets        []string
 }
 
 type profileHistDigest struct {
@@ -88,6 +99,7 @@ func (c *Collector) ensureHistDigestLocked(hist *persistedProfileHistory, todayS
 		weCnt       int
 		vectors     [][24]int
 		appMap      map[string]*histAppAgg
+		targetSet   map[string]struct{}
 		ips         []string
 	}
 	dayKeys := make([]string, 0, len(hist.Days))
@@ -158,6 +170,19 @@ func (c *Collector) ensureHistDigestLocked(hist *persistedProfileHistory, todayS
 					acc.wdCnt++
 				}
 			}
+			wdAwayObs, wdAwayHit, napObs, napHit := rollupDayBehavioralFlags(dr, hasWD && !isWeekend)
+			if wdAwayObs {
+				acc.digest.wdAwayObsDays++
+				if wdAwayHit {
+					acc.digest.wdAwayHits++
+				}
+			}
+			if napObs {
+				acc.digest.middayObsDays++
+				if napHit {
+					acc.digest.middayNapDays++
+				}
+			}
 			var vec [24]int
 			for h := range 24 {
 				vec[h] = int(dr.HourlyActiveMins[h])
@@ -178,6 +203,20 @@ func (c *Collector) ensureHistDigestLocked(hist *persistedProfileHistory, todayS
 						acc.digest.historicalApps = make(map[string]bool, len(dr.Apps))
 					}
 					acc.digest.historicalApps[appName] = true
+					if !appRoll.IsInfra {
+						for _, st := range appRoll.SampleTargets {
+							if sLow := strings.ToLower(strings.TrimSpace(st)); sLow != "" {
+								if acc.targetSet == nil {
+									acc.targetSet = make(map[string]struct{}, 16)
+								}
+								acc.targetSet[sLow] = struct{}{}
+							}
+						}
+						if appRoll.Sessions > 0 && appRoll.FgMins > 0 {
+							acc.digest.histSessions += appRoll.Sessions
+							acc.digest.histSessionFg += appRoll.FgMins
+						}
+					}
 					if !appRoll.IsInfra && appRoll.AppName != "" && appRoll.AppName != defaultUnclassifiedWebsiteApp {
 						if acc.appMap == nil {
 							acc.appMap = make(map[string]*histAppAgg, len(dr.Apps))
@@ -246,6 +285,8 @@ func (c *Collector) ensureHistDigestLocked(hist *persistedProfileHistory, todayS
 				d.regularityScore = int(math.Round(max(20.0, min(98.0, (simSum/float64(pairs))*100))))
 			}
 		}
+		d.wdDays, d.weDays = acc.wdCnt, acc.weCnt
+		d.wdMins, d.weMins = acc.wdMins, acc.weMins
 		if acc.wdCnt > 0 {
 			d.weekdayAvg = acc.wdMins / acc.wdCnt
 		}
@@ -254,6 +295,9 @@ func (c *Collector) ensureHistDigestLocked(hist *persistedProfileHistory, todayS
 		}
 		if d.weekdayAvg > 0 && acc.weCnt > 0 {
 			d.weekendShiftPct = math.Round((float64(d.weekendAvg-d.weekdayAvg)/float64(d.weekdayAvg))*1000) / 10
+		}
+		if len(acc.targetSet) > 0 {
+			d.histTargets = sortedCappedTargets(acc.targetSet, 96)
 		}
 		if len(acc.appMap) > 0 {
 			d.histApps = make([]histAppAgg, 0, len(acc.appMap))

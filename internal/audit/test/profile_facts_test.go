@@ -345,3 +345,201 @@ func TestProfileFacts_All12MetricsAndBoundaries(t *testing.T) {
 		chk(t, ovYest.Presence != nil && ovYest.Presence.AwayCount == 0 && ovYest.Presence.AtHomeCount == 1 && len(ovYest.Presence.PortableDevices) == 1 && ovYest.Presence.PortableDevices[0].Status == "returned", "yesterday presence reflects historical returned", ovYest.Presence)
 	})
 }
+
+func TestProfileFacts_LastInteraction(t *testing.T) {
+	t.Parallel()
+	tz := time.FixedZone("CST", 8*3600)
+	dayT := time.Date(2026, 11, 29, 0, 0, 0, 0, tz)
+	dayT1 := time.Date(2026, 11, 30, 0, 0, 0, 0, tz)
+
+	newCol := func(t *testing.T, leases string, initNow time.Time) (*audit.Collector, func(time.Time), func([]mockConn), string) {
+		t.Helper()
+		nowFn, setNow, _ := newTestClock(initNow)
+		srv, setConns, _ := newMockClashServer(t, "")
+		c, dir := newTestCollector(t, &config.Config{}, []string{srv.URL}, "")
+		histPath := filepath.Join(dir, "hist.json")
+		c.SetProfileHistoryPathForTest(histPath, 256<<10)
+		c.SetNowFuncForTest(nowFn)
+		leasePath := filepath.Join(dir, "dhcp.leases")
+		testkit.WriteFile0600(t, leasePath, []byte(leases))
+		c.SetLeaseFilesForTest([]string{leasePath}, filepath.Join(dir, "no-arp"), filepath.Join(dir, "no-hosts"))
+		return c, setNow, setConns, histPath
+	}
+
+	makeQM := func(slotVals map[int]int) string {
+		buf := make([]byte, 96)
+		for i := range buf {
+			buf[i] = '0'
+		}
+		const hex = "0123456789abcdef"
+		for s, v := range slotVals {
+			if s >= 0 && s < 96 && v > 0 {
+				buf[s] = hex[min(15, v)]
+			}
+		}
+		return string(buf)
+	}
+
+	t.Run("today_separates_bedtime_from_latest_and_ignores_infra", func(t *testing.T) {
+		t.Parallel()
+		c, setNow, setConns, histPath := newCol(t,
+			"1890000000 00:03:93:ee:01:01 192.168.1.181 iPhone-Latest *\n",
+			dayT1.Add(20*time.Hour+45*time.Minute),
+		)
+
+		// 昨夜 23:30-23:44 刷 B站，入睡约 23:45
+		qmT := makeQM(map[int]int{94: 15})
+		seedDays := map[string]any{
+			dayT.Format("2006-01-02"): map[string]any{
+				"date": dayT.Format("2006-01-02"),
+				"devices": map[string]any{
+					"mac:00:03:93:ee:01:01": map[string]any{
+						"ip": "192.168.1.181", "mac": "00:03:93:ee:01:01", "name": "iPhone-Latest", "role": "mobile",
+						"fg": 15, "qm": qmT, "oq": makeOQMask(94, 95),
+						"lf": 23*60 + 45, "la": "哔哩哔哩",
+						"hm":   [24]int{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 15},
+						"apps": map[string]any{"哔哩哔哩": map[string]any{"n": "哔哩哔哩", "c": "video", "fg": 15}},
+					},
+				},
+			},
+		}
+		raw, _ := json.Marshal(map[string]any{"schemaVersion": 1, "updatedUnix": dayT.Add(23*time.Hour + 50*time.Minute).Unix(), "days": seedDays})
+		testkit.WriteFile0600(t, histPath, raw)
+		c.SetProfileHistoryPathForTest(histPath, 256<<10)
+
+		// 今晨 07:30-07:33 唤醒，满足完整跨夜睡眠；随后 20:32 活跃微信；20:40 仅产生 infra 背景流
+		for _, m := range []int{7*60 + 30, 7*60 + 31, 7*60 + 32, 7*60 + 33} {
+			emitRawTrafficMin(t, setNow, setConns, c, dayT1, m, "192.168.1.181", "www.bilibili.com", 40*1024, 300*1024)
+		}
+		emitRawTrafficMin(t, setNow, setConns, c, dayT1, 20*60+32, "192.168.1.181", "weixin.qq.com", 32*1024, 64*1024)
+		emitRawTrafficMin(t, setNow, setConns, c, dayT1, 20*60+40, "192.168.1.181", "gateway.icloud.com", 32*1024, 64*1024)
+		emitRawTrafficMin(t, setNow, setConns, c, dayT1, 20*60+42, "192.168.1.181", "wx.qq.com", 100, 200) // 未达前台门控
+
+		setNow(dayT1.Add(20*time.Hour + 45*time.Minute))
+		setConns(nil)
+		chk(t, c.SampleActiveConnections(t.Context()), "clear live")
+
+		p := c.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.181", audit.ProfileRangeToday)
+		chk(t, p.Circadian.SleepStatus == "completed", "expected completed sleep", p.Circadian)
+		chk(t, p.Circadian.SleepTime != "" && p.Circadian.SleepTime != "20:32", "bedtime stays last night", p.Circadian.SleepTime)
+		chk(t, p.Circadian.LastInteractionTime == "20:32", "lastInteractionTime must be 20:32, got", p.Circadian.LastInteractionTime)
+		chk(t, p.Circadian.LastInteractionDate == dayT1.Format("2006-01-02"), "lastInteractionDate today", p.Circadian.LastInteractionDate)
+		chk(t, p.Circadian.LastInteractionApp != "" && !strings.Contains(strings.ToLower(p.Circadian.LastInteractionApp), "icloud"), "lastInteractionApp non-infra", p.Circadian.LastInteractionApp)
+		loUnix := dayT1.Add(20*time.Hour + 32*time.Minute).Unix()
+		chk(t, p.Circadian.LastInteractionUnix >= loUnix && p.Circadian.LastInteractionUnix < loUnix+60, "lastInteractionUnix within 20:32 minute", p.Circadian.LastInteractionUnix)
+	})
+
+	t.Run("yesterday_strictly_isolated_from_today", func(t *testing.T) {
+		t.Parallel()
+		c, setNow, setConns, histPath := newCol(t,
+			"1890000000 00:03:93:ee:02:01 192.168.1.182 iPhone-Yest *\n",
+			dayT1.Add(21*time.Hour),
+		)
+		seedDays := map[string]any{
+			dayT.Format("2006-01-02"): map[string]any{
+				"date": dayT.Format("2006-01-02"),
+				"devices": map[string]any{
+					"mac:00:03:93:ee:02:01": map[string]any{
+						"ip": "192.168.1.182", "mac": "00:03:93:ee:02:01", "name": "iPhone-Yest", "role": "mobile",
+						"fg": 25, "qm": makeQM(map[int]int{92: 10}), "lf": 23*60 + 15, "la": "抖音",
+						"hm":   [24]int{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 25},
+						"apps": map[string]any{"抖音": map[string]any{"n": "抖音", "c": "video", "fg": 25}},
+					},
+				},
+			},
+		}
+		raw, _ := json.Marshal(map[string]any{"schemaVersion": 1, "updatedUnix": dayT.Add(23*time.Hour + 20*time.Minute).Unix(), "days": seedDays})
+		testkit.WriteFile0600(t, histPath, raw)
+		c.SetProfileHistoryPathForTest(histPath, 256<<10)
+
+		// 今天 20:32 也有活跃，不能泄漏进昨日视图
+		emitRawTrafficMin(t, setNow, setConns, c, dayT1, 20*60+32, "192.168.1.182", "www.bilibili.com", 40*1024, 300*1024)
+		setNow(dayT1.Add(21 * time.Hour))
+
+		pY := c.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.182", audit.ProfileRangeYesterday)
+		chk(t, pY.Circadian.LastInteractionTime == "23:14" || pY.Circadian.LastInteractionTime == "23:15", "yesterday lastInteractionTime", pY.Circadian.LastInteractionTime)
+		chk(t, pY.Circadian.LastInteractionDate == dayT.Format("2006-01-02"), "yesterday lastInteractionDate", pY.Circadian.LastInteractionDate)
+		chk(t, pY.Circadian.LastInteractionApp == "抖音", "yesterday lastInteractionApp", pY.Circadian.LastInteractionApp)
+	})
+
+	t.Run("today_falls_back_to_latest_history_when_no_fg_today", func(t *testing.T) {
+		t.Parallel()
+		c, _, _, histPath := newCol(t,
+			"1890000000 00:03:93:ee:03:01 192.168.1.183 iPhone-Fallback *\n",
+			dayT1.Add(6*time.Hour),
+		)
+		seedDays := map[string]any{
+			dayT.Format("2006-01-02"): map[string]any{
+				"date": dayT.Format("2006-01-02"),
+				"devices": map[string]any{
+					"mac:00:03:93:ee:03:01": map[string]any{
+						"ip": "192.168.1.183", "mac": "00:03:93:ee:03:01", "name": "iPhone-Fallback", "role": "mobile",
+						"fg": 18, "qm": makeQM(map[int]int{92: 10}), "lf": 23*60 + 11, "la": "小红书",
+						"hm":   [24]int{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 18},
+						"apps": map[string]any{"小红书": map[string]any{"n": "小红书", "c": "social", "fg": 18}},
+					},
+				},
+			},
+		}
+		raw, _ := json.Marshal(map[string]any{"schemaVersion": 1, "updatedUnix": dayT.Add(23*time.Hour + 20*time.Minute).Unix(), "days": seedDays})
+		testkit.WriteFile0600(t, histPath, raw)
+		c.SetProfileHistoryPathForTest(histPath, 256<<10)
+
+		p := c.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.183", audit.ProfileRangeToday)
+		chk(t, p.Circadian.LastInteractionDate == dayT.Format("2006-01-02"), "fallback to yesterday date", p.Circadian.LastInteractionDate)
+		chk(t, p.Circadian.LastInteractionTime == "23:10", "fallback minute", p.Circadian.LastInteractionTime)
+		chk(t, p.Circadian.LastInteractionApp == "小红书", "fallback app", p.Circadian.LastInteractionApp)
+	})
+
+	t.Run("multiday_and_legacy_qm_rollup_fallback", func(t *testing.T) {
+		t.Parallel()
+		dayOld := dayT.AddDate(0, 0, -2)
+		c, _, _, histPath := newCol(t,
+			"1890000000 00:03:93:ee:04:01 192.168.1.184 iPhone-Multi *\n",
+			dayT1.Add(12*time.Hour),
+		)
+		seedDays := map[string]any{
+			dayOld.Format("2006-01-02"): map[string]any{
+				"date": dayOld.Format("2006-01-02"),
+				"devices": map[string]any{
+					"mac:00:03:93:ee:04:01": map[string]any{
+						"ip": "192.168.1.184", "mac": "00:03:93:ee:04:01", "name": "iPhone-Multi", "role": "mobile",
+						"fg": 10, "qm": makeQM(map[int]int{80: 5}), // 槽 80 (20:00), 无 lf 字段
+						"hm": [24]int{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10},
+						"apps": map[string]any{
+							"系统推送": map[string]any{"n": "系统推送", "c": "system", "i": true, "fg": 20},
+							"知乎":   map[string]any{"n": "知乎", "c": "social", "fg": 10},
+						},
+					},
+				},
+			},
+		}
+		raw, _ := json.Marshal(map[string]any{"schemaVersion": 1, "updatedUnix": dayOld.Add(21 * time.Hour).Unix(), "days": seedDays})
+		testkit.WriteFile0600(t, histPath, raw)
+		c.SetProfileHistoryPathForTest(histPath, 256<<10)
+
+		for _, rng := range []audit.DeviceProfileRange{audit.ProfileRange7d, audit.ProfileRange14d} {
+			p := c.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.184", rng)
+			chk(t, p.Circadian.LastInteractionDate == dayOld.Format("2006-01-02"), rng, p.Circadian.LastInteractionDate)
+			chk(t, p.Circadian.LastInteractionTime == "20:04", rng, p.Circadian.LastInteractionTime)
+			chk(t, p.Circadian.LastInteractionApp == "知乎", rng, p.Circadian.LastInteractionApp)
+		}
+	})
+
+	t.Run("non_human_iot_and_empty_device", func(t *testing.T) {
+		t.Parallel()
+		c, setNow, setConns, _ := newCol(t,
+			"1890000000 28:6c:07:ee:05:01 192.168.1.185 Mi-Purifier *\n"+
+				"1890000000 00:03:93:ee:05:02 192.168.1.186 iPhone-Empty *\n",
+			dayT1.Add(15*time.Hour),
+		)
+		emitRawTrafficMin(t, setNow, setConns, c, dayT1, 14*60+10, "192.168.1.185", "api.io.mi.com", 40*1024, 100*1024)
+		setNow(dayT1.Add(15 * time.Hour))
+
+		pIoT := c.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.185", audit.ProfileRangeToday)
+		chk(t, pIoT.Circadian.LastInteractionTime == "" && pIoT.Circadian.LastInteractionUnix == 0, "IoT must omit last interaction", pIoT.Circadian)
+
+		pEmpty := c.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.186", audit.ProfileRangeToday)
+		chk(t, pEmpty.Circadian.LastInteractionTime == "" && pEmpty.Circadian.LastInteractionUnix == 0, "empty device safe", pEmpty.Circadian)
+	})
+}

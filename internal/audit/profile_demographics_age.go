@@ -3,16 +3,14 @@ package audit
 
 import (
 	"cmp"
-	"fmt"
 	"math"
 	"slices"
 	"strings"
 )
 
 var (
-	// 经验贝叶斯弱中性先验（中心约 31.2 岁），抑制 5~25 分钟小样本剧烈波动，大样本下自然收敛至真实行为。
-	ageNeutralPrior = [6]float64{0.06, 0.26, 0.36, 0.20, 0.08, 0.04}
-	agePriorWeight  = 26.0
+	// 经验贝叶斯弱中性先验（中心约 31.3 岁），抑制 5~25 分钟小样本剧烈波动，大样本下自然收敛至真实行为。
+	ageNeutralPrior = [6]float64{0.06, 0.25, 0.35, 0.21, 0.09, 0.04}
 
 	categoryFallbackOrder = []AppCategory{
 		AppCategoryAIDev,
@@ -35,6 +33,7 @@ type personaCorpus struct {
 	effectiveMinutes      int
 	historicalDaysUsed    int
 	observedDays          int
+	personDeviceCount     int
 	avgDailyNightMins     float64
 	avgDailyLateNightMins float64 // 01:00..04:59 熬夜均值（不含 05:00 早起时段）
 	proxySharePct         float64
@@ -44,9 +43,41 @@ type personaCorpus struct {
 	sleepCompletedNights  int
 	sleepMedWakeMin       int
 	sleepMedBedOff        int
+	hasWeekendShift       bool
+	weekendShiftPct       float64
+	hasWDAway             bool
+	wdAwayRatio           float64
+	hasMiddayNap          bool
+	middayNapRatio        float64
+	hasAttentionDyn       bool
+	avgSessionMin         float64
+	switchPerHour         float64
+	hasMobileRole         bool
+	hasPCRole             bool
+	totalAppFg            int
 	totalWeight           float64
 	ruleWeights           []weightedSignalRule
+	domainAnchors         []matchedAgeAnchor
 	matched               []matchedAppSignal
+}
+
+type personaCorpusAccum struct {
+	pastFg, pastDays, pastNight, pastLateNight int
+	pastProxyB, pastDirectB                    int64
+	todayFg, todayNight, todayLateNight        int
+	todayProxyB, todayDirectB                  int64
+	wdDays, weDays                             int
+	wdMins, weMins                             int
+	wdAwayObsDays, wdAwayHits                  int
+	middayObsDays, middayNapDays               int
+	sessions, sessionFg                        int
+	hasMobileRole, hasPCRole                   bool
+	appAgg                                     map[string]*histAppAgg
+	targetSet                                  map[string]struct{}
+	rawDailyTrend                              []DeviceDayStat
+	rawFallbackProxyPct                        float64
+	rawFallbackTechAI                          int
+	rawFallbackSocial                          int
 }
 
 func matchAppSignalRuleWithID(appName string, cat AppCategory) (int, *appSignalRule) {
@@ -91,7 +122,7 @@ func devProfProxyDirectInRange(devProf *persistedDeviceProfile, env *profileBuil
 }
 
 // buildPersonaCorpus 构建与查询周期（today/yesterday/24h/7d/14d）无关的 14 天稳定侧写语料，
-// 将过去已完结历史天（< todayStr）与今日最新数据做无重叠加汇总，避免跨周期切换或昨日/今日双算导致年龄与职业漂移。
+// 将过去已完结历史天（< todayStr）与今日最新数据做无重叠加汇总；当配置同人多端时对称合并全端信号，避免单端盲区与跨周期漂移。
 func buildPersonaCorpus(
 	rep *DeviceProfileReport,
 	env *profileBuildEnv,
@@ -99,20 +130,51 @@ func buildPersonaCorpus(
 	digest *deviceHistDigest,
 	sleepRes deviceSleepSummary,
 ) personaCorpus {
-	hasHistory := digest != nil && (digest.histFg > 0 || len(digest.histApps) > 0)
+	if memberIPs := collectPersonMemberCanonIPs(rep, env); len(memberIPs) >= 2 {
+		if joint, ok := buildJointPersonPersonaCorpus(rep, env, memberIPs); ok {
+			return joint
+		}
+	}
+	var acc personaCorpusAccum
+	acc.appAgg = make(map[string]*histAppAgg, 16)
+	acc.targetSet = make(map[string]struct{}, 16)
+	if rep != nil {
+		roleLow := strings.ToLower(strings.TrimSpace(rep.DeviceRole))
+		if roleLow == "mobile" {
+			acc.hasMobileRole = true
+		} else if roleLow == "desktop" || roleLow == "pc" {
+			acc.hasPCRole = true
+		}
+		acc.rawDailyTrend = rep.DailyTrend
+		acc.rawFallbackProxyPct = rep.ProxySharePct
+		acc.rawFallbackTechAI = rep.Radar.TechAI
+		acc.rawFallbackSocial = rep.Radar.Social
+	}
+	accumulatePersonaDeviceData(&acc, rep, env, devProf, digest)
+	return finalizePersonaCorpus(&acc, rep, sleepRes, 1)
+}
+
+func accumulatePersonaDeviceData(
+	acc *personaCorpusAccum,
+	rep *DeviceProfileReport,
+	env *profileBuildEnv,
+	devProf *persistedDeviceProfile,
+	digest *deviceHistDigest,
+) {
+	if acc == nil {
+		return
+	}
+	hasHistory := digest != nil && (digest.histFg > 0 || len(digest.histApps) > 0 || len(digest.histTargets) > 0)
 	hasTodayRollup := digest != nil && digest.todayRollup != nil
 
-	var pastFg, pastDays, pastNight, pastLateNight int
-	var pastProxyB, pastDirectB int64
-	appAgg := make(map[string]*histAppAgg, 16)
 	addApp := func(name string, cat AppCategory, fgMins int, bytes int64) {
 		if name == "" || name == defaultUnclassifiedWebsiteApp || fgMins <= 0 {
 			return
 		}
-		ha := appAgg[name]
+		ha := acc.appAgg[name]
 		if ha == nil {
 			ha = &histAppAgg{appName: name, category: cat}
-			appAgg[name] = ha
+			acc.appAgg[name] = ha
 		}
 		ha.fgMins += fgMins
 		ha.bytes += bytes
@@ -120,35 +182,70 @@ func buildPersonaCorpus(
 			ha.category = cat
 		}
 	}
+	addTargets := func(targets []string) {
+		for _, st := range targets {
+			if sLow := strings.ToLower(strings.TrimSpace(st)); sLow != "" {
+				acc.targetSet[sLow] = struct{}{}
+			}
+		}
+	}
+	countLiveSessions := func(app *persistedAppBitset, startMin, endMin int64) (sess int, fg int) {
+		var prev int64 = -1
+		forEachActiveBitInRange(&app.Bits, startMin, min(endMin, app.EpochMinute), func(m int64) {
+			fg++
+			if prev < 0 || m-prev > sessionMergeGapMinutes {
+				sess++
+			}
+			prev = m
+		})
+		return sess, fg
+	}
 
 	if digest != nil {
-		pastFg = digest.histFg
-		pastDays = digest.histDaysWithFg
-		pastNight = digest.pastNightTotal
-		pastLateNight = digest.pastLateNightTotal
-		pastProxyB = digest.histProxyBytes
-		pastDirectB = digest.histDirectBytes
+		acc.pastFg += digest.histFg
+		if digest.histDaysWithFg > acc.pastDays {
+			acc.pastDays = digest.histDaysWithFg
+		}
+		acc.pastNight += digest.pastNightTotal
+		acc.pastLateNight += digest.pastLateNightTotal
+		acc.pastProxyB += digest.histProxyBytes
+		acc.pastDirectB += digest.histDirectBytes
+		acc.wdDays += digest.wdDays
+		acc.weDays += digest.weDays
+		acc.wdMins += digest.wdMins
+		acc.weMins += digest.weMins
+		acc.wdAwayObsDays += digest.wdAwayObsDays
+		acc.wdAwayHits += digest.wdAwayHits
+		acc.middayObsDays += digest.middayObsDays
+		acc.middayNapDays += digest.middayNapDays
+		acc.sessions += digest.histSessions
+		acc.sessionFg += digest.histSessionFg
+		addTargets(digest.histTargets)
 		for _, ha := range digest.histApps {
 			addApp(ha.appName, ha.category, ha.fgMins, ha.bytes)
 		}
 	}
 
-	var todayFg, todayNight, todayLateNight int
-	var todayProxyB, todayDirectB int64
+	var devTodayFg, devTodayNight, devTodayLateNight int
+	var devTodayProxyB, devTodayDirectB int64
 	if env != nil && (hasTodayRollup || devProf != nil) {
 		if hasTodayRollup {
 			tr := digest.todayRollup
-			todayFg = tr.FgMins
-			todayProxyB, todayDirectB = tr.ProxyBytes, tr.DirectBytes
+			devTodayFg = tr.FgMins
+			devTodayProxyB, devTodayDirectB = tr.ProxyBytes, tr.DirectBytes
 			for h := 1; h <= 5; h++ {
-				todayNight += int(tr.HourlyActiveMins[h])
+				devTodayNight += int(tr.HourlyActiveMins[h])
 				if h <= 4 {
-					todayLateNight += int(tr.HourlyActiveMins[h])
+					devTodayLateNight += int(tr.HourlyActiveMins[h])
 				}
 			}
 			todayApps := make(map[string]*histAppAgg, len(tr.Apps))
 			for _, a := range tr.Apps {
-				if a == nil || a.IsInfra || a.AppName == "" || a.AppName == defaultUnclassifiedWebsiteApp || a.FgMins <= 0 {
+				if a == nil || a.IsInfra {
+					continue
+				}
+				addTargets(a.SampleTargets)
+				if a.AppName == "" || a.AppName == defaultUnclassifiedWebsiteApp || a.FgMins <= 0 {
 					continue
 				}
 				todayApps[a.AppName] = &histAppAgg{
@@ -169,11 +266,15 @@ func buildPersonaCorpus(
 					if cnt <= 0 {
 						continue
 					}
+					addTargets(app.SampleTargets)
 					liveAny = true
 					endMin := min(env.curMin, app.EpochMinute)
 					forEachActiveBitInRange(&app.Bits, env.todayStartMin, endMin, func(m int64) {
 						setBitSlot(&liveUnion, m)
 					})
+					sc, _ := countLiveSessions(app, env.todayStartMin, env.curMin)
+					acc.sessions += sc
+					acc.sessionFg += cnt
 					if app.AppName == "" || app.AppName == defaultUnclassifiedWebsiteApp {
 						continue
 					}
@@ -192,8 +293,8 @@ func buildPersonaCorpus(
 					}
 				}
 				if liveAny {
-					if liveFg := popcountBitset(&liveUnion); liveFg > todayFg {
-						todayFg = liveFg
+					if liveFg := popcountBitset(&liveUnion); liveFg > devTodayFg {
+						devTodayFg = liveFg
 					}
 					liveNight, liveLate := 0, 0
 					forEachActiveBitInRange(&liveUnion, env.todayStartMin, env.curMin, func(m int64) {
@@ -205,15 +306,15 @@ func buildPersonaCorpus(
 							}
 						}
 					})
-					if liveNight > todayNight {
-						todayNight = liveNight
+					if liveNight > devTodayNight {
+						devTodayNight = liveNight
 					}
-					if liveLate > todayLateNight {
-						todayLateNight = liveLate
+					if liveLate > devTodayLateNight {
+						devTodayLateNight = liveLate
 					}
 				}
-				if todayProxyB+todayDirectB == 0 {
-					todayProxyB, todayDirectB = devProfProxyDirectInRange(devProf, env, env.todayStartMin, env.todayStartLocalHour)
+				if devTodayProxyB+devTodayDirectB == 0 {
+					devTodayProxyB, devTodayDirectB = devProfProxyDirectInRange(devProf, env, env.todayStartMin, env.todayStartLocalHour)
 				}
 			}
 			for _, ta := range todayApps {
@@ -236,51 +337,69 @@ func buildPersonaCorpus(
 				if cnt <= 0 {
 					continue
 				}
+				addTargets(app.SampleTargets)
 				endMin := min(env.curMin, app.EpochMinute)
 				forEachActiveBitInRange(&app.Bits, scanStartMin, endMin, func(m int64) {
 					setBitSlot(&liveUnion, m)
 				})
+				sc, _ := countLiveSessions(app, scanStartMin, env.curMin)
+				acc.sessions += sc
+				acc.sessionFg += cnt
 				if app.AppName == "" || app.AppName == defaultUnclassifiedWebsiteApp {
 					continue
 				}
 				upB, dnB, _, _, _ := appWindowStatsInRange(app, scanStartMin, env.curMin, env.curLocalHour, scanStartHour, env.curLocalHour)
 				addApp(app.AppName, app.Category, cnt, upB+dnB)
 			}
-			todayFg = popcountBitset(&liveUnion)
+			devTodayFg = popcountBitset(&liveUnion)
 			forEachActiveBitInRange(&liveUnion, scanStartMin, env.curMin, func(m int64) {
 				h := localMinOfDayFast(m, env.tzOffMin, env.useFastTZ, env.loc) / 60
 				if h >= 1 && h <= 5 {
-					todayNight++
+					devTodayNight++
 					if h <= 4 {
-						todayLateNight++
+						devTodayLateNight++
 					}
 				}
 			})
-			todayProxyB, todayDirectB = devProfProxyDirectInRange(devProf, env, scanStartMin, scanStartHour)
+			devTodayProxyB, devTodayDirectB = devProfProxyDirectInRange(devProf, env, scanStartMin, scanStartHour)
 		}
-	} else if !hasHistory {
-		todayFg = rep.TotalForegroundMinutes
-		todayNight = rep.Circadian.NightMinutes
+	} else if !hasHistory && rep != nil {
+		devTodayFg = rep.TotalForegroundMinutes
+		devTodayNight = rep.Circadian.NightMinutes
 		for _, h := range rep.HourlyTimeline {
 			if h.Hour >= 1 && h.Hour <= 4 {
-				todayLateNight += h.ForegroundMinutes
+				devTodayLateNight += h.ForegroundMinutes
 			}
 		}
 		for _, a := range rep.TopApps {
 			if !a.IsInfra {
+				addTargets(a.SampleTargets)
 				addApp(a.AppName, a.Category, a.ForegroundMinutes, a.UploadBytes+a.DownloadBytes)
 			}
 		}
 	}
 
-	effectiveMins := pastFg + todayFg
-	observedDays := pastDays
-	if todayFg > 0 || todayNight > 0 {
+	acc.todayFg += devTodayFg
+	acc.todayNight += devTodayNight
+	acc.todayLateNight += devTodayLateNight
+	acc.todayProxyB += devTodayProxyB
+	acc.todayDirectB += devTodayDirectB
+}
+
+func finalizePersonaCorpus(
+	acc *personaCorpusAccum,
+	rep *DeviceProfileReport,
+	sleepRes deviceSleepSummary,
+	personDeviceCount int,
+) personaCorpus {
+	effectiveMins := acc.pastFg + acc.todayFg
+	observedDays := acc.pastDays
+	if acc.todayFg > 0 || acc.todayNight > 0 {
 		observedDays++
 	}
 	if observedDays <= 0 {
-		if rep.Range.isMultiDay() && len(rep.DailyTrend) > 0 {
-			for _, d := range rep.DailyTrend {
+		if rep != nil && rep.Range.isMultiDay() && len(acc.rawDailyTrend) > 0 {
+			for _, d := range acc.rawDailyTrend {
 				if d.ForegroundMinutes > 0 {
 					observedDays++
 				}
@@ -288,18 +407,20 @@ func buildPersonaCorpus(
 		}
 		observedDays = max(1, observedDays)
 	}
-	avgDailyNight := float64(pastNight+todayNight) / float64(observedDays)
-	avgDailyLateNight := float64(pastLateNight+todayLateNight) / float64(observedDays)
+	avgDailyNight := float64(acc.pastNight+acc.todayNight) / float64(observedDays)
+	avgDailyLateNight := float64(acc.pastLateNight+acc.todayLateNight) / float64(observedDays)
 
-	proxyPct := rep.ProxySharePct
-	if totB := pastProxyB + pastDirectB + todayProxyB + todayDirectB; totB > 0 {
-		proxyPct = math.Round((float64(pastProxyB+todayProxyB)/float64(totB))*1000) / 10
+	proxyPct := acc.rawFallbackProxyPct
+	if totB := acc.pastProxyB + acc.pastDirectB + acc.todayProxyB + acc.todayDirectB; totB > 0 {
+		proxyPct = math.Round((float64(acc.pastProxyB+acc.todayProxyB)/float64(totB))*1000) / 10
 	}
 
-	appList := make([]histAppAgg, 0, len(appAgg))
+	appList := make([]histAppAgg, 0, len(acc.appAgg))
+	appNames := make([]string, 0, len(acc.appAgg))
 	var totalAppFg, aiDevFg, socialFg int
-	for _, ha := range appAgg {
+	for _, ha := range acc.appAgg {
 		appList = append(appList, *ha)
+		appNames = append(appNames, ha.appName)
 		totalAppFg += ha.fgMins
 		if ha.category == AppCategoryAIDev {
 			aiDevFg += ha.fgMins
@@ -311,20 +432,22 @@ func buildPersonaCorpus(
 		return cmp.Compare(a.appName, b.appName)
 	})
 
-	techAI := rep.Radar.TechAI
-	socialScore := rep.Radar.Social
+	techAI := acc.rawFallbackTechAI
+	socialScore := acc.rawFallbackSocial
 	if totalAppFg > 0 {
 		techAI = int(math.Round(min(100, (float64(aiDevFg)/float64(totalAppFg)*100)*1.35)))
 		socialScore = int(math.Round(min(100, (float64(socialFg)/float64(totalAppFg)*100)*1.35)))
 	}
 
-	totalWeight, ruleWeights, matched := collectPersonaRuleSignals(appList, rep.summaryOnly)
+	summaryOnly := rep != nil && rep.summaryOnly
+	totalWeight, ruleWeights, matched := collectPersonaRuleSignals(appList, summaryOnly)
+	domainAnchors := matchAgeDomainAnchors(sortedCappedTargets(acc.targetSet, 128), appNames)
 
 	hasCompletedSleep := sleepRes.personaCompletedNights > 0
 	sleepNights := sleepRes.personaCompletedNights
 	medWakeMin := sleepRes.personaMedWakeMin
 	medBedOff := sleepRes.personaMedBedOff
-	if !hasCompletedSleep && env == nil && rep.Circadian.SleepStatus == "completed" {
+	if !hasCompletedSleep && rep != nil && rep.Circadian.SleepStatus == "completed" {
 		if wm := parseClockMinutes(rep.Circadian.WakeTime); wm >= 0 {
 			hasCompletedSleep = true
 			sleepNights = max(1, rep.Circadian.SleepSampleNights)
@@ -339,10 +462,41 @@ func buildPersonaCorpus(
 		}
 	}
 
+	var hasWeekendShift bool
+	var weekendShiftPct float64
+	if acc.wdDays >= 2 && acc.weDays >= 1 && acc.wdMins > 0 {
+		wdAvg := float64(acc.wdMins) / float64(acc.wdDays)
+		weAvg := float64(acc.weMins) / float64(acc.weDays)
+		if wdAvg > 0 {
+			hasWeekendShift = true
+			weekendShiftPct = ((weAvg - wdAvg) / wdAvg) * 100.0
+		}
+	}
+	var hasWDAway bool
+	var wdAwayRatio float64
+	if acc.wdAwayObsDays >= 2 {
+		hasWDAway = true
+		wdAwayRatio = float64(acc.wdAwayHits) / float64(acc.wdAwayObsDays)
+	}
+	var hasMiddayNap bool
+	var middayNapRatio float64
+	if acc.middayObsDays >= 2 {
+		hasMiddayNap = true
+		middayNapRatio = float64(acc.middayNapDays) / float64(acc.middayObsDays)
+	}
+	var hasAttentionDyn bool
+	var avgSessionMin, switchPerHour float64
+	if acc.sessions >= 3 && acc.sessionFg >= 20 {
+		hasAttentionDyn = true
+		avgSessionMin = float64(acc.sessionFg) / float64(acc.sessions)
+		switchPerHour = float64(acc.sessions) / max(0.5, float64(acc.sessionFg)/60.0)
+	}
+
 	return personaCorpus{
 		effectiveMinutes:      effectiveMins,
-		historicalDaysUsed:    pastDays,
+		historicalDaysUsed:    acc.pastDays,
 		observedDays:          observedDays,
+		personDeviceCount:     max(1, personDeviceCount),
 		avgDailyNightMins:     avgDailyNight,
 		avgDailyLateNightMins: avgDailyLateNight,
 		proxySharePct:         proxyPct,
@@ -352,8 +506,21 @@ func buildPersonaCorpus(
 		sleepCompletedNights:  sleepNights,
 		sleepMedWakeMin:       medWakeMin,
 		sleepMedBedOff:        medBedOff,
+		hasWeekendShift:       hasWeekendShift,
+		weekendShiftPct:       weekendShiftPct,
+		hasWDAway:             hasWDAway,
+		wdAwayRatio:           wdAwayRatio,
+		hasMiddayNap:          hasMiddayNap,
+		middayNapRatio:        middayNapRatio,
+		hasAttentionDyn:       hasAttentionDyn,
+		avgSessionMin:         avgSessionMin,
+		switchPerHour:         switchPerHour,
+		hasMobileRole:         acc.hasMobileRole,
+		hasPCRole:             acc.hasPCRole,
+		totalAppFg:            totalAppFg,
 		totalWeight:           totalWeight,
 		ruleWeights:           ruleWeights,
+		domainAnchors:         domainAnchors,
 		matched:               matched,
 	}
 }
@@ -412,79 +579,5 @@ func linearRamp(x, lo, hi float64) float64 {
 }
 
 func inferAgeTrait(corpus *personaCorpus, maxConf int) ProfileTraitInference {
-	if corpus == nil || corpus.totalWeight <= 0 || corpus.effectiveMinutes < 5 {
-		return ProfileTraitInference{Label: "待判定", Confidence: min(25, maxConf)}
-	}
-	var appScores [6]float64
-	for _, rw := range corpus.ruleWeights {
-		for idx := range 6 {
-			appScores[idx] += rw.rule.ageWeights[idx] * rw.weight
-		}
-	}
-
-	// 经验贝叶斯弱先验收缩：小样本向 ~31.2 岁中性分布平滑收敛，大样本自然逼近真实行为分布
-	var post [6]float64
-	postSum := 0.0
-	maxPost := 0.0
-	for i := range 6 {
-		post[i] = appScores[i] + agePriorWeight*ageNeutralPrior[i]
-		postSum += post[i]
-		maxPost = max(maxPost, post[i])
-	}
-	if postSum <= 0 {
-		post[2] = 1
-		postSum, maxPost = 1, 1
-	}
-
-	weightedAge := 0.0
-	for i := range 6 {
-		weightedAge += (post[i] / postSum) * ageCohortAnchors[i]
-	}
-
-	// 纯应用后验尾部校准（不混入作息注入，避免早起信号被双重/三重放大）
-	seniorShare := (post[4] + post[5]) / postSum
-	youthShare := (post[0] + post[1]) / postSum
-	weightedAge += 11.0 * linearRamp(seniorShare, 0.27, 0.54)
-	weightedAge -= 4.5 * linearRamp(youthShare, 0.45, 0.70)
-
-	// 平滑连续、单次施加、有界的作息与行为修正（绝不采信 SleepStatus=="insufficient" 原始回退）
-	sampleScale := linearRamp(corpus.totalWeight, 0.0, 30.0)
-	if corpus.hasCompletedSleep {
-		nightScale := 0.60
-		if corpus.sleepCompletedNights >= 3 {
-			nightScale = 1.0
-		} else if corpus.sleepCompletedNights == 2 {
-			nightScale = 0.85
-		}
-		// 14 日完整跨夜起床中位数：07:30->04:30 平滑增至 +3.5 岁；09:00->11:30 平滑减至 -1.5 岁
-		wakeDelta := 3.5*linearRamp(float64(corpus.sleepMedWakeMin), 450, 270) -
-			1.5*linearRamp(float64(corpus.sleepMedWakeMin), 540, 690)
-		// 14 日完整跨夜入睡中位数：22:30->20:30 平滑增至 +2.5 岁；00:00->02:30 平滑减至 -2.0 岁
-		bedDelta := 2.5*linearRamp(float64(corpus.sleepMedBedOff), -90, -210) -
-			2.0*linearRamp(float64(corpus.sleepMedBedOff), 0, 150)
-		weightedAge += (wakeDelta + bedDelta) * nightScale * sampleScale
-	}
-
-	// 14 日日均深夜活跃（仅计 01:00..04:59，绝不把 05:00 早起银发误当夜猫子；已按观测天数归一化，最多 -2.0 岁）
-	weightedAge -= 2.0 * linearRamp(corpus.avgDailyLateNightMins, 5.0, 35.0) * sampleScale
-
-	// 14 日出海占比（向中青年微调，最多 -1.8 岁且不继续下拉低龄群体）
-	if weightedAge > 26.0 {
-		proxyPull := 1.8 * linearRamp(corpus.proxySharePct, 20.0, 65.0) * sampleScale
-		weightedAge -= min(weightedAge-26.0, proxyPull)
-	}
-
-	// 14 日 TechAI 平滑微调（向 ~29 岁柔性收敛，最多 ±1.5 岁）
-	if techStrength := linearRamp(float64(corpus.techAI), 30.0, 70.0) * sampleScale; techStrength > 0 {
-		weightedAge += max(-1.5, min(1.5, (29.0-weightedAge)*0.25)) * techStrength
-	}
-
-	age := min(72, max(14, int(math.Round(weightedAge))))
-	topPct := (maxPost / postSum) * 100
-	conf := min(maxConf, max(25, 32+int(topPct*0.95)))
-	return ProfileTraitInference{
-		Label:        fmt.Sprintf("%d 岁", age),
-		EstimatedAge: age,
-		Confidence:   conf,
-	}
+	return inferAgeTraitV2(corpus, maxConf)
 }

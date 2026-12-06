@@ -73,6 +73,10 @@ type DeviceCircadianProfile struct {
 	PostMidnightMinutes int                      `json:"postMidnightMinutes"`
 	LateNightStreakDays int                      `json:"lateNightStreakDays"`
 	MiddayRest          *DeviceMiddayRest        `json:"middayRest,omitempty"`
+	LastInteractionTime string                   `json:"lastInteractionTime,omitempty"`
+	LastInteractionApp  string                   `json:"lastInteractionApp,omitempty"`
+	LastInteractionDate string                   `json:"lastInteractionDate,omitempty"`
+	LastInteractionUnix int64                    `json:"lastInteractionUnix,omitempty"`
 }
 
 // DeviceHabitTransition 描述基于 1 分钟时间序列抽取的 Markov App 习惯转移链。
@@ -568,6 +572,10 @@ func computeCircadianAndDrift(rep *DeviceProfileReport, env *profileBuildEnv, de
 		PostMidnightMinutes: cFacts.postMidnightMinutes,
 		LateNightStreakDays: cFacts.lateNightStreakDays,
 		MiddayRest:          cFacts.middayRest,
+		LastInteractionTime: cFacts.lastInteraction.timeStr,
+		LastInteractionApp:  cFacts.lastInteraction.appName,
+		LastInteractionDate: cFacts.lastInteraction.dateStr,
+		LastInteractionUnix: cFacts.lastInteraction.unixSec,
 	}
 
 	// 计算基线偏移与首次现身新应用

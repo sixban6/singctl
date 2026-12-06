@@ -1,6 +1,6 @@
 import React from 'react';
 import {
-  AlertTriangle, Bot, Brain, Coffee, Flame, Home, LogOut, Moon, Radio, RefreshCw, Sparkles, Sun, Zap,
+  AlertTriangle, Bot, Brain, Clock, Coffee, Flame, Home, LogOut, Moon, Radio, RefreshCw, Sparkles, Sun, Zap,
 } from 'lucide-react';
 import { Badge, Button, InfoBanner, StatTile, formatBytes as fmtBytes } from '../../../../ui';
 import {
@@ -10,7 +10,7 @@ import { ProfileDeepPersonaCard } from './ProfileDeepPersonaCard';
 import { ProfileFactualMetricsCard } from './ProfileFactualMetricsCard';
 import { ProfileRadarChart } from './ProfileRadarChart';
 import {
-  CATEGORY_COLORS, fmtLiveBps, formatCircadianSleepSpan, formatDwellMinutes, isMultiDayProfileRange,
+  CATEGORY_COLORS, fmtLiveBps, formatCircadianSleepSpan, formatDwellMinutes, formatLastInteractionLabel, isMultiDayProfileRange,
 } from './profileUtils';
 
 export const ProfileOverviewTab: React.FC<{
@@ -58,6 +58,7 @@ export const ProfileOverviewTab: React.FC<{
   const lateNightStreak = circadian?.lateNightStreakDays ?? 0;
   const stretch = circadian?.longestStretch;
   const hasStretch = Boolean(stretch && stretch.minutes >= 15);
+  const lastInteractionText = formatLastInteractionLabel(circadian, profile.generatedAt, profile.range);
 
   return (
     <div className="space-y-4">
@@ -144,16 +145,16 @@ export const ProfileOverviewTab: React.FC<{
             <Badge tone={circadian?.nightMinutes >= 15 ? 'warn' : 'ok'}>{circadian?.routineLabel || '平稳'}</Badge>
           </div>
           <div className="grid grid-cols-2 gap-2 text-xs">
-            {/* 1. 首次亮屏 · 起床触发 */}
+            {/* 1. 起床时间 */}
             <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2">
-              <div className="text-[10.5px] text-muted">首次亮屏 · 起床触发</div>
+              <div className="text-[10.5px] text-muted">起床时间</div>
               <div className="font-mono tnum font-semibold text-primary mt-0.5">{circadian?.wakeTime || '—'}</div>
               <div className="text-[11px] text-accent truncate">{circadian?.wakeApp || '暂无样本'}</div>
             </div>
 
-            {/* 2. 末次交互 · 睡前驻留 */}
+            {/* 2. 入睡时间 */}
             <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2">
-              <div className="text-[10.5px] text-muted">末次交互 · 睡前驻留</div>
+              <div className="text-[10.5px] text-muted">入睡时间</div>
               <div className="font-mono tnum font-semibold text-primary mt-0.5">{bedtimeDisplay}</div>
               <div className="text-[11px] text-secondary truncate">{circadian?.bedtimeApp || '暂无样本'}</div>
             </div>
@@ -303,6 +304,19 @@ export const ProfileOverviewTab: React.FC<{
               )}
             </div>
           </div>
+
+          {lastInteractionText && (
+            <div className="rounded-lg bg-sky-500/10 border border-sky-500/25 px-2.5 py-1.5 text-[11px] text-sky-200 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-medium shrink-0">
+                <Clock className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                最后一次交互
+              </span>
+              <span className="font-mono tnum text-primary truncate" title={circadian?.lastInteractionApp ? `${lastInteractionText} · ${circadian.lastInteractionApp}` : lastInteractionText}>
+                {lastInteractionText}
+                {circadian?.lastInteractionApp ? <span className="font-sans text-sky-200/90"> · {circadian.lastInteractionApp}</span> : null}
+              </span>
+            </div>
+          )}
 
           {/* #4 午休检测（仅检测到在家午休时显示） */}
           {circadian?.middayRest?.detected && (

@@ -376,6 +376,7 @@ func (env *profileBuildEnv) lookupClusterHistDigest(cl *identityCluster) *device
 	var vectors [][24]int
 	var pastSum, wdMins, wdCnt, weMins, weCnt int
 	appMap := make(map[string]*histAppAgg, 12)
+	targetSet := make(map[string]struct{}, 16)
 	dayKeys := make([]string, 0, len(env.hist.Days))
 	for dStr := range env.hist.Days {
 		dayKeys = append(dayKeys, dStr)
@@ -402,13 +403,30 @@ func (env *profileBuildEnv) lookupClusterHistDigest(cl *identityCluster) *device
 			out.histFg += dr.FgMins
 			out.histDaysWithFg++
 		}
+		hasWD := false
+		isWeekend := false
 		if wd, ok := env.histDigest.dayWeekdays[dStr]; ok {
-			if wd == time.Saturday || wd == time.Sunday {
+			hasWD = true
+			isWeekend = wd == time.Saturday || wd == time.Sunday
+			if isWeekend {
 				weMins += dr.FgMins
 				weCnt++
 			} else {
 				wdMins += dr.FgMins
 				wdCnt++
+			}
+		}
+		wdAwayObs, wdAwayHit, napObs, napHit := rollupDayBehavioralFlags(dr, hasWD && !isWeekend)
+		if wdAwayObs {
+			out.wdAwayObsDays++
+			if wdAwayHit {
+				out.wdAwayHits++
+			}
+		}
+		if napObs {
+			out.middayObsDays++
+			if napHit {
+				out.middayNapDays++
 			}
 		}
 		var vec [24]int
@@ -430,6 +448,17 @@ func (env *profileBuildEnv) lookupClusterHistDigest(cl *identityCluster) *device
 				out.historicalApps = make(map[string]bool, len(dr.Apps))
 			}
 			out.historicalApps[appName] = true
+			if !appRoll.IsInfra {
+				for _, st := range appRoll.SampleTargets {
+					if sLow := strings.ToLower(strings.TrimSpace(st)); sLow != "" {
+						targetSet[sLow] = struct{}{}
+					}
+				}
+				if appRoll.Sessions > 0 && appRoll.FgMins > 0 {
+					out.histSessions += appRoll.Sessions
+					out.histSessionFg += appRoll.FgMins
+				}
+			}
 			if !appRoll.IsInfra && appRoll.AppName != "" && appRoll.AppName != defaultUnclassifiedWebsiteApp {
 				ha := appMap[appRoll.AppName]
 				if ha == nil {
@@ -461,6 +490,8 @@ func (env *profileBuildEnv) lookupClusterHistDigest(cl *identityCluster) *device
 			out.regularityScore = int(math.Round(max(20.0, min(98.0, (simSum/float64(pairs))*100))))
 		}
 	}
+	out.wdDays, out.weDays = wdCnt, weCnt
+	out.wdMins, out.weMins = wdMins, weMins
 	if wdCnt > 0 {
 		out.weekdayAvg = wdMins / wdCnt
 	}
@@ -469,6 +500,9 @@ func (env *profileBuildEnv) lookupClusterHistDigest(cl *identityCluster) *device
 	}
 	if out.weekdayAvg > 0 && weCnt > 0 {
 		out.weekendShiftPct = math.Round((float64(out.weekendAvg-out.weekdayAvg)/float64(out.weekdayAvg))*1000) / 10
+	}
+	if len(targetSet) > 0 {
+		out.histTargets = sortedCappedTargets(targetSet, 96)
 	}
 	if len(appMap) > 0 {
 		out.histApps = make([]histAppAgg, 0, len(appMap))

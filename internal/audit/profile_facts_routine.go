@@ -2,6 +2,7 @@
 package audit
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"time"
@@ -45,11 +46,19 @@ type HousePresenceSummary struct {
 	PortableDevices  []HouseDevicePresence `json:"portableDevices,omitempty"`
 }
 
+type lastInteractionFact struct {
+	timeStr string
+	appName string
+	dateStr string
+	unixSec int64
+}
+
 type circadianFacts struct {
 	longestStretch      *DeviceContinuousStretch
 	postMidnightMinutes int
 	lateNightStreakDays int
 	middayRest          *DeviceMiddayRest
+	lastInteraction     lastInteractionFact
 }
 
 func computeCircadianFacts(
@@ -78,6 +87,9 @@ func computeCircadianFacts(
 
 	// #4 午休检测（11:30..15:00 内 30..150m 前台静默 + 局域网在场确认未离家）
 	out.middayRest = computeMiddayRest(rep, env, cl, devProf, awayRes, ip, mac)
+
+	// #5 最后一次有效前台交互（仅非 infra 前台亮屏，自动排除后台心跳/推送）
+	out.lastInteraction = computeLastInteraction(rep, env, cl, devProf, ip, mac)
 	return out
 }
 
@@ -771,4 +783,193 @@ func computeHousePresenceSummary(env *profileBuildEnv, rng DeviceProfileRange, i
 		}
 	}
 	return summary
+}
+
+func pickLatestRollupApp(dr *dailyDeviceRollup) string {
+	if dr == nil {
+		return ""
+	}
+	if dr.LastApp != "" {
+		return dr.LastApp
+	}
+	var bestApp string
+	var bestSeen int64
+	var bestFg int
+	for _, a := range dr.Apps {
+		if a == nil || a.IsInfra || a.FgMins <= 0 || a.AppName == "" {
+			continue
+		}
+		better := bestApp == "" ||
+			a.LastSeenUnix > bestSeen ||
+			(a.LastSeenUnix == bestSeen && (a.FgMins > bestFg || (a.FgMins == bestFg && a.AppName < bestApp)))
+		if better {
+			bestApp, bestSeen, bestFg = a.AppName, a.LastSeenUnix, a.FgMins
+		}
+	}
+	return bestApp
+}
+
+func findLatestLiveInteraction(devProf *persistedDeviceProfile, startMin, endMin int64, env *profileBuildEnv) lastInteractionFact {
+	if devProf == nil || env == nil || endMin < startMin {
+		return lastInteractionFact{}
+	}
+	var bestMin int64 = -1
+	var bestLastSeen int64
+	var bestApp string
+	for _, app := range devProf.Apps {
+		if app == nil || app.IsInfra || app.EpochMinute < startMin {
+			continue
+		}
+		var appMaxMin int64 = -1
+		forEachActiveBitInRange(&app.Bits, startMin, min(endMin, app.EpochMinute), func(m int64) {
+			if m > appMaxMin {
+				appMaxMin = m
+			}
+		})
+		if appMaxMin < 0 {
+			continue
+		}
+		minLo, minHi := appMaxMin*60, appMaxMin*60+59
+		appSeen := int64(0)
+		if app.LastSeenUnix >= minLo && app.LastSeenUnix <= minHi {
+			appSeen = app.LastSeenUnix
+		}
+		better := bestMin < 0 || appMaxMin > bestMin
+		if !better && appMaxMin == bestMin {
+			c := cmp.Compare(appSeen, bestLastSeen)
+			if c > 0 || (c == 0 && (bestApp == "" || app.AppName < bestApp)) {
+				better = true
+			}
+		}
+		if better {
+			bestMin, bestLastSeen, bestApp = appMaxMin, appSeen, app.AppName
+		}
+	}
+	if bestMin < 0 {
+		return lastInteractionFact{}
+	}
+	mod := localMinOfDayFast(bestMin, env.tzOffMin, env.useFastTZ, env.loc)
+	dateStr := time.Unix(bestMin*60, 0).In(env.loc).Format("2006-01-02")
+	unixSec := bestMin * 60
+	if bestLastSeen >= bestMin*60 && bestLastSeen <= bestMin*60+59 {
+		unixSec = bestLastSeen
+	}
+	unixSec = min(env.now.Unix(), unixSec)
+	return lastInteractionFact{
+		timeStr: clockHHMM[mod],
+		appName: bestApp,
+		dateStr: dateStr,
+		unixSec: unixSec,
+	}
+}
+
+func findRollupLastInteraction(dateStr string, dr *dailyDeviceRollup, env *profileBuildEnv) lastInteractionFact {
+	if dr == nil || env == nil || dateStr == "" {
+		return lastInteractionFact{}
+	}
+	mod := -1
+	if dr.LastFgMinOfDay > 0 {
+		mod = min(profileDayMinutes-1, max(0, int(dr.LastFgMinOfDay)-1))
+	} else if slots, ok := decodeQtrSlots(dr.ActiveQtrMins); ok {
+		for q := qtrSlotsPerDay - 1; q >= 0; q-- {
+			if slots[q] > 0 {
+				mod = min(profileDayMinutes-1, q*15+int(slots[q])-1)
+				break
+			}
+		}
+	} else if dr.FgMins > 0 {
+		for h := 23; h >= 0; h-- {
+			if dr.HourlyActiveMins[h] > 0 {
+				mod = h * 60
+				break
+			}
+		}
+	}
+	if mod < 0 {
+		return lastInteractionFact{}
+	}
+	var unixSec int64
+	if dr.LastFgMinute > 0 && dr.LastFgMinOfDay > 0 {
+		unixSec = dr.LastFgMinute * 60
+	} else if dayStart, err := time.ParseInLocation("2006-01-02", dateStr, env.loc); err == nil {
+		unixSec = dayStart.Add(time.Duration(mod) * time.Minute).Unix()
+	}
+	if unixSec > 0 {
+		unixSec = min(env.now.Unix(), unixSec)
+	}
+	return lastInteractionFact{
+		timeStr: clockHHMM[mod],
+		appName: pickLatestRollupApp(dr),
+		dateStr: dateStr,
+		unixSec: unixSec,
+	}
+}
+
+func newerInteraction(a, b lastInteractionFact) lastInteractionFact {
+	if a.timeStr == "" {
+		return b
+	}
+	if b.timeStr == "" {
+		return a
+	}
+	if a.unixSec != b.unixSec {
+		if a.unixSec > b.unixSec {
+			return a
+		}
+		return b
+	}
+	if a.appName == "" && b.appName != "" {
+		return b
+	}
+	return a
+}
+
+func computeLastInteraction(
+	rep *DeviceProfileReport,
+	env *profileBuildEnv,
+	cl *identityCluster,
+	devProf *persistedDeviceProfile,
+	ip, mac string,
+) lastInteractionFact {
+	if rep == nil || env == nil {
+		return lastInteractionFact{}
+	}
+	if rep.Range == ProfileRangeYesterday {
+		best := findRollupLastInteraction(env.yesterdayStr, resolveRollupForDate(env, cl, env.yesterdayStr, ip, mac), env)
+		ovStart := max(env.yesterdayStartMin, max(int64(0), env.curMin-(profileDayMinutes-1)))
+		ovEnd := min(env.todayStartMin-1, env.curMin)
+		if devProf != nil && ovEnd >= ovStart {
+			best = newerInteraction(findLatestLiveInteraction(devProf, ovStart, ovEnd, env), best)
+		}
+		return best
+	}
+	if rep.Range == ProfileRange24h {
+		winStart := max(int64(0), env.curMin-(profileDayMinutes-1))
+		best := findLatestLiveInteraction(devProf, winStart, env.curMin, env)
+		todayRoll := findRollupLastInteraction(env.todayStr, resolveRollupForDate(env, cl, env.todayStr, ip, mac), env)
+		best = newerInteraction(best, todayRoll)
+		yestRoll := findRollupLastInteraction(env.yesterdayStr, resolveRollupForDate(env, cl, env.yesterdayStr, ip, mac), env)
+		if best.timeStr == "" || (yestRoll.timeStr != "" && yestRoll.unixSec >= winStart*60) {
+			best = newerInteraction(best, yestRoll)
+		}
+		return best
+	}
+
+	// Today 及多日模式：优先当日（live + today rollup），无今日记录则回溯窗口内最近活跃日
+	best := findLatestLiveInteraction(devProf, env.todayStartMin, env.curMin, env)
+	todayRoll := findRollupLastInteraction(env.todayStr, resolveRollupForDate(env, cl, env.todayStr, ip, mac), env)
+	if best = newerInteraction(best, todayRoll); best.timeStr != "" {
+		return best
+	}
+	maxOffset := profileRetentionDays - 1
+	if rep.Range.isMultiDay() {
+		maxOffset = rep.Range.multiDaySpan() - 1
+	}
+	for offset := 1; offset <= maxOffset; offset++ {
+		dStr := env.now.AddDate(0, 0, -offset).Format("2006-01-02")
+		if histRes := findRollupLastInteraction(dStr, resolveRollupForDate(env, cl, dStr, ip, mac), env); histRes.timeStr != "" {
+			return histRes
+		}
+	}
+	return lastInteractionFact{}
 }

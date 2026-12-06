@@ -31,13 +31,19 @@ export const ProfileDeepPersonaCard: React.FC<{
       ? `${persona.ageBracket.estimatedAge} 岁`
       : (persona?.ageBracket?.label || '待判定'));
   const occupationDisplay = isInsufficient ? '待判定' : (persona?.occupation?.label || '待判定');
+  const hasAgeRange = !isInsufficient &&
+    (persona?.ageBracket?.ageMin ?? 0) > 0 &&
+    (persona?.ageBracket?.ageMax ?? 0) > (persona?.ageBracket?.ageMin ?? 0);
+  const ageRangeSuffix = hasAgeRange
+    ? `（区间 ${persona!.ageBracket!.ageMin}–${persona!.ageBracket!.ageMax} 岁）`
+    : '';
 
   const dossierCopyText = useMemo(() => {
     if (!persona) return '';
     const lines: string[] = [
       '【人格侧写】',
       `综合置信度：${persona.confidenceOverall ?? 0}%${persona.historicalDaysUsed ? `（融合近 ${persona.historicalDaysUsed} 天历史基线）` : ''}`,
-      `性别：${genderDisplay} · 年龄：${ageDisplay} · 职业：${occupationDisplay}`,
+      `性别：${genderDisplay} · 年龄：${ageDisplay}${ageRangeSuffix} · 职业：${occupationDisplay}`,
       `人格倾向：${persona.personality?.mbtiTendency || '—'}`,
     ];
     if (persona.keyTakeaways?.length) {
@@ -45,7 +51,7 @@ export const ProfileDeepPersonaCard: React.FC<{
     }
     if (persona.behaviorDossier) lines.push(`综合档案：${persona.behaviorDossier}`);
     return lines.join('\n');
-  }, [persona, genderDisplay, ageDisplay, occupationDisplay]);
+  }, [persona, genderDisplay, ageDisplay, ageRangeSuffix, occupationDisplay]);
 
   if (!persona) return null;
   const qMeta = QUALITY_META[persona.dataQuality] || QUALITY_META.low;
@@ -208,6 +214,12 @@ export const ProfileDeepPersonaCard: React.FC<{
           <div className="text-sm sm:text-[15px] font-semibold text-primary font-mono tnum leading-snug break-words">
             {ageDisplay}
           </div>
+          {hasAgeRange && (
+            <div className="text-[10.5px] text-muted font-mono tnum">
+              区间 {persona!.ageBracket.ageMin}–{persona!.ageBracket.ageMax} 岁
+              {persona!.ageBracket.confidence > 0 ? ` · 置信 ${persona!.ageBracket.confidence}%` : ''}
+            </div>
+          )}
         </div>
 
         <div className="rounded-lg bg-surface1/75 border border-subtle/60 p-2.5 space-y-1 min-w-0">

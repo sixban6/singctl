@@ -691,7 +691,7 @@ func shannonEntropyPrimaryLabel(domain string) float64 {
 
 var (
 	routerRoleKeywords  = []string{"immortalwrt", "openwrt", "istoreos", "router", "ikuai", "mikrotik", "routeros", "padavan", "asuswrt", "merlin", "gl-inet", "glinet"}
-	desktopRoleKeywords = []string{"macbook", "imac", "mac-mini", "pc", "desktop", "thinkpad", "ubuntu", "debian", "win"}
+	desktopRoleKeywords = []string{"macbook", "imac", "mac-mini", "macmini", "macstudio", "mbp", "pc", "desktop", "thinkpad", "ubuntu", "debian", "win"}
 	mobileRoleKeywords  = []string{"iphone", "ipad", "ipados", "ipod", "android", "redmi", "pixel", "galaxy", "mate", "pura"}
 )
 

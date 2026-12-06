@@ -144,6 +144,43 @@ export function formatCircadianSleepSpan(
     : `昨晚 ${circadian.sleepTime} 睡 → 今晨 ${circadian.wakeTime} 醒`;
 }
 
+export function formatLastInteractionLabel(
+  circadian: AuditDeviceCircadianProfile | undefined,
+  generatedAt: string | undefined,
+  range: AuditDeviceProfileRange,
+): string {
+  const timeStr = circadian?.lastInteractionTime;
+  if (!timeStr) return '';
+  const todayDate = /^\d{4}-\d{2}-\d{2}/.test(generatedAt || '') ? (generatedAt || '').slice(0, 10) : '';
+  let yesterdayDate = '';
+  if (todayDate) {
+    const [y, m, d] = todayDate.split('-').map(Number);
+    if (y && m && d) {
+      yesterdayDate = new Date(Date.UTC(y, m - 1, d - 1)).toISOString().slice(0, 10);
+    }
+  }
+  const dateStr = circadian?.lastInteractionDate || '';
+  let datePrefix = '';
+  if (dateStr && dateStr !== todayDate) {
+    datePrefix = dateStr === yesterdayDate ? '昨日 ' : `${dateStr.slice(5)} `;
+  }
+  let relHint = '';
+  const unixSec = circadian?.lastInteractionUnix ?? 0;
+  if (!datePrefix && range !== 'yesterday' && unixSec > 0) {
+    const diff = Math.floor(Date.now() / 1000) - unixSec;
+    if (diff >= 0 && diff < 86400) {
+      if (diff < 120) {
+        relHint = '（刚刚）';
+      } else if (diff < 3600) {
+        relHint = `（${Math.floor(diff / 60)} 分钟前）`;
+      } else {
+        relHint = `（${(diff / 3600).toFixed(1)}h 前）`;
+      }
+    }
+  }
+  return `${datePrefix}${timeStr}${relHint}`;
+}
+
 export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditDeviceProfileAISummary | null): string {
   const isMultiDay = isMultiDayProfileRange(prof.range);
   const retentionDays = prof.storage?.retentionDays || 14;
@@ -197,7 +234,10 @@ export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditD
     `- **核心时长**：前台停留 ${formatDwellMinutes(prof.totalForegroundMinutes)} · 后台静默 ${formatDwellMinutes(prof.totalBackgroundMinutes)} · 累计流量 ↑${formatBytes(prof.uploadBytes)} / ↓${formatBytes(prof.downloadBytes)}`,
     '',
     '## 一、作息侧写',
-    `- **首次亮屏 / 睡前驻留**：${circ?.wakeTime || '—'} (${circ?.wakeApp || '—'}) / ${bedtimeText} (${circ?.bedtimeApp || '—'})`,
+    `- **起床时间 / 入睡时间**：${circ?.wakeTime || '—'} (${circ?.wakeApp || '—'}) / ${bedtimeText} (${circ?.bedtimeApp || '—'})`,
+    ...(circ?.lastInteractionTime
+      ? [`- **最后一次交互**：${formatLastInteractionLabel(circ, prof.generatedAt, prof.range)}${circ.lastInteractionApp ? ` · ${circ.lastInteractionApp}` : ''}`]
+      : []),
     `- **离家时间 / 回家时间**：${awaySummary}`,
     `- **睡眠小时**：${sleepSummary}`,
     `- **作息规律度**：${circ?.regularityScore ?? 0}/100（${circ?.routineLabel || '—'}）· 零点后活跃 ${circ?.postMidnightMinutes ?? circ?.nightMinutes ?? 0} 分钟${(circ?.lateNightStreakDays ?? 0) >= 2 ? ` · 连续 ${circ!.lateNightStreakDays} 晚熬夜` : ''}`,
@@ -248,12 +288,17 @@ export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditD
       : (dp.ageBracket?.estimatedAge && dp.ageBracket.estimatedAge > 0
         ? `${dp.ageBracket.estimatedAge} 岁`
         : (dp.ageBracket?.label || '—'));
+    const ageRangeNote = !isInsufficient &&
+      (dp.ageBracket?.ageMin ?? 0) > 0 &&
+      (dp.ageBracket?.ageMax ?? 0) > (dp.ageBracket?.ageMin ?? 0)
+      ? `（估计区间 ${dp.ageBracket.ageMin}–${dp.ageBracket.ageMax} 岁）`
+      : '';
     const occDisplay = isInsufficient ? '待判定' : (dp.occupation?.label || '—');
     lines.push(
       '',
       '## 人格侧写',
       `- **综合置信度**：${dp.confidenceOverall ?? 0}%${dp.historicalDaysUsed ? `（已融合近 ${dp.historicalDaysUsed} 天历史基线，等效 ${dp.effectiveMinutes ?? prof.totalForegroundMinutes} 分钟）` : ''}`,
-      `- **性别 / 年龄 / 职业**：${genderDisplay} · ${ageDisplay} · ${occDisplay}`,
+      `- **性别 / 年龄 / 职业**：${genderDisplay} · ${ageDisplay}${ageRangeNote} · ${occDisplay}`,
       `- **人格倾向**：${dp.personality?.mbtiTendency || '—'}`,
     );
     if (dp.keyTakeaways?.length) {

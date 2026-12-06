@@ -19,6 +19,8 @@ type ProfileTraitInference struct {
 	Label        string             `json:"label"`
 	SubLabel     string             `json:"subLabel,omitempty"`
 	EstimatedAge int                `json:"estimatedAge,omitempty"`
+	AgeMin       int                `json:"ageMin,omitempty"`
+	AgeMax       int                `json:"ageMax,omitempty"`
 	Confidence   int                `json:"confidence"`
 	Evidence     []string           `json:"evidence,omitempty"`
 	Candidates   []ProfileCandidate `json:"candidates,omitempty"`
@@ -123,38 +125,38 @@ var (
 	}
 
 	appSignalMatrix = []appSignalRule{
-		{[]string{"github", "cursor", "stackoverflow", "sourcehut", "models.dev"}, 0.48, [6]float64{0.04, 0.28, 0.48, 0.16, 0.04, 0}, map[string]float64{"软件工程师": 3.6, "AI 研发工程师": 1.6, "在校学生": 0.7}, 0.4, 26, []string{"软件工程与开源", "效率工具与开发栈"}, [4]float64{-10, 18, 22, 12}, psycheBucketDevAI},
-		{[]string{"docker", "kubernetes", "cloudflare", "synology", "tailscale"}, 0.50, [6]float64{0.02, 0.22, 0.46, 0.24, 0.06, 0}, map[string]float64{"运维工程师": 3.4, "软件工程师": 1.8}, 0.4, 24, []string{"基础设施与云原生运维"}, [4]float64{-10, 14, 20, 14}, psycheBucketDevAI},
-		{[]string{"openai", "chatgpt", "claude", "anthropic", "gemini", "grok", "magpie", "exa"}, 0.28, [6]float64{0.05, 0.26, 0.44, 0.19, 0.06, 0}, map[string]float64{"AI 研发工程师": 3.5, "软件工程师": 1.8, "产品经理": 1.0}, 0.5, 22, []string{"生成式 AI 与前沿科技"}, [4]float64{-6, 22, 18, 8}, psycheBucketDevAI},
+		{[]string{"github", "cursor", "stackoverflow", "sourcehut", "models.dev"}, 0.48, [6]float64{0.04, 0.24, 0.44, 0.22, 0.06, 0}, map[string]float64{"软件工程师": 3.6, "AI 研发工程师": 1.6, "在校学生": 0.7}, 0.4, 26, []string{"软件工程与开源", "效率工具与开发栈"}, [4]float64{-10, 18, 22, 12}, psycheBucketDevAI},
+		{[]string{"docker", "kubernetes", "cloudflare", "synology", "tailscale"}, 0.50, [6]float64{0.02, 0.18, 0.42, 0.28, 0.10, 0}, map[string]float64{"运维工程师": 3.4, "软件工程师": 1.8}, 0.4, 24, []string{"基础设施与云原生运维"}, [4]float64{-10, 14, 20, 14}, psycheBucketDevAI},
+		{[]string{"openai", "chatgpt", "claude", "anthropic", "gemini", "grok", "magpie", "exa"}, 0.28, [6]float64{0.04, 0.22, 0.40, 0.26, 0.08, 0}, map[string]float64{"AI 研发工程师": 3.5, "软件工程师": 1.8, "产品经理": 1.0}, 0.5, 22, []string{"生成式 AI 与前沿科技"}, [4]float64{-6, 22, 18, 8}, psycheBucketDevAI},
 		{[]string{"figma", "dribbble", "behance", "pinterest"}, -0.35, [6]float64{0.04, 0.30, 0.48, 0.14, 0.04, 0}, map[string]float64{"UI 设计师": 3.6, "新媒体运营": 1.1}, 0.35, 10, []string{"视觉设计与界面美学"}, [4]float64{-2, 18, -10, 4}, psycheBucketAestheticLife},
-		{[]string{"notion", "obsidian", "飞书", "钉钉"}, 0.05, [6]float64{0.02, 0.16, 0.46, 0.26, 0.10, 0}, map[string]float64{"产品经理": 2.6, "企业白领": 2.0, "软件工程师": 0.8}, 0.25, 8, []string{"协同办公与知识沉淀"}, [4]float64{6, 8, 8, 18}, psycheBucketWorkFin},
+		{[]string{"notion", "obsidian", "飞书", "钉钉"}, 0.05, [6]float64{0.01, 0.12, 0.36, 0.34, 0.15, 0.02}, map[string]float64{"产品经理": 2.6, "企业白领": 2.0, "软件工程师": 0.8}, 0.25, 8, []string{"协同办公与知识沉淀"}, [4]float64{6, 8, 8, 18}, psycheBucketWorkFin},
 		{[]string{"onedrive", "microsoft"}, 0.08, [6]float64{0.02, 0.14, 0.40, 0.30, 0.14, 0}, map[string]float64{"企业白领": 2.6, "产品经理": 1.0}, 0.25, 6, []string{"协同办公与文档处理"}, [4]float64{4, 2, 6, 16}, psycheBucketWorkFin},
-		{[]string{"tradingview", "富途", "crypto", "加密", "paypal", "银行"}, 0.38, [6]float64{0, 0.08, 0.36, 0.34, 0.18, 0.04}, map[string]float64{"金融分析师": 3.6, "企业白领": 1.0}, 0.75, 10, []string{"金融投资与宏观市场"}, [4]float64{0, 8, 18, 14}, psycheBucketWorkFin},
-		{[]string{"小红书"}, -0.78, [6]float64{0.10, 0.36, 0.38, 0.12, 0.04, 0}, map[string]float64{"新媒体运营": 2.4, "电商从业者": 1.4, "UI 设计师": 0.6}, 0.3, 0, []string{"生活方式与种草测评"}, [4]float64{12, 10, -14, -4}, psycheBucketAestheticLife},
-		{[]string{"微博"}, -0.45, [6]float64{0.12, 0.35, 0.36, 0.12, 0.05, 0}, map[string]float64{"新媒体运营": 2.2, "企业白领": 0.8}, 0.2, 0, []string{"娱乐热榜与社交动态"}, [4]float64{16, 6, -10, -6}, psycheBucketSocialIM},
+		{[]string{"tradingview", "富途", "crypto", "加密", "paypal", "银行"}, 0.38, [6]float64{0, 0.04, 0.22, 0.46, 0.24, 0.04}, map[string]float64{"金融分析师": 3.6, "企业白领": 1.0}, 0.75, 10, []string{"金融投资与宏观市场"}, [4]float64{0, 8, 18, 14}, psycheBucketWorkFin},
+		{[]string{"小红书"}, -0.78, [6]float64{0.08, 0.30, 0.36, 0.18, 0.06, 0.02}, map[string]float64{"新媒体运营": 2.4, "电商从业者": 1.4, "UI 设计师": 0.6}, 0.3, 0, []string{"生活方式与种草测评"}, [4]float64{12, 10, -14, -4}, psycheBucketAestheticLife},
+		{[]string{"微博"}, -0.45, [6]float64{0.10, 0.32, 0.34, 0.16, 0.07, 0.01}, map[string]float64{"新媒体运营": 2.2, "企业白领": 0.8}, 0.2, 0, []string{"娱乐热榜与社交动态"}, [4]float64{16, 6, -10, -6}, psycheBucketSocialIM},
 		{[]string{"instagram"}, -0.42, [6]float64{0.10, 0.35, 0.38, 0.12, 0.05, 0}, map[string]float64{"新媒体运营": 2.0, "UI 设计师": 1.2}, 0.25, 2, []string{"视觉美学与社交动态"}, [4]float64{14, 10, -12, -4}, psycheBucketAestheticLife},
-		{[]string{"淘宝", "天猫"}, -0.48, [6]float64{0.03, 0.20, 0.38, 0.24, 0.11, 0.04}, map[string]float64{"电商从业者": 2.4, "企业白领": 0.8}, 0.15, 0, []string{"品质电商与日常消费"}, [4]float64{6, -4, -6, 2}, psycheBucketHomeCare},
-		{[]string{"京东"}, 0.18, [6]float64{0.02, 0.16, 0.40, 0.26, 0.12, 0.04}, map[string]float64{"电商从业者": 2.0, "企业白领": 1.2}, 0.22, 4, []string{"数码家电与品质电商"}, [4]float64{2, -2, 4, 8}, psycheBucketHomeCare},
+		{[]string{"阿里健康"}, -0.15, [6]float64{0, 0.02, 0.10, 0.24, 0.32, 0.32}, map[string]float64{"退休人员": 2.6, "企业白领": 0.6}, 0.05, 0, []string{"健康管理与医疗保健"}, [4]float64{-2, -8, -6, 10}, psycheBucketHomeCare},
+		{[]string{"淘宝", "天猫", "alibaba"}, -0.48, [6]float64{0.02, 0.16, 0.34, 0.28, 0.15, 0.05}, map[string]float64{"电商从业者": 2.4, "企业白领": 0.8}, 0.15, 0, []string{"品质电商与日常消费"}, [4]float64{6, -4, -6, 2}, psycheBucketHomeCare},
+		{[]string{"京东"}, 0.18, [6]float64{0.01, 0.12, 0.32, 0.34, 0.17, 0.04}, map[string]float64{"电商从业者": 2.0, "企业白领": 1.2}, 0.22, 4, []string{"数码家电与品质电商"}, [4]float64{2, -2, 4, 8}, psycheBucketHomeCare},
 		{[]string{"支付宝", "alipay"}, 0.0, [6]float64{0.02, 0.16, 0.36, 0.26, 0.14, 0.06}, map[string]float64{"企业白领": 1.4, "金融分析师": 1.1}, 0.15, 2, []string{"移动支付与日常金融"}, [4]float64{4, -4, 2, 8}, psycheBucketHomeCare},
 		{[]string{"拼多多"}, -0.22, [6]float64{0.01, 0.08, 0.18, 0.24, 0.27, 0.22}, map[string]float64{"电商从业者": 1.8, "退休人员": 1.6}, -0.35, -4, []string{"高性价比网购补贴"}, [4]float64{2, -8, -4, 4}, psycheBucketHomeCare},
-		{[]string{"阿里健康"}, -0.15, [6]float64{0, 0.03, 0.12, 0.23, 0.30, 0.32}, map[string]float64{"退休人员": 2.6, "企业白领": 0.6}, 0.05, 0, []string{"健康管理与医疗保健"}, [4]float64{-2, -8, -6, 10}, psycheBucketHomeCare},
-		{[]string{"今日头条"}, 0.24, [6]float64{0, 0.04, 0.12, 0.22, 0.30, 0.32}, map[string]float64{"退休人员": 2.4, "自由职业者": 0.8}, -0.15, -4, []string{"时政要闻与社会资讯"}, [4]float64{2, -6, 4, 4}, psycheBucketDeepRead},
+		{[]string{"今日头条"}, 0.24, [6]float64{0, 0.03, 0.10, 0.22, 0.33, 0.32}, map[string]float64{"退休人员": 2.4, "自由职业者": 0.8}, -0.15, -4, []string{"时政要闻与社会资讯"}, [4]float64{2, -6, 4, 4}, psycheBucketDeepRead},
 		{[]string{"快手"}, 0.06, [6]float64{0.03, 0.10, 0.18, 0.22, 0.25, 0.22}, map[string]float64{"退休人员": 1.5, "视频创作者": 1.2}, -0.25, -4, []string{"下沉短视频与生活记录"}, [4]float64{8, -4, -6, -8}, psycheBucketShortVideo},
-		{[]string{"爱奇艺", "腾讯视频", "优酷"}, -0.36, [6]float64{0.06, 0.18, 0.30, 0.24, 0.14, 0.08}, map[string]float64{"视频创作者": 1.2, "企业白领": 1.0}, 0.1, 0, []string{"剧集综艺与院线长视频"}, [4]float64{4, 2, -8, -4}, psycheBucketLongMedia},
+		{[]string{"爱奇艺", "腾讯视频", "优酷"}, -0.36, [6]float64{0.05, 0.16, 0.28, 0.26, 0.17, 0.08}, map[string]float64{"视频创作者": 1.2, "企业白领": 1.0}, 0.1, 0, []string{"剧集综艺与院线长视频"}, [4]float64{4, 2, -8, -4}, psycheBucketLongMedia},
 		{[]string{"netflix", "disney", "hbo", "prime video"}, 0.06, [6]float64{0.05, 0.24, 0.40, 0.22, 0.07, 0.02}, map[string]float64{"跨境商务": 1.4, "视频创作者": 1.3}, 0.45, 6, []string{"海外流媒体与高分剧集"}, [4]float64{2, 10, -2, 0}, psycheBucketLongMedia},
 		{[]string{"哔哩哔哩", "bilibili"}, 0.24, [6]float64{0.20, 0.44, 0.28, 0.06, 0.02, 0}, map[string]float64{"在校学生": 2.4, "视频创作者": 1.6, "软件工程师": 0.8}, 0.05, 6, []string{"二次元 / 知识科普长视频"}, [4]float64{2, 10, 2, -2}, psycheBucketLongMedia},
-		{[]string{"youtube", "twitch"}, 0.28, [6]float64{0.10, 0.28, 0.38, 0.16, 0.06, 0.02}, map[string]float64{"视频创作者": 2.2, "跨境商务": 1.2, "AI 研发工程师": 0.9}, 0.25, 8, []string{"海外科技评测与视频生态"}, [4]float64{0, 12, 4, 0}, psycheBucketLongMedia},
-		{[]string{"抖音", "tiktok"}, -0.08, [6]float64{0.14, 0.30, 0.32, 0.14, 0.06, 0.04}, map[string]float64{"新媒体运营": 1.8, "视频创作者": 1.5}, 0.0, 0, []string{"高频信息流短视频"}, [4]float64{12, 2, -6, -12}, psycheBucketShortVideo},
+		{[]string{"youtube", "twitch"}, 0.28, [6]float64{0.08, 0.24, 0.34, 0.22, 0.10, 0.02}, map[string]float64{"视频创作者": 2.2, "跨境商务": 1.2, "AI 研发工程师": 0.9}, 0.25, 8, []string{"海外科技评测与视频生态"}, [4]float64{0, 12, 4, 0}, psycheBucketLongMedia},
+		{[]string{"抖音", "tiktok", "字节跳动"}, -0.08, [6]float64{0.09, 0.22, 0.30, 0.22, 0.11, 0.06}, map[string]float64{"新媒体运营": 1.8, "视频创作者": 1.5}, 0.0, 0, []string{"高频信息流短视频"}, [4]float64{12, 2, -6, -12}, psycheBucketShortVideo},
 		{[]string{"steam", "playstation", "nintendo", "王者", "腾讯游戏", "米哈游", "supercell"}, 0.54, [6]float64{0.22, 0.42, 0.28, 0.07, 0.01, 0}, map[string]float64{"电竞玩家": 3.4, "在校学生": 1.6}, 0.2, 6, []string{"主机 / PC 沉浸游戏"}, [4]float64{4, 6, 8, -10}, psycheBucketGaming},
-		{[]string{"telegram", "discord", "twitter", "x (", "reddit"}, 0.34, [6]float64{0.08, 0.32, 0.40, 0.15, 0.04, 0.01}, map[string]float64{"跨境商务": 2.0, "AI 研发工程师": 1.2, "金融分析师": 1.0}, 0.25, 14, []string{"海外实时资讯与极客社群"}, [4]float64{8, 14, 6, -2}, psycheBucketSocialIM},
+		{[]string{"telegram", "discord", "twitter", "x (", "reddit"}, 0.34, [6]float64{0.06, 0.26, 0.38, 0.22, 0.07, 0.01}, map[string]float64{"跨境商务": 2.0, "AI 研发工程师": 1.2, "金融分析师": 1.0}, 0.25, 14, []string{"海外实时资讯与极客社群"}, [4]float64{8, 14, 6, -2}, psycheBucketSocialIM},
 		{[]string{"whatsapp", "facebook", "meta"}, 0.05, [6]float64{0.02, 0.14, 0.34, 0.28, 0.16, 0.06}, map[string]float64{"跨境商务": 2.6, "企业白领": 1.0}, 0.2, 6, []string{"海外社交与跨境联络"}, [4]float64{14, 4, -4, 4}, psycheBucketSocialIM},
 		{[]string{"携程", "蔚来", "滴滴"}, 0.12, [6]float64{0, 0.12, 0.40, 0.32, 0.12, 0.04}, map[string]float64{"企业白领": 2.6, "跨境商务": 1.0}, 0.45, 2, []string{"商旅出行与品质生活"}, [4]float64{8, 2, 4, 10}, psycheBucketWorkFin},
 		{[]string{"美团"}, 0.02, [6]float64{0.02, 0.20, 0.42, 0.24, 0.09, 0.03}, map[string]float64{"企业白领": 1.6, "电商从业者": 1.4}, 0.15, 0, []string{"本地生活与即时外卖"}, [4]float64{6, -4, -4, 4}, psycheBucketHomeCare},
-		{[]string{"boss"}, 0.02, [6]float64{0, 0.26, 0.50, 0.20, 0.04, 0}, map[string]float64{"产品经理": 1.8, "软件工程师": 1.2, "企业白领": 1.2}, 0.0, 2, []string{"职业跃迁与求职动态"}, [4]float64{4, 4, 4, 8}, psycheBucketWorkFin},
+		{[]string{"boss"}, 0.02, [6]float64{0, 0.18, 0.38, 0.30, 0.12, 0.02}, map[string]float64{"产品经理": 1.8, "软件工程师": 1.2, "企业白领": 1.2}, 0.0, 2, []string{"职业跃迁与求职动态"}, [4]float64{4, 4, 4, 8}, psycheBucketWorkFin},
 		{[]string{"spotify", "apple music", "网易云", "qq音乐"}, -0.06, [6]float64{0.12, 0.32, 0.36, 0.14, 0.04, 0.02}, map[string]float64{"自由职业者": 1.0}, 0.2, 2, []string{"流媒体音乐与白噪音伴学"}, [4]float64{-2, 8, -10, 2}, psycheBucketAestheticLife},
 		{[]string{"知乎"}, 0.26, [6]float64{0.04, 0.24, 0.44, 0.20, 0.06, 0.02}, map[string]float64{"产品经理": 1.4, "在校学生": 1.0, "软件工程师": 0.8}, 0.15, 4, []string{"深度问答与行业讨论"}, [4]float64{-4, 12, 10, 6}, psycheBucketDeepRead},
 		{[]string{"维基百科", "wikipedia"}, 0.20, [6]float64{0.08, 0.30, 0.36, 0.18, 0.06, 0.02}, map[string]float64{"AI 研发工程师": 1.6, "在校学生": 1.6}, 0.1, 10, []string{"百科检索与深度求知"}, [4]float64{-6, 16, 12, 8}, psycheBucketDeepRead},
-		{[]string{"brave"}, 0.38, [6]float64{0.04, 0.24, 0.44, 0.20, 0.06, 0.02}, map[string]float64{"软件工程师": 1.8, "运维工程师": 1.4, "跨境商务": 1.0}, 0.25, 18, []string{"隐私优先浏览与极客工具"}, [4]float64{-6, 14, 14, 10}, psycheBucketDevAI},
+		{[]string{"brave"}, 0.38, [6]float64{0.03, 0.20, 0.40, 0.27, 0.09, 0.01}, map[string]float64{"软件工程师": 1.8, "运维工程师": 1.4, "跨境商务": 1.0}, 0.25, 18, []string{"隐私优先浏览与极客工具"}, [4]float64{-6, 14, 14, 10}, psycheBucketDevAI},
 		{[]string{"百度"}, 0.08, [6]float64{0.04, 0.16, 0.28, 0.24, 0.18, 0.10}, map[string]float64{"企业白领": 1.0, "自由职业者": 0.8}, 0.0, 0, []string{"综合信息检索"}, [4]float64{0, -2, 2, 4}, psycheBucketDeepRead},
 		{[]string{"微信", "qq"}, 0.0, [6]float64{0.06, 0.18, 0.26, 0.22, 0.16, 0.12}, map[string]float64{"企业白领": 0.8}, 0.0, 0, []string{"日常即时通讯"}, [4]float64{12, -4, -8, 4}, psycheBucketSocialIM},
 		{[]string{"home assistant", "小米", "涂鸦"}, 0.35, [6]float64{0, 0.08, 0.38, 0.36, 0.14, 0.04}, map[string]float64{"运维工程师": 1.8, "软件工程师": 1.2}, 0.35, 16, []string{"智能家居自动化控制"}, [4]float64{-4, 10, 12, 12}, psycheBucketHomeCare},
@@ -195,6 +197,9 @@ func computeDeepPersonaProfile(rep *DeviceProfileReport, env *profileBuildEnv, d
 	quality, maxConf, sampleNote := classifySampleQuality(rep, effectiveMinutes)
 	if !rep.summaryOnly && historicalDaysUsed > 0 && !rep.IsNatSubRouter {
 		sampleNote = fmt.Sprintf("已融合近 %d 天历史基线（本周期 %d 分钟 · 14 日累计 %d 分钟），跨周期与跨零点画像稳定一致", historicalDaysUsed, fg, effectiveMinutes)
+	}
+	if corpus.personDeviceCount > 1 && !rep.IsNatSubRouter {
+		sampleNote += fmt.Sprintf(" · 已联合同人 %d 台终端研判", corpus.personDeviceCount)
 	}
 
 	gender := inferGenderTrait(&corpus, maxConf)
