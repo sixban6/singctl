@@ -1269,8 +1269,9 @@ with open(p, "w", encoding="utf-8") as f:
     f.write(s)
 PY
 
-# 3) fswatch: replace watcher.go with zero-dependency no-op (drops fsnotify).
+# 3) fswatch: wipe all platform watcher files (watcher_other.go/kqueue) and replace with zero-dependency no-op (drops fsnotify).
 vendor_copy_mod "github.com/sagernet/fswatch" ".vendor-lite/fswatch"
+find .vendor-lite/fswatch -maxdepth 1 -name '*.go' -delete
 cat > .vendor-lite/fswatch/watcher.go <<'EOF'
 package fswatch
 
@@ -1309,6 +1310,17 @@ package tun
 import E "github.com/sagernet/sing/common/exceptions"
 
 const redirectRouteRulePriority = 9001
+
+func autoRedirectOutputMarkMask(inputMark uint32, outputMark uint32, resetMark uint32) uint32 {
+	mask := outputMark
+	for _, other := range []uint32{inputMark, resetMark} {
+		if other&mask == outputMark {
+			diff := other ^ outputMark
+			mask |= diff & -diff
+		}
+	}
+	return mask
+}
 
 func NewAutoRedirect(_ AutoRedirectOptions) (AutoRedirect, error) {
 	return nil, E.New("tun auto_redirect is omitted in sing-box-lite")

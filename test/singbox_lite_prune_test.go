@@ -112,7 +112,9 @@ func TestSingBoxLitePruneScriptAndWorkflowGuards(t *testing.T) {
 		".vendor-lite/sing-quic",
 		".vendor-lite/utls",
 		".vendor-lite/fswatch",
+		"find .vendor-lite/fswatch -maxdepth 1 -name '*.go' -delete",
 		".vendor-lite/sing-tun",
+		"func autoRedirectOutputMarkMask(",
 	}
 	for _, tok := range requiredScriptTokens {
 		if !strings.Contains(scriptText, tok) {
