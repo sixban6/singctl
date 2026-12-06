@@ -716,7 +716,13 @@ func TestWebUIGuard_EmbeddedAndStandalone(t *testing.T) {
 	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusUnauthorized) }))
 	defer webSrv.Close()
 	sp2 := writeWS(":8090")
-	go func() { time.Sleep(10 * time.Millisecond); _ = os.Remove(sp2) }()
+	var sp2Removed atomic.Bool
+	rmSp2OnCheck := func(int) bool {
+		if sp2Removed.CompareAndSwap(false, true) {
+			_ = os.Remove(sp2)
+		}
+		return false
+	}
 	var restarted atomic.Int32
 	cfgMR := &config.Config{Watchdog: config.WatchdogConfig{MaxRestarts: 2}}
 	d3 := mkStand(cfgMR, writeWS(":8090"), 5*time.Millisecond, func(int) bool { return false }, nil, func(context.Context, daemon.WebStateSnapshot) error { restarted.Add(1); return nil })
@@ -730,7 +736,7 @@ func TestWebUIGuard_EmbeddedAndStandalone(t *testing.T) {
 	chk(t, snap.WebEmbedded && hasAct("WEBUI_CRASH") && hasAct("WEBUI_RECOVERED") && attOff.Load() == 1 &&
 		!mkStand(nil, filepath.Join(t.TempDir(), "missing"), 5*time.Millisecond, nil, nil, noopRS).GuardStandaloneWebUIOnce(t.Context()) &&
 		!mkStand(nil, writeWS(strings.TrimPrefix(webSrv.URL, "http://")), 5*time.Millisecond, func(pid int) bool { return pid == 4242 }, nil, noopRS).GuardStandaloneWebUIOnce(t.Context()) &&
-		!mkStand(nil, sp2, 30*time.Millisecond, func(int) bool { return false }, nil, noopRS).GuardStandaloneWebUIOnce(t.Context()) && res0.Load() == 0 &&
+		!mkStand(nil, sp2, 5*time.Millisecond, rmSp2OnCheck, nil, noopRS).GuardStandaloneWebUIOnce(t.Context()) && res0.Load() == 0 &&
 		offG3 && d3.GuardStandaloneWebUIOnce(t.Context()) && d3.GuardStandaloneWebUIOnce(t.Context()) && !d3.GuardStandaloneWebUIOnce(t.Context()) && restarted.Load() == 2 &&
 		d4.GuardStandaloneWebUIOnce(t.Context()) && hungRes.Load() == 1, snap, restarted.Load())
 }
