@@ -10,6 +10,7 @@ import (
 
 	"singctl/internal/common/httpx"
 	"singctl/internal/config"
+	"singctl/internal/logger"
 	"singctl/internal/ntp"
 )
 
@@ -143,4 +144,19 @@ func (s *Server) handleNTPProbePost(r *http.Request, _ struct{}) (any, error) {
 		return nil, httpx.BadRequest("公网 SNTP 测偏失败: " + err.Error())
 	}
 	return map[string]any{"ok": true, "probe": probe}, nil
+}
+
+func (s *Server) ensureNTPRedirectWithContext(ctx context.Context) {
+	cfg := s.readConfigOrEmpty().NTP
+	if !cfg.Enabled || !cfg.EffectiveServeLAN() || !cfg.InterceptLAN {
+		return
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	applied, warns := s.ntpService().EnsureLANIntercept(tCtx, cfg)
+	if len(warns) > 0 {
+		logger.Warn("[NTP] 启动同步局域网 UDP 123 透明重定向规则告警: %s", strings.Join(warns, "; "))
+	} else if applied {
+		logger.Info("[NTP] 已自动恢复局域网 UDP 123 透明授时重定向规则")
+	}
 }

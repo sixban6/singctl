@@ -135,10 +135,10 @@ func RenderChronyConf(cfg config.NTPConfig, opts RenderOptions) (string, []strin
 	b.WriteString("bindcmdaddress ::1\n\n")
 	if cfg.EffectiveServeLAN() {
 		b.WriteString("# Serve private LAN / Tailscale subnets only (strictly prevent WAN NTP amplification)\n")
+		b.WriteString("# Only serve downstream once synced to upstream sources (safe for RTC-less / virtual-RTC devices).\n")
 		for _, cidr := range privateAllowCIDR {
 			fmt.Fprintf(&b, "allow %s\n", cidr)
 		}
-		b.WriteString("local stratum 10\n")
 	} else {
 		b.WriteString("# Client-only mode (do not listen on UDP 123 server port)\n")
 		b.WriteString("port 0\n")

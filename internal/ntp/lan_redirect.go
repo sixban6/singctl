@@ -2,6 +2,7 @@
 package ntp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"singctl/internal/common/fsx"
+	"singctl/internal/config"
 	"singctl/internal/logger"
 	"slices"
 	"strings"
@@ -323,4 +325,34 @@ func (s *Service) cleanupIPTablesLANIntercept(ctx context.Context) {
 	}
 	_, _ = s.runCmd(ctx, "iptables", "-t", "nat", "-F", ntpIPTablesChain)
 	_, _ = s.runCmd(ctx, "iptables", "-t", "nat", "-X", ntpIPTablesChain)
+}
+
+func (s *Service) isLANInterceptActive(ctx context.Context) bool {
+	if s.hasCommand("nft") {
+		_, err := s.runCmd(ctx, "nft", "list", "table", "inet", ntpNFTTableName)
+		return err == nil
+	}
+	if s.hasCommand("iptables") {
+		_, err := s.runCmd(ctx, "iptables", "-t", "nat", "-C", "PREROUTING", "-j", ntpIPTablesChain)
+		return err == nil
+	}
+	return false
+}
+
+// EnsureLANIntercept 幂等巡检并恢复已启用的局域网 UDP 123 透明重定向隔离规则（重启或防火墙重载自愈）。
+func (s *Service) EnsureLANIntercept(ctx context.Context, cfg config.NTPConfig) (bool, []string) {
+	ctx = cmp.Or(ctx, context.Background())
+	if !s.QuickSupported() || !cfg.Enabled || !cfg.EffectiveServeLAN() || !cfg.InterceptLAN {
+		return false, nil
+	}
+	if !s.isChronydQuickRunning() || s.isLANInterceptActive(ctx) {
+		return false, nil
+	}
+	st := s.loadState()
+	warnings := s.syncLANIntercept(ctx, true, s.lanIP(), &st)
+	if len(warnings) > 0 {
+		return false, warnings
+	}
+	_ = s.saveState(st)
+	return true, nil
 }

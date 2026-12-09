@@ -19,6 +19,7 @@ import (
 	"singctl/internal/homedomain"
 	"singctl/internal/localdns"
 	"singctl/internal/logger"
+	"singctl/internal/ntp"
 	"singctl/internal/platform/servicemgr"
 	"singctl/internal/singbox"
 	"singctl/internal/tailscale"
@@ -89,6 +90,27 @@ func (d *Daemon) GuardLocalDNSOnce(ctx context.Context) {
 	if active := reg.ActiveEngine(); active != nil && cfg.Watchdog.Guards.IsLocalDNSEnabled() &&
 		(active.ID() == constant.DNSEngineAdGuard || active.ID() == constant.DNSEngineSmartDNS) {
 		d.guardExternalDNSEngine(ctx, cfg, active)
+	}
+}
+
+// GuardNTPRedirectOnce 巡检并在启用时自动恢复缺失的局域网 UDP 123 透明授时重定向规则。
+func (d *Daemon) GuardNTPRedirectOnce(ctx context.Context) {
+	if d == nil || (runtime.GOOS != "linux" && d.ntpSvc == nil) {
+		return
+	}
+	snap := d.currentConfig()
+	if snap == nil || !snap.NTP.Enabled || !snap.NTP.EffectiveServeLAN() || !snap.NTP.InterceptLAN {
+		return
+	}
+	ctx = cmp.Or(ctx, d.ctx, context.Background())
+	tCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	svc := cmp.Or(d.ntpSvc, ntp.NewService(ntp.Deps{}))
+	applied, warns := svc.EnsureLANIntercept(tCtx, snap.NTP)
+	if len(warns) > 0 {
+		logger.Warn("[Watchdog] 恢复局域网 UDP 123 透明授时重定向规则告警: %s", strings.Join(warns, "; "))
+	} else if applied {
+		logger.Info("[Watchdog] 已自动恢复局域网 UDP 123 透明授时重定向规则")
 	}
 }
 func (d *Daemon) reconcileLocalDNSAdblockExpiry(ctx context.Context, cfg *config.Config, reg *localdns.Registry) {

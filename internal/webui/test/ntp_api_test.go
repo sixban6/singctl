@@ -170,3 +170,67 @@ func TestNTPAPI_StatusConfigRollbackSyncProbeAndRace(t *testing.T) {
 	offResp := doMap(t, s, http.MethodPut, "/api/ntp/config", map[string]any{"enabled": false})
 	chk(t, offResp["ok"] == true && !loadCfg(t, cfgPath).NTP.Enabled && mgr.IsActive(t.Context(), "sysntpd"), "disable failed: ", offResp)
 }
+
+func TestWebUI_LifecycleBootRestoresNTPRedirect(t *testing.T) {
+	t.Parallel()
+	tmpRoot := t.TempDir()
+	cfgPath := filepath.Join(tmpRoot, "singctl.yaml")
+	ok(t, os.WriteFile(cfgPath, []byte("ntp:\n  enabled: true\n  serve_lan: true\n  intercept_lan: true\n"), 0600))
+
+	mgr := servicemgr.NewMock()
+	_ = mgr.Start(t.Context(), "chronyd")
+	var restored atomic.Bool
+	restoredCh := make(chan struct{}, 1)
+
+	ntpSvc := ntp.NewService(ntp.Deps{
+		GOOS:              "linux",
+		IsOpenWrt:         func() bool { return true },
+		StateDir:          filepath.Join(tmpRoot, "ntp-state"),
+		ChronyServiceName: "chronyd",
+		ServiceMgr:        mgr,
+		LookPath: func(file string) (string, error) {
+			if file == "nft" {
+				return "/usr/sbin/nft", nil
+			}
+			return "", errors.New("not found")
+		},
+		RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "nft" && len(args) >= 2 && args[0] == "list" {
+				if restored.Load() {
+					return []byte("table inet singctl_ntp_lan {}\n"), nil
+				}
+				return []byte("not found"), errors.New("exit 1")
+			}
+			if name == "nft" && len(args) >= 2 && args[0] == "-f" {
+				restored.Store(true)
+				select {
+				case restoredCh <- struct{}{}:
+				default:
+				}
+			}
+			return []byte(""), nil
+		},
+	})
+
+	srv := webui.New(webui.Options{
+		ConfigPath:        cfgPath,
+		Listen:            "127.0.0.1:0",
+		NTPServiceForTest: ntpSvc,
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.ServeContext(ctx)
+	}()
+
+	select {
+	case <-restoredCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("WebUI OnPostStart did not restore LAN NTP redirect rule within timeout")
+	}
+	cancel()
+	if err := <-errCh; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("ServeContext returned unexpected error: %v", err)
+	}
+}

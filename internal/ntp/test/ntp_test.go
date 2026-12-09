@@ -135,13 +135,12 @@ func TestValidateAndRenderChronyConf_SecurityBoundsAndProfiles(t *testing.T) {
 		"makestep 0.1 3",
 		"bindcmdaddress 127.0.0.1",
 		"allow 192.168.0.0/16",
-		"local stratum 10",
 	} {
 		if !strings.Contains(confBal, want) {
 			t.Fatalf("balanced conf missing %q:\n%s", want, confBal)
 		}
 	}
-	for _, forbid := range []string{"confdir /var/etc/chrony.d", "sourcedir /var/run/chrony-dhcp", "allow all", "allow 0/0", "cmdport 0"} {
+	for _, forbid := range []string{"confdir /var/etc/chrony.d", "sourcedir /var/run/chrony-dhcp", "allow all", "allow 0/0", "cmdport 0", "local stratum"} {
 		if strings.Contains(confBal, forbid) {
 			t.Fatalf("balanced conf must not contain %q:\n%s", forbid, confBal)
 		}
@@ -598,4 +597,134 @@ func TestService_ApplyRollbackOnRestartFailure(t *testing.T) {
 	if baseMgr.IsEnabled(t.Context(), "chronyd") {
 		t.Fatalf("expected chronyd disabled on rollback, calls=%v", baseMgr.Calls())
 	}
+}
+
+func TestService_EnsureLANIntercept_IdempotentAndGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nft_guards_and_idempotency", func(t *testing.T) {
+		t.Parallel()
+		tmpRoot := t.TempDir()
+		stateDir := filepath.Join(tmpRoot, "ntp-state")
+		mgr := servicemgr.NewMock()
+		var nftPresent atomic.Bool
+		var nftApplyCount atomic.Int32
+		var capturedNFT string
+
+		svc := ntp.NewService(ntp.Deps{
+			GOOS:              "linux",
+			IsOpenWrt:         func() bool { return true },
+			StateDir:          stateDir,
+			ChronyServiceName: "chronyd",
+			ServiceMgr:        mgr,
+			LookPath: func(file string) (string, error) {
+				if file == "nft" {
+					return "/usr/sbin/nft", nil
+				}
+				return "", errors.New("not found")
+			},
+			RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name != "nft" {
+					return nil, nil
+				}
+				if len(args) >= 3 && args[0] == "list" && args[1] == "table" && args[2] == "inet" {
+					if nftPresent.Load() {
+						return []byte("table inet singctl_ntp_lan {}\n"), nil
+					}
+					return []byte("Error: No such file or directory"), errors.New("exit 1")
+				}
+				if len(args) >= 2 && args[0] == "-f" {
+					if raw, err := os.ReadFile(args[1]); err == nil {
+						capturedNFT = string(raw)
+					}
+					nftApplyCount.Add(1)
+					nftPresent.Store(true)
+					return []byte(""), nil
+				}
+				return nil, nil
+			},
+		})
+
+		// 1. Disabled / intercept_lan=false / serve_lan=false -> no-op
+		falsePtr := false
+		for _, cfg := range []config.NTPConfig{
+			{Enabled: false, InterceptLAN: true},
+			{Enabled: true, InterceptLAN: false},
+			{Enabled: true, ServeLAN: &falsePtr, InterceptLAN: true},
+		} {
+			applied, warns := svc.EnsureLANIntercept(t.Context(), cfg)
+			if applied || len(warns) != 0 || nftApplyCount.Load() != 0 {
+				t.Fatalf("expected no-op for cfg=%+v, got applied=%v warns=%v applyCount=%d", cfg, applied, warns, nftApplyCount.Load())
+			}
+		}
+
+		// 2. chronyd not running -> do not hijack UDP 123 to closed port
+		enabledCfg := config.NTPConfig{Enabled: true, InterceptLAN: true}
+		if applied, warns := svc.EnsureLANIntercept(t.Context(), enabledCfg); applied || len(warns) != 0 || nftApplyCount.Load() != 0 {
+			t.Fatalf("expected no-op while chronyd stopped, got applied=%v warns=%v", applied, warns)
+		}
+
+		// 3. chronyd running + table missing -> recreates table with private CIDR rules
+		_ = mgr.Start(t.Context(), "chronyd")
+		applied, warns := svc.EnsureLANIntercept(t.Context(), enabledCfg)
+		if !applied || len(warns) != 0 || nftApplyCount.Load() != 1 {
+			t.Fatalf("expected nft table restore, got applied=%v warns=%v count=%d", applied, warns, nftApplyCount.Load())
+		}
+		if !strings.Contains(capturedNFT, "192.168.0.0/16") || !strings.Contains(capturedNFT, "fc00::/7") {
+			t.Fatalf("restored nft script missing private CIDR rules: %s", capturedNFT)
+		}
+
+		// 4. Repeat call while table exists -> idempotent no-op
+		applied, warns = svc.EnsureLANIntercept(t.Context(), enabledCfg)
+		if applied || len(warns) != 0 || nftApplyCount.Load() != 1 {
+			t.Fatalf("expected idempotent no-op on second call, got applied=%v warns=%v count=%d", applied, warns, nftApplyCount.Load())
+		}
+	})
+
+	t.Run("iptables_fallback_idempotency", func(t *testing.T) {
+		t.Parallel()
+		tmpRoot := t.TempDir()
+		mgr := servicemgr.NewMock()
+		_ = mgr.Start(t.Context(), "chronyd")
+		var chainMounted atomic.Bool
+		var mountCalls atomic.Int32
+
+		svc := ntp.NewService(ntp.Deps{
+			GOOS:              "linux",
+			IsOpenWrt:         func() bool { return true },
+			StateDir:          filepath.Join(tmpRoot, "ntp-state"),
+			ChronyServiceName: "chronyd",
+			ServiceMgr:        mgr,
+			LookPath: func(file string) (string, error) {
+				if file == "iptables" {
+					return "/usr/sbin/iptables", nil
+				}
+				return "", errors.New("not found")
+			},
+			RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name != "iptables" {
+					return nil, nil
+				}
+				if slices.Contains(args, "-C") {
+					if chainMounted.Load() {
+						return []byte(""), nil
+					}
+					return []byte("iptables: No chain/target/match by that name."), errors.New("exit 1")
+				}
+				if slices.Contains(args, "PREROUTING") && slices.Contains(args, "-A") {
+					mountCalls.Add(1)
+					chainMounted.Store(true)
+				}
+				return []byte(""), nil
+			},
+		})
+
+		cfg := config.NTPConfig{Enabled: true, InterceptLAN: true}
+		if applied, warns := svc.EnsureLANIntercept(t.Context(), cfg); !applied || len(warns) != 0 || mountCalls.Load() != 1 {
+			t.Fatalf("expected iptables chain restore, got applied=%v warns=%v calls=%d", applied, warns, mountCalls.Load())
+		}
+		if applied, warns := svc.EnsureLANIntercept(t.Context(), cfg); applied || len(warns) != 0 || mountCalls.Load() != 1 {
+			t.Fatalf("expected idempotent iptables no-op, got applied=%v warns=%v calls=%d", applied, warns, mountCalls.Load())
+		}
+	})
 }

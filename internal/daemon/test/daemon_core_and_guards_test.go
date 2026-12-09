@@ -27,6 +27,7 @@ import (
 	"singctl/internal/daemon"
 	"singctl/internal/localdns"
 	"singctl/internal/notify"
+	"singctl/internal/ntp"
 	"singctl/internal/platform/servicemgr"
 	"singctl/internal/safecommit"
 	"singctl/internal/singbox"
@@ -834,4 +835,62 @@ func TestBootInit_PureTailscaleStartsDaemon(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDaemon_GuardNTPRedirectOnce(t *testing.T) {
+	t.Parallel()
+	mgr := servicemgr.NewMock()
+	_ = mgr.Start(t.Context(), "chronyd")
+	var nftLoaded atomic.Bool
+	var nftApplyCalls atomic.Int32
+
+	ntpSvc := ntp.NewService(ntp.Deps{
+		GOOS:              "linux",
+		IsOpenWrt:         func() bool { return true },
+		StateDir:          t.TempDir(),
+		ChronyServiceName: "chronyd",
+		ServiceMgr:        mgr,
+		LookPath: func(file string) (string, error) {
+			if file == "nft" {
+				return "/usr/sbin/nft", nil
+			}
+			return "", errors.New("not found")
+		},
+		RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "nft" && len(args) >= 2 && args[0] == "list" {
+				if nftLoaded.Load() {
+					return []byte("table inet singctl_ntp_lan {}\n"), nil
+				}
+				return []byte("not found"), errors.New("exit 1")
+			}
+			if name == "nft" && len(args) >= 2 && args[0] == "-f" {
+				nftApplyCalls.Add(1)
+				nftLoaded.Store(true)
+			}
+			return []byte(""), nil
+		},
+	})
+
+	cfg := &config.Config{
+		NTP: config.NTPConfig{Enabled: true, InterceptLAN: false},
+	}
+	dOff, _ := newTestDaemon(t, cfg, noopPidHooks, func(o *daemon.DaemonOptions) {
+		o.NTPService = ntpSvc
+	})
+	startLC(t, dOff)
+	dOff.GuardNTPRedirectOnce(t.Context())
+	chk(t, nftApplyCalls.Load() == 0, "expected no restore when intercept_lan disabled, calls:", nftApplyCalls.Load())
+
+	cfgOn := &config.Config{
+		NTP: config.NTPConfig{Enabled: true, InterceptLAN: true},
+	}
+	dOn, _ := newTestDaemon(t, cfgOn, noopPidHooks, func(o *daemon.DaemonOptions) {
+		o.NTPService = ntpSvc
+	})
+	startLC(t, dOn)
+	dOn.GuardNTPRedirectOnce(t.Context())
+	chk(t, nftApplyCalls.Load() == 1 && nftLoaded.Load(), "expected restore on missing singctl_ntp_lan, calls:", nftApplyCalls.Load())
+
+	dOn.GuardNTPRedirectOnce(t.Context())
+	chk(t, nftApplyCalls.Load() == 1, "expected idempotent second guard call, calls:", nftApplyCalls.Load())
 }

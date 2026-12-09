@@ -588,6 +588,10 @@ func (s *Server) buildLifecycle(bgCtx context.Context, cancelBg context.CancelFu
 			go s.ensureDefaultPCDNBlockWithContext(bgCtx)
 			return nil
 		}},
+		lifecycle.FuncService{ServiceName: "webui-ntp-redirect-sync", OnPostStart: func(context.Context) error {
+			go s.ensureNTPRedirectWithContext(bgCtx)
+			return nil
+		}},
 		lifecycle.FuncService{ServiceName: "webui-tailscale-p2p-fallback", OnPostStart: func(context.Context) error {
 			testFallback := s.opts.TailscaleP2PForTest != nil && s.opts.TailscaleP2PForTest.FallbackInterval > 0
 			if !s.opts.EmbeddedInDaemon && ((runtime.GOOS == "linux" && s.opts.TailscaleP2PForTest == nil) || testFallback) {
