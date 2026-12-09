@@ -26,6 +26,7 @@ import (
 	"singctl/internal/constant"
 	"singctl/internal/daemon"
 	"singctl/internal/firewall"
+	"singctl/internal/ntp"
 	"singctl/internal/singbox"
 	"singctl/internal/tailscale"
 
@@ -37,6 +38,7 @@ func (s *Server) collectStatusSnapshot(ctx context.Context) map[string]any {
 		host, sb, dm, agh, ts, gw, cfg map[string]any
 		fw                             firewall.QuickStatus
 		as                             daemon.AutoStartStatus
+		ntpQuick                       ntp.QuickSummary
 	)
 	var wg sync.WaitGroup
 	run := func(fn func()) { wg.Add(1); go func() { defer wg.Done(); fn() }() }
@@ -49,13 +51,14 @@ func (s *Server) collectStatusSnapshot(ctx context.Context) map[string]any {
 	run(func() { gw = s.gatewayStatusSummary() })
 	run(func() { cfg = s.configSummary(s.opts.ConfigPath) })
 	run(func() { as = s.autoStartStatusSummary(ctx) })
+	run(func() { ntpQuick = s.ntpQuickSummary() })
 	wg.Wait()
 	if host != nil {
 		host["capabilities"] = s.hostCapabilities(ctx, fw.Supported)
 	}
 	return map[string]any{
 		"host": host, "singbox": sb, "daemon": dm, "dns": agh, "adguard": agh,
-		"tailscale": ts, "firewall": fw, "gateway": gw, "config": cfg, "autoStart": as,
+		"tailscale": ts, "firewall": fw, "gateway": gw, "config": cfg, "autoStart": as, "ntp": ntpQuick,
 	}
 }
 
@@ -133,6 +136,7 @@ func (s *Server) probeHostCapabilities(ctx context.Context, fwSupported bool) Ho
 	return HostCapabilities{
 		Firewall: fwSupported, Vlan: s.vlanService().QuickSupported(),
 		Wifi: s.wifiOptService().QuickSupported(), Chassis: s.wifiOptService().InspectChassis(ctx).Supported,
+		NTP: s.ntpService().QuickSupported(),
 	}
 }
 

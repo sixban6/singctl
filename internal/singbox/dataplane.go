@@ -190,6 +190,7 @@ table inet sing-box {
         ip6 daddr @LOCAL_IPV6_SET accept
         udp sport 41641 accept comment "Bypass downstream Tailscale UDP port"
         udp dport 41641 accept comment "Bypass downstream Tailscale UDP port"
+        udp dport 123 accept comment "Bypass NTP UDP port"
         meta l4proto { tcp, udp } tproxy to :%d meta mark set %s accept
     }
     chain output {
@@ -198,6 +199,7 @@ table inet sing-box {
         meta mark %s accept
         meta mark 0x80000 accept comment "Bypass Tailscale fwmark"
         udp sport 41641 accept comment "Bypass Tailscale UDP port"
+        udp dport 123 accept comment "Bypass outbound NTP UDP port"
         oifname "tailscale*" accept comment "Bypass outbound traffic to tailscale interface"
 %s        meta l4proto ipv6-icmp accept comment "Allow ICMPv6 traffic"
         ip daddr { 127.0.0.0/8, 100.64.0.0/10 } accept
@@ -264,10 +266,10 @@ func renderIPTablesFamilyBatch(norm DataplaneInput, caps IPTablesCaps, isV6 bool
 	}
 	writeProto("SING_BOX", "-p {p} --dport 53 -j TPROXY --on-port "+portStr+" --tproxy-mark "+fwdMarkStr)
 	writeReturns("SING_BOX", lanCIDRs)
-	b.WriteString("-A SING_BOX -p udp --sport 41641 -j RETURN\n-A SING_BOX -p udp --dport 41641 -j RETURN\n")
+	b.WriteString("-A SING_BOX -p udp --sport 41641 -j RETURN\n-A SING_BOX -p udp --dport 41641 -j RETURN\n-A SING_BOX -p udp --dport 123 -j RETURN\n")
 	writeProto("SING_BOX", "-p {p} -j TPROXY --on-port "+portStr+" --tproxy-mark "+fwdMarkStr)
 	fmt.Fprintf(&b, "-A SING_BOX_OUTPUT -m mark --mark %s -j RETURN\n-A SING_BOX_OUTPUT -m mark --mark %s -j RETURN\n", fwdMarkStr, locMarkStr)
-	b.WriteString("-A SING_BOX_OUTPUT -m mark --mark 0x80000 -j RETURN\n-A SING_BOX_OUTPUT -p udp --sport 41641 -j RETURN\n-A SING_BOX_OUTPUT -o tailscale+ -j RETURN\n")
+	b.WriteString("-A SING_BOX_OUTPUT -m mark --mark 0x80000 -j RETURN\n-A SING_BOX_OUTPUT -p udp --sport 41641 -j RETURN\n-A SING_BOX_OUTPUT -p udp --dport 123 -j RETURN\n-A SING_BOX_OUTPUT -o tailscale+ -j RETURN\n")
 	bypassDNS := norm.BypassDNSV4
 	if isV6 {
 		b.WriteString("-A SING_BOX_OUTPUT -p icmpv6 -j RETURN\n")

@@ -33,6 +33,7 @@ import (
 	"singctl/internal/gateway"
 	"singctl/internal/localdns"
 	"singctl/internal/netdiag"
+	"singctl/internal/ntp"
 	"singctl/internal/notify"
 	"singctl/internal/platform/servicemgr"
 	"singctl/internal/safecommit"
@@ -128,7 +129,9 @@ func TestWebUI_StatusSafeCommitNotifyAndDoctor(t *testing.T) {
 			return syncDNSLocalStub(ctx, p, e, u, pt)
 		}
 		o.DoctorEnvForTest = func(cfg *config.Config) *doctor.Env {
-			return &doctor.Env{Config: cfg, ConfigPath: c2, SingBoxConfigPath: sb2, SmartDNSConfPath: filepath.Join(d2, "smartdns.conf"), ProcRoot: proc2, IsOpenWrt: func() bool { return false }, LookPath: func(string) (string, error) { return "", os.ErrNotExist }, DialTCP: func(context.Context, string) error { return nil }, HTTPProbe: func(context.Context, string) (int, int64, error) { return 204, 15, nil }, Statfs: func(string) (sysinfo.DiskSpace, error) {
+			return &doctor.Env{Config: cfg, ConfigPath: c2, SingBoxConfigPath: sb2, SmartDNSConfPath: filepath.Join(d2, "smartdns.conf"), ProcRoot: proc2, IsOpenWrt: func() bool { return false }, LookPath: func(string) (string, error) { return "", os.ErrNotExist }, DialTCP: func(context.Context, string) error { return nil }, HTTPProbe: func(context.Context, string) (int, int64, error) { return 204, 15, nil }, ClockProbe: func(context.Context) (ntp.ClockProbeResult, error) {
+				return ntp.ClockProbeResult{Server: "ntp.example.com", OffsetMs: 2.0, RTTMs: 8.0, Stratum: 2}, nil
+			}, Statfs: func(string) (sysinfo.DiskSpace, error) {
 				return sysinfo.DiskSpace{TotalBytes: 200 << 20, AvailBytes: 150 << 20, UsedPercent: 25}, nil
 			}, ReadMemInfo: func() (sysinfo.MemInfo, error) { return memFixed(512<<20, 300<<20)(), nil }}
 		}
@@ -158,7 +161,7 @@ func TestWebUI_StatusSafeCommitNotifyAndDoctor(t *testing.T) {
 	chk(t, nCfg["cooldownMinutes"] == float64(15) && nCfg["dailyLimit"] == float64(50) && getN["recentHistory"] != nil &&
 		saved.Notify.Channels.Telegram.BotToken == secretTok && saved.Notify.Channels.Webhook.HeaderValue == hdrSecret &&
 		len(tRes["results"].([]any)) == 1 && recHdr.Load() == hdrSecret && len(tRes["recentHistory"].([]any)) > 0 &&
-		len(doJSON[doctor.Report](t, s2, http.MethodGet, "/api/doctor/run", nil).Checks) == 8 && len(doJSON[doctor.Report](t, s2, http.MethodPost, "/api/doctor/run", `{}`).Checks) == 8 &&
+		len(doJSON[doctor.Report](t, s2, http.MethodGet, "/api/doctor/run", nil).Checks) == 9 && len(doJSON[doctor.Report](t, s2, http.MethodPost, "/api/doctor/run", `{}`).Checks) == 9 &&
 		safecommit.InspectTailscaledOOM(proc2).Protected && dnsSyncCalled.Load() &&
 		strings.Contains(readStr(t, sb2), `"disable_cache": true`) && strings.Contains(readStr(t, filepath.Join(d2, "smartdns.conf")), "force-AAAA-SOA yes"), "notify/doctor")
 	raceN(6, func(int) { mustCode(t, s2, http.MethodGet, "/api/doctor/run", nil, http.StatusOK) })

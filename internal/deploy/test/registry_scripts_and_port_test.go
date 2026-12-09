@@ -122,4 +122,18 @@ func TestServerRegistry_ScriptsPortAndShareLinks(t *testing.T) {
 		!strings.HasPrefix(vrLink, "vless://11111111-1111-1111-1111-111111111111@us1.example.com:443") || vlessPort != 443 {
 		t.Fatalf("InspectExistingShareLinks=(%q,%q,%d,%d)", hy2Link, vrLink, hy2Port, vlessPort)
 	}
+
+	for _, tc := range []struct {
+		offsetMs float64
+		wantLvl  string
+	}{
+		{42, "ok"},
+		{-12000, "warn"},
+		{45000, "fail"},
+	} {
+		lvl, msg := deploy.EvaluateClockSkew(tc.offsetMs)
+		if lvl != tc.wantLvl || msg == "" {
+			t.Fatalf("EvaluateClockSkew(%v) = (%q, %q), want %q", tc.offsetMs, lvl, msg, tc.wantLvl)
+		}
+	}
 }

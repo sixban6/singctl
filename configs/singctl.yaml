@@ -180,5 +180,19 @@ watchdog:                                      # (可选) 看门狗守护进程�
 #     apple:
 #       enabled: false
 
+# ntp:                                          # (可选) 高精度局域网授时服务 (默认关闭，可在 WebUI「网络与组网 -> 高精度授时」按需开启自动安装 Chrony)
+#   enabled: false
+#   profile: "balanced"                         # balanced (稳健: maxdelay 60ms / 2源共识) | strict (激进滤波: maxdelay 30ms / 3源共识)
+#   servers:
+#     - "ntp.ntsc.ac.cn"
+#     - "ntp.aliyun.com"
+#     - "time1.cloud.tencent.com"
+#     - "ntp.tuna.tsinghua.edu.cn"
+#     - "ntp.tencent.com"
+#   enable_nts: false                           # 是否追加加密 NTS 校验源 (OpenWrt 需 chrony-nts，轻量版将自动降级跳过)
+#   serve_lan: true                             # 仅向私网/Tailscale网段开放局域网 NTP 服务（严格禁止公网暴露）
+#   dhcp_option42: false                        # OpenWrt dnsmasq 自动通过 DHCP Option 42 向局域网通告本路由 NTP
+#   intercept_lan: false                        # 进阶：将局域网发往公网的 UDP 123 透明重定向至本机 Chrony（默认关闭）
+
 # 提示：如需新增自定义地区分组/业务策略组（如 #HK、#JP、Streaming），请编辑同目录下的 groups.yaml
 #       或在客户端 WebUI「Sing-Box -> 分组编排 (YAML)」页面可视化编辑并实时预览命中节点。

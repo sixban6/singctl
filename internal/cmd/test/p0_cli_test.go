@@ -16,6 +16,7 @@ import (
 	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/doctor"
+	"singctl/internal/ntp"
 	"singctl/internal/safecommit"
 	"singctl/internal/testkit"
 )
@@ -130,6 +131,9 @@ func TestDoctorCLI_ModesJSONAndQuickFix(t *testing.T) {
 				Config: cfg, ConfigPath: resolvedPath, SingBoxConfigPath: sbPath, ProcRoot: procRoot,
 				IsOpenWrt: func() bool { return false }, LookPath: func(string) (string, error) { return "", os.ErrNotExist },
 				DialTCP: func(context.Context, string) error { return nil }, HTTPProbe: func(context.Context, string) (int, int64, error) { return 204, 10, nil },
+				ClockProbe: func(context.Context) (ntp.ClockProbeResult, error) {
+					return ntp.ClockProbeResult{Server: "ntp.example.com", OffsetMs: 1.5, RTTMs: 7.0, Stratum: 2}, nil
+				},
 				Statfs: func(string) (sysinfo.DiskSpace, error) {
 					return sysinfo.DiskSpace{TotalBytes: 200 << 20, AvailBytes: 150 << 20, UsedPercent: 25}, nil
 				},
@@ -158,7 +162,7 @@ func TestDoctorCLI_ModesJSONAndQuickFix(t *testing.T) {
 		t.Fatal(err)
 	}
 	var rep doctor.Report
-	if err := json.Unmarshal([]byte(clientJSON), &rep); err != nil || len(rep.Checks) != 8 {
+	if err := json.Unmarshal([]byte(clientJSON), &rep); err != nil || len(rep.Checks) != 9 {
 		t.Fatalf("client json checks=%d err=%v", len(rep.Checks), err)
 	}
 	if txt, err := run("--mode", "client"); err != nil || !strings.Contains(txt, "SingCtl 全链路深度体检报告") {

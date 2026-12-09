@@ -140,6 +140,7 @@ DNS optimization, and complete service lifecycle management.`,
 		NewDNSCmd(cfgPath),
 		NewGFWCmd(),
 		NewNetCmd(cfgPath),
+		NewNTPCmd(cfgPath),
 		NewWebCmd(info.Version),
 		NewTailscaleCmd(cfgPath),
 	)

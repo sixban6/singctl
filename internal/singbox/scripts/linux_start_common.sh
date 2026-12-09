@@ -123,6 +123,7 @@ table inet sing-box {
         ip6 daddr @LOCAL_IPV6_SET accept
         udp sport 41641 accept comment "Bypass downstream Tailscale UDP port"
         udp dport 41641 accept comment "Bypass downstream Tailscale UDP port"
+        udp dport 123 accept comment "Bypass NTP UDP port"
         meta l4proto { tcp, udp } tproxy to :$TPROXY_PORT meta mark set $PROXY_FWMARK accept
     }
 
@@ -133,6 +134,7 @@ table inet sing-box {
         meta mark $PROXY_LOCAL_FWMARK accept
         meta mark 0x80000 accept comment "Bypass Tailscale fwmark"
         udp sport 41641 accept comment "Bypass Tailscale UDP port"
+        udp dport 123 accept comment "Bypass outbound NTP UDP port"
         oifname "tailscale*" accept comment "Bypass outbound traffic to tailscale interface"
 
         ip daddr { $AGH_BYPASS_NFT } tcp dport { 443, 853 } accept comment "Bypass AdGuard Home encrypted DNS upstreams"
@@ -180,6 +182,7 @@ setup_iptables() {
     done
     iptables -t mangle -A SINGBOX -p udp --sport 41641 -j RETURN
     iptables -t mangle -A SINGBOX -p udp --dport 41641 -j RETURN
+    iptables -t mangle -A SINGBOX -p udp --dport 123 -j RETURN
     iptables -t mangle -A SINGBOX -p tcp -j TPROXY --tproxy-mark $PROXY_FWMARK --on-port $TPROXY_PORT
     iptables -t mangle -A SINGBOX -p udp -j TPROXY --tproxy-mark $PROXY_FWMARK --on-port $TPROXY_PORT
 
@@ -187,6 +190,7 @@ setup_iptables() {
     iptables -t mangle -A SINGBOX_OUTPUT -m mark --mark $PROXY_LOCAL_FWMARK -j RETURN
     iptables -t mangle -A SINGBOX_OUTPUT -m mark --mark 0x80000 -j RETURN
     iptables -t mangle -A SINGBOX_OUTPUT -p udp --sport 41641 -j RETURN
+    iptables -t mangle -A SINGBOX_OUTPUT -p udp --dport 123 -j RETURN
     iptables -t mangle -A SINGBOX_OUTPUT -o tailscale+ -j RETURN
     for agh_ip in 223.5.5.5 223.6.6.6 1.12.12.12 120.53.53.53; do
         iptables -t mangle -A SINGBOX_OUTPUT -d "$agh_ip" -p tcp --dport 443 -j RETURN

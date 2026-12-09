@@ -31,7 +31,7 @@ func NewRunner(checkers ...Checker) *Runner {
 	return r
 }
 func DefaultCheckers() []Checker {
-	return []Checker{hardwareResourcesChecker{}, remoteLifelineChecker{}, firewallBackendChecker{}, policyRoutingChecker{}, hwOffloadConflictChecker{}, sandboxAndConfigChecker{}, dnsAntiHijackChecker{}, dualStackConnectivityChecker{}}
+	return []Checker{hardwareResourcesChecker{}, remoteLifelineChecker{}, firewallBackendChecker{}, policyRoutingChecker{}, hwOffloadConflictChecker{}, sandboxAndConfigChecker{}, dnsAntiHijackChecker{}, dualStackConnectivityChecker{}, clockSkewChecker{}}
 }
 func NewDefaultRunner() *Runner { return NewRunner(DefaultCheckers()...) }
 func (r *Runner) Register(checkers ...Checker) {

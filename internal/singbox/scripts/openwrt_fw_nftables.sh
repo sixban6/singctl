@@ -88,6 +88,7 @@ ${bypass_vlan_rule}
             # 放行下游设备（二级路由/手机/电脑/NAS）的 Tailscale P2P 与 STUN (sport/dport 41641)，不破坏浏览器 WebRTC 防泄漏
             udp sport 41641 accept comment "Bypass downstream Tailscale UDP port"
             udp dport 41641 accept comment "Bypass downstream Tailscale UDP port"
+            udp dport 123 accept comment "Bypass NTP UDP port"
 
             # 3.将其他流量标记并转发到 TProxy
             meta l4proto { tcp, udp } tproxy to :$TPROXY_PORT meta mark set $PROXY_FWMARK accept
@@ -100,9 +101,10 @@ ${bypass_vlan_rule}
             meta mark 0x1 accept
             meta mark $PROXY_LOCAL_FWMARK accept
 
-            # 放行 Tailscale 进程自身发出的流量
+            # 放行 Tailscale 进程自身发出的流量与 NTP 授时流量
             meta mark 0x80000 accept comment "Bypass Tailscale fwmark"
             udp sport 41641 accept comment "Bypass Tailscale UDP port"
+            udp dport 123 accept comment "Bypass outbound NTP UDP port"
             oifname "tailscale*" accept comment "Bypass outbound traffic to tailscale interface"
 
             # 放行本地 AdGuard Home / SmartDNS 加密上游 (DoH/DoT) 直连流量，防止冷启动或全局模式下产生解析死锁

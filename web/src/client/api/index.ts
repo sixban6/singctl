@@ -15,6 +15,7 @@ import { singboxApi } from './singbox';
 import { systemApi } from './system';
 import { vlanApi } from './vlan';
 import { homeDomainApi } from './homedomain';
+import { ntpApi } from './ntp';
 import { wifiApi } from './wifi';
 
 export {
@@ -32,6 +33,7 @@ export {
   p0Api,
   vlanApi,
   homeDomainApi,
+  ntpApi,
   wifiApi,
   actionStreamApi,
 };
@@ -45,6 +47,7 @@ export const clientApi = {
   ...p0Api,
   ...vlanApi,
   ...homeDomainApi,
+  ...ntpApi,
   ...wifiApi,
   ...actionStreamApi,
 };

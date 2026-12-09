@@ -17,6 +17,7 @@ import (
 	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/doctor"
+	"singctl/internal/ntp"
 )
 
 const mib = 1024 * 1024
@@ -382,10 +383,41 @@ func TestDefaultRunner_EndToEndOfflineHealthy(t *testing.T) {
 			}
 			return os.ReadFile(p)
 		},
-		DialTCP:   func(context.Context, string) error { return nil },
-		HTTPProbe: func(context.Context, string) (int, int64, error) { return 204, 22, nil },
+		DialTCP:    func(context.Context, string) error { return nil },
+		HTTPProbe:  func(context.Context, string) (int, int64, error) { return 204, 22, nil },
+		ClockProbe: func(context.Context) (ntp.ClockProbeResult, error) {
+			return ntp.ClockProbeResult{Server: "ntp.example.com", OffsetMs: 3.2, RTTMs: 9.5, Stratum: 2}, nil
+		},
 	})
-	if rep.Score != 100 || rep.Overall != doctor.StatusPass || rep.Passed != 8 || !strings.Contains(doctor.FormatText(rep), "100") {
+	if rep.Score != 100 || rep.Overall != doctor.StatusPass || rep.Passed != 9 || !strings.Contains(doctor.FormatText(rep), "100") {
 		t.Fatalf("e2e healthy: %+v", rep)
+	}
+}
+
+func TestChecker_ClockSkew(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		offsetMs  float64
+		probeErr  error
+		want      doctor.Status
+		wantSub   string
+	}{
+		{"synced", 120.4, nil, doctor.StatusPass, "ntp.example.com"},
+		{"warn_skew", -12500, nil, doctor.StatusWarn, "12.5s"},
+		{"fail_skew", 48200, nil, doctor.StatusFail, "48.2s"},
+		{"offline_skip", 0, errors.New("timeout"), doctor.StatusSkip, "跳过"},
+	} {
+		res := runCheck(t, "clock_skew", &doctor.Env{
+			ClockProbe: func(context.Context) (ntp.ClockProbeResult, error) {
+				if tc.probeErr != nil {
+					return ntp.ClockProbeResult{}, tc.probeErr
+				}
+				return ntp.ClockProbeResult{Server: "ntp.example.com", OffsetMs: tc.offsetMs, RTTMs: 12.0, Stratum: 2}, nil
+			},
+		})
+		if res.Status != tc.want || !strings.Contains(res.Summary+res.Detail, tc.wantSub) {
+			t.Fatalf("clock_skew/%s: got %+v, want status=%s sub=%q", tc.name, res, tc.want, tc.wantSub)
+		}
 	}
 }

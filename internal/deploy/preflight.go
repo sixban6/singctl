@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"singctl/internal/common/socktune"
 	"singctl/internal/config"
 	"singctl/internal/logger"
+	"singctl/internal/ntp"
 	"strings"
 	"time"
 )
@@ -24,6 +26,21 @@ type PreflightReport struct {
 	TokenMsg               string
 	BusyPorts              []int
 	BBREnabled             bool
+	ClockChecked           bool
+	ClockOffsetMs          float64
+	ClockWarning           string
+}
+
+func EvaluateClockSkew(offsetMs float64) (level, message string) {
+	absMs := math.Abs(offsetMs)
+	switch {
+	case absMs > 30000:
+		return "fail", fmt.Sprintf("系统时钟偏差过大 (%.1fs > 30s)，ACME TLS 证书与 Reality/SS-2022 握手可能失败，请先校准时间", absMs/1000.0)
+	case absMs > 5000:
+		return "warn", fmt.Sprintf("系统时钟存在偏差 (%.1fs > 5s)，建议启用 Chrony 或同步时间", absMs/1000.0)
+	default:
+		return "ok", fmt.Sprintf("系统时钟精准 (SNTP 偏移 %+.1f ms)", offsetMs)
+	}
 }
 
 func RunPreflight(cfg *config.Config, fixBBR bool) (*PreflightReport, error) {
@@ -99,6 +116,22 @@ func RunPreflight(cfg *config.Config, fixBBR bool) (*PreflightReport, error) {
 	if report.BBREnabled = isBBREnabled(); report.BBREnabled {
 		logger.Success("  ✓ Linux 内核 TCP BBR 加速已启用")
 	}
+	clockCtx, clockCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	if probe, pErr := ntp.ProbeDefaultClockOffset(clockCtx); pErr == nil {
+		report.ClockChecked, report.ClockOffsetMs = true, probe.OffsetMs
+		lvl, msg := EvaluateClockSkew(probe.OffsetMs)
+		switch lvl {
+		case "ok":
+			logger.Success("  ✓ %s (%s)", msg, probe.Server)
+		case "warn":
+			report.ClockWarning = msg
+			logger.Warn("  ⚠ %s", msg)
+		default:
+			report.ClockWarning = msg
+			logger.Error("  🚨 %s", msg)
+		}
+	}
+	clockCancel()
 	logger.Success("预检完成。\n")
 	return report, nil
 }

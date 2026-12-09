@@ -29,7 +29,7 @@ func (s stubChecker) Run(ctx context.Context, env *doctor.Env) doctor.CheckResul
 
 func TestRunner_OrderConcurrencyTimeoutPanicScoringAndFixes(t *testing.T) {
 	t.Parallel()
-	wantIDs := []string{"hardware_resources", "remote_lifeline", "firewall_backend", "policy_routing", "hw_offload_conflict", "sandbox_and_config", "dns_anti_hijack", "dual_stack_connectivity"}
+	wantIDs := []string{"hardware_resources", "remote_lifeline", "firewall_backend", "policy_routing", "hw_offload_conflict", "sandbox_and_config", "dns_anti_hijack", "dual_stack_connectivity", "clock_skew"}
 	checkers := doctor.DefaultCheckers()
 	if len(checkers) != len(wantIDs) || len(doctor.NewDefaultRunner().Checkers()) != len(wantIDs) {
 		t.Fatalf("DefaultCheckers count=%d", len(checkers))

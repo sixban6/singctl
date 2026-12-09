@@ -34,6 +34,7 @@ import (
 	"singctl/internal/netdiag"
 	"singctl/internal/netdiag/dohprobe"
 	"singctl/internal/notify"
+	"singctl/internal/ntp"
 	"singctl/internal/platform/servicemgr"
 	"singctl/internal/safecommit"
 	"singctl/internal/singbox/clashapi"
@@ -63,6 +64,7 @@ type HostCapabilities struct {
 	Vlan     bool `json:"vlan"`
 	Wifi     bool `json:"wifi"`
 	Chassis  bool `json:"chassis"`
+	NTP      bool `json:"ntp"`
 }
 
 // Options Web 服务显式配置与测试依赖注入选项。
@@ -142,6 +144,7 @@ type Options struct {
 	VLANAsyncReloadDelayForTest        *time.Duration
 	WifiOptServiceForTest              *wifiopt.Service
 	WifiAsyncReloadDelayForTest        *time.Duration
+	NTPServiceForTest                  *ntp.Service
 	HostCapabilitiesForTest            *HostCapabilities
 	AutoStartServiceMgr                servicemgr.Manager
 	AutoStartProcdDir                  string
@@ -158,6 +161,7 @@ type Server struct {
 	auditCache                 *swrcache.Bounded[*audit.Report]
 	profileOverviewCaches      map[audit.DeviceProfileRange]*swrcache.Bounded[*audit.HouseProfileOverview]
 	wifiCache                  *swrcache.Bounded[*wifiopt.Overview]
+	ntpCache                   *swrcache.Bounded[*ntp.StatusReport]
 	hostCapCache               *swrcache.Bounded[HostCapabilities]
 	cfgMu                      sync.Mutex
 	cfgStore                   *config.Store
@@ -177,7 +181,9 @@ type Server struct {
 	safeCommitMu               sync.Mutex
 	safeCommitMgr              *safecommit.Manager
 	vlanApplyMu, wifiApplyMu   sync.Mutex
+	ntpApplyMu                 sync.Mutex
 	wifiOptSvc                 *wifiopt.Service
+	ntpSvc                     *ntp.Service
 	trafficMu                  sync.Mutex
 	trafficState               SbTrafficResponse
 	trafficSampledAt           time.Time
@@ -239,12 +245,16 @@ func New(opts Options) *Server {
 	if wifiOptSvc == nil {
 		wifiOptSvc = wifiopt.NewService(wifiopt.Env{})
 	}
+	ntpSvc := opts.NTPServiceForTest
+	if ntpSvc == nil {
+		ntpSvc = ntp.NewService(ntp.Deps{})
+	}
 	s := &Server{
 		opts: opts, Mux: http.NewServeMux(), cfgStore: cfgStore,
 		auditLimiter: audLimiter, auditCollector: audCollector, auditIPC: audIPC,
 		loginLimiter: httpx.NewLoginLimiter(8, 5*time.Minute, 5*time.Minute),
 		clash:        clashCli, smartDNSStatsRing: sdRing, smartDNSTailer: sdTailer,
-		cpuSampler: cpuSampler, wifiOptSvc: wifiOptSvc, shutdownCh: make(chan struct{}),
+		cpuSampler: cpuSampler, wifiOptSvc: wifiOptSvc, ntpSvc: ntpSvc, shutdownCh: make(chan struct{}),
 	}
 	initPW := opts.Password
 	s.passwordPtr.Store(&initPW)
@@ -258,6 +268,7 @@ func New(opts Options) *Server {
 		s.profileOverviewCaches[rng] = swrcache.NewBounded(3*time.Second, 3500*time.Millisecond, s.makeProfileOverviewLoader(rng))
 	}
 	s.wifiCache = swrcache.NewBounded(3*time.Second, 2500*time.Millisecond, s.wifiOverviewLoader)
+	s.ntpCache = swrcache.NewBounded(2*time.Second, 2500*time.Millisecond, s.ntpStatusLoader)
 	s.hostCapCache = swrcache.NewBounded(60*time.Second, 2*time.Second, func(ctx context.Context) (HostCapabilities, error) {
 		return s.probeHostCapabilities(ctx, false), nil
 	})
@@ -455,6 +466,10 @@ func (s *Server) registerRoutes() {
 		{"POST /api/wifi/retest", handleJSON(s.handleWifiRetestPost)},
 		{"POST /api/wifi/apply", s.handleWifiApplyPost},
 		{"POST /api/wifi/chassis", handleJSONBody(true, s.handleWifiChassisPost)},
+		{"GET /api/ntp/status", handleJSON(s.handleNTPStatusGet)},
+		{"PUT /api/ntp/config", handleJSONBody(false, s.handleNTPConfigPut)},
+		{"POST /api/ntp/sync", handleJSONBody(true, s.handleNTPSyncPost)},
+		{"POST /api/ntp/probe", handleJSONBody(true, s.handleNTPProbePost)},
 		{"POST /api/action", s.handleAction},
 	} {
 		s.Mux.HandleFunc(rt.pat, s.guard(rt.h))
@@ -522,7 +537,7 @@ func (s *Server) invalidateConfigStore() {
 }
 
 func (s *Server) invalidateStatusCache() {
-	for _, inv := range []interface{ Invalidate() }{s.statusCache, s.auditCache, s.hostCapCache} {
+	for _, inv := range []interface{ Invalidate() }{s.statusCache, s.auditCache, s.hostCapCache, s.ntpCache} {
 		if inv != nil {
 			inv.Invalidate()
 		}

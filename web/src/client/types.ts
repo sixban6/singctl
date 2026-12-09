@@ -9,3 +9,4 @@ export * from './types/system';
 export * from './types/vlan';
 export * from './types/homedomain';
 export * from './types/wifi';
+export * from './types/ntp';

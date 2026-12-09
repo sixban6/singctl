@@ -51,14 +51,14 @@ export const DoctorDrawer: React.FC<{ open: boolean; onClose: () => void; onFixe
   return (
     <SlideDrawer open={open} onClose={onClose} size="lg"
       title={<span className="inline-flex items-center gap-2"><Stethoscope className="w-4 h-4 text-emerald-400" /><span>全链路深度体检</span></span>}
-      subtitle="8 项网关运行态、DNS 防劫持、连通性、内核参数与防失联安全扫描"
+      subtitle="9 项网关运行态、DNS 防劫持、连通性、时钟同步、内核参数与防失联安全扫描"
       headerExtra={<Button size="xs" variant="secondary" loading={loading} disabled={Boolean(fixingAction)} onClick={() => void runCheck()} icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}>重新体检</Button>}
       footer={<div className="flex items-center justify-between gap-2 text-xs"><span className="text-slate-500 font-mono truncate">终端命令：<code className="text-emerald-400">singctl doctor</code></span><Button size="sm" variant="secondary" onClick={onClose}>关闭</Button></div>}>
       {loading && !report ? (
         <div className="space-y-3 py-4">
           <div className="p-4 rounded-2xl bg-slate-950/70 border border-slate-800/80 flex items-center gap-3">
             <RefreshCw className="w-5 h-5 text-emerald-400 animate-spin shrink-0" />
-            <div><div className="text-sm font-semibold text-white">正在执行全链路 8 项深度体检…</div><div className="text-xs text-slate-400 mt-0.5">正在检测宿主机闪存/内存、OOM 免疫、防劫持 DNS、代理转发与连通性</div></div>
+            <div><div className="text-sm font-semibold text-white">正在执行全链路 9 项深度体检…</div><div className="text-xs text-slate-400 mt-0.5">正在检测宿主机闪存/内存、OOM 免疫、防劫持 DNS、时钟同步、代理转发与连通性</div></div>
           </div>
           {Array.from({ length: 4 }).map((_, i) => <div key={i} className="h-16 rounded-xl bg-slate-950/60 border border-slate-800/70 animate-pulse" />)}
         </div>

@@ -79,6 +79,7 @@ var defaultSaveCleanupRules = []ASTSubtreeCleanupRule{
 	{Name: "low_memory_clear", When: func(c *Config, _, _ bool) bool { return c != nil && strings.TrimSpace(string(c.LowMemory)) == "" }, TargetDoc: "dst", ParentKey: "low_memory", RemoveTopLevel: true},
 	{Name: "notify_replace_subtree", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "notify", RemoveTopLevel: true},
 	{Name: "safe_commit_replace_subtree", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "safe_commit", RemoveTopLevel: true},
+	{Name: "ntp_replace_subtree", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "ntp", RemoveTopLevel: true},
 }
 
 func SaveConfigBytesAST(existingData []byte, cfg *Config, extraRules ...ASTSubtreeCleanupRule) ([]byte, error) {
@@ -117,12 +118,12 @@ func Save(path string, cfg *Config) error {
 }
 func isSectionEmptyForAST(cfg *Config, key string) bool {
 	if cfg == nil {
-		return slices.Contains([]string{"audit", "custom_rules", "traffic_routing", "gateway", "low_memory", "notify", "safe_commit"}, key)
+		return slices.Contains([]string{"audit", "custom_rules", "traffic_routing", "gateway", "low_memory", "notify", "safe_commit", "ntp"}, key)
 	}
 	m := map[string]func() bool{
 		"audit": cfg.Audit.IsEmpty, "custom_rules": cfg.CustomRules.IsEmpty, "traffic_routing": cfg.TrafficRouting.IsEmpty,
 		"gateway": cfg.Gateway.IsEmpty, "low_memory": func() bool { return strings.TrimSpace(string(cfg.LowMemory)) == "" },
-		"notify": cfg.Notify.IsEmpty, "safe_commit": cfg.SafeCommit.IsEmpty,
+		"notify": cfg.Notify.IsEmpty, "safe_commit": cfg.SafeCommit.IsEmpty, "ntp": cfg.NTP.IsEmpty,
 	}
 	fn, ok := m[key]
 	return ok && fn()

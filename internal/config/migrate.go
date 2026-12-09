@@ -97,7 +97,7 @@ func (mc *MigrationContext) selectRoleTemplate() {
 	oldHasServer := hasYAMLKey(mc.oldDocNode, "server")
 	oldHasClient := hasYAMLKey(mc.oldDocNode, "subs") || hasYAMLKey(mc.oldDocNode, "dns") || hasYAMLKey(mc.oldDocNode, "gateway") ||
 		hasYAMLKey(mc.oldDocNode, "tailscale") || hasYAMLKey(mc.oldDocNode, "watchdog") || hasYAMLKey(mc.oldDocNode, "hy2") ||
-		hasYAMLKey(mc.oldDocNode, "low_memory")
+		hasYAMLKey(mc.oldDocNode, "low_memory") || hasYAMLKey(mc.oldDocNode, "ntp")
 	hasRealSub, hasRealServer := mc.oldCfg.HasRealSubs(), mc.oldCfg.HasActiveServerConfig()
 	hasCustomClientFields := strings.TrimSpace(mc.oldCfg.Tailscale.AuthKey) != "" || !mc.oldCfg.Gateway.IsEmpty() ||
 		strings.TrimSpace(string(mc.oldCfg.LowMemory)) != "" || strings.TrimSpace(mc.oldCfg.DNS.Password) != "" ||
@@ -357,6 +357,7 @@ func migrateClientTopLevelStage(mc *MigrationContext) {
 	mc.replaceTopLevelIfNonEmpty("audit", mc.oldCfg.Audit.IsEmpty(), mc.oldCfg.Audit)
 	mc.replaceTopLevelIfNonEmpty("traffic_routing", mc.oldCfg.TrafficRouting.IsEmpty(), mc.oldCfg.TrafficRouting)
 	mc.replaceTopLevelIfNonEmpty("home_domain", mc.oldCfg.HomeDomain.IsEmpty(), mc.oldCfg.HomeDomain)
+	mc.replaceTopLevelIfNonEmpty("ntp", mc.oldCfg.NTP.IsEmpty(), mc.oldCfg.NTP)
 	if oldGW := getYAMLSubMap(mc.oldDocNode, "gateway"); oldGW != nil && !mc.oldCfg.Gateway.IsEmpty() {
 		if getYAMLSubMap(mc.docNode, "gateway") != nil {
 			gw := &mc.oldCfg.Gateway

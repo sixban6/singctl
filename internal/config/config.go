@@ -153,6 +153,7 @@ type Config struct {
 	HomeDomain     HomeDomainConfig     `yaml:"home_domain,omitempty" json:"home_domain,omitzero"`
 	Notify         NotifyConfig         `yaml:"notify,omitempty" json:"notify,omitzero"`
 	SafeCommit     SafeCommitConfig     `yaml:"safe_commit,omitempty" json:"safe_commit,omitzero"`
+	NTP            NTPConfig            `yaml:"ntp,omitempty" json:"ntp,omitzero"`
 }
 
 func validPortOr(p, def int) int {
@@ -265,6 +266,7 @@ var (
 		"notify", "cooldown_minutes", "daily_limit", "quiet_hours", "events", "watchdog_heal", "safe_commit_rollback", "resource_guard", "audit_high_risk", "new_device", "sub_or_node_fail", "server_quota_or_ban",
 		"channels", "telegram", "bot_token", "chat_id", "api_base_url", "bark", "server_url", "device_key", "group", "feishu", "webhook_url", "secret", "wecom", "webhook", "header_name", "header_value",
 		"safe_commit", "default_ttl_sec", "protect_tailscale_oom",
+		"ntp", "profile", "servers", "enable_nts", "serve_lan", "dhcp_option42", "intercept_lan", "min_sources", "max_delay_ms", "max_delay_ratio",
 	}
 	colonSpaceFixRegex = regexp.MustCompile(fmt.Sprintf("(?m)^([ \\t-]*(?:%s)):([^\\s].*)", strings.Join(knownYAMLKeys, "|")))
 	gatewayChildKeys   = []string{"mode", "work_mode", "main_router_ip", "side_router_ip", "side_router_failover", "singbox_enabled", "modem_ip", "lan_iface", "ipv6_mode"}
@@ -512,6 +514,6 @@ func (c *Config) Clone() *Config {
 		return ob
 	})
 	out.CustomRules.Route, out.CustomRules.DNS = cloneSliceWith(c.CustomRules.Route, cloneAnyMap), cloneSliceWith(c.CustomRules.DNS, cloneAnyMap)
-	out.TrafficRouting, out.HomeDomain, out.Notify, out.SafeCommit = c.TrafficRouting.Clone(), c.HomeDomain.Clone(), c.Notify.Clone(), c.SafeCommit.Clone()
+	out.TrafficRouting, out.HomeDomain, out.Notify, out.SafeCommit, out.NTP = c.TrafficRouting.Clone(), c.HomeDomain.Clone(), c.Notify.Clone(), c.SafeCommit.Clone(), c.NTP.Clone()
 	return &out
 }

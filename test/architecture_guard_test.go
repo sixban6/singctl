@@ -438,6 +438,7 @@ func TestArchGuard_LayeredDAGAcyclic(t *testing.T) {
 		"internal/gfw/",
 		"internal/heal/",
 		"internal/netdiag/",
+		"internal/ntp/",
 		"internal/singbox/",
 		"internal/sniff/",
 		"internal/ssh/",

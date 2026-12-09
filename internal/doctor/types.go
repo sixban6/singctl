@@ -15,6 +15,7 @@ import (
 	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/constant"
+	"singctl/internal/ntp"
 	"singctl/internal/platform/servicemgr"
 	"strings"
 	"time"
@@ -68,6 +69,7 @@ type Env struct {
 	ReadMemInfo                                                                func() (sysinfo.MemInfo, error)
 	IsOpenWrt                                                                  func() bool
 	ServiceManager                                                             servicemgr.Manager
+	ClockProbe                                                                 func(ctx context.Context) (ntp.ClockProbeResult, error)
 	QuickFixHandlers                                                           map[string]func(ctx context.Context) (string, error)
 }
 

@@ -84,9 +84,12 @@ func TestOpenWrtFirewallBackendAndScripts_OCPIsolationAndParity(t *testing.T) {
 		"ip6tables -t mangle -A SING_BOX -p udp --sport 41641 -j RETURN", "ip6tables -t mangle -A SING_BOX -p udp --dport 41641 -j RETURN",
 		"BYPASS_DNS_V4_IPS", "BYPASS_DNS_V6_IPS", "LAN_IPV6_PFXS", "fd7a:115c:a1e0::/48", "icmpv6", "fc00::/7", "fe80::/10", "ff00::/8",
 		"ensure_openwrt_ujail", "procd-ujail", "collect_bypass_dns_ips", "collect_lan_ipv6_prefixes", "stop_singbox_proc", "cleanup_sandbox_work", "sync_dnsmasq_ipv4_only",
+		"iptables -t mangle -A SING_BOX -p udp --dport 123 -j RETURN", "iptables -t mangle -A SING_BOX_OUTPUT -p udp --dport 123 -j RETURN",
+		"ip6tables -t mangle -A SING_BOX -p udp --dport 123 -j RETURN", "ip6tables -t mangle -A SING_BOX_OUTPUT -p udp --dport 123 -j RETURN",
 		`ujail -n test-basic -w /tmp -- /bin/echo "test"`, `ujail -n test-env -w /tmp -e PATH -- /bin/echo "ok"`, `ujail -n test-proc -w /tmp -r /proc -- /bin/echo "ok"`, `ujail -n test-proc -w /tmp -p -- /bin/echo "ok"`, `/tmp/sing-box-work/config.json`)
 	chk(t, strings.Index(iptStart, "--dport 53 -j TPROXY") < strings.Index(iptStart, "-d 192.168.0.0/16 -j RETURN"), "DNS 53 TPROXY order")
-	hasAll(t, nftStart, "fw_check_deps", "fw_cleanup_pre", "fw_apply", "table inet sing-box", "LOCAL_IPV4_SET", "LOCAL_IPV6_SET", "fib daddr type local", "ct status dnat accept", "/etc/singctl/smartdns.conf", "/etc/AdGuardHome/AdGuardHome.yaml", "ensure_openwrt_ujail", "sync_dnsmasq_ipv4_only")
+	hasAll(t, nftStart, "fw_check_deps", "fw_cleanup_pre", "fw_apply", "table inet sing-box", "LOCAL_IPV4_SET", "LOCAL_IPV6_SET", "fib daddr type local", "ct status dnat accept", "/etc/singctl/smartdns.conf", "/etc/AdGuardHome/AdGuardHome.yaml", "ensure_openwrt_ujail", "sync_dnsmasq_ipv4_only", "udp dport 123 accept")
+	chk(t, strings.Count(nftStart, "udp dport 123 accept") >= 2, "openwrt nftables must bypass udp dport 123 in both prerouting and output")
 	hasAll(t, nftStop, "fw_stop_cleanup", "nft delete table inet sing-box")
 }
 
@@ -186,6 +189,7 @@ func TestRockyDistro_Dataplane_GatewayRollback_And_Reload(t *testing.T) {
 	}
 	rStart, rStop := scripts.GetStartScriptForDistro("linux", scripts.LinuxDistroRocky), scripts.GetStopScriptForDistro("linux", scripts.LinuxDistroRocky)
 	chk(t, strings.Contains(rStart, "Rocky/RHEL sing-box TProxy模式") && !strings.Contains(rStart, `pkill -f "sing-box"`) && strings.Contains(rStop, "cleanup_firewall"), "Rocky script")
+	chk(t, strings.Count(rStart, "udp dport 123 accept") >= 2 && strings.Count(rStart, "-p udp --dport 123 -j RETURN") >= 2, "linux start script must bypass udp 123 in nft and iptables")
 	if bashPath, err := exec.LookPath("bash"); err == nil {
 		for name, body := range map[string]string{"start.sh": rStart, "stop.sh": rStop} {
 			p := filepath.Join(t.TempDir(), name)
@@ -216,6 +220,12 @@ func TestRockyDistro_Dataplane_GatewayRollback_And_Reload(t *testing.T) {
 		!strings.Contains(nftBatch[strings.Index(nftBatch, "chain prerouting {"):strings.Index(nftBatch, "chain output {")], "3478") &&
 		strings.Contains(nftBatch, `udp sport 41641 accept`) && v6Deg == "" && !strings.Contains(v4Deg, "-m addrtype") && strings.Contains(v4Deg, "-d 192.168.1.1 -p tcp --dport 7895 -j DROP") &&
 		strings.Contains(v4Full, "-m addrtype --dst-type LOCAL -p tcp --dport 7895 -j REJECT") && strings.Contains(v6Full, "-p icmpv6 -j RETURN"), "dataplane render")
+	preNFT := nftBatch[strings.Index(nftBatch, "chain prerouting {"):strings.Index(nftBatch, "chain output {")]
+	outNFT := nftBatch[strings.Index(nftBatch, "chain output {"):]
+	chk(t, strings.Count(nftBatch, "udp dport 123 accept") == 2, "nft ntp count:\n%s", nftBatch)
+	chk(t, strings.Index(preNFT, "udp dport 123 accept") >= 0 && strings.Index(preNFT, "udp dport 123 accept") < strings.LastIndex(preNFT, "meta l4proto { tcp, udp } tproxy to"), "nft prerouting ntp order:\n%s", preNFT)
+	chk(t, strings.Index(outNFT, "udp dport 123 accept") >= 0 && strings.Index(outNFT, "udp dport 123 accept") < strings.LastIndex(outNFT, "meta l4proto { tcp, udp } meta mark set"), "nft output ntp order:\n%s", outNFT)
+	chk(t, strings.Count(v4Full, "-p udp --dport 123 -j RETURN") == 2 && strings.Count(v6Full, "-p udp --dport 123 -j RETURN") == 2, "iptables ntp bypass v4=%d v6=%d", strings.Count(v4Full, "-p udp --dport 123 -j RETURN"), strings.Count(v6Full, "-p udp --dport 123 -j RETURN"))
 	failNL := rtnl.NewMockClient()
 	err = singbox.ApplyDataplane(t.Context(), in, singbox.IPTablesCaps{}, true, failNL, &mockFWTxRunner{fn: func(_, _ string, _ ...string) ([]byte, error) { return nil, errors.New("nft fail") }})
 	chk(t, err != nil && len(failNL.CleanedTables()) == 1, "route rollback: %v", err)
