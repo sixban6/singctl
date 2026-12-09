@@ -35,8 +35,11 @@
 - **`fsx` & `sysinfo`**：随机临时文件 `WriteAtomic0600`、带离线预检与失败自动回滚的事务化落盘 `CommitVerified`、`AsyncSnapshotWriter`，以及 `IsOpenWrt` / `Statfs` / `MemInfo` / 本地 POSIX 时区校准。
 - **`release` & `netx`**：唯一信任锚直连 GitHub Release API + 镜像加速下载 + SHA256 强制校验 + 防 Zip-Slip 零 `/tmp` 流式提取 `ExtractBinaryStream`（原生魔数自动识别 `.tar.xz`/`.txz` 单滤镜 LZMA2 与 `.tar.gz`/`.tgz`）；纯网卡/ECS 子网/DNS 解析与可注入公网 IP / GeoTag 探针。
 - **`httpx`、`swrcache`、`cryptobak`、`redact`**：零反射泛型 HTTP Handler 与强制默认 `MaxBytesReader` 安全 JSON 解码、sync.Pool Gzip、泛型有界单飞缓存 `Bounded[T]`、PBKDF2+AES-256-GCM 灾备加密信封及零依赖订阅 URL 脱敏。
+- **`acmedns`**（[`internal/common/acmedns`](../internal/common/acmedns)）：纯 Go 无外部重型依赖的私有 Root CA 签发/Apple `.mobileconfig` 生成与 Cloudflare DNS-01 ACME 证书自动化引擎（复用 `golang.org/x/crypto/acme`）。
 
 ### 2.2 极薄宿主契约、声明式注册表与三阶段生命周期
+
+- **网络队列、内网 HTTPS 与服务端中继域引擎**：[`internal/sqm`](../internal/sqm) 封装零重型依赖 Bufferbloat 实测判定与 CAKE `tc` 编排；[`internal/lanhttps`](../internal/lanhttps) 封装严格私网地址隔离的 TLS 1.3 内网反向代理；[`internal/deploy/derp.go`](../internal/deploy/derp.go) 封装按需安装 `derper` 与 Caddy L4 `:443` SNI 透传的 Tailscale 私有 DERP 中继编排。
 
 - **宿主服务唯一出口（[`internal/platform/servicemgr`](../internal/platform/servicemgr)）**：统一封装 `SystemdManager`（systemd VPS）与 `ProcdManager`（OpenWrt BusyBox `procd`），全仓严禁绕过 `servicemgr` 直接拼装裸 `"systemctl"` 命令。
 - **零新依赖内核路由与单事务防火墙底座（[`internal/platform/rtnl`](../internal/platform/rtnl) + [`internal/platform/fwtx`](../internal/platform/fwtx)）**：`rtnl` 直接通过 `golang.org/x/sys/unix` 封装 `AF_NETLINK / NETLINK_ROUTE`（Rule/Route/Addr/Neigh 强类型零子进程读写与表 `100/101` 幂等对账）；`fwtx` 统一收口 `AtomicNFT`（同流 `add table + flush table` 无空窗单批事务）与 `iptables-restore --noflush` 隔离链批量提交。

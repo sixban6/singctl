@@ -70,6 +70,7 @@ type Deps struct {
 	WarpWatchdogDeps              *WarpWatchdogDeps
 	SockTuneEnv                   *socktune.Env
 	CaddyAsyncRestartDelayForTest *time.Duration
+	DerpDeps                      *deploy.DerpDeps
 }
 
 // SessionRecord 记录管理员会话创建时间与最后活跃时间。
@@ -97,6 +98,7 @@ type Server struct {
 	geo                *IPGeoResolver
 	sniff              *SniffTracker
 	warp               *warpRuntime
+	derp               *deploy.DerpManager
 	caches             *statusCaches
 	deps               Deps
 	cliToken           string
@@ -291,6 +293,10 @@ func (s *Server) SetDeps(d Deps) {
 	if d.CaddyAsyncRestartDelayForTest != nil {
 		s.deps.CaddyAsyncRestartDelayForTest = d.CaddyAsyncRestartDelayForTest
 	}
+	if d.DerpDeps != nil {
+		s.deps.DerpDeps = d.DerpDeps
+		s.derp = nil
+	}
 	s.mu.Unlock()
 	if s.warp != nil {
 		if d.WarpDaemonProbe != nil {
@@ -398,6 +404,9 @@ func (s *Server) registerRoutes() {
 		{"POST /api/server/bbr", s.handle(s.handleEnableBBR)},
 		{"GET /api/server/socket-tune", s.handle(s.handleGetSocketTune)},
 		{"POST /api/server/socket-tune", s.handleApplySocketTune},
+		{"GET /api/server/derp", s.handle(s.handleGetDerp)},
+		{"PUT /api/server/derp", handleBody(false, "无效的 JSON 请求格式", s.handleUpdateDerp)},
+		{"POST /api/server/derp/renew", handleBody(true, "", func(r *http.Request, _ struct{}) (any, error) { return s.handleRenewDerpCert(r) })},
 		{"GET /api/server/warp/diagnose", s.handle(s.handleWarpDiagnose)},
 		{"GET /api/server/warp/routing", s.handle(s.handleGetWarpRouting)},
 		{"PUT /api/server/warp/routing", handleBody(false, "无效的 JSON 请求格式", s.handleUpdateWarpRouting)},

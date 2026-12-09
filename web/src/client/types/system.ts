@@ -2,6 +2,8 @@ import type { ClientAdGuardStatusSummary, ClientDNSStatusSummary } from './adgua
 import type { ClientFirewallStatus } from './firewall';
 import type { ClientGatewayStatusSummary, ClientTailscaleStatus } from './network';
 import type { ClientNTPQuickStatus } from './ntp';
+import type { ClientSQMQuickSummary } from './sqm';
+import type { ClientLANHTTPSQuickSummary } from './lanhttps';
 import type { SafeCommitStatusReport } from './p0';
 import type { ClientSingBoxStatus } from './singbox';
 import type { ClientDaemonStatus } from './watchdog';
@@ -12,7 +14,7 @@ export interface HostTelemetry {
   uptimeSec: number; cpuCores: number; cpuPercent: number; cpuReady: boolean; loadAvg: [number, number, number];
   mem: HostMemTelemetry; disk: HostDiskTelemetry; tmpDisk?: HostDiskTelemetry; isOpenWrt: boolean; collectedAt: number;
 }
-export interface ClientHostCapabilities { firewall: boolean; vlan: boolean; wifi: boolean; chassis: boolean; ntp?: boolean; }
+export interface ClientHostCapabilities { firewall: boolean; vlan: boolean; wifi: boolean; chassis: boolean; ntp?: boolean; sqm?: boolean; lanHttps?: boolean; }
 export interface ClientHostInfo { hostname: string; os: string; arch: string; openwrt: boolean; lanIP: string; telemetry?: HostTelemetry; capabilities?: ClientHostCapabilities; }
 export interface ClientConfigSubSummary { name: string; urlHint: string; }
 export interface ClientStatusResponse {
@@ -20,6 +22,8 @@ export interface ClientStatusResponse {
   daemon: ClientDaemonStatus; dns?: ClientDNSStatusSummary; adguard?: ClientAdGuardStatusSummary; tailscale: ClientTailscaleStatus;
   firewall: ClientFirewallStatus; gateway?: ClientGatewayStatusSummary; safeCommit?: SafeCommitStatusReport; autoStart?: ClientAutoStartStatus;
   ntp?: ClientNTPQuickStatus;
+  sqm?: ClientSQMQuickSummary;
+  lanHttps?: ClientLANHTTPSQuickSummary;
   config: { path: string; exists: boolean; subs: ClientConfigSubSummary[]; error?: string };
 }
 export interface ClientHealthResponse { healthy: boolean; dnsOK: boolean; failedReason?: string; details: string; checkTime: string; }

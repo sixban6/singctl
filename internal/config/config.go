@@ -131,8 +131,8 @@ func (c *Config) HasActiveServerConfig() bool {
 	return (nd != "" && nd != "node.example.com" && nd != "node.yourdomain.com") ||
 		(sbd != "" && sbd != "sub.yourdomain.com" && sbd != "node.example.com" && sbd != "node.yourdomain.com") ||
 		(cfKey != "" && cfKey != "your_cloudflare_api_token") ||
-		!allBlankStrings(s.SubstoreDomain, s.ServerIP, s.NodeTag, s.WebAdmin.Path, s.WebAdmin.Password, s.WebTerminal.Path) ||
-		s.Hy2Port > 0 || s.VlessPort > 0 || s.WebAdmin.Enabled || s.WebTerminal.Enabled || s.WebTerminal.SSHPort > 0
+		!allBlankStrings(s.SubstoreDomain, s.ServerIP, s.NodeTag, s.WebAdmin.Path, s.WebAdmin.Password, s.WebTerminal.Path, s.Derp.Domain) ||
+		s.Hy2Port > 0 || s.VlessPort > 0 || s.WebAdmin.Enabled || s.WebTerminal.Enabled || s.WebTerminal.SSHPort > 0 || s.Derp.Enabled
 }
 
 type Config struct {
@@ -154,6 +154,8 @@ type Config struct {
 	Notify         NotifyConfig         `yaml:"notify,omitempty" json:"notify,omitzero"`
 	SafeCommit     SafeCommitConfig     `yaml:"safe_commit,omitempty" json:"safe_commit,omitzero"`
 	NTP            NTPConfig            `yaml:"ntp,omitempty" json:"ntp,omitzero"`
+	SQM            SQMConfig            `yaml:"sqm,omitempty" json:"sqm,omitzero"`
+	LANHTTPS       LANHTTPSConfig       `yaml:"lan_https,omitempty" json:"lan_https,omitzero"`
 }
 
 func validPortOr(p, def int) int {
@@ -267,6 +269,9 @@ var (
 		"channels", "telegram", "bot_token", "chat_id", "api_base_url", "bark", "server_url", "device_key", "group", "feishu", "webhook_url", "secret", "wecom", "webhook", "header_name", "header_value",
 		"safe_commit", "default_ttl_sec", "protect_tailscale_oom",
 		"ntp", "profile", "servers", "enable_nts", "serve_lan", "dhcp_option42", "intercept_lan", "min_sources", "max_delay_ms", "max_delay_ratio",
+		"sqm", "interface", "upload_kbps", "download_kbps", "qdisc", "diffserv", "link_layer", "overhead", "nat", "ack_filter",
+		"lan_https", "cert_mode", "auto_home_domain", "insecure_skip_verify", "excluded_hosts",
+		"derp", "derp_port", "stun_enabled", "stun_port", "verify_clients", "use_caddy_l4", "region_id", "region_code", "region_name",
 	}
 	colonSpaceFixRegex = regexp.MustCompile(fmt.Sprintf("(?m)^([ \\t-]*(?:%s)):([^\\s].*)", strings.Join(knownYAMLKeys, "|")))
 	gatewayChildKeys   = []string{"mode", "work_mode", "main_router_ip", "side_router_ip", "side_router_failover", "singbox_enabled", "modem_ip", "lan_iface", "ipv6_mode"}
@@ -502,6 +507,7 @@ func (c *Config) Clone() *Config {
 	})
 	out.Server.WarpRouting = c.Server.WarpRouting.Clone()
 	out.Server.WarpRouting.Mode = c.Server.WarpRouting.Mode
+	out.Server.Derp = c.Server.Derp.Clone()
 	out.Watchdog.PreserveManualConfig, out.Watchdog.AutoStart = cloneBoolPtr(c.Watchdog.PreserveManualConfig), cloneBoolPtr(c.Watchdog.AutoStart)
 	out.Watchdog.Failover.Enabled, out.Watchdog.Failover.Groups, out.Watchdog.Failover.ProbeURLs = cloneBoolPtr(c.Watchdog.Failover.Enabled), slices.Clone(c.Watchdog.Failover.Groups), slices.Clone(c.Watchdog.Failover.ProbeURLs)
 	out.Watchdog.Guards = c.Watchdog.Guards.Clone()
@@ -514,6 +520,6 @@ func (c *Config) Clone() *Config {
 		return ob
 	})
 	out.CustomRules.Route, out.CustomRules.DNS = cloneSliceWith(c.CustomRules.Route, cloneAnyMap), cloneSliceWith(c.CustomRules.DNS, cloneAnyMap)
-	out.TrafficRouting, out.HomeDomain, out.Notify, out.SafeCommit, out.NTP = c.TrafficRouting.Clone(), c.HomeDomain.Clone(), c.Notify.Clone(), c.SafeCommit.Clone(), c.NTP.Clone()
+	out.TrafficRouting, out.HomeDomain, out.Notify, out.SafeCommit, out.NTP, out.SQM, out.LANHTTPS = c.TrafficRouting.Clone(), c.HomeDomain.Clone(), c.Notify.Clone(), c.SafeCommit.Clone(), c.NTP.Clone(), c.SQM.Clone(), c.LANHTTPS.Clone()
 	return &out
 }

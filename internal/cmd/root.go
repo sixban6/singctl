@@ -141,6 +141,8 @@ DNS optimization, and complete service lifecycle management.`,
 		NewGFWCmd(),
 		NewNetCmd(cfgPath),
 		NewNTPCmd(cfgPath),
+		NewSQMCmd(cfgPath),
+		NewLANHTTPSCmd(cfgPath),
 		NewWebCmd(info.Version),
 		NewTailscaleCmd(cfgPath),
 	)

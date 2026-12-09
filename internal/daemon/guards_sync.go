@@ -17,13 +17,16 @@ import (
 	"singctl/internal/constant"
 	"singctl/internal/gateway"
 	"singctl/internal/homedomain"
+	"singctl/internal/lanhttps"
 	"singctl/internal/localdns"
 	"singctl/internal/logger"
 	"singctl/internal/ntp"
 	"singctl/internal/platform/servicemgr"
 	"singctl/internal/singbox"
+	"singctl/internal/sqm"
 	"singctl/internal/tailscale"
 	"singctl/internal/vlan"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -113,6 +116,27 @@ func (d *Daemon) GuardNTPRedirectOnce(ctx context.Context) {
 		logger.Info("[Watchdog] 已自动恢复局域网 UDP 123 透明授时重定向规则")
 	}
 }
+
+// GuardSQMOnce 巡检并在启用时自动恢复缺失的 SQM/CAKE 智能流控队列。
+func (d *Daemon) GuardSQMOnce(ctx context.Context) {
+	if d == nil || (runtime.GOOS != "linux" && d.sqmSvc == nil) {
+		return
+	}
+	snap := d.currentConfig()
+	if snap == nil || !snap.SQM.Enabled {
+		return
+	}
+	ctx = cmp.Or(ctx, d.ctx, context.Background())
+	tCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	svc := cmp.Or(d.sqmSvc, sqm.NewService(sqm.Deps{}))
+	applied, warns := svc.EnsureRuntime(tCtx, snap.SQM)
+	if len(warns) > 0 {
+		logger.Warn("[Watchdog] 恢复 SQM/CAKE 队列规则告警: %s", strings.Join(warns, "; "))
+	} else if applied {
+		logger.Info("[Watchdog] 已在接口 %s 自动恢复 SQM/CAKE 智能流控", snap.SQM.Interface)
+	}
+}
 func (d *Daemon) reconcileLocalDNSAdblockExpiry(ctx context.Context, cfg *config.Config, reg *localdns.Registry) {
 	now := time.Now()
 	if d.dnsDeps != nil && d.dnsDeps.NowFunc != nil {
@@ -175,10 +199,11 @@ type HomeDomainWorkerDeps struct {
 	DNSDeps           *localdns.EngineDeps
 }
 type HomeDomainWorker struct {
-	deps       HomeDomainWorkerDeps
-	responder  *homedomain.TailscaleDNSResponder
-	mu         sync.Mutex
-	lastSuffix string
+	deps             HomeDomainWorkerDeps
+	responder        *homedomain.TailscaleDNSResponder
+	mu               sync.Mutex
+	lastSuffix       string
+	lastExtraDomains []string
 }
 
 func NewHomeDomainWorker(deps HomeDomainWorkerDeps) *HomeDomainWorker {
@@ -199,22 +224,38 @@ func (w *HomeDomainWorker) Reconcile(ctx context.Context, cfg *config.Config) er
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	w.mu.Lock()
-	prevSuffix, suffix := w.lastSuffix, cfg.HomeDomain.EffectiveSuffix()
-	active, managed := cfg.HomeDomain.IsEnabled() && len(cfg.HomeDomain.Devices) > 0, cfg.HomeDomain.BuildManagedRewrites()
+	needDiscover := (cfg.HomeDomain.IsEnabled() && len(cfg.HomeDomain.Devices) > 0) || cfg.LANHTTPS.Enabled
+	var disc homedomain.DiscoverySnapshot
+	if needDiscover {
+		disc = homedomain.DiscoverDevices(ctx, w.deps.DiscoveryDeps)
+	}
+	targetIP := cmp.Or(strings.TrimSpace(disc.Self.TailscaleIP), strings.TrimSpace(disc.Self.LANIP))
+	suffix := cfg.HomeDomain.EffectiveSuffix()
+	managed := homedomain.BuildCombinedManagedRewrites(cfg, "", targetIP)
+	extraDomains := lanhttps.ManagedExtraDNSDomains(cfg)
+	hasHomeSuffix := slices.ContainsFunc(managed, func(r config.DNSRewriteRule) bool {
+		return r.Domain == suffix || strings.HasSuffix(r.Domain, "."+suffix)
+	})
+	active := len(managed) > 0
 	wantTSDNS := active && cfg.HomeDomain.IsTailscaleDNSEnabled()
-	w.lastSuffix = suffix
+
+	w.mu.Lock()
+	prevSuffix, prevExtra := w.lastSuffix, w.lastExtraDomains
+	w.lastSuffix, w.lastExtraDomains = suffix, slices.Clone(extraDomains)
 	w.mu.Unlock()
+
 	w.responder.UpdateRecords(suffix, managed)
 	if _, err := homedomain.ReconcileOpenWrtDnsmasq(ctx, homedomain.DnsmasqDesired{
-		Enabled: active, Suffix: suffix, PrevSuffix: prevSuffix, LocalDNSPort: cfg.DNS.GetDNSPort(), ExcludeTailscale: wantTSDNS,
+		Enabled: hasHomeSuffix, Suffix: suffix, PrevSuffix: prevSuffix,
+		ExtraDomains: extraDomains, PrevExtraDomains: prevExtra,
+		LocalDNSPort: cfg.DNS.GetDNSPort(), ExcludeTailscale: wantTSDNS,
 	}, w.deps.DnsmasqDeps); err != nil {
 		logger.Warn("[HomeDomain] 同步 OpenWrt dnsmasq 本地域名协同配置失败: %v", err)
 	}
 	listenAddr := ""
 	if wantTSDNS {
 		if listenAddr = strings.TrimSpace(w.deps.ListenAddrForTest); listenAddr == "" {
-			if tsIP := strings.TrimSpace(homedomain.DiscoverDevices(ctx, w.deps.DiscoveryDeps).Self.TailscaleIP); tsIP != "" {
+			if tsIP := strings.TrimSpace(disc.Self.TailscaleIP); tsIP != "" {
 				listenAddr = net.JoinHostPort(tsIP, "53")
 			}
 		}
@@ -254,7 +295,9 @@ func (w *HomeDomainWorker) ReconcileDHCP(ctx context.Context) bool {
 	var updates []string
 	var updated *config.Config
 	if err := w.deps.ConfigStore.Update(func(nextCfg *config.Config) error {
-		prevManaged, prevSuffix := nextCfg.HomeDomain.BuildManagedRewrites(), nextCfg.HomeDomain.EffectiveSuffix()
+		prevManaged := homedomain.BuildCombinedManagedRewrites(nextCfg, "", disc.Self.LANIP)
+		prevSuffix := nextCfg.HomeDomain.EffectiveSuffix()
+		prevExtra := lanhttps.ManagedExtraDNSDomains(nextCfg)
 		c, u := homedomain.ReconcileDHCPAddresses(nextCfg, disc.LANDevices)
 		if !c {
 			return nil
@@ -264,7 +307,9 @@ func (w *HomeDomainWorker) ReconcileDHCP(ctx context.Context) bool {
 		if w.deps.DNSDeps != nil {
 			activeEng = localdns.NewRegistry(nextCfg, *w.deps.DNSDeps).ActiveEngine()
 		}
-		homedomain.SyncAllReconcile(ctx, nextCfg, prevManaged, prevSuffix, homedomain.SyncAllDeps{Engine: activeEng, DnsmasqDeps: w.deps.DnsmasqDeps})
+		homedomain.SyncAllReconcile(ctx, nextCfg, prevManaged, prevSuffix, homedomain.SyncAllDeps{
+			Engine: activeEng, DnsmasqDeps: w.deps.DnsmasqDeps, LANIP: disc.Self.LANIP, PrevExtraDomains: prevExtra,
+		})
 		updated = nextCfg.Clone()
 		return nil
 	}); err != nil {
@@ -274,7 +319,8 @@ func (w *HomeDomainWorker) ReconcileDHCP(ctx context.Context) bool {
 	if !changed || updated == nil {
 		return false
 	}
-	w.responder.UpdateRecords(updated.HomeDomain.EffectiveSuffix(), updated.HomeDomain.BuildManagedRewrites())
+	targetIP := cmp.Or(strings.TrimSpace(disc.Self.TailscaleIP), strings.TrimSpace(disc.Self.LANIP))
+	w.responder.UpdateRecords(updated.HomeDomain.EffectiveSuffix(), homedomain.BuildCombinedManagedRewrites(updated, "", targetIP))
 	w.publishStatus()
 	logger.Info("[HomeDomain] DHCP 自动跟随已更新设备解析: %s", strings.Join(updates, ", "))
 	return true

@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Clock, CornerDownRight, Eye, EyeOff, Flame, GitFork, Globe, Monitor, Network, RefreshCw, Router, Share2, Shield, ShieldAlert, Wifi, X } from 'lucide-react';
+import { Clock, CornerDownRight, Eye, EyeOff, Flame, Gauge, GitFork, Globe, Monitor, Network, RefreshCw, Router, Share2, Shield, ShieldAlert, Wifi, X } from 'lucide-react';
 import { Badge, Button, CopyButton, SegmentedTabItem, useToast } from '../../ui';
 import { BROWSER_DOH_EVENT, getCachedBrowserDoH, runBrowserDoHCheckFlow } from '../components/DNSLeakTestCard';
 import { copyPlainText, detectBrowserDoHGuide } from '../lib/leakProbes';
@@ -9,17 +9,18 @@ import { FirewallPanel } from './firewall/FirewallPanel';
 import { GatewayModePage, GatewayModePageProps } from './network/GatewayModePage';
 import { ModemPage } from './network/ModemPage';
 import { TailscalePage, TailscalePageProps } from './network/TailscalePage';
-import { HomeDomainSection } from './network/homedomain/HomeDomainSection';
+import { DomainHttpsHubSection } from './network/lanhttps/DomainHttpsHubSection';
 import { NtpManagerSection } from './network/ntp/NtpManagerSection';
+import { SqmManagerSection } from './network/sqm/SqmManagerSection';
 import { VlanManagerSection } from './network/vlan/VlanManagerSection';
 import { WifiOptSection } from './network/wifi/WifiOptSection';
 
 export { GatewayModePage, TailscalePage };
 export type { GatewayModePageProps, TailscalePageProps };
 
-export type NetSubTab = 'gw' | 'ts' | 'home' | 'fw' | 'vlan' | 'wifi' | 'ntp' | 'modem';
+export type NetSubTab = 'gw' | 'ts' | 'home' | 'fw' | 'vlan' | 'wifi' | 'ntp' | 'modem' | 'sqm' | 'https';
 type NetGroup = 'gw' | 'mesh' | 'lan';
-type GwView = 'gw' | 'modem';
+type GwView = 'gw' | 'modem' | 'sqm';
 type MeshView = 'ts' | 'home';
 type LanView = 'vlan' | 'wifi' | 'fw' | 'ntp';
 
@@ -40,7 +41,11 @@ const SUB_STATUS_STYLE: Record<SubStatusTone, { chip: string; dot: string }> = {
 };
 
 const groupForSub = (raw?: string): NetGroup =>
-  raw === 'ts' || raw === 'home' ? 'mesh' : raw === 'vlan' || raw === 'wifi' || raw === 'fw' || raw === 'ntp' ? 'lan' : 'gw';
+  raw === 'ts' || raw === 'home' || raw === 'https'
+    ? 'mesh'
+    : raw === 'vlan' || raw === 'wifi' || raw === 'fw' || raw === 'ntp'
+      ? 'lan'
+      : 'gw';
 
 function DockedTwoTierTabs<P extends string, S extends string>({
   primaryItems,
@@ -127,8 +132,8 @@ export const NetworkHubPage: React.FC<{
 }> = ({ status, busy, initialSub, onSubChange, onAction, onNavigate, onRefreshStatus, onSafeCommitUpdated }) => {
   const { success, toast } = useToast();
   const [group, setGroup] = useState<NetGroup>(() => groupForSub(initialSub));
-  const [gwView, setGwView] = useState<GwView>(() => (initialSub === 'modem' ? 'modem' : 'gw'));
-  const [meshView, setMeshView] = useState<MeshView>(() => (initialSub === 'home' ? 'home' : 'ts'));
+  const [gwView, setGwView] = useState<GwView>(() => (initialSub === 'modem' ? 'modem' : initialSub === 'sqm' ? 'sqm' : 'gw'));
+  const [meshView, setMeshView] = useState<MeshView>(() => (initialSub === 'home' || initialSub === 'https' ? 'home' : 'ts'));
   const [lanView, setLanView] = useState<LanView>(() =>
     initialSub === 'wifi' ? 'wifi' : initialSub === 'fw' ? 'fw' : initialSub === 'ntp' ? 'ntp' : 'vlan');
   const [privacyMask, setPrivacyMask] = useState<boolean>(() => readPrivacyMaskPref());
@@ -141,16 +146,22 @@ export const NetworkHubPage: React.FC<{
     if (initialSub === undefined) return;
     const nextGroup = groupForSub(initialSub);
     setGroup(nextGroup);
-    if (initialSub === 'gw' || initialSub === 'modem') setGwView(initialSub);
-    else if (initialSub === 'ts' || initialSub === 'home') setMeshView(initialSub);
-    else if (initialSub === 'vlan' || initialSub === 'wifi' || initialSub === 'fw' || initialSub === 'ntp') setLanView(initialSub);
-  }, [initialSub]);
+    if (initialSub === 'gw' || initialSub === 'modem' || initialSub === 'sqm') setGwView(initialSub);
+    else if (initialSub === 'ts' || initialSub === 'home' || initialSub === 'https') {
+      setMeshView(initialSub === 'ts' ? 'ts' : 'home');
+      if (initialSub === 'https') onSubChange?.('home');
+    } else if (initialSub === 'vlan' || initialSub === 'wifi' || initialSub === 'fw' || initialSub === 'ntp') {
+      setLanView(initialSub);
+    }
+  }, [initialSub, onSubChange]);
 
   const caps = status?.host?.capabilities;
   const showFirewall = caps ? caps.firewall : Boolean(status?.firewall?.supported);
   const showVlan = Boolean(caps?.vlan);
   const showWifi = Boolean(caps?.wifi);
   const showNtp = Boolean(caps?.ntp);
+  const showSqm = caps ? caps.sqm !== false : true;
+  const showHttps = caps ? caps.lanHttps !== false : true;
 
   const gwItems = useMemo<SubTabItem<GwView>[]>(() => {
     const gw = status?.gateway;
@@ -163,11 +174,20 @@ export const NetworkHubPage: React.FC<{
       {
         key: 'modem', label: '上游光猫', icon: <Router className="w-3 h-3" />,
       },
+      ...(showSqm ? [{
+        key: 'sqm' as const, label: 'SQM 智能流控', icon: <Gauge className="w-3 h-3" />,
+        status: status?.sqm ? {
+          text: status.sqm.active ? 'CAKE 已开启' : status.sqm.enabled ? '待应用' : '未启用',
+          tone: (status.sqm.active ? 'ok' : status.sqm.enabled ? 'warn' : 'neutral') as SubStatusTone,
+          pulse: status.sqm.active,
+        } : undefined,
+      }] : []),
     ];
-  }, [status?.gateway]);
+  }, [status?.gateway, showSqm, status?.sqm]);
 
   const meshItems = useMemo<SubTabItem<MeshView>[]>(() => {
     const ts = status?.tailscale;
+    const lh = showHttps ? status?.lanHttps : undefined;
     return [
       {
         key: 'ts', label: 'Tailscale 异地组网', icon: <Share2 className="w-3 h-3" />,
@@ -178,10 +198,15 @@ export const NetworkHubPage: React.FC<{
         } : undefined,
       },
       {
-        key: 'home', label: '本地域名 (.home)', icon: <Globe className="w-3 h-3" />,
+        key: 'home', label: showHttps ? '内网域名与 HTTPS' : '本地域名 (.home)', icon: <Globe className="w-3 h-3" />,
+        status: lh ? {
+          text: lh.running ? `HTTPS :${lh.listenPort}` : lh.enabled ? 'HTTPS 待启动' : 'HTTPS 未启用',
+          tone: (lh.running ? 'ok' : lh.enabled ? 'warn' : 'neutral') as SubStatusTone,
+          pulse: lh.running,
+        } : undefined,
       },
     ];
-  }, [status?.tailscale]);
+  }, [status?.tailscale, status?.lanHttps, showHttps]);
 
   const lanItems = useMemo<SubTabItem<LanView>[]>(() => [
     ...(showVlan ? [{
@@ -313,13 +338,15 @@ export const NetworkHubPage: React.FC<{
       {group === 'gw' && (
         gwView === 'gw'
           ? <GatewayModePage embedded status={status} busy={busy} privacyMask={privacyMask} onAction={onAction} onNavigate={onNavigate} onSaved={onRefreshStatus} />
-          : <ModemPage embedded busy={busy} privacyMask={privacyMask} />
+          : gwView === 'modem'
+            ? <ModemPage embedded busy={busy} privacyMask={privacyMask} />
+            : <SqmManagerSection busy={busy} onRefreshStatus={onRefreshStatus} />
       )}
 
       {group === 'mesh' && (
         meshView === 'ts'
           ? <TailscalePage embedded status={status} busy={busy} privacyMask={privacyMask} onAction={onAction} onRefreshStatus={onRefreshStatus} />
-          : <HomeDomainSection busy={busy} privacyMask={privacyMask} onRefreshStatus={onRefreshStatus} />
+          : <DomainHttpsHubSection busy={busy} privacyMask={privacyMask} showHttps={showHttps} onRefreshStatus={onRefreshStatus} />
       )}
 
       {group === 'lan' && lanItems.length > 0 && (

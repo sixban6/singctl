@@ -16,6 +16,7 @@ import (
 	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/constant"
+	"singctl/internal/lanhttps"
 	"singctl/internal/localdns"
 	"singctl/internal/platform/servicemgr"
 	"singctl/internal/singbox"
@@ -26,8 +27,11 @@ import (
 	"time"
 )
 
+func normalizeRewriteDomain(raw string) string {
+	return strings.ToLower(strings.Trim(strings.TrimSpace(raw), "."))
+}
 func rewriteKey(r config.DNSRewriteRule) string {
-	return strings.ToLower(strings.Trim(strings.TrimSpace(r.Domain), ".")) + "|" + strings.TrimSpace(r.Answer)
+	return normalizeRewriteDomain(r.Domain) + "|" + strings.TrimSpace(r.Answer)
 }
 func toKeySet(rules []config.DNSRewriteRule) map[string]struct{} {
 	s := make(map[string]struct{}, len(rules))
@@ -36,8 +40,65 @@ func toKeySet(rules []config.DNSRewriteRule) map[string]struct{} {
 	}
 	return s
 }
+func toDomainSet(rules []config.DNSRewriteRule) map[string]struct{} {
+	s := make(map[string]struct{}, len(rules))
+	for _, r := range rules {
+		if d := normalizeRewriteDomain(r.Domain); d != "" {
+			s[d] = struct{}{}
+		}
+	}
+	return s
+}
+func MergeManagedRewrites(homeRewrites, lanHTTPSRewrites []config.DNSRewriteRule) []config.DNSRewriteRule {
+	if len(homeRewrites) == 0 && len(lanHTTPSRewrites) == 0 {
+		return nil
+	}
+	byDomain := make(map[string]config.DNSRewriteRule, len(homeRewrites)+len(lanHTTPSRewrites))
+	for _, r := range homeRewrites {
+		dom, ans := normalizeRewriteDomain(r.Domain), strings.TrimSpace(r.Answer)
+		if dom != "" && ans != "" {
+			byDomain[dom] = config.DNSRewriteRule{Domain: dom, Answer: ans}
+		}
+	}
+	for _, r := range lanHTTPSRewrites {
+		dom, ans := normalizeRewriteDomain(r.Domain), strings.TrimSpace(r.Answer)
+		if dom != "" && ans != "" {
+			byDomain[dom] = config.DNSRewriteRule{Domain: dom, Answer: ans}
+		}
+	}
+	out := make([]config.DNSRewriteRule, 0, len(byDomain))
+	for _, r := range byDomain {
+		out = append(out, r)
+	}
+	slices.SortFunc(out, func(a, b config.DNSRewriteRule) int {
+		if c := cmp.Compare(a.Domain, b.Domain); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Answer, b.Answer)
+	})
+	return out
+}
+func BuildCombinedManagedRewrites(cfg *config.Config, webuiUpstream, targetIP string) []config.DNSRewriteRule {
+	if cfg == nil {
+		return nil
+	}
+	return MergeManagedRewrites(cfg.HomeDomain.BuildManagedRewrites(), lanhttps.BuildManagedDNSRewrites(cfg, webuiUpstream, targetIP))
+}
+func hasManagedDomainForSuffix(rules []config.DNSRewriteRule, suffix string) bool {
+	norm := strings.ToLower(strings.Trim(strings.TrimSpace(suffix), "."))
+	if norm == "" {
+		return false
+	}
+	for _, r := range rules {
+		dom := normalizeRewriteDomain(r.Domain)
+		if dom == norm || strings.HasSuffix(dom, "."+norm) {
+			return true
+		}
+	}
+	return false
+}
 func ComputeRewriteDiff(existing, prevManaged, nextManaged []config.DNSRewriteRule) (merged, toAdd, toDelete []config.DNSRewriteRule) {
-	prevSet, nextSet := toKeySet(prevManaged), toKeySet(nextManaged)
+	prevSet, nextSet, nextDomains := toKeySet(prevManaged), toKeySet(nextManaged), toDomainSet(nextManaged)
 	manualKept, existingKeys := make([]config.DNSRewriteRule, 0, len(existing)), make(map[string]struct{}, len(existing))
 	for _, r := range existing {
 		k := rewriteKey(r)
@@ -48,9 +109,14 @@ func ComputeRewriteDiff(existing, prevManaged, nextManaged []config.DNSRewriteRu
 			}
 			continue
 		}
-		if _, now := nextSet[k]; !now {
-			manualKept = append(manualKept, r)
+		if _, now := nextSet[k]; now {
+			continue
 		}
+		if _, domManaged := nextDomains[normalizeRewriteDomain(r.Domain)]; domManaged {
+			toDelete = append(toDelete, r)
+			continue
+		}
+		manualKept = append(manualKept, r)
 	}
 	for _, r := range nextManaged {
 		if _, exists := existingKeys[rewriteKey(r)]; !exists {
@@ -63,9 +129,13 @@ func ComputeRewriteDiff(existing, prevManaged, nextManaged []config.DNSRewriteRu
 type SyncAllDeps struct {
 	Engine             localdns.Engine
 	SingBoxConfigPath  string
+	SkipSingBoxPatch   bool
 	DnsmasqDeps        DnsmasqDeps
 	ApplySingBoxConfig func(ctx context.Context, sbPath, updatedJSON string) error
 	ReloadSingBox      func(ctx context.Context) error
+	LANIP              string
+	WebUIUpstream      string
+	PrevExtraDomains   []string
 }
 type SyncResult struct {
 	AddedRewrites   int
@@ -83,7 +153,11 @@ func SyncAllReconcile(ctx context.Context, cfg *config.Config, prevManaged []con
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	nextManaged := cfg.HomeDomain.BuildManagedRewrites()
+	lanIP := strings.TrimSpace(deps.LANIP)
+	if lanIP == "" && cfg.LANHTTPS.Enabled {
+		lanIP = strings.TrimSpace(netx.GetPrimaryLANIPv4())
+	}
+	nextManaged := BuildCombinedManagedRewrites(cfg, deps.WebUIUpstream, lanIP)
 	merged, toAdd, toDelete := ComputeRewriteDiff(cfg.DNS.Rewrites, prevManaged, nextManaged)
 	cfg.DNS.Rewrites, res.AddedRewrites, res.DeletedRewrites = merged, len(toAdd), len(toDelete)
 	if deps.Engine != nil && deps.Engine.IsInstalled() {
@@ -98,37 +172,43 @@ func SyncAllReconcile(ctx context.Context, cfg *config.Config, prevManaged []con
 			}
 		}
 	}
-	sbPath := cmp.Or(strings.TrimSpace(deps.SingBoxConfigPath), constant.SingBoxConfigFile)
-	hasActiveDevices := cfg.HomeDomain.IsEnabled() && len(cfg.HomeDomain.Devices) > 0
+	suffix := cfg.HomeDomain.EffectiveSuffix()
+	hasActiveHomeSuffix := hasManagedDomainForSuffix(nextManaged, suffix)
 	activeSuffix := ""
-	if hasActiveDevices {
-		activeSuffix = cfg.HomeDomain.EffectiveSuffix()
+	if hasActiveHomeSuffix {
+		activeSuffix = suffix
 	}
-	if raw, err := os.ReadFile(sbPath); sbPath != "" && err == nil && len(raw) > 0 {
-		if patched, changed, pErr := singbox.PatchHomeDomainDNSJSON(string(raw), activeSuffix, prevSuffix); pErr != nil {
-			res.Warnings = append(res.Warnings, fmt.Sprintf("修补 sing-box 本地域名规则失败: %v", pErr))
-		} else if changed {
-			if deps.ApplySingBoxConfig != nil {
-				if err := deps.ApplySingBoxConfig(ctx, sbPath, patched); err != nil {
-					res.Warnings = append(res.Warnings, fmt.Sprintf("安全校验并应用 sing-box 配置失败: %v", err))
+	if !deps.SkipSingBoxPatch {
+		sbPath := cmp.Or(strings.TrimSpace(deps.SingBoxConfigPath), constant.SingBoxConfigFile)
+		if raw, err := os.ReadFile(sbPath); sbPath != "" && err == nil && len(raw) > 0 {
+			if patched, changed, pErr := singbox.PatchHomeDomainDNSJSON(string(raw), activeSuffix, prevSuffix); pErr != nil {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("修补 sing-box 本地域名规则失败: %v", pErr))
+			} else if changed {
+				if deps.ApplySingBoxConfig != nil {
+					if err := deps.ApplySingBoxConfig(ctx, sbPath, patched); err != nil {
+						res.Warnings = append(res.Warnings, fmt.Sprintf("安全校验并应用 sing-box 配置失败: %v", err))
+					} else {
+						res.SingBoxPatched = true
+					}
+				} else if err := fsx.WriteAtomic(sbPath, []byte(patched), 0600); err != nil {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("写入 sing-box 配置失败: %v", err))
 				} else {
 					res.SingBoxPatched = true
-				}
-			} else if err := fsx.WriteAtomic(sbPath, []byte(patched), 0600); err != nil {
-				res.Warnings = append(res.Warnings, fmt.Sprintf("写入 sing-box 配置失败: %v", err))
-			} else {
-				res.SingBoxPatched = true
-				if deps.ReloadSingBox != nil {
-					if err := deps.ReloadSingBox(ctx); err != nil {
-						res.Warnings = append(res.Warnings, fmt.Sprintf("热重载 sing-box 失败: %v", err))
+					if deps.ReloadSingBox != nil {
+						if err := deps.ReloadSingBox(ctx); err != nil {
+							res.Warnings = append(res.Warnings, fmt.Sprintf("热重载 sing-box 失败: %v", err))
+						}
 					}
 				}
 			}
 		}
 	}
+	extraDomains := lanhttps.ManagedExtraDNSDomains(cfg)
 	dmChanged, dmErr := ReconcileOpenWrtDnsmasq(ctx, DnsmasqDesired{
-		Enabled: hasActiveDevices, Suffix: cfg.HomeDomain.EffectiveSuffix(), PrevSuffix: prevSuffix,
-		LocalDNSPort: cfg.DNS.GetDNSPort(), ExcludeTailscale: cfg.HomeDomain.IsTailscaleDNSEnabled(),
+		Enabled: hasActiveHomeSuffix, Suffix: suffix, PrevSuffix: prevSuffix,
+		ExtraDomains: extraDomains, PrevExtraDomains: deps.PrevExtraDomains,
+		LocalDNSPort:     cfg.DNS.GetDNSPort(),
+		ExcludeTailscale: (hasActiveHomeSuffix || len(extraDomains) > 0) && cfg.HomeDomain.IsTailscaleDNSEnabled(),
 	}, deps.DnsmasqDeps)
 	res.DnsmasqChanged = dmChanged
 	if dmErr != nil {
@@ -138,9 +218,10 @@ func SyncAllReconcile(ctx context.Context, cfg *config.Config, prevManaged []con
 }
 
 type DnsmasqDesired struct {
-	Enabled, ExcludeTailscale bool
-	Suffix, PrevSuffix        string
-	LocalDNSPort              int
+	Enabled, ExcludeTailscale      bool
+	Suffix, PrevSuffix             string
+	ExtraDomains, PrevExtraDomains []string
+	LocalDNSPort                   int
 }
 type DnsmasqDeps struct {
 	IsOpenWrt     func() bool
@@ -231,37 +312,62 @@ func ReconcileOpenWrtDnsmasq(ctx context.Context, desired DnsmasqDesired, deps D
 			}
 		}
 	}
-	wantServer, sfxPrefix := "/"+suffix+"/127.0.0.1#"+strconv.Itoa(dnsPort), "/"+suffix+"/127.0.0.1#"
-	if desired.Enabled {
-		if !slices.Contains(rebindList, suffix) {
-			if err := addList("dhcp.@dnsmasq[0].rebind_domain", suffix, "rebind_domain"); err != nil {
-				return false, err
+	reconcileDomain := func(dom string, active bool) error {
+		dWantServer, dPrefix := "/"+dom+"/127.0.0.1#"+strconv.Itoa(dnsPort), "/"+dom+"/127.0.0.1#"
+		if active {
+			if !slices.Contains(rebindList, dom) {
+				if err := addList("dhcp.@dnsmasq[0].rebind_domain", dom, "rebind_domain"); err != nil {
+					return err
+				}
+				rebindList = append(rebindList, dom)
 			}
+			hasWant := false
+			for _, srv := range serverList {
+				if srv == dWantServer {
+					hasWant = true
+				} else if strings.HasPrefix(srv, dPrefix) {
+					delList("dhcp.@dnsmasq[0].server", srv)
+				}
+			}
+			if !hasWant {
+				if err := addList("dhcp.@dnsmasq[0].server", dWantServer, "server"); err != nil {
+					return err
+				}
+				serverList = append(serverList, dWantServer)
+			}
+			return nil
 		}
-		hasWant := false
+		if slices.Contains(rebindList, dom) {
+			delList("dhcp.@dnsmasq[0].rebind_domain", dom)
+			rebindList = slices.DeleteFunc(rebindList, func(x string) bool { return x == dom })
+		}
 		for _, srv := range serverList {
-			if srv == wantServer {
-				hasWant = true
-			} else if strings.HasPrefix(srv, sfxPrefix) {
+			if strings.HasPrefix(srv, dPrefix) {
 				delList("dhcp.@dnsmasq[0].server", srv)
 			}
 		}
-		if !hasWant {
-			if err := addList("dhcp.@dnsmasq[0].server", wantServer, "server"); err != nil {
+		return nil
+	}
+	if err := reconcileDomain(suffix, desired.Enabled); err != nil {
+		return false, err
+	}
+	wantExtraSet := make(map[string]struct{}, len(desired.ExtraDomains))
+	for _, rawDom := range desired.ExtraDomains {
+		if d, err := lanhttps.ValidateRouteHost(strings.TrimPrefix(strings.TrimSpace(rawDom), "*.")); err == nil && d != "" && d != suffix {
+			wantExtraSet[d] = struct{}{}
+			if err := reconcileDomain(d, true); err != nil {
 				return false, err
-			}
-		}
-	} else {
-		if slices.Contains(rebindList, suffix) {
-			delList("dhcp.@dnsmasq[0].rebind_domain", suffix)
-		}
-		for _, srv := range serverList {
-			if strings.HasPrefix(srv, sfxPrefix) {
-				delList("dhcp.@dnsmasq[0].server", srv)
 			}
 		}
 	}
-	wantExcludeTS, hasExcludeTS := desired.Enabled && desired.ExcludeTailscale, slices.Contains(notIfaceList, "tailscale0")
+	for _, rawPrev := range desired.PrevExtraDomains {
+		if d, err := lanhttps.ValidateRouteHost(strings.TrimPrefix(strings.TrimSpace(rawPrev), "*.")); err == nil && d != "" && d != suffix {
+			if _, stillWanted := wantExtraSet[d]; !stillWanted {
+				_ = reconcileDomain(d, false)
+			}
+		}
+	}
+	wantExcludeTS, hasExcludeTS := (desired.Enabled || len(wantExtraSet) > 0) && desired.ExcludeTailscale, slices.Contains(notIfaceList, "tailscale0")
 	if wantExcludeTS && !hasExcludeTS {
 		if err := addList("dhcp.@dnsmasq[0].notinterface", "tailscale0", "notinterface=tailscale0"); err != nil {
 			return false, err
@@ -297,6 +403,7 @@ type VerifyReport struct {
 }
 type VerifyDeps struct {
 	LocalDNSAddr, LanDNSAddr, TailscaleDNSAddr string
+	LANIP, TailscaleIP                         string
 	AdvertisedSubnets                          []string
 	TailscalePeers                             []DiscoveredTailscalePeer
 	ProbeFunc                                  func(ctx context.Context, addr, domain string, timeout time.Duration) ([]string, time.Duration, error)
@@ -304,21 +411,39 @@ type VerifyDeps struct {
 
 func Verify(ctx context.Context, cfg *config.Config, deps VerifyDeps) VerifyReport {
 	var rep VerifyReport
-	if cfg == nil || len(cfg.HomeDomain.Devices) == 0 {
-		rep.Checks = []VerifyCheck{{ID: "devices", Title: "命名设备检查", Status: "warn", Detail: "当前尚未添加任何本地域名设备，请先为至少一台设备（如本机路由）设置短域名"}}
+	if cfg == nil {
 		return rep
 	}
-	suffix, sampleDev := cfg.HomeDomain.EffectiveSuffix(), cfg.HomeDomain.Devices[0]
-	sampleFQDN := strings.ToLower(strings.TrimSpace(sampleDev.Alias)) + "." + suffix
-	rep.SampleDomain, rep.ExpectedIP = sampleFQDN, strings.TrimSpace(sampleDev.IP)
+	suffix := cfg.HomeDomain.EffectiveSuffix()
+	lanIP := strings.TrimSpace(deps.LANIP)
+	if len(cfg.HomeDomain.Devices) == 0 {
+		lanRules := lanhttps.BuildManagedDNSRewrites(cfg, "", lanIP)
+		if len(lanRules) == 0 {
+			rep.Checks = []VerifyCheck{{ID: "devices", Title: "命名设备检查", Status: "warn", Detail: "当前尚未添加任何本地域名设备，请先为至少一台设备（如本机路由）设置短域名"}}
+			return rep
+		}
+		rep.SampleDomain, rep.ExpectedIP = lanRules[0].Domain, lanRules[0].Answer
+	} else {
+		sampleDev := cfg.HomeDomain.Devices[0]
+		rep.SampleDomain = strings.ToLower(strings.TrimSpace(sampleDev.Alias)) + "." + suffix
+		rep.ExpectedIP = strings.TrimSpace(sampleDev.IP)
+		for _, r := range lanhttps.BuildManagedDNSRewrites(cfg, "", lanIP) {
+			if strings.EqualFold(r.Domain, rep.SampleDomain) {
+				rep.ExpectedIP = r.Answer
+				break
+			}
+		}
+	}
+	sampleFQDN := rep.SampleDomain
 	probe := deps.ProbeFunc
 	if probe == nil {
 		probe = ProbeDNSRecord
 	}
 	localAddr := cmp.Or(deps.LocalDNSAddr, net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.DNS.GetDNSPort())))
-	runProbe := func(id, title, addr, failStatus, passDetail, failHint string, formatFail func([]string, error) string) {
+	runProbe := func(id, title, addr, failStatus, passDetail, failHint string, acceptIPs []string, formatFail func([]string, error) string) {
 		ips, rtt, err := probe(ctx, addr, sampleFQDN, 2*time.Second)
-		if err == nil && slices.Contains(ips, rep.ExpectedIP) {
+		matched := err == nil && slices.ContainsFunc(acceptIPs, func(want string) bool { return want != "" && slices.Contains(ips, want) })
+		if matched {
 			rep.Checks = append(rep.Checks, VerifyCheck{ID: id, Title: title, Status: "pass", Detail: passDetail, RTTMs: rtt.Milliseconds()})
 			return
 		}
@@ -327,6 +452,7 @@ func Verify(ctx context.Context, cfg *config.Config, deps VerifyDeps) VerifyRepo
 	runProbe("local_dns", "本地防劫持 DNS 解析", localAddr, "fail",
 		fmt.Sprintf("%s 返回 %s -> %s", localAddr, sampleFQDN, rep.ExpectedIP),
 		"请确认 AdGuard Home 或 SmartDNS 正在运行并重新保存一次本地域名设置",
+		[]string{rep.ExpectedIP},
 		func(ips []string, err error) string {
 			if err != nil {
 				return fmt.Sprintf("查询 %s 失败: %v", localAddr, err)
@@ -337,11 +463,16 @@ func Verify(ctx context.Context, cfg *config.Config, deps VerifyDeps) VerifyRepo
 		runProbe("lan_dnsmasq", "局域网网关 DNS (含 Rebind 放行)", lanAddr, "warn",
 			fmt.Sprintf("%s 正常返回 %s", lanAddr, rep.ExpectedIP),
 			"若 OpenWrt dnsmasq 拦截了私网回包，请保存设置触发 rebind_domain 自动同步",
+			[]string{rep.ExpectedIP},
 			func(ips []string, err error) string {
 				return fmt.Sprintf("%s 查询未返回预期私网 IP (%v / %v)", lanAddr, ips, err)
 			})
 	}
 	tsAddr := strings.TrimSpace(deps.TailscaleDNSAddr)
+	tsAccept := []string{rep.ExpectedIP}
+	if tsIP := strings.TrimSpace(deps.TailscaleIP); tsIP != "" && cfg.LANHTTPS.Enabled {
+		tsAccept = append(tsAccept, tsIP)
+	}
 	switch {
 	case !cfg.HomeDomain.IsTailscaleDNSEnabled():
 		rep.Checks = append(rep.Checks, VerifyCheck{ID: "tailscale_split_dns", Title: "Tailscale Split-DNS 应答器", Status: "warn", Detail: "已在设置中关闭内置 Tailscale Split-DNS 应答器（仅限局域网内解析）"})
@@ -349,8 +480,9 @@ func Verify(ctx context.Context, cfg *config.Config, deps VerifyDeps) VerifyRepo
 		rep.Checks = append(rep.Checks, VerifyCheck{ID: "tailscale_split_dns", Title: "Tailscale Split-DNS 应答器", Status: "warn", Detail: "未检测到本机 Tailscale 虚拟 IP，请先在「Tailscale 组网」启动并登录节点", FixHint: "启动 Tailscale 后守护进程会自动在 <Tailscale_IP>:53 拉起专属应答器"})
 	default:
 		runProbe("tailscale_split_dns", "Tailscale Split-DNS 应答器", tsAddr, "fail",
-			fmt.Sprintf("%s 毫秒级应答 %s -> %s（仅放行 Tailscale 隧道来源）", tsAddr, sampleFQDN, rep.ExpectedIP),
+			fmt.Sprintf("%s 毫秒级应答 %s（仅放行 Tailscale 隧道来源）", tsAddr, sampleFQDN),
 			"请确认 singctl 守护进程正在运行，且 OpenWrt dnsmasq 已放开 tailscale0 接口端口 53",
+			tsAccept,
 			func(ips []string, err error) string {
 				return fmt.Sprintf("%s 探测失败: %v（返回 %v）", tsAddr, err, ips)
 			})

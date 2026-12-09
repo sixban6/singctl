@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"singctl/internal/config"
 	"singctl/internal/tailscale"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,8 +51,14 @@ func NewRecordIndex(suffix string, rules []config.DNSRewriteRule) *RecordIndex {
 	addAddr := func(m map[string]hostAddrs, key string, addr netip.Addr) {
 		cur := m[key]
 		if addr.Is4() {
+			if slices.Contains(cur.v4, addr) {
+				return
+			}
 			cur.v4 = append(cur.v4, addr)
 		} else if addr.Is6() {
+			if slices.Contains(cur.v6, addr) {
+				return
+			}
 			cur.v6 = append(cur.v6, addr)
 		}
 		m[key] = cur
@@ -164,11 +171,9 @@ func (idx *RecordIndex) AnswerPacket(req []byte) ([]byte, bool) {
 	qtype, qclass, questionEnd := binary.BigEndian.Uint16(req[nextOff:nextOff+2]), binary.BigEndian.Uint16(req[nextOff+2:nextOff+4]), nextOff+4
 	rcode := RcodeNoError
 	var answers []netip.Addr
-	if idx == nil || idx.suffix == "" || (qname != idx.suffix && !strings.HasSuffix(qname, "."+idx.suffix)) || (qclass != ClassIN && qclass != TypeANY) {
+	if idx == nil || (qclass != ClassIN && qclass != TypeANY) {
 		rcode = RcodeRefused
-	} else if addrs, found := idx.lookup(qname); !found {
-		rcode = RcodeNXDomain
-	} else {
+	} else if addrs, found := idx.lookup(qname); found {
 		switch qtype {
 		case TypeA:
 			answers = addrs.v4
@@ -177,6 +182,10 @@ func (idx *RecordIndex) AnswerPacket(req []byte) ([]byte, bool) {
 		case TypeANY:
 			answers = append(append([]netip.Addr(nil), addrs.v4...), addrs.v6...)
 		}
+	} else if idx.suffix != "" && (qname == idx.suffix || strings.HasSuffix(qname, "."+idx.suffix)) {
+		rcode = RcodeNXDomain
+	} else {
+		rcode = RcodeRefused
 	}
 	resp := make([]byte, 0, questionEnd+len(answers)*28)
 	resp = append(resp, req[:12]...)

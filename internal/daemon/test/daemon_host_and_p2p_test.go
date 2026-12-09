@@ -144,6 +144,63 @@ func TestHomeDomainWorker_AndP2PEventGate(t *testing.T) {
 	}
 }
 
+func TestHomeDomainWorker_ServesLANHTTPSHostnamesOverTailscale(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	// Zero home_domain devices, only LANHTTPS enabled (acme_cf) -> responder must still start and serve both .home & acme_cf hosts!
+	cfg := &config.Config{
+		HomeDomain: config.HomeDomainConfig{Suffix: "home"},
+		LANHTTPS: config.LANHTTPSConfig{
+			Enabled:  true,
+			CertMode: config.LANHTTPSCertModeACMECF,
+			Domain:   "lan.example.com",
+			CFDNSKey: "cf-test-token",
+		},
+	}
+	store, stateStore := config.NewStore(testkit.NewTempConfig(t, cfg), config.WithInitialConfig(cfg)), daemon.NewStateStore(testDaemonPaths(dir))
+	tsJSON := `{"BackendState":"Running","Self":{"HostName":"gw","TailscaleIPs":["100.64.0.1"],"Online":true}}`
+	w := daemon.NewHomeDomainWorker(daemon.HomeDomainWorkerDeps{
+		ConfigStore:       store,
+		StateStore:        stateStore,
+		ListenAddrForTest: "127.0.0.1:0",
+		DnsmasqDeps:       homedomain.DnsmasqDeps{IsOpenWrt: func() bool { return false }},
+		DiscoveryDeps: homedomain.DiscoveryDeps{
+			HostnameFunc:    func() (string, error) { return "gw", nil },
+			PrimaryLANIP:    func() string { return "192.0.2.1" },
+			TailscaleStatus: func(context.Context) ([]byte, error) { return []byte(tsJSON), nil },
+		},
+	})
+	defer func() { _ = w.Close() }()
+
+	testkit.AssertNoErr(t, w.Reconcile(t.Context(), cfg))
+	snap := stateStore.Load()
+	chk(t, snap.HomeDomainDNS != nil && snap.HomeDomainDNS.Running, "responder must run when only LANHTTPS is enabled")
+	ips1, _, err1 := homedomain.ProbeDNSRecord(t.Context(), snap.HomeDomainDNS.ListenAddr, "singctl.home", 2*time.Second)
+	ips2, _, err2 := homedomain.ProbeDNSRecord(t.Context(), snap.HomeDomainDNS.ListenAddr, "singctl.lan.example.com", 2*time.Second)
+	chk(t, err1 == nil && slices.Equal(ips1, []string{"100.64.0.1"}) && err2 == nil && slices.Equal(ips2, []string{"100.64.0.1"}), "expected Tailscale IP 100.64.0.1 for LAN HTTPS hosts: ", ips1, err1, ips2, err2)
+
+	// Device nas.home proxied -> 100.64.0.1; excluded -> direct 192.0.2.20.
+	cfg2 := cfg.Clone()
+	cfg2.HomeDomain.Devices = []config.HomeDomainDevice{{Alias: "nas", IP: "192.0.2.20"}}
+	testkit.AssertNoErr(t, w.Reconcile(t.Context(), cfg2))
+	snap2 := stateStore.Load()
+	nasProxied, _, err3 := homedomain.ProbeDNSRecord(t.Context(), snap2.HomeDomainDNS.ListenAddr, "nas.home", 2*time.Second)
+	chk(t, err3 == nil && slices.Equal(nasProxied, []string{"100.64.0.1"}), "proxied nas.home over Tailscale should resolve to router Tailscale IP: ", nasProxied, err3)
+
+	cfg3 := cfg2.Clone()
+	cfg3.LANHTTPS.ExcludedHosts = []string{"nas.home"}
+	testkit.AssertNoErr(t, w.Reconcile(t.Context(), cfg3))
+	snap3 := stateStore.Load()
+	nasDirect, _, err4 := homedomain.ProbeDNSRecord(t.Context(), snap3.HomeDomainDNS.ListenAddr, "nas.home", 2*time.Second)
+	chk(t, err4 == nil && slices.Equal(nasDirect, []string{"192.0.2.20"}), "excluded nas.home should resolve to direct device IP: ", nasDirect, err4)
+
+	// Disable LANHTTPS with zero devices -> responder stops cleanly.
+	cfgOff := &config.Config{HomeDomain: config.HomeDomainConfig{Suffix: "home"}}
+	testkit.AssertNoErr(t, w.Reconcile(t.Context(), cfgOff))
+	afterOff := stateStore.Load()
+	chk(t, afterOff.HomeDomainDNS == nil || !afterOff.HomeDomainDNS.Running, "responder should stop when neither HomeDomain devices nor LANHTTPS is active")
+}
+
 func TestUnifiedEmbedded_ThresholdLifecycleAnd256KiBLogTruncation(t *testing.T) {
 	t.Parallel()
 	const mib = 1024 * 1024

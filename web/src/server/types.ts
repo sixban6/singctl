@@ -5,3 +5,4 @@ export * from './types/telemetry';
 export * from './types/fleet';
 export * from './types/security';
 export * from './types/warp';
+export * from './types/derp';

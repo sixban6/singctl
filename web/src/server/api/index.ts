@@ -1,3 +1,4 @@
+import { derpApi } from './derp';
 import { fleetApi } from './fleet';
 import { ApiError, getBasePath, serverHttp, setOnUnauthorized } from './http';
 import { overviewApi } from './overview';
@@ -17,6 +18,7 @@ export {
   warpApi,
   fleetApi,
   securityApi,
+  derpApi,
 };
 
 export const api = {
@@ -26,4 +28,5 @@ export const api = {
   ...warpApi,
   ...fleetApi,
   ...securityApi,
+  ...derpApi,
 };

@@ -1,15 +1,20 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, BookOpen, CheckCircle2, Copy, ExternalLink, Globe, Laptop,
   Pencil, Plus, Radio, RefreshCw, Router, Share2, ShieldCheck, Sparkles, Terminal, Trash2, XCircle, Zap,
 } from 'lucide-react';
-import { Badge, Button, ConfirmDialog, CopyButton, InfoBanner, SectionCard, SegmentedTabs, SlideDrawer, ToggleRow, useToast } from '../../../../ui';
-import { useAsyncAction } from '../../../../hooks';
+import {
+  Badge, Button, CardSkeleton, ConfirmDialog, CopyButton, ErrorRetryBanner,
+  InfoBanner, SectionCard, SegmentedTabs, SlideDrawer, ToggleRow, useToast,
+} from '../../../../ui';
+import { useAsyncAction, useCachedQuery } from '../../../../hooks';
 import { maskFullIP, maskSensitiveText } from '../../../../lib/privacyMask';
 import { clientApi } from '../../../api';
 import { copyPlainText } from '../../../lib/leakProbes';
 import { HomeDomainDeviceUpsertPayload, HomeDomainDeviceView, HomeDomainOverviewResponse, HomeDomainService, HomeDomainVerifyReport } from '../../../types';
 import { DeviceEditDrawer, DeviceEditInitial } from './DeviceEditDrawer';
+
+const HOME_DOMAIN_CACHE_KEY = 'client:homedomain:overview';
 
 const SUFFIX_OPTIONS = [
   { value: 'home', label: '.home（默认推荐 · 最短顺手）' },
@@ -81,22 +86,37 @@ const SplitDNSGuideDrawer: React.FC<{
   );
 };
 
-export const HomeDomainSection: React.FC<{ busy?: boolean; privacyMask?: boolean; onRefreshStatus?: () => void }> = ({
-  busy = false, privacyMask = false, onRefreshStatus,
+export const HomeDomainSection: React.FC<{
+  busy?: boolean;
+  privacyMask?: boolean;
+  embedded?: boolean;
+  syncVersion?: number;
+  onRefreshStatus?: () => void;
+  onDomainChanged?: () => void;
+}> = ({
+  busy = false, privacyMask = false, embedded = false, syncVersion = 0, onRefreshStatus, onDomainChanged,
 }) => {
   const { success, toast } = useToast();
   const { isKeyBusy, run } = useAsyncAction();
-  const [data, setData] = useState<HomeDomainOverviewResponse | null>(null);
+  const { data, loading, refreshing, error, setData, refetch } = useCachedQuery<HomeDomainOverviewResponse>(
+    HOME_DOMAIN_CACHE_KEY,
+    () => clientApi.getHomeDomain(),
+  );
   const [discoverTab, setDiscoverTab] = useState<'lan' | 'ts'>('lan');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerInit, setDrawerInit] = useState<DeviceEditInitial | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const [verifyReport, setVerifyReport] = useState<HomeDomainVerifyReport | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<HomeDomainDeviceView | null>(null);
-  const loading = isKeyBusy('load'), saving = isKeyBusy('save'), verifying = isKeyBusy('verify');
+  const lastSyncRef = useRef(syncVersion);
+  const saving = isKeyBusy('save'), verifying = isKeyBusy('verify');
 
-  const loadOverview = useCallback(() => run('load', () => clientApi.getHomeDomain(), { errorMessage: '读取本地域名配置失败', onSuccess: setData }), [run]);
-  useEffect(() => { void loadOverview(); }, [loadOverview]);
+  useEffect(() => {
+    if (syncVersion !== lastSyncRef.current) {
+      lastSyncRef.current = syncVersion;
+      void refetch(true);
+    }
+  }, [syncVersion, refetch]);
 
   const suffix = data?.suffix || 'home';
   const selfAlreadyNamed = useMemo(() => {
@@ -110,12 +130,17 @@ export const HomeDomainSection: React.FC<{ busy?: boolean; privacyMask?: boolean
     void run('save', () => clientApi.saveHomeDomainSettings({
       enabled: patch.enabled ?? data.enabled, suffix: patch.suffix ?? data.suffix,
       tailscaleDns: patch.tailscaleDns ?? data.tailscaleDns, followDhcp: patch.followDhcp ?? data.followDhcp,
-    }), { successMessage: '本地域名设置已保存并同步生效', errorMessage: '保存设置失败', onSuccess: (next) => { setData(next); onRefreshStatus?.(); } });
+    }), {
+      successMessage: '本地域名设置已保存并同步生效',
+      errorMessage: '保存设置失败',
+      onSuccess: (next) => { setData(next); onRefreshStatus?.(); onDomainChanged?.(); },
+    });
   };
 
   const handleUpsertDevice = async (payload: HomeDomainDeviceUpsertPayload) => Boolean(await run('save', () => clientApi.upsertHomeDomainDevice(payload), {
     successMessage: (res) => `已同步 ${payload.alias}.${res.suffix} → ${privacyMask ? '•••' : payload.ip}`,
-    errorMessage: '保存设备失败', onSuccess: (res) => { setData(res); onRefreshStatus?.(); },
+    errorMessage: '保存设备失败',
+    onSuccess: (res) => { setData(res); onRefreshStatus?.(); onDomainChanged?.(); },
   }));
 
   const handleRunVerify = () => {
@@ -151,18 +176,38 @@ export const HomeDomainSection: React.FC<{ busy?: boolean; privacyMask?: boolean
     return <a key={idx} href={href} target="_blank" rel="noreferrer" title={`打开 ${href}`} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-mono bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/25 text-sky-300 transition-colors"><span>{svc.label || `${scheme.toUpperCase()}${portSuffix}`}</span><ExternalLink className="w-2.5 h-2.5" /></a>;
   };
 
+  if (loading && !data) {
+    return (
+      <div className="space-y-4">
+        <CardSkeleton rows={3} />
+        <CardSkeleton rows={3} />
+      </div>
+    );
+  }
+
+  if (error && !data) {
+    return (
+      <SectionCard title={embedded ? '局域网域名与设备名册' : '本地域名与跨 Tailscale 命名中心'} icon={<Globe className="w-4 h-4" />}>
+        <ErrorRetryBanner error={error} label="加载本地域名配置失败" onRetry={() => void refetch(false)} />
+      </SectionCard>
+    );
+  }
+
   return (
-    <div className="space-y-5">
-      <SectionCard title="本地域名与跨 Tailscale 命名中心" icon={<Globe className="w-4 h-4" />}
-        subtitle="给家里路由器、NAS 与电脑起个好记的短名字（如 ax3000t.home / nas.home），在家与咖啡馆直连告别背 IP"
+    <div className="space-y-4">
+      <SectionCard
+        title={embedded ? '局域网域名与 Split-DNS 设置' : '本地域名与跨 Tailscale 命名中心'}
+        icon={<Globe className="w-4 h-4" />}
+        subtitle="给家里路由器、NAS 与电脑起个好记的短名字（如 router.home / nas.home），在家与咖啡馆直连告别背 IP"
         actions={
           <div className="flex flex-wrap items-center gap-2">
-            <Button size="xs" variant="secondary" loading={verifying} icon={<Zap className="w-3.5 h-3.5" />} onClick={handleRunVerify}>一键自检</Button>
+            <Button size="xs" variant="secondary" loading={verifying} icon={<Zap className="w-3.5 h-3.5" />} onClick={handleRunVerify}>四项自检</Button>
             <Button size="xs" variant="secondary" icon={<BookOpen className="w-3.5 h-3.5" />} onClick={() => setGuideOpen(true)}>Tailscale 15秒向导</Button>
-            <Button size="xs" variant="ghost" loading={loading} icon={<RefreshCw className="w-3.5 h-3.5" />} onClick={() => void loadOverview()}>刷新</Button>
+            <Button size="xs" variant="ghost" loading={refreshing} icon={<RefreshCw className="w-3.5 h-3.5" />} onClick={() => void refetch(false)}>刷新</Button>
           </div>
         }>
         <div className="space-y-4">
+          {error && <ErrorRetryBanner error={error} label="刷新本地域名状态失败" onRetry={() => void refetch(false)} />}
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <Badge tone={data?.dnsHealthy ? 'ok' : 'warn'} dot>本地引擎：{data?.dnsEngineLabel || '加载中'}</Badge>
             {responderBadge}
@@ -270,7 +315,7 @@ export const HomeDomainSection: React.FC<{ busy?: boolean; privacyMask?: boolean
       <ConfirmDialog open={Boolean(deleteTarget)} title={`移除本地域名 ${deleteTarget?.fqdn || ''}？`}
         description="移除后将自动清理本地防劫持 DNS 重写与 Tailscale Split-DNS 应答记录，不影响该设备的正常上网。"
         confirmText="确认移除" danger loading={saving} onCancel={() => setDeleteTarget(null)}
-        onConfirm={() => { if (!deleteTarget) return; const t = deleteTarget; void run('save', () => clientApi.deleteHomeDomainDevice(t.alias), { successMessage: `已移除 ${t.fqdn}`, errorMessage: '删除设备失败', onSuccess: (next) => { setData(next); setDeleteTarget(null); onRefreshStatus?.(); } }); }} />
+        onConfirm={() => { if (!deleteTarget) return; const t = deleteTarget; void run('save', () => clientApi.deleteHomeDomainDevice(t.alias), { successMessage: `已移除 ${t.fqdn}`, errorMessage: '删除设备失败', onSuccess: (next) => { setData(next); setDeleteTarget(null); onRefreshStatus?.(); onDomainChanged?.(); } }); }} />
     </div>
   );
 };

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ServerStatusResponse, TabKey } from '../types';
 import { api } from '../api';
 import { useAsyncAction } from '../../hooks';
+import { DerpSection } from './services/DerpSection';
 import { ClientSyncNoticeModal, ConfigEditorModal, CoreServiceGrid, KernelAndSniGrid, UpdateStateMap, UpgradeActionButton } from './services/ServiceSections';
 
 export const ServicesTab: React.FC<{ status: ServerStatusResponse | null; onRefresh: () => void; onOpenLogs: (service: string) => void; onNavigate?: (tab: TabKey) => void }> = ({ status, onRefresh, onOpenLogs, onNavigate }) => {
@@ -51,6 +52,8 @@ export const ServicesTab: React.FC<{ status: ServerStatusResponse | null; onRefr
         applyingSockTune={isKeyBusy('sock')} onApplySocketTune={(defaultPreset) => void run('sock', () => api.applySocketTune({ defaultPreset, restartCaddy: true }), { errorMessage: '应用 QUIC/UDP 缓冲优化失败', successMessage: (r) => `${r.message || 'Socket 缓冲优化已应用'}${r.warnings?.length ? `（提示：${r.warnings.join('；')}）` : ''}`, onSuccess: (r) => { setTimeout(onRefresh, r.asyncCaddyRestart ? 2800 : 800); } })}
         editingSNI={editingSNI} setEditingSNI={setEditingSNI} sniInput={sniInput} setSniInput={setSniInput}
         updatingSNI={isKeyBusy('sni')} onSaveSNI={() => { if (sniInput.trim()) void run('sni', () => api.updateSNI(sniInput.trim()), { errorMessage: '更新 SNI 失败', successMessage: (r) => r.message, onSuccess: () => { setEditingSNI(false); setShowSyncNotice(true); setTimeout(onRefresh, 1500); } }); }} />
+
+      <DerpSection onRefresh={onRefresh} />
 
       {viewingConfig && (
         <ConfigEditorModal viewingConfig={viewingConfig} editedConfig={editedConfig} setEditedConfig={setEditedConfig} savingConfig={isKeyBusy('saveCfg')}

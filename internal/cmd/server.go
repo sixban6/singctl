@@ -34,6 +34,7 @@ func NewServerCmd(configPath string, version ...string) *cobra.Command {
 		newServerSubCmd(configPath, ver), newServerTopCmd(), NewFleetCmd(configPath), NewNetCmd(configPath),
 		newServerDoctorCmd(configPath), newServerHealCmd(configPath, ver), newMaskSiteCmd(configPath),
 		newServerUpdateCmd(configPath), newServerCheckCmd(configPath), newServerWarpCtlCmd(configPath),
+		newServerDerpCmd(configPath),
 	)
 	return cmd
 }

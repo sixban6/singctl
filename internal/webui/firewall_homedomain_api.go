@@ -17,6 +17,8 @@ import (
 	"singctl/internal/daemon"
 	"singctl/internal/firewall"
 	"singctl/internal/homedomain"
+	"singctl/internal/lanhttps"
+	"singctl/internal/localdns"
 	"singctl/internal/singbox"
 )
 
@@ -231,6 +233,7 @@ type HomeDomainTestHooks struct {
 	ProbeFunc       func(ctx context.Context, addr, domain string, timeout time.Duration) ([]string, time.Duration, error)
 	ResponderStatus func() homedomain.ResponderStatus
 	ReloadSingBox   func(ctx context.Context) error
+	DNSEngine       localdns.Engine
 }
 
 type homeDomainDeviceView struct {
@@ -278,7 +281,8 @@ func (s *Server) readHomeDomainResponderStatus(cfg *config.Config) homedomain.Re
 	if snap := daemon.LoadRuntimeSnapshot(); snap.HomeDomainDNS != nil {
 		return *snap.HomeDomainDNS
 	}
-	return homedomain.ResponderStatus{Suffix: cfg.HomeDomain.EffectiveSuffix(), RecordCount: len(cfg.HomeDomain.BuildManagedRewrites())}
+	upstream, lanIP := s.lanHTTPSUpstreamAndLANIP()
+	return homedomain.ResponderStatus{Suffix: cfg.HomeDomain.EffectiveSuffix(), RecordCount: len(homedomain.BuildCombinedManagedRewrites(cfg, upstream, lanIP))}
 }
 
 func (s *Server) buildHomeDomainOverview(ctx context.Context, cfg *config.Config, warnings []string) homeDomainOverviewResponse {
@@ -351,21 +355,48 @@ func (s *Server) buildHomeDomainOverview(ctx context.Context, cfg *config.Config
 	}
 }
 
-func (s *Server) syncHomeDomainAll(ctx context.Context, cfg *config.Config, prevManaged []config.DNSRewriteRule, prevSuffix string) homedomain.SyncResult {
+func (s *Server) activeLocalDNSEngine(cfg *config.Config) localdns.Engine {
+	if s.opts.HomeDomainForTest != nil && s.opts.HomeDomainForTest.DNSEngine != nil {
+		return s.opts.HomeDomainForTest.DNSEngine
+	}
+	if (s.opts.SkipAdGuardProbeForTest || s.opts.LANHTTPSServiceForTest != nil) &&
+		s.opts.AdGuardBinPath == "" && s.opts.SmartDNSBinPath == "" && s.opts.LocalDNSServiceMgr == nil {
+		return nil
+	}
+	return s.newDNSRegistry(cfg).ActiveEngine()
+}
+
+func (s *Server) captureManagedDNSState(cfg *config.Config) (prevManaged []config.DNSRewriteRule, prevSuffix string, prevExtra []string) {
+	if cfg == nil {
+		return nil, config.DefaultHomeDomainSuffix, nil
+	}
+	upstream, lanIP := s.lanHTTPSUpstreamAndLANIP()
+	return homedomain.BuildCombinedManagedRewrites(cfg, upstream, lanIP), cfg.HomeDomain.EffectiveSuffix(), lanhttps.ManagedExtraDNSDomains(cfg)
+}
+
+func (s *Server) syncHomeDomainAll(ctx context.Context, cfg *config.Config, prevManaged []config.DNSRewriteRule, prevSuffix string, prevExtra []string) homedomain.SyncResult {
 	var dmDeps homedomain.DnsmasqDeps
 	var applySB func(context.Context, string, string) error
 	var reloadSB func(context.Context) error
+	skipSB := false
 	if s.opts.HomeDomainForTest != nil {
 		dmDeps, reloadSB = s.opts.HomeDomainForTest.DnsmasqDeps, s.opts.HomeDomainForTest.ReloadSingBox
+	} else if s.opts.SkipAdGuardProbeForTest || s.opts.LANHTTPSServiceForTest != nil {
+		dmDeps = homedomain.DnsmasqDeps{IsOpenWrt: func() bool { return false }}
+		if strings.TrimSpace(s.opts.SingBoxConfigPath) == "" {
+			skipSB = true
+		}
 	} else {
 		workPath := s.sbWorkConfigPath()
 		applySB = func(aCtx context.Context, sbPath, updatedJSON string) error {
 			return singbox.ApplyLiveSingBoxConfig(aCtx, sbPath, workPath, updatedJSON, "homedomain")
 		}
 	}
+	upstream, lanIP := s.lanHTTPSUpstreamAndLANIP()
 	return homedomain.SyncAllReconcile(ctx, cfg, prevManaged, prevSuffix, homedomain.SyncAllDeps{
-		Engine: s.newDNSRegistry(cfg).ActiveEngine(), SingBoxConfigPath: s.sbConfigPath(),
+		Engine: s.activeLocalDNSEngine(cfg), SingBoxConfigPath: s.sbConfigPath(), SkipSingBoxPatch: skipSB,
 		DnsmasqDeps: dmDeps, ApplySingBoxConfig: applySB, ReloadSingBox: reloadSB,
+		LANIP: lanIP, WebUIUpstream: upstream, PrevExtraDomains: prevExtra,
 	})
 }
 
@@ -373,10 +404,21 @@ func (s *Server) handleHomeDomainGet(r *http.Request) (any, error) {
 	return s.buildHomeDomainOverview(r.Context(), s.readConfigOrEmpty(), nil), nil
 }
 
-func (s *Server) finishHomeDomainMutation(ctx context.Context, cfg *config.Config, prevManaged []config.DNSRewriteRule, prevSuffix string) (any, error) {
-	syncRes := s.syncHomeDomainAll(ctx, cfg, prevManaged, prevSuffix)
+func (s *Server) finishHomeDomainMutation(ctx context.Context, cfg *config.Config, prevManaged []config.DNSRewriteRule, prevSuffix string, prevExtra []string) (any, error) {
+	syncRes := s.syncHomeDomainAll(ctx, cfg, prevManaged, prevSuffix, prevExtra)
 	if err := s.saveConfig(cfg); err != nil {
 		return nil, httpx.Internal("保存配置失败: " + err.Error())
+	}
+	if cfg.LANHTTPS.Enabled {
+		s.lanHTTPSApplyMu.Lock()
+		applyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		_, applyErr := s.lanHTTPSService().Apply(applyCtx, cfg)
+		cancel()
+		s.lanHTTPSApplyMu.Unlock()
+		if applyErr != nil {
+			syncRes.Warnings = append(syncRes.Warnings, "同步更新内网 HTTPS 反代与证书失败: "+applyErr.Error())
+		}
+		s.setLANHTTPSDNSWarns(syncRes.Warnings)
 	}
 	_ = daemon.NotifyReload()
 	return s.buildHomeDomainOverview(ctx, cfg, syncRes.Warnings), nil
@@ -395,7 +437,7 @@ func (s *Server) handleHomeDomainSettingsPut(r *http.Request, req struct {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	cfg := s.loadMutableConfig()
-	prevManaged, prevSuffix := cfg.HomeDomain.BuildManagedRewrites(), cfg.HomeDomain.EffectiveSuffix()
+	prevManaged, prevSuffix, prevExtra := s.captureManagedDNSState(cfg)
 	if req.Enabled != nil {
 		cfg.HomeDomain.SetEnabled(*req.Enabled)
 	}
@@ -409,7 +451,7 @@ func (s *Server) handleHomeDomainSettingsPut(r *http.Request, req struct {
 	if err := cfg.HomeDomain.Validate(); err != nil {
 		return nil, httpx.BadRequest(err.Error())
 	}
-	return s.finishHomeDomainMutation(r.Context(), cfg, prevManaged, prevSuffix)
+	return s.finishHomeDomainMutation(r.Context(), cfg, prevManaged, prevSuffix, prevExtra)
 }
 
 func (s *Server) handleHomeDomainDeviceUpsertPost(r *http.Request, req struct {
@@ -447,7 +489,7 @@ func (s *Server) handleHomeDomainDeviceUpsertPost(r *http.Request, req struct {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	cfg := s.loadMutableConfig()
-	prevManaged, prevSuffix := cfg.HomeDomain.BuildManagedRewrites(), cfg.HomeDomain.EffectiveSuffix()
+	prevManaged, prevSuffix, prevExtra := s.captureManagedDNSState(cfg)
 	origKey := cmp.Or(strings.ToLower(strings.TrimSpace(req.OriginalAlias)), alias)
 	replaced := false
 	for i := range cfg.HomeDomain.Devices {
@@ -465,7 +507,7 @@ func (s *Server) handleHomeDomainDeviceUpsertPost(r *http.Request, req struct {
 	if err := cfg.HomeDomain.Validate(); err != nil {
 		return nil, httpx.BadRequest(err.Error())
 	}
-	return s.finishHomeDomainMutation(r.Context(), cfg, prevManaged, prevSuffix)
+	return s.finishHomeDomainMutation(r.Context(), cfg, prevManaged, prevSuffix, prevExtra)
 }
 
 func (s *Server) handleHomeDomainDeviceDelete(r *http.Request) (any, error) {
@@ -476,7 +518,7 @@ func (s *Server) handleHomeDomainDeviceDelete(r *http.Request) (any, error) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	cfg := s.loadMutableConfig()
-	prevManaged, prevSuffix := cfg.HomeDomain.BuildManagedRewrites(), cfg.HomeDomain.EffectiveSuffix()
+	prevManaged, prevSuffix, prevExtra := s.captureManagedDNSState(cfg)
 	before := len(cfg.HomeDomain.Devices)
 	cfg.HomeDomain.Devices = slices.DeleteFunc(slices.Clone(cfg.HomeDomain.Devices), func(d config.HomeDomainDevice) bool {
 		return strings.EqualFold(strings.TrimSpace(d.Alias), targetAlias)
@@ -484,7 +526,7 @@ func (s *Server) handleHomeDomainDeviceDelete(r *http.Request) (any, error) {
 	if len(cfg.HomeDomain.Devices) == before {
 		return nil, httpx.NotFound("未找到指定设备: " + targetAlias)
 	}
-	return s.finishHomeDomainMutation(r.Context(), cfg, prevManaged, prevSuffix)
+	return s.finishHomeDomainMutation(r.Context(), cfg, prevManaged, prevSuffix, prevExtra)
 }
 
 func (s *Server) handleHomeDomainVerifyPost(r *http.Request) (any, error) {
@@ -499,9 +541,12 @@ func (s *Server) handleHomeDomainVerifyPost(r *http.Request) (any, error) {
 	if s.opts.HomeDomainForTest != nil {
 		probeFn = s.opts.HomeDomainForTest.ProbeFunc
 	}
+	_, fallbackLANIP := s.lanHTTPSUpstreamAndLANIP()
 	return homedomain.Verify(r.Context(), cfg, homedomain.VerifyDeps{
 		LocalDNSAddr: net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.DNS.GetDNSPort())),
 		LanDNSAddr:   join53(disc.Self.LANIP), TailscaleDNSAddr: join53(disc.Self.TailscaleIP),
+		LANIP:             cmp.Or(disc.Self.LANIP, fallbackLANIP),
+		TailscaleIP:       disc.Self.TailscaleIP,
 		AdvertisedSubnets: disc.Self.AdvertisedSubnets, TailscalePeers: disc.TailscalePeers, ProbeFunc: probeFn,
 	}), nil
 }

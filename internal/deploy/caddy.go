@@ -178,7 +178,10 @@ func PreviewCaddyfile(cfg *config.Config) (string, error) {
 		MtlsCA, AdminPath                         string
 		AdminPort                                 int
 		AdminGatewayToken, ACMEEmail              string
-	}{Hy2Port: 443, VlessPort: 443, TerminalPort: 18080, SSHTunnelPort: 18081, AdminPort: 8092}
+		DerpEnabled, DerpUseCaddyL4               bool
+		DerpDomain                                string
+		DerpPort                                  int
+	}{Hy2Port: 443, VlessPort: 443, TerminalPort: 18080, SSHTunnelPort: 18081, AdminPort: 8092, DerpPort: 3443}
 	if cfg != nil {
 		tc.Hy2Port, tc.VlessPort = cfg.Server.GetHy2Port(), cfg.Server.GetVlessPort()
 		tc.NodeDomain = cfg.Server.GetNodeDomain()
@@ -194,6 +197,12 @@ func PreviewCaddyfile(cfg *config.Config) (string, error) {
 			tc.SSHTunnelPath = normalizeLeadingPath(cfg.Server.WebTerminal.SSHTunnelPath, "/ssh-ws")
 			tc.SSHTunnelPort = cmp.Or(cfg.Server.WebTerminal.SSHTunnelPort, 18081)
 			tc.MtlsCA = NormalizeMtlsCAPath(cfg.Server.WebTerminal.MtlsCA)
+		}
+		if cfg.Server.Derp.Enabled {
+			tc.DerpEnabled = true
+			tc.DerpUseCaddyL4 = cfg.Server.Derp.EffectiveUseCaddyL4()
+			tc.DerpDomain = strings.TrimSpace(cfg.Server.Derp.Domain)
+			tc.DerpPort = cfg.Server.Derp.EffectiveDerpPort()
 		}
 	}
 	if keyBytes, err := os.ReadFile(filepath.Join(constant.SubStoreDir, "key")); err == nil {

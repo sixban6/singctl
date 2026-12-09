@@ -92,6 +92,17 @@ server: # (可选) 服务器部署配置.当需要部署singbox服务端的时�
   #     - "198.51.100.0/24"
   #   direct_domains:
   #     - "direct.example.com"
+  # derp: # (可选) 服务端自建 Tailscale DERP 中继 (默认关闭，可按需开启并在 Caddy L4 复用 443 端口)
+  #   enabled: false
+  #   domain: "derp.example.com"
+  #   derp_port: 3443
+  #   stun_enabled: true
+  #   stun_port: 3478
+  #   verify_clients: true
+  #   use_caddy_l4: true
+  #   region_id: 901
+  #   region_code: "custom"
+  #   region_name: "Custom DERP"
 
 watchdog:                                      # (可选) 看门狗守护进程配置 (singctl dm)
   interval: 180                                 # 检查间隔(秒), 默认 180
@@ -193,6 +204,31 @@ watchdog:                                      # (可选) 看门狗守护进程�
 #   serve_lan: true                             # 仅向私网/Tailscale网段开放局域网 NTP 服务（严格禁止公网暴露）
 #   dhcp_option42: false                        # OpenWrt dnsmasq 自动通过 DHCP Option 42 向局域网通告本路由 NTP
 #   intercept_lan: false                        # 进阶：将局域网发往公网的 UDP 123 透明重定向至本机 Chrony（默认关闭）
+
+# sqm:                                          # (可选) SQM / CAKE 智能队列防 Bufferbloat 卡顿 (默认关闭，支持 WebUI 测速自动研判)
+#   enabled: false
+#   interface: "pppoe-wan"                      # WAN 出口接口名称
+#   upload_kbps: 0                              # 上行整形带宽 (kbps，建议取实测上行的 85%~90%)
+#   download_kbps: 0                            # 下行整形带宽 (kbps，0 表示仅上行整形以节省路由器 CPU)
+#   qdisc: "cake"
+#   diffserv: "diffserv4"
+#   link_layer: "ethernet"
+#   overhead: 44
+#   nat: true
+#   ack_filter: false
+
+# lan_https:                                    # (可选) 纯内网 HTTPS 反向代理 (默认关闭，严格仅绑定回环/局域网/Tailscale 私网 IP)
+#   enabled: false
+#   listen_port: 443
+#   cert_mode: "local_ca"                       # local_ca (内置根 CA + Apple .mobileconfig 信任包) | acme_cf (Cloudflare DNS-01 通配符)
+#   domain: ""                                  # acme_cf 模式下填写内网域名 (如 lan.example.com)
+#   cf_dns_key: ""                              # acme_cf 模式 Cloudflare DNS API Token
+#   auto_home_domain: true                      # 自动纳入 home_domain 及内网设备路由
+#   routes:
+#     - host: "nas.example.com"
+#       target: "http://192.168.1.10:5000"
+#       insecure_skip_verify: false
+#   excluded_hosts: []                          # 可选：手动隐藏的内置/设备自动反代域名（由 WebUI 删除入口自动维护）
 
 # 提示：如需新增自定义地区分组/业务策略组（如 #HK、#JP、Streaming），请编辑同目录下的 groups.yaml
 #       或在客户端 WebUI「Sing-Box -> 分组编排 (YAML)」页面可视化编辑并实时预览命中节点。

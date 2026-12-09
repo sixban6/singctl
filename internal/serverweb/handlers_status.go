@@ -282,6 +282,7 @@ func (s *Server) handleStatus(_ *http.Request) (any, error) {
 			"singbox": map[string]any{"running": sbP.Running, "version": vers["singbox"], "pid": sbP.PID, "uptime": sbP.Uptime},
 			"subhub":  map[string]any{"running": subP.Running || probeLoopbackTCP(subhub.DefaultListenAddr, 80*time.Millisecond), "version": vers["subhub"], "pid": subP.PID, "uptime": subP.Uptime, "engine": "native-go"},
 			"warp":    map[string]any{"running": warpP.Running, "version": vers["warp"], "pid": warpP.PID, "socksPort": 40000},
+			"derp":    s.derpManager().QuickSummary(context.Background(), cfg, probes["derper"].Running),
 		},
 		"config": map[string]any{
 			"nodeDomain": cfg.Server.GetNodeDomain(), "substoreDomain": cfg.Server.GetSubstoreDomain(),

@@ -495,6 +495,7 @@ func (d *Daemon) runWatchdogCheck() {
 	d.CheckHostResourcesOnce()
 	d.GuardLocalDNSOnce(d.ctx)
 	d.GuardNTPRedirectOnce(d.ctx)
+	d.GuardSQMOnce(d.ctx)
 	d.GuardStandaloneWebUIOnce(d.ctx)
 	cfg := d.currentConfig()
 	result1 := NewMonitor(cfg).CheckHealthWithOptions(watchdogCheckOpts(cfg))

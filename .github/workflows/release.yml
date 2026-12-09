@@ -62,7 +62,7 @@ jobs:
             exit 1
           fi
           go test -race ./internal/...
-          go test -race -tags lite ./internal/singbox/ruleset_snapshot/... ./internal/serverweb/... ./internal/cmd/... ./internal/webui/... ./internal/doctor/... ./internal/common/netx/... ./internal/netdiag/...
+          go test -race -tags lite ./internal/singbox/ruleset_snapshot/... ./internal/serverweb/... ./internal/cmd/... ./internal/webui/... ./internal/doctor/... ./internal/common/netx/... ./internal/netdiag/... ./internal/common/acmedns/... ./internal/sqm/... ./internal/lanhttps/...
           go test -short ./test/...
 
       - name: Upload Built Server WebUI Static Assets
@@ -196,6 +196,22 @@ jobs:
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -toolexec="/tmp/tiny-linker/toolexec.sh" -trimpath -gcflags="all=-l" -ldflags "${LDFLAGS}" -o dist/windows-amd64/singctl.exe ./cmd/singctl
           CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -toolexec="/tmp/tiny-linker/toolexec.sh" -trimpath -gcflags="all=-l" -ldflags "${LDFLAGS}" -o dist/windows-arm64/singctl.exe ./cmd/singctl
 
+      - name: Build Companion DERP Relay Binaries (Linux amd64/arm64)
+        run: |
+          set -euo pipefail
+          DIST_DIR="${PWD}/dist"
+          DERP_TMP="/tmp/derper-build"
+          rm -rf "${DERP_TMP}"
+          mkdir -p "${DERP_TMP}" "${DIST_DIR}/derper-linux-amd64" "${DIST_DIR}/derper-linux-arm64"
+          (
+            cd "${DERP_TMP}"
+            go mod init derper-build
+            GOPROXY="https://proxy.golang.org,direct" go get tailscale.com/cmd/derper@latest
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o "${DIST_DIR}/derper-linux-amd64/derper" tailscale.com/cmd/derper
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o "${DIST_DIR}/derper-linux-arm64/derper" tailscale.com/cmd/derper
+          )
+          rm -rf "${DERP_TMP}"
+
       - name: Package Archives & Generate SHA256 Checksums
         run: |
           set -euo pipefail
@@ -218,6 +234,11 @@ jobs:
             cp ../configs/*.yaml "${package_name}/configs/"
             zip -rq "${package_name}.zip" "${package_name}"
             rm -rf "${package_name}" "${win_dir}"
+          done
+
+          for derp_dir in derper-linux-amd64 derper-linux-arm64; do
+            XZ_OPT="--lzma2=preset=9e,dict=8MiB" tar -cJf "${derp_dir}.tar.xz" "${derp_dir}"
+            rm -rf "${derp_dir}"
           done
 
           sha256sum *.tar.xz *.zip > checksums.txt

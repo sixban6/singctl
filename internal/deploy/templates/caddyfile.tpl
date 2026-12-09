@@ -149,7 +149,17 @@ self.addEventListener('activate', (e) => {
                 proxy 127.0.0.1:8443
             }
 
-            # HTTP 域名流量 (Sub-Store 域名及节点域名) -> Caddy HTTP 层
+            {{if and .DerpEnabled .DerpUseCaddyL4 .DerpDomain}}# Tailscale DERP TLS 透传 -> 本机 derper（HTTP->DERP Upgrade 需原生透传）
+            @tailscale_derp {
+                tls {
+                    sni {{.DerpDomain}}
+                }
+            }
+            route @tailscale_derp {
+                proxy 127.0.0.1:{{.DerpPort}}
+            }
+
+            {{end}}# HTTP 域名流量 (Sub-Store 域名及节点域名) -> Caddy HTTP 层
             @http_domains {
                 tls {
                     sni {{.SubstoreDomain}}{{if and .NodeDomain (ne .NodeDomain .SubstoreDomain)}} {{.NodeDomain}}{{end}}

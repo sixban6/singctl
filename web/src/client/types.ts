@@ -10,3 +10,5 @@ export * from './types/vlan';
 export * from './types/homedomain';
 export * from './types/wifi';
 export * from './types/ntp';
+export * from './types/sqm';
+export * from './types/lanhttps';

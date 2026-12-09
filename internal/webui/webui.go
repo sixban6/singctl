@@ -28,6 +28,7 @@ import (
 	"singctl/internal/daemon"
 	"singctl/internal/doctor"
 	"singctl/internal/gateway"
+	"singctl/internal/lanhttps"
 	"singctl/internal/lifecycle"
 	"singctl/internal/localdns"
 	"singctl/internal/logger"
@@ -39,6 +40,7 @@ import (
 	"singctl/internal/safecommit"
 	"singctl/internal/singbox/clashapi"
 	"singctl/internal/smartdns"
+	"singctl/internal/sqm"
 	"singctl/internal/tailscale"
 	"singctl/internal/vlan"
 	"singctl/internal/wifiopt"
@@ -65,6 +67,8 @@ type HostCapabilities struct {
 	Wifi     bool `json:"wifi"`
 	Chassis  bool `json:"chassis"`
 	NTP      bool `json:"ntp"`
+	SQM      bool `json:"sqm"`
+	LANHTTPS bool `json:"lanHttps"`
 }
 
 // Options Web 服务显式配置与测试依赖注入选项。
@@ -145,6 +149,8 @@ type Options struct {
 	WifiOptServiceForTest              *wifiopt.Service
 	WifiAsyncReloadDelayForTest        *time.Duration
 	NTPServiceForTest                  *ntp.Service
+	SQMServiceForTest                  *sqm.Service
+	LANHTTPSServiceForTest             *lanhttps.Service
 	HostCapabilitiesForTest            *HostCapabilities
 	AutoStartServiceMgr                servicemgr.Manager
 	AutoStartProcdDir                  string
@@ -162,6 +168,7 @@ type Server struct {
 	profileOverviewCaches      map[audit.DeviceProfileRange]*swrcache.Bounded[*audit.HouseProfileOverview]
 	wifiCache                  *swrcache.Bounded[*wifiopt.Overview]
 	ntpCache                   *swrcache.Bounded[*ntp.StatusReport]
+	sqmCache                   *swrcache.Bounded[*sqm.StatusReport]
 	hostCapCache               *swrcache.Bounded[HostCapabilities]
 	cfgMu                      sync.Mutex
 	cfgStore                   *config.Store
@@ -181,9 +188,13 @@ type Server struct {
 	safeCommitMu               sync.Mutex
 	safeCommitMgr              *safecommit.Manager
 	vlanApplyMu, wifiApplyMu   sync.Mutex
-	ntpApplyMu                 sync.Mutex
+	ntpApplyMu, sqmApplyMu     sync.Mutex
+	lanHTTPSMu, lanHTTPSApplyMu sync.Mutex
+	lanHTTPSDNSWarns            []string
 	wifiOptSvc                 *wifiopt.Service
 	ntpSvc                     *ntp.Service
+	sqmSvc                     *sqm.Service
+	lanHTTPSSvc                *lanhttps.Service
 	trafficMu                  sync.Mutex
 	trafficState               SbTrafficResponse
 	trafficSampledAt           time.Time
@@ -249,12 +260,16 @@ func New(opts Options) *Server {
 	if ntpSvc == nil {
 		ntpSvc = ntp.NewService(ntp.Deps{})
 	}
+	sqmSvc := opts.SQMServiceForTest
+	if sqmSvc == nil {
+		sqmSvc = sqm.NewService(sqm.Deps{})
+	}
 	s := &Server{
 		opts: opts, Mux: http.NewServeMux(), cfgStore: cfgStore,
 		auditLimiter: audLimiter, auditCollector: audCollector, auditIPC: audIPC,
 		loginLimiter: httpx.NewLoginLimiter(8, 5*time.Minute, 5*time.Minute),
 		clash:        clashCli, smartDNSStatsRing: sdRing, smartDNSTailer: sdTailer,
-		cpuSampler: cpuSampler, wifiOptSvc: wifiOptSvc, ntpSvc: ntpSvc, shutdownCh: make(chan struct{}),
+		cpuSampler: cpuSampler, wifiOptSvc: wifiOptSvc, ntpSvc: ntpSvc, sqmSvc: sqmSvc, shutdownCh: make(chan struct{}),
 	}
 	initPW := opts.Password
 	s.passwordPtr.Store(&initPW)
@@ -269,6 +284,7 @@ func New(opts Options) *Server {
 	}
 	s.wifiCache = swrcache.NewBounded(3*time.Second, 2500*time.Millisecond, s.wifiOverviewLoader)
 	s.ntpCache = swrcache.NewBounded(2*time.Second, 2500*time.Millisecond, s.ntpStatusLoader)
+	s.sqmCache = swrcache.NewBounded(2*time.Second, 2500*time.Millisecond, s.sqmStatusLoader)
 	s.hostCapCache = swrcache.NewBounded(60*time.Second, 2*time.Second, func(ctx context.Context) (HostCapabilities, error) {
 		return s.probeHostCapabilities(ctx, false), nil
 	})
@@ -470,6 +486,17 @@ func (s *Server) registerRoutes() {
 		{"PUT /api/ntp/config", handleJSONBody(false, s.handleNTPConfigPut)},
 		{"POST /api/ntp/sync", handleJSONBody(true, s.handleNTPSyncPost)},
 		{"POST /api/ntp/probe", handleJSONBody(true, s.handleNTPProbePost)},
+		{"GET /api/sqm/status", handleJSON(s.handleSQMStatusGet)},
+		{"PUT /api/sqm", handleJSONBody(false, s.handleSQMConfigPut)},
+		{"POST /api/sqm/probe", handleJSONBody(true, s.handleSQMProbePost)},
+		{"GET /api/lan-https", handleJSON(s.handleLANHTTPSStatusGet)},
+		{"PUT /api/lan-https", handleJSONBody(false, s.handleLANHTTPSConfigPut)},
+		{"DELETE /api/lan-https/routes/{host}", handleJSON(s.handleLANHTTPSRouteDelete)},
+		{"POST /api/lan-https/routes/restore", handleJSONBody(true, s.handleLANHTTPSRestoreAutoPost)},
+		{"POST /api/lan-https/cf-zones", handleJSONBody(true, s.handleLANHTTPSCFZonesPost)},
+		{"POST /api/lan-https/renew", handleJSONBody(true, s.handleLANHTTPSRenewPost)},
+		{"GET /api/lan-https/ca.crt", s.handleLANHTTPSCACertGet},
+		{"GET /api/lan-https/ca.mobileconfig", s.handleLANHTTPSAppleProfileGet},
 		{"POST /api/action", s.handleAction},
 	} {
 		s.Mux.HandleFunc(rt.pat, s.guard(rt.h))
@@ -537,7 +564,7 @@ func (s *Server) invalidateConfigStore() {
 }
 
 func (s *Server) invalidateStatusCache() {
-	for _, inv := range []interface{ Invalidate() }{s.statusCache, s.auditCache, s.hostCapCache, s.ntpCache} {
+	for _, inv := range []interface{ Invalidate() }{s.statusCache, s.auditCache, s.hostCapCache, s.ntpCache, s.sqmCache} {
 		if inv != nil {
 			inv.Invalidate()
 		}
@@ -551,8 +578,8 @@ func (s *Server) invalidateStatusCache() {
 
 func (s *Server) buildLifecycle(bgCtx context.Context, cancelBg context.CancelFunc) *lifecycle.Group {
 	g := lifecycle.NewGroup(lifecycle.WithCloseTimeout(5 * time.Second))
-	var ntpSyncCancel context.CancelFunc
-	var ntpSyncDone chan struct{}
+	var ntpSyncCancel, sqmSyncCancel, httpsBootCancel context.CancelFunc
+	var ntpSyncDone, sqmSyncDone, httpsBootDone chan struct{}
 	g.Add(
 		lifecycle.FuncService{ServiceName: "webui-runtime", OnClose: func() error {
 			if cancelBg != nil {
@@ -638,6 +665,31 @@ func (s *Server) buildLifecycle(bgCtx context.Context, cancelBg context.CancelFu
 			}
 			return nil
 		}},
+		lifecycle.FuncService{ServiceName: "webui-sqm-boot-sync",
+			OnPostStart: func(context.Context) error {
+				syncCtx, cancel := context.WithCancel(bgCtx)
+				ch := make(chan struct{})
+				sqmSyncCancel, sqmSyncDone = cancel, ch
+				go func() { defer close(ch); defer cancel(); s.ensureSQMRuntimeWithContext(syncCtx) }()
+				return nil
+			},
+			OnClose: func() error {
+				if sqmSyncCancel != nil {
+					sqmSyncCancel()
+				}
+				if sqmSyncDone != nil {
+					<-sqmSyncDone
+				}
+				return nil
+			},
+		},
+		lifecycle.FuncService{ServiceName: "webui-lanhttps-proxy",
+			OnPostStart: func(context.Context) error {
+				httpsBootCancel, httpsBootDone = s.startLANHTTPSBootLifecycle(bgCtx)
+				return nil
+			},
+			OnClose: func() error { s.closeLANHTTPS(httpsBootCancel, httpsBootDone, nil); return nil },
+		},
 	)
 	return g
 }

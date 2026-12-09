@@ -1,3 +1,4 @@
+import type { ServerDerpQuickSummary } from './derp';
 import type { AuditLogItem } from './security';
 
 export interface ServerSocketTuneStatus {
@@ -21,7 +22,7 @@ export interface ServerStatusResponse {
   version: string; authEnabled: boolean; system: SystemMetrics;
   admin: { username: string; path: string; httpsUrl: string; port: number };
   initialCredentials?: { pending: boolean; username: string; password: string };
-  services: { caddy: ServiceDetail; singbox: ServiceDetail; subhub: ServiceDetail; warp: ServiceDetail };
+  services: { caddy: ServiceDetail; singbox: ServiceDetail; subhub: ServiceDetail; warp: ServiceDetail; derp?: ServerDerpQuickSummary };
   config: { nodeDomain: string; substoreDomain: string; substoreAdminUrl?: string; nodeTag: string; sni: string; hasCFToken: boolean };
   certs?: CertHealthItem[]; auditLogs?: AuditLogItem[];
 }

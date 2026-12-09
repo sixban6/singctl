@@ -32,6 +32,67 @@ type ServerConfig struct {
 	WebTerminal        WebTerminalConfig `yaml:"web_terminal,omitempty"`
 	WebAdmin           WebAdminConfig    `yaml:"web_admin,omitempty"`
 	WarpRouting        WarpRoutingConfig `yaml:"warp_routing,omitempty"`
+	Derp               ServerDerpConfig  `yaml:"derp,omitempty" json:"derp,omitzero"`
+}
+
+type ServerDerpConfig struct {
+	Enabled       bool   `yaml:"enabled,omitempty" json:"enabled"`
+	Domain        string `yaml:"domain,omitempty" json:"domain,omitempty"`
+	DerpPort      int    `yaml:"derp_port,omitempty" json:"derpPort,omitempty"`
+	StunEnabled   *bool  `yaml:"stun_enabled,omitempty" json:"stunEnabled,omitempty"`
+	StunPort      int    `yaml:"stun_port,omitempty" json:"stunPort,omitempty"`
+	VerifyClients *bool  `yaml:"verify_clients,omitempty" json:"verifyClients,omitempty"`
+	UseCaddyL4    *bool  `yaml:"use_caddy_l4,omitempty" json:"useCaddyL4,omitempty"`
+	RegionID      int    `yaml:"region_id,omitempty" json:"regionId,omitempty"`
+	RegionCode    string `yaml:"region_code,omitempty" json:"regionCode,omitempty"`
+	RegionName    string `yaml:"region_name,omitempty" json:"regionName,omitempty"`
+}
+
+func (d ServerDerpConfig) EffectiveDerpPort() int     { return validPortOr(d.DerpPort, 3443) }
+func (d ServerDerpConfig) EffectiveStunPort() int     { return validPortOr(d.StunPort, 3478) }
+func (d ServerDerpConfig) EffectiveStunEnabled() bool { return boolPtrOrTrue(d.StunEnabled) }
+func (d ServerDerpConfig) EffectiveVerifyClients() bool {
+	return boolPtrOrTrue(d.VerifyClients)
+}
+func (d ServerDerpConfig) EffectiveUseCaddyL4() bool { return boolPtrOrTrue(d.UseCaddyL4) }
+func (d ServerDerpConfig) EffectiveRegionID() int {
+	if d.RegionID >= 900 && d.RegionID <= 999 {
+		return d.RegionID
+	}
+	return 901
+}
+func (d ServerDerpConfig) EffectiveRegionCode() string {
+	return cmp.Or(strings.TrimSpace(d.RegionCode), "custom")
+}
+func (d ServerDerpConfig) EffectiveRegionName() string {
+	return cmp.Or(strings.TrimSpace(d.RegionName), "SingCtl Custom DERP")
+}
+func (d *ServerDerpConfig) SetStunEnabled(v bool) {
+	if d != nil {
+		setDefaultTrueBoolPtr(&d.StunEnabled, v)
+	}
+}
+func (d *ServerDerpConfig) SetVerifyClients(v bool) {
+	if d != nil {
+		setDefaultTrueBoolPtr(&d.VerifyClients, v)
+	}
+}
+func (d *ServerDerpConfig) SetUseCaddyL4(v bool) {
+	if d != nil {
+		setDefaultTrueBoolPtr(&d.UseCaddyL4, v)
+	}
+}
+func (d ServerDerpConfig) IsEmpty() bool {
+	return !d.Enabled && strings.TrimSpace(d.Domain) == "" && d.DerpPort == 0 && d.StunEnabled == nil &&
+		d.StunPort == 0 && d.VerifyClients == nil && d.UseCaddyL4 == nil && d.RegionID == 0 &&
+		strings.TrimSpace(d.RegionCode) == "" && strings.TrimSpace(d.RegionName) == ""
+}
+func (d ServerDerpConfig) Clone() ServerDerpConfig {
+	out := d
+	out.StunEnabled = cloneBoolPtr(d.StunEnabled)
+	out.VerifyClients = cloneBoolPtr(d.VerifyClients)
+	out.UseCaddyL4 = cloneBoolPtr(d.UseCaddyL4)
+	return out
 }
 type WebAdminConfig struct {
 	Enabled            bool   `yaml:"enabled"`

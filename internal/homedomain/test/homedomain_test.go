@@ -17,6 +17,7 @@ import (
 
 	"singctl/internal/config"
 	"singctl/internal/homedomain"
+	"singctl/internal/localdns"
 )
 
 func buildTestDNSQuery(t *testing.T, id uint16, name string, qtype uint16) []byte {
@@ -205,5 +206,184 @@ func TestDiscovery_DnsmasqAndRewriteSync(t *testing.T) {
 	)
 	if len(del) != 2 || len(add) != 2 || len(merged) != 3 || merged[0].Domain != "custom.example.com" {
 		t.Fatalf("ComputeRewriteDiff: merged=%+v add=%v del=%v", merged, add, del)
+	}
+}
+
+type mockDNSEngine struct {
+	localdns.Engine
+	id        string
+	name      string
+	installed bool
+	mu        sync.Mutex
+	added     []config.DNSRewriteRule
+	deleted   []config.DNSRewriteRule
+}
+
+func (m *mockDNSEngine) ID() string                 { return m.id }
+func (m *mockDNSEngine) Meta() localdns.EngineMeta  { return localdns.EngineMeta{ID: m.id, Name: m.name} }
+func (m *mockDNSEngine) IsInstalled() bool          { return m.installed }
+func (m *mockDNSEngine) AddRewrite(_ context.Context, d, a string) error {
+	m.mu.Lock()
+	m.added = append(m.added, config.DNSRewriteRule{Domain: d, Answer: a})
+	m.mu.Unlock()
+	return nil
+}
+func (m *mockDNSEngine) DeleteRewrite(_ context.Context, d, a string) error {
+	m.mu.Lock()
+	m.deleted = append(m.deleted, config.DNSRewriteRule{Domain: d, Answer: a})
+	m.mu.Unlock()
+	return nil
+}
+
+func TestLANHTTPS_DNSOverrideRestoreAndSyncAll(t *testing.T) {
+	t.Parallel()
+
+	// 1. Device nas.home (192.168.1.20) upgraded to router lanIP (192.168.1.1) when proxied, restored when excluded or disabled.
+	cfg := &config.Config{
+		HomeDomain: config.HomeDomainConfig{
+			Suffix: "home",
+			Devices: []config.HomeDomainDevice{
+				{Alias: "nas", IP: "192.168.1.20", Wildcard: true},
+			},
+		},
+		DNS: config.ClientDNSConfig{
+			Engine: "adguard",
+			Rewrites: []config.DNSRewriteRule{
+				{Domain: "custom.example.com", Answer: "198.51.100.5"},
+				{Domain: "nas.home", Answer: "192.168.1.20"},
+				{Domain: "*.nas.home", Answer: "192.168.1.20"},
+			},
+		},
+	}
+
+	prevManaged := homedomain.BuildCombinedManagedRewrites(cfg, "http://127.0.0.1:8090", "192.168.1.1")
+	if !slices.Contains(prevManaged, config.DNSRewriteRule{Domain: "nas.home", Answer: "192.168.1.20"}) {
+		t.Fatalf("expected direct nas.home before LANHTTPS enabled: %+v", prevManaged)
+	}
+
+	// Enable LAN HTTPS -> nas.home upgrades from 192.168.1.20 to 192.168.1.1; *.nas.home remains 192.168.1.20; singctl.home added.
+	cfg.LANHTTPS = config.LANHTTPSConfig{Enabled: true, CertMode: config.LANHTTPSCertModeLocalCA}
+	eng := &mockDNSEngine{id: "adguard", name: "AdGuard Home", installed: true}
+	sbPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(sbPath, []byte(`{"dns":{"servers":[{"tag":"dns_local","type":"udp","server":"127.0.0.1","server_port":5353}],"rules":[]},"route":{"rules":[{"protocol":"dns","action":"hijack-dns"}],"final":"#VPS"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lists := map[string][]string{}
+	dmDeps := homedomain.DnsmasqDeps{
+		IsOpenWrt: func() bool { return true },
+		RunUCI: func(_ context.Context, args ...string) (string, error) {
+			if len(args) >= 2 && args[0] == "-q" && args[1] == "get" {
+				return strings.Join(lists[args[2]], " "), nil
+			}
+			if len(args) >= 2 && (args[0] == "add_list" || args[0] == "del_list") {
+				k, v, _ := strings.Cut(args[1], "=")
+				if args[0] == "add_list" {
+					lists[k] = append(lists[k], v)
+				} else {
+					lists[k] = slices.DeleteFunc(lists[k], func(x string) bool { return x == v })
+				}
+			}
+			return "", nil
+		},
+		ReloadDnsmasq: func(context.Context) error { return nil },
+	}
+
+	res1 := homedomain.SyncAllReconcile(t.Context(), cfg, prevManaged, "home", homedomain.SyncAllDeps{
+		Engine: eng, SingBoxConfigPath: sbPath, DnsmasqDeps: dmDeps, LANIP: "192.168.1.1", WebUIUpstream: "http://127.0.0.1:8090",
+	})
+	if len(res1.Warnings) > 0 || !res1.SingBoxPatched || !res1.DnsmasqChanged {
+		t.Fatalf("SyncAllReconcile enable failed: %+v", res1)
+	}
+	if !slices.Contains(eng.deleted, config.DNSRewriteRule{Domain: "nas.home", Answer: "192.168.1.20"}) {
+		t.Fatalf("expected old direct nas.home -> 192.168.1.20 to be deleted, deleted=%+v", eng.deleted)
+	}
+	if !slices.Contains(eng.added, config.DNSRewriteRule{Domain: "nas.home", Answer: "192.168.1.1"}) ||
+		!slices.Contains(eng.added, config.DNSRewriteRule{Domain: "singctl.home", Answer: "192.168.1.1"}) {
+		t.Fatalf("expected proxied nas.home and singctl.home -> 192.168.1.1 to be added, added=%+v", eng.added)
+	}
+	if !slices.Contains(cfg.DNS.Rewrites, config.DNSRewriteRule{Domain: "custom.example.com", Answer: "198.51.100.5"}) ||
+		!slices.Contains(cfg.DNS.Rewrites, config.DNSRewriteRule{Domain: "*.nas.home", Answer: "192.168.1.20"}) {
+		t.Fatalf("manual and wildcard rewrites must be preserved: %+v", cfg.DNS.Rewrites)
+	}
+
+	// Exclude nas.home from LAN HTTPS -> nas.home must revert to direct 192.168.1.20!
+	prev2 := homedomain.BuildCombinedManagedRewrites(cfg, "http://127.0.0.1:8090", "192.168.1.1")
+	eng.added, eng.deleted = nil, nil
+	cfg.LANHTTPS.ExcludedHosts = []string{"nas.home"}
+	homedomain.SyncAllReconcile(t.Context(), cfg, prev2, "home", homedomain.SyncAllDeps{
+		Engine: eng, SingBoxConfigPath: sbPath, DnsmasqDeps: dmDeps, LANIP: "192.168.1.1", WebUIUpstream: "http://127.0.0.1:8090",
+	})
+	if !slices.Contains(eng.deleted, config.DNSRewriteRule{Domain: "nas.home", Answer: "192.168.1.1"}) ||
+		!slices.Contains(eng.added, config.DNSRewriteRule{Domain: "nas.home", Answer: "192.168.1.20"}) {
+		t.Fatalf("excluding nas.home must revert DNS to 192.168.1.20: del=%+v add=%+v", eng.deleted, eng.added)
+	}
+
+	// Test ComputeRewriteDiff cleans conflicting stale answer even when prevManaged was empty.
+	mergedStale, addStale, delStale := homedomain.ComputeRewriteDiff(
+		[]config.DNSRewriteRule{{Domain: "nas.home", Answer: "192.168.1.20"}, {Domain: "custom.example.com", Answer: "198.51.100.5"}},
+		nil,
+		[]config.DNSRewriteRule{{Domain: "nas.home", Answer: "192.168.1.1"}},
+	)
+	if !slices.Equal(delStale, []config.DNSRewriteRule{{Domain: "nas.home", Answer: "192.168.1.20"}}) ||
+		!slices.Equal(addStale, []config.DNSRewriteRule{{Domain: "nas.home", Answer: "192.168.1.1"}}) ||
+		len(mergedStale) != 2 {
+		t.Fatalf("stale override diff failed: merged=%+v add=%+v del=%+v", mergedStale, addStale, delStale)
+	}
+
+	// 2. LANHTTPS enabled with ZERO home_domain devices + acme_cf domain still reconciles dnsmasq & sing-box and cleans up on disable.
+	cfgNoDev := &config.Config{
+		HomeDomain: config.HomeDomainConfig{Suffix: "home"},
+		LANHTTPS:   config.LANHTTPSConfig{Enabled: true, CertMode: config.LANHTTPSCertModeACMECF, Domain: "lan.example.com", CFDNSKey: "cf-test-token"},
+	}
+	lists2 := map[string][]string{}
+	dmDeps2 := homedomain.DnsmasqDeps{
+		IsOpenWrt: func() bool { return true },
+		RunUCI: func(_ context.Context, args ...string) (string, error) {
+			if len(args) >= 2 && args[0] == "-q" && args[1] == "get" {
+				return strings.Join(lists2[args[2]], " "), nil
+			}
+			if len(args) >= 2 && (args[0] == "add_list" || args[0] == "del_list") {
+				k, v, _ := strings.Cut(args[1], "=")
+				if args[0] == "add_list" {
+					lists2[k] = append(lists2[k], v)
+				} else {
+					lists2[k] = slices.DeleteFunc(lists2[k], func(x string) bool { return x == v })
+				}
+			}
+			return "", nil
+		},
+		ReloadDnsmasq: func(context.Context) error { return nil },
+	}
+	eng2 := &mockDNSEngine{id: "adguard", name: "AdGuard Home", installed: true}
+	homedomain.SyncAllReconcile(t.Context(), cfgNoDev, nil, "home", homedomain.SyncAllDeps{
+		Engine: eng2, SkipSingBoxPatch: true, DnsmasqDeps: dmDeps2, LANIP: "192.168.1.1", WebUIUpstream: "http://127.0.0.1:8090",
+	})
+	if !slices.Contains(lists2["dhcp.@dnsmasq[0].rebind_domain"], "home") ||
+		!slices.Contains(lists2["dhcp.@dnsmasq[0].rebind_domain"], "lan.example.com") ||
+		!slices.Contains(lists2["dhcp.@dnsmasq[0].server"], "/lan.example.com/127.0.0.1#5353") {
+		t.Fatalf("expected dnsmasq rebind & server for home + lan.example.com, got %+v", lists2)
+	}
+	prevNoDev := homedomain.BuildCombinedManagedRewrites(cfgNoDev, "http://127.0.0.1:8090", "192.168.1.1")
+	cfgNoDev.LANHTTPS.Enabled = false
+	homedomain.SyncAllReconcile(t.Context(), cfgNoDev, prevNoDev, "home", homedomain.SyncAllDeps{
+		Engine: eng2, SkipSingBoxPatch: true, DnsmasqDeps: dmDeps2, LANIP: "192.168.1.1", WebUIUpstream: "http://127.0.0.1:8090",
+		PrevExtraDomains: []string{"lan.example.com"},
+	})
+	if len(cfgNoDev.DNS.Rewrites) != 0 || len(lists2["dhcp.@dnsmasq[0].rebind_domain"]) != 0 || len(lists2["dhcp.@dnsmasq[0].server"]) != 0 {
+		t.Fatalf("disable should clean rewrites and dnsmasq entries: rewrites=%+v lists=%+v", cfgNoDev.DNS.Rewrites, lists2)
+	}
+
+	// 3. RecordIndex answers explicit acme_cf LAN HTTPS hosts outside .home suffix while still refusing unknown public domains.
+	idx := homedomain.NewRecordIndex("home", []config.DNSRewriteRule{
+		{Domain: "singctl.home", Answer: "100.64.0.1"},
+		{Domain: "singctl.lan.example.com", Answer: "100.64.0.1"},
+	})
+	respOK, ok1 := idx.AnswerPacket(buildTestDNSQuery(t, 0x2222, "singctl.lan.example.com", homedomain.TypeA))
+	if !ok1 || (respOK[3]&0x0f) != homedomain.RcodeNoError || binary.BigEndian.Uint16(respOK[6:8]) != 1 {
+		t.Fatalf("expected explicit acme_cf host to answer RcodeNoError, ok=%v rcode=%d", ok1, respOK[3]&0x0f)
+	}
+	respRef, ok2 := idx.AnswerPacket(buildTestDNSQuery(t, 0x2223, "other.example.com", homedomain.TypeA))
+	if !ok2 || (respRef[3]&0x0f) != homedomain.RcodeRefused {
+		t.Fatalf("expected unknown public domain to be RcodeRefused, ok=%v rcode=%d", ok2, respRef[3]&0x0f)
 	}
 }

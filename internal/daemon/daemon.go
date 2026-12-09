@@ -22,6 +22,7 @@ import (
 	"singctl/internal/ntp"
 	"singctl/internal/safecommit"
 	"singctl/internal/smartdns"
+	"singctl/internal/sqm"
 	"singctl/internal/tailscale"
 	"strings"
 	"sync"
@@ -92,6 +93,7 @@ type DaemonOptions struct {
 	AutoUpdater                                                             *ComponentAutoUpdater
 	WebUIGuardDeps                                                          *WebUIGuardDeps
 	NTPService                                                              *ntp.Service
+	SQMService                                                              *sqm.Service
 	SyncSubnetSNAT                                                          func(ctx context.Context, opts tailscale.SubnetSNATOptions) error
 	SyncExitNodeNAT66                                                       func(ctx context.Context, opts tailscale.ExitNodeNAT66Options) error
 	SyncDropbearSSH                                                         func(ctx context.Context, opts tailscale.DropbearSSHOptions) (tailscale.DropbearSSHResult, error)
@@ -145,6 +147,7 @@ type Daemon struct {
 	webuiGuardDeps                                                                                           *WebUIGuardDeps
 	webuiLimiter                                                                                             *webuiHourlyLimiter
 	ntpSvc                                                                                                   *ntp.Service
+	sqmSvc                                                                                                   *sqm.Service
 	syncSubnetSNAT                                                                                           func(ctx context.Context, opts tailscale.SubnetSNATOptions) error
 	syncExitNodeNAT66                                                                                        func(ctx context.Context, opts tailscale.ExitNodeNAT66Options) error
 	syncDropbearSSH                                                                                          func(ctx context.Context, opts tailscale.DropbearSSHOptions) (tailscale.DropbearSSHResult, error)
@@ -258,6 +261,7 @@ func NewDaemonWithOptions(cfg *config.Config, opts DaemonOptions) *Daemon {
 		driftPolicyDeps:   opts.DriftPolicyDeps,
 		p2pCtrl:           p2pCtrl,
 		ntpSvc:            opts.NTPService,
+		sqmSvc:            opts.SQMService,
 		logPathOverride:   strings.TrimSpace(opts.Paths.LogFile),
 		webLogOverride:    strings.TrimSpace(opts.Paths.WebLogFile),
 		webEmbeddedFile:   strings.TrimSpace(opts.Paths.WebEmbeddedFile),
@@ -620,6 +624,7 @@ func (d *Daemon) BuildForegroundLifecycle() *lifecycle.Group {
 					EnsureAutoStartFromConfig(tCtx, d.currentConfig(), d.configPath)
 					reconcileMainRouterVLANState(tCtx, d.currentConfig())
 					d.GuardNTPRedirectOnce(tCtx)
+					d.GuardSQMOnce(tCtx)
 				})
 				return nil
 			},

@@ -34,6 +34,7 @@ import (
 	"singctl/internal/singbox/clashapi"
 	"singctl/internal/singbox/sboption"
 	"singctl/internal/smartdns"
+	"singctl/internal/sqm"
 	"singctl/internal/testkit"
 	"singctl/internal/vlan"
 )
@@ -893,4 +894,50 @@ func TestDaemon_GuardNTPRedirectOnce(t *testing.T) {
 
 	dOn.GuardNTPRedirectOnce(t.Context())
 	chk(t, nftApplyCalls.Load() == 1, "expected idempotent second guard call, calls:", nftApplyCalls.Load())
+}
+
+func TestDaemon_GuardSQMOnce(t *testing.T) {
+	t.Parallel()
+	var cakeLoaded atomic.Bool
+	var tcApplyCalls atomic.Int32
+
+	sqmSvc := sqm.NewService(sqm.Deps{
+		GOOS:         "linux",
+		IsOpenWrt:    func() bool { return true },
+		StateDir:     t.TempDir(),
+		WANIfFn:      func() string { return "pppoe-wan" },
+		ModuleLoaded: func(string) bool { return true },
+		CPUCount:     func() int { return 4 },
+		LookPath:     func(file string) (string, error) { return "/sbin/" + file, nil },
+		RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "tc" && slices.Contains(args, "show") {
+				if cakeLoaded.Load() {
+					return []byte("qdisc cake 8001: dev pppoe-wan root\n"), nil
+				}
+				return []byte("qdisc fq_codel 0: dev pppoe-wan root\n"), nil
+			}
+			if name == "tc" && slices.Contains(args, "replace") {
+				tcApplyCalls.Add(1)
+				cakeLoaded.Store(true)
+			}
+			return []byte("OK\n"), nil
+		},
+	})
+
+	dOff, _ := newTestDaemon(t, &config.Config{SQM: config.SQMConfig{Enabled: false}}, noopPidHooks, func(o *daemon.DaemonOptions) {
+		o.SQMService = sqmSvc
+	})
+	startLC(t, dOff)
+	dOff.GuardSQMOnce(t.Context())
+	chk(t, tcApplyCalls.Load() == 0, "expected no SQM restore when disabled, calls:", tcApplyCalls.Load())
+
+	dOn, _ := newTestDaemon(t, &config.Config{SQM: config.SQMConfig{Enabled: true, Interface: "pppoe-wan", UploadKbps: 42000}}, noopPidHooks, func(o *daemon.DaemonOptions) {
+		o.SQMService = sqmSvc
+	})
+	startLC(t, dOn)
+	dOn.GuardSQMOnce(t.Context())
+	chk(t, tcApplyCalls.Load() == 1 && cakeLoaded.Load(), "expected SQM CAKE restore when missing, calls:", tcApplyCalls.Load())
+
+	dOn.GuardSQMOnce(t.Context())
+	chk(t, tcApplyCalls.Load() == 1, "expected idempotent second SQM guard call, calls:", tcApplyCalls.Load())
 }

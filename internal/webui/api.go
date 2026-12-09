@@ -26,8 +26,10 @@ import (
 	"singctl/internal/constant"
 	"singctl/internal/daemon"
 	"singctl/internal/firewall"
+	"singctl/internal/lanhttps"
 	"singctl/internal/ntp"
 	"singctl/internal/singbox"
+	"singctl/internal/sqm"
 	"singctl/internal/tailscale"
 
 	"gopkg.in/yaml.v3"
@@ -39,6 +41,8 @@ func (s *Server) collectStatusSnapshot(ctx context.Context) map[string]any {
 		fw                             firewall.QuickStatus
 		as                             daemon.AutoStartStatus
 		ntpQuick                       ntp.QuickSummary
+		sqmQuick                       sqm.QuickSummary
+		httpsQuick                     lanhttps.QuickSummary
 	)
 	var wg sync.WaitGroup
 	run := func(fn func()) { wg.Add(1); go func() { defer wg.Done(); fn() }() }
@@ -52,13 +56,16 @@ func (s *Server) collectStatusSnapshot(ctx context.Context) map[string]any {
 	run(func() { cfg = s.configSummary(s.opts.ConfigPath) })
 	run(func() { as = s.autoStartStatusSummary(ctx) })
 	run(func() { ntpQuick = s.ntpQuickSummary() })
+	run(func() { sqmQuick = s.sqmQuickSummary() })
+	run(func() { httpsQuick = s.lanHTTPSQuickSummary() })
 	wg.Wait()
 	if host != nil {
 		host["capabilities"] = s.hostCapabilities(ctx, fw.Supported)
 	}
 	return map[string]any{
 		"host": host, "singbox": sb, "daemon": dm, "dns": agh, "adguard": agh,
-		"tailscale": ts, "firewall": fw, "gateway": gw, "config": cfg, "autoStart": as, "ntp": ntpQuick,
+		"tailscale": ts, "firewall": fw, "gateway": gw, "config": cfg, "autoStart": as,
+		"ntp": ntpQuick, "sqm": sqmQuick, "lanHttps": httpsQuick,
 	}
 }
 
@@ -137,6 +144,8 @@ func (s *Server) probeHostCapabilities(ctx context.Context, fwSupported bool) Ho
 		Firewall: fwSupported, Vlan: s.vlanService().QuickSupported(),
 		Wifi: s.wifiOptService().QuickSupported(), Chassis: s.wifiOptService().InspectChassis(ctx).Supported,
 		NTP: s.ntpService().QuickSupported(),
+		SQM: s.sqmService().QuickSupported(),
+		LANHTTPS: true,
 	}
 }
 

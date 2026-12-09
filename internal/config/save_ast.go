@@ -67,6 +67,8 @@ var defaultSaveCleanupRules = []ASTSubtreeCleanupRule{
 	{Name: "tailscale_p2p_assist_dst", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "tailscale", DropChild: dropChildKey("p2p_assist")},
 	{Name: "server_warp_routing_src", When: func(c *Config, _, isClient bool) bool { return c != nil && !isClient && c.Server.WarpRouting.IsEmpty() }, TargetDoc: "src", ParentKey: "server", DropChild: dropChildKey("warp_routing")},
 	{Name: "server_warp_routing_dst", When: func(c *Config, _, isClient bool) bool { return c != nil && !isClient }, TargetDoc: "dst", ParentKey: "server", DropChild: dropChildKey("warp_routing")},
+	{Name: "server_derp_src", When: func(c *Config, _, isClient bool) bool { return c != nil && !isClient && c.Server.Derp.IsEmpty() }, TargetDoc: "src", ParentKey: "server", DropChild: dropChildKey("derp")},
+	{Name: "server_derp_dst", When: func(c *Config, _, isClient bool) bool { return c != nil && !isClient }, TargetDoc: "dst", ParentKey: "server", DropChild: dropChildKey("derp")},
 	{Name: "traffic_routing_replace", When: func(c *Config, isServer, _ bool) bool { return c != nil && !isServer }, TargetDoc: "dst", ParentKey: "traffic_routing", RemoveTopLevel: true},
 	{Name: "dns_stale_children", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "dns",
 		DropChild: dropChildPreds(map[string]func(*Config) bool{
@@ -80,6 +82,8 @@ var defaultSaveCleanupRules = []ASTSubtreeCleanupRule{
 	{Name: "notify_replace_subtree", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "notify", RemoveTopLevel: true},
 	{Name: "safe_commit_replace_subtree", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "safe_commit", RemoveTopLevel: true},
 	{Name: "ntp_replace_subtree", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "ntp", RemoveTopLevel: true},
+	{Name: "sqm_replace_subtree", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "sqm", RemoveTopLevel: true},
+	{Name: "lan_https_replace_subtree", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "lan_https", RemoveTopLevel: true},
 }
 
 func SaveConfigBytesAST(existingData []byte, cfg *Config, extraRules ...ASTSubtreeCleanupRule) ([]byte, error) {
@@ -118,12 +122,13 @@ func Save(path string, cfg *Config) error {
 }
 func isSectionEmptyForAST(cfg *Config, key string) bool {
 	if cfg == nil {
-		return slices.Contains([]string{"audit", "custom_rules", "traffic_routing", "gateway", "low_memory", "notify", "safe_commit", "ntp"}, key)
+		return slices.Contains([]string{"audit", "custom_rules", "traffic_routing", "gateway", "low_memory", "notify", "safe_commit", "ntp", "sqm", "lan_https"}, key)
 	}
 	m := map[string]func() bool{
 		"audit": cfg.Audit.IsEmpty, "custom_rules": cfg.CustomRules.IsEmpty, "traffic_routing": cfg.TrafficRouting.IsEmpty,
 		"gateway": cfg.Gateway.IsEmpty, "low_memory": func() bool { return strings.TrimSpace(string(cfg.LowMemory)) == "" },
 		"notify": cfg.Notify.IsEmpty, "safe_commit": cfg.SafeCommit.IsEmpty, "ntp": cfg.NTP.IsEmpty,
+		"sqm": cfg.SQM.IsEmpty, "lan_https": cfg.LANHTTPS.IsEmpty,
 	}
 	fn, ok := m[key]
 	return ok && fn()

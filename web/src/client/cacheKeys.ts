@@ -10,3 +10,5 @@ export const TAILSCALE_P2P_CACHE_KEY = 'client:tailscale:p2p';
 export const VLAN_OVERVIEW_CACHE_KEY = 'client:vlan:overview';
 export const WIFI_OVERVIEW_CACHE_KEY = 'client:wifi:overview';
 export const NTP_STATUS_CACHE_KEY = 'client:ntp:status';
+export const SQM_STATUS_CACHE_KEY = 'client:sqm:status';
+export const LAN_HTTPS_STATUS_CACHE_KEY = 'client:lanhttps:status';
