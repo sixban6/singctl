@@ -28,8 +28,17 @@ export interface ClientSQMTCQueueStats {
   overlimits: number;
 }
 
+export interface ClientSQMProbePayload {
+  wanInterface?: string;
+  planUploadMbps?: number;
+  planDownloadMbps?: number;
+}
+
 export interface ClientSQMBufferbloatReport {
   wanInterface?: string;
+  probeValid?: boolean;
+  probeTarget?: string;
+  downloadSource?: string;
   idleRttMs: number;
   idleLossPct: number;
   downloadRttMs: number;
@@ -42,7 +51,7 @@ export interface ClientSQMBufferbloatReport {
   uploadMbps: number;
   grade: string;
   shouldEnable: boolean;
-  recommendedMode: 'not_needed' | 'upload_only' | 'bidirectional' | string;
+  recommendedMode: 'not_needed' | 'upload_only' | 'bidirectional' | 'invalid_probe' | string;
   recommendedUploadKbps: number;
   recommendedDownloadKbps: number;
   reason: string;

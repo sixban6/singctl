@@ -121,15 +121,24 @@ func (s *Server) handleSQMConfigPut(r *http.Request, req sqmConfigPutRequest) (a
 }
 
 func (s *Server) handleSQMProbePost(r *http.Request, body struct {
-	WANInterface string `json:"wanInterface"`
+	WANInterface     string `json:"wanInterface"`
+	PlanUploadMbps   int    `json:"planUploadMbps"`
+	PlanDownloadMbps int    `json:"planDownloadMbps"`
 }) (any, error) {
+	if body.PlanUploadMbps < 0 || body.PlanUploadMbps > 10000 || body.PlanDownloadMbps < 0 || body.PlanDownloadMbps > 10000 {
+		return nil, httpx.BadRequest("签约宽带带宽范围应为 0 ~ 10000 Mbps")
+	}
 	cfg := s.readConfigOrEmpty().SQM.Clone()
 	if iface := strings.TrimSpace(body.WANInterface); iface != "" {
 		cfg.Interface = iface
 	}
-	probeCtx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	probeCtx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
-	rep, err := s.sqmService().Probe(probeCtx, cfg)
+	rep, err := s.sqmService().Probe(probeCtx, cfg, sqm.ProbeOptions{
+		WANInterface:     cfg.Interface,
+		PlanUploadMbps:   body.PlanUploadMbps,
+		PlanDownloadMbps: body.PlanDownloadMbps,
+	})
 	if err != nil {
 		return nil, httpx.BadRequest("Bufferbloat 膨胀实测失败: " + err.Error())
 	}

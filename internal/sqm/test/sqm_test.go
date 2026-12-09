@@ -23,36 +23,23 @@ import (
 	"singctl/internal/sqm"
 )
 
-func startMockUDPEchoDNS(t *testing.T, extraDelay *atomic.Int64, dropEveryN *atomic.Int64) string {
+func startMockTCPListener(t *testing.T) string {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("listen udp mock: %v", err)
+		t.Fatalf("listen tcp mock: %v", err)
 	}
-	t.Cleanup(func() { _ = pc.Close() })
-	var seq atomic.Int64
+	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
-		buf := make([]byte, 512)
 		for {
-			n, addr, rErr := pc.ReadFrom(buf)
-			if rErr != nil {
+			c, aErr := ln.Accept()
+			if aErr != nil {
 				return
 			}
-			cur := seq.Add(1)
-			if d := dropEveryN.Load(); d > 0 && cur%d == 0 {
-				continue
-			}
-			if ms := extraDelay.Load(); ms > 0 {
-				time.Sleep(time.Duration(ms) * time.Millisecond)
-			}
-			pkt := slices.Clone(buf[:n])
-			if len(pkt) >= 4 {
-				pkt[2] |= 0x80 // QR response bit
-			}
-			_, _ = pc.WriteTo(pkt, addr)
+			_ = c.Close()
 		}
 	}()
-	return pc.LocalAddr().String()
+	return ln.Addr().String()
 }
 
 func TestValidateAndBuildTCArgs_And_ParseStats(t *testing.T) {
@@ -124,9 +111,15 @@ func TestEvaluateBufferbloat_DecisionMatrix(t *testing.T) {
 		name           string
 		report         sqm.BufferbloatReport
 		cpuCores       int
+		planUp         int
+		planDown       int
+		wantValid      bool
 		wantEnable     bool
 		wantMode       string
-		wantGradeFloor string
+		wantUpKbps     int
+		wantDownKbps   int
+		wantReasonSub  string
+		forbidReasonSub string
 	}{
 		{
 			name: "clean_line_no_sqm_needed",
@@ -134,74 +127,170 @@ func TestEvaluateBufferbloat_DecisionMatrix(t *testing.T) {
 				IdleRTTMs: 5, UploadRTTMs: 7, UploadDeltaMs: 2, UploadLossPct: 0, UploadMbps: 90,
 				DownloadRTTMs: 8, DownloadDeltaMs: 3, DownloadLossPct: 0, DownloadMbps: 500,
 			},
-			cpuCores:       4,
-			wantEnable:     false,
-			wantMode:       "not_needed",
-			wantGradeFloor: "A",
+			cpuCores:   4,
+			wantValid:  true,
+			wantEnable: false,
+			wantMode:   "not_needed",
 		},
 		{
-			name: "isp_upload_policer_loss_recommends_upload_only",
+			name: "zero_delta_high_download_loss_is_invalid_probe",
+			report: sqm.BufferbloatReport{
+				IdleRTTMs: 5, UploadRTTMs: 5, UploadDeltaMs: 0, UploadLossPct: 0, UploadMbps: 35,
+				DownloadRTTMs: 5, DownloadDeltaMs: 0, DownloadLossPct: 87.5, DownloadMbps: 96,
+			},
+			cpuCores:        4,
+			wantValid:       false,
+			wantEnable:      false,
+			wantMode:        "invalid_probe",
+			wantUpKbps:      0,
+			wantDownKbps:    0,
+			forbidReasonSub: "双向",
+		},
+		{
+			name: "high_idle_loss_is_invalid_probe",
+			report: sqm.BufferbloatReport{
+				IdleRTTMs: 12, IdleLossPct: 35, UploadDeltaMs: 50, UploadMbps: 50,
+				DownloadDeltaMs: 60, DownloadMbps: 200,
+			},
+			cpuCores:   4,
+			wantValid:  false,
+			wantEnable: false,
+			wantMode:   "invalid_probe",
+		},
+		{
+			name: "zero_delta_moderate_loss_does_not_false_trigger",
 			report: sqm.BufferbloatReport{
 				IdleRTTMs: 5, UploadRTTMs: 5, UploadDeltaMs: 0, UploadLossPct: 16, UploadMbps: 89,
 				DownloadRTTMs: 24, DownloadDeltaMs: 19, DownloadLossPct: 2, DownloadMbps: 220,
 			},
 			cpuCores:   4,
-			wantEnable: true,
-			wantMode:   "upload_only",
+			wantValid:  true,
+			wantEnable: false,
+			wantMode:   "not_needed",
 		},
 		{
-			name: "bidirectional_bloat_low_downlink_recommends_bidirectional",
+			name: "real_upload_bloat_only_says_upload_never_bidirectional",
+			report: sqm.BufferbloatReport{
+				IdleRTTMs: 6, UploadRTTMs: 42, UploadDeltaMs: 36, UploadLossPct: 4, UploadMbps: 80,
+				DownloadRTTMs: 14, DownloadDeltaMs: 8, DownloadLossPct: 0, DownloadMbps: 850,
+			},
+			cpuCores:        4,
+			wantValid:       true,
+			wantEnable:      true,
+			wantMode:        "upload_only",
+			wantUpKbps:      70500,
+			wantDownKbps:    0,
+			wantReasonSub:   "上行",
+			forbidReasonSub: "双向",
+		},
+		{
+			name: "bidirectional_bloat_low_cpu_protects_download_when_no_plan",
 			report: sqm.BufferbloatReport{
 				IdleRTTMs: 10, UploadRTTMs: 180, UploadDeltaMs: 170, UploadLossPct: 5, UploadMbps: 40,
 				DownloadRTTMs: 150, DownloadDeltaMs: 140, DownloadLossPct: 4, DownloadMbps: 150,
 			},
-			cpuCores:   4,
-			wantEnable: true,
-			wantMode:   "bidirectional",
+			cpuCores:      4,
+			wantValid:     true,
+			wantEnable:    true,
+			wantMode:      "upload_only",
+			wantUpKbps:    35000,
+			wantDownKbps:  0,
+			wantReasonSub: "建议下行保持 0（不限速）",
 		},
 		{
-			name: "high_downlink_low_cpu_keeps_upload_only",
+			name: "download_only_bloat_without_plan_never_caps_gigabit_or_says_bidirectional",
 			report: sqm.BufferbloatReport{
-				IdleRTTMs: 6, UploadRTTMs: 90, UploadDeltaMs: 84, UploadLossPct: 2, UploadMbps: 50,
-				DownloadRTTMs: 95, DownloadDeltaMs: 89, DownloadLossPct: 1, DownloadMbps: 650,
+				IdleRTTMs: 8, UploadRTTMs: 12, UploadDeltaMs: 4, UploadLossPct: 0, UploadMbps: 95,
+				DownloadRTTMs: 75, DownloadDeltaMs: 67, DownloadLossPct: 1, DownloadMbps: 120,
 			},
-			cpuCores:   2,
-			wantEnable: true,
-			wantMode:   "upload_only",
+			cpuCores:        4,
+			wantValid:       true,
+			wantEnable:      false,
+			wantMode:        "not_needed",
+			wantUpKbps:      0,
+			wantDownKbps:    0,
+			wantReasonSub:   "建议下行保持 0（不限速）",
+			forbidReasonSub: "双向",
+		},
+		{
+			name: "bidirectional_bloat_with_explicit_plan_uses_88_percent_of_plan",
+			report: sqm.BufferbloatReport{
+				IdleRTTMs: 10, UploadRTTMs: 120, UploadDeltaMs: 110, UploadLossPct: 2, UploadMbps: 32,
+				DownloadRTTMs: 100, DownloadDeltaMs: 90, DownloadLossPct: 2, DownloadMbps: 95,
+			},
+			cpuCores:      4,
+			planUp:        100,
+			planDown:      1000,
+			wantValid:     true,
+			wantEnable:    true,
+			wantMode:      "bidirectional",
+			wantUpKbps:    88000,
+			wantDownKbps:  880000,
+			wantReasonSub: "双向",
+		},
+		{
+			name: "bidirectional_bloat_high_cpu_high_measured_downlink_without_plan",
+			report: sqm.BufferbloatReport{
+				IdleRTTMs: 8, UploadRTTMs: 95, UploadDeltaMs: 87, UploadLossPct: 3, UploadMbps: 100,
+				DownloadRTTMs: 90, DownloadDeltaMs: 82, DownloadLossPct: 2, DownloadMbps: 500,
+			},
+			cpuCores:      8,
+			wantValid:     true,
+			wantEnable:    true,
+			wantMode:      "bidirectional",
+			wantUpKbps:    88000,
+			wantDownKbps:  440000,
+			wantReasonSub: "双向",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := sqm.EvaluateBufferbloat(tc.report, tc.cpuCores)
-			if got.ShouldEnable != tc.wantEnable || got.RecommendedMode != tc.wantMode {
-				t.Fatalf("verdict mismatch: got={enable:%v mode:%s reason:%s}, want={enable:%v mode:%s}",
-					got.ShouldEnable, got.RecommendedMode, got.Reason, tc.wantEnable, tc.wantMode)
+			var got sqm.BufferbloatReport
+			if tc.planUp == 0 && tc.planDown == 0 {
+				got = sqm.EvaluateBufferbloat(tc.report, tc.cpuCores)
+			} else {
+				got = sqm.EvaluateBufferbloatWithPlan(tc.report, tc.cpuCores, tc.planUp, tc.planDown)
 			}
-			if got.ShouldEnable && (got.RecommendedUploadKbps < 10000 || got.Grade == "") {
-				t.Fatalf("expected valid recommended kbps & grade: %+v", got)
+			if got.ProbeValid != tc.wantValid || got.ShouldEnable != tc.wantEnable || got.RecommendedMode != tc.wantMode {
+				t.Fatalf("verdict mismatch: got={valid:%v enable:%v mode:%s grade:%s up:%d down:%d reason:%s}, want={valid:%v enable:%v mode:%s}",
+					got.ProbeValid, got.ShouldEnable, got.RecommendedMode, got.Grade, got.RecommendedUploadKbps, got.RecommendedDownloadKbps, got.Reason,
+					tc.wantValid, tc.wantEnable, tc.wantMode)
+			}
+			if !tc.wantValid && got.Grade != "N/A" {
+				t.Fatalf("invalid probe must set Grade=N/A, got %q", got.Grade)
+			}
+			if tc.wantUpKbps > 0 && got.RecommendedUploadKbps != tc.wantUpKbps {
+				t.Fatalf("RecommendedUploadKbps = %d, want %d", got.RecommendedUploadKbps, tc.wantUpKbps)
+			}
+			if got.RecommendedDownloadKbps != tc.wantDownKbps {
+				t.Fatalf("RecommendedDownloadKbps = %d, want %d", got.RecommendedDownloadKbps, tc.wantDownKbps)
+			}
+			if tc.wantReasonSub != "" && !strings.Contains(got.Reason, tc.wantReasonSub) {
+				t.Fatalf("reason missing %q: %s", tc.wantReasonSub, got.Reason)
+			}
+			if tc.forbidReasonSub != "" && strings.Contains(got.Reason, tc.forbidReasonSub) {
+				t.Fatalf("reason must not contain %q: %s", tc.forbidReasonSub, got.Reason)
 			}
 		})
 	}
 }
 
-func TestProbeBufferbloat_OfflineLocalMock(t *testing.T) {
+func TestProbeBufferbloat_OfflineTCPAndDialMock(t *testing.T) {
 	t.Parallel()
-	var delayMs, dropEvery atomic.Int64
-	dnsAddr := startMockUDPEchoDNS(t, &delayMs, &dropEvery)
 
 	payload := make([]byte, 256*1024)
+	var phase atomic.Int32 // 0=idle, 1=download, 2=upload
 	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/__down"):
-			delayMs.Store(35)
+			phase.Store(1)
 			w.WriteHeader(http.StatusOK)
 			for range 6 {
 				_, _ = w.Write(payload)
 			}
 		case strings.HasPrefix(r.URL.Path, "/__up"):
-			delayMs.Store(45)
-			dropEvery.Store(5) // 20% packet loss under upload saturation
+			phase.Store(2)
 			_, _ = io.Copy(io.Discard, r.Body)
 			w.WriteHeader(http.StatusOK)
 		default:
@@ -210,25 +299,91 @@ func TestProbeBufferbloat_OfflineLocalMock(t *testing.T) {
 	}))
 	defer httpSrv.Close()
 
-	rep, err := sqm.ProbeBufferbloat(t.Context(), sqm.ProbeOptions{
-		ProbeAddr:        dnsAddr,
+	// 1. Real local TCP SYN-ACK probe test (default DialRTTFunc == nil against live TCP listener).
+	tcpAddr := startMockTCPListener(t)
+	realRep, err := sqm.ProbeBufferbloat(t.Context(), sqm.ProbeOptions{
+		ProbeAddr:        tcpAddr,
 		DownloadURL:      httpSrv.URL + "/__down?bytes=1572864",
 		UploadURL:        httpSrv.URL + "/__up",
-		PhaseDuration:    250 * time.Millisecond,
+		PhaseDuration:    200 * time.Millisecond,
 		Streams:          2,
 		CPUCount:         4,
 		HTTPClient:       httpSrv.Client(),
 		DisableSysfsRead: true,
 	})
 	if err != nil {
-		t.Fatalf("ProbeBufferbloat failed: %v", err)
+		t.Fatalf("ProbeBufferbloat real TCP mock failed: %v", err)
 	}
-	if rep.UploadDeltaMs < 20 || !rep.ShouldEnable || rep.RecommendedMode == "not_needed" || rep.Grade == "" {
-		t.Fatalf("expected clear bloat verdict from mock probe: %+v", rep)
+	if !realRep.ProbeValid || realRep.ProbeTarget != tcpAddr || realRep.DownloadSource == "" || realRep.IdleLossPct != 0 {
+		t.Fatalf("unexpected real TCP probe report: %+v", realRep)
 	}
-	b, _ := json.Marshal(rep)
-	if !strings.Contains(string(b), "recommendedUploadKbps") {
-		t.Fatalf("missing JSON fields: %s", string(b))
+
+	// 2. Deterministic DialRTTFunc simulating real upload bufferbloat + explicit PlanUploadMbps.
+	phase.Store(0)
+	var seq atomic.Int64
+	bloatRep, err := sqm.ProbeBufferbloat(t.Context(), sqm.ProbeOptions{
+		ProbeAddr:        "223.5.5.5:443",
+		DownloadURL:      httpSrv.URL + "/__down?bytes=1572864",
+		UploadURL:        httpSrv.URL + "/__up",
+		PhaseDuration:    250 * time.Millisecond,
+		Streams:          2,
+		CPUCount:         4,
+		PlanUploadMbps:   100,
+		HTTPClient:       httpSrv.Client(),
+		DisableSysfsRead: true,
+		DialRTTFunc: func(_ context.Context, _ string) (time.Duration, error) {
+			switch phase.Load() {
+			case 1:
+				return 12 * time.Millisecond, nil
+			case 2:
+				if seq.Add(1)%10 == 0 {
+					return 0, errors.New("simulated tcp connect timeout")
+				}
+				return 65 * time.Millisecond, nil
+			default:
+				return 8 * time.Millisecond, nil
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("ProbeBufferbloat injected DialRTTFunc failed: %v", err)
+	}
+	if !bloatRep.ProbeValid || bloatRep.UploadDeltaMs < 40 || !bloatRep.ShouldEnable || bloatRep.RecommendedMode != "upload_only" || bloatRep.RecommendedUploadKbps != 88000 || bloatRep.RecommendedDownloadKbps != 0 {
+		t.Fatalf("expected upload_only with 88000 kbps from plan: %+v", bloatRep)
+	}
+	b, _ := json.Marshal(bloatRep)
+	for _, field := range []string{"probeValid", "probeTarget", "downloadSource", "recommendedUploadKbps"} {
+		if !strings.Contains(string(b), field) {
+			t.Fatalf("missing JSON field %q: %s", field, string(b))
+		}
+	}
+
+	// 3. Auto probe-target fallback (223.5.5.5:443 fails -> 119.29.29.29:443 selected) & corrupted loss detection.
+	phase.Store(0)
+	var dlSeq atomic.Int64
+	invRep, err := sqm.ProbeBufferbloat(t.Context(), sqm.ProbeOptions{
+		DownloadURL:      httpSrv.URL + "/__down?bytes=1572864",
+		UploadURL:        httpSrv.URL + "/__up",
+		PhaseDuration:    200 * time.Millisecond,
+		Streams:          2,
+		CPUCount:         4,
+		HTTPClient:       httpSrv.Client(),
+		DisableSysfsRead: true,
+		DialRTTFunc: func(_ context.Context, addr string) (time.Duration, error) {
+			if addr == "223.5.5.5:443" {
+				return 0, errors.New("unreachable")
+			}
+			if phase.Load() == 1 && dlSeq.Add(1)%4 != 0 {
+				return 0, errors.New("simulated probe rate limit")
+			}
+			return 6 * time.Millisecond, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("ProbeBufferbloat fallback+invalid failed: %v", err)
+	}
+	if invRep.ProbeTarget != "119.29.29.29:443" || invRep.ProbeValid || invRep.RecommendedMode != "invalid_probe" || invRep.Grade != "N/A" || invRep.ShouldEnable || invRep.RecommendedDownloadKbps != 0 {
+		t.Fatalf("expected fallback to 119.29.29.29:443 & invalid_probe verdict: %+v", invRep)
 	}
 }
 

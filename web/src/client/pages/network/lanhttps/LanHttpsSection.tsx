@@ -373,6 +373,8 @@ export const LanHttpsSection: React.FC<{
             routes={effRoutes}
             excludedHosts={excludedHosts}
             enabled={status.enabled}
+            running={status.running}
+            lanIp={status.lanIp}
             listenPort={status.listenPort || parsedPort}
             privacyMask={privacyMask}
             disabled={allBusy}

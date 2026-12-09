@@ -51,15 +51,28 @@ func TestWebUI_SQMAndLANHTTPS_APIAndLifecycle(t *testing.T) {
 			}
 			return "", errors.New("not found")
 		},
-		ProbeFunc: func(_ context.Context, _ sqm.ProbeOptions) (sqm.BufferbloatReport, error) {
+		ProbeFunc: func(_ context.Context, opts sqm.ProbeOptions) (sqm.BufferbloatReport, error) {
+			upKbps := 42000
+			if opts.PlanUploadMbps > 0 {
+				upKbps = opts.PlanUploadMbps * 880
+			}
+			downKbps := 0
+			mode := "upload_only"
+			if opts.PlanDownloadMbps > 0 {
+				downKbps = opts.PlanDownloadMbps * 880
+				mode = "bidirectional"
+			}
 			return sqm.BufferbloatReport{
 				CheckedAt:               time.Now(),
 				WANInterface:            "pppoe-wan",
+				ProbeValid:              true,
+				ProbeTarget:             "223.5.5.5:443",
+				DownloadSource:          "阿里云镜像 (mirrors.aliyun.com)",
 				Grade:                   "C",
 				ShouldEnable:            true,
-				RecommendedMode:         "upload_only",
-				RecommendedUploadKbps:   42000,
-				RecommendedDownloadKbps: 380000,
+				RecommendedMode:         mode,
+				RecommendedUploadKbps:   upKbps,
+				RecommendedDownloadKbps: downKbps,
 				Reason:                  "上行满载时延迟膨胀明显，建议开启上行 CAKE",
 				IdleRTTMs:               12.0,
 				DownloadRTTMs:           18.0,
@@ -135,11 +148,17 @@ func TestWebUI_SQMAndLANHTTPS_APIAndLifecycle(t *testing.T) {
 	chk(t, httpsQ != nil && httpsQ["supported"] == true && httpsQ["enabled"] == false, "status.lanHttps mismatch: ", httpsQ)
 	chk(t, tcCalls.Load() == 0, "/api/status must not run tc replace")
 
-	// 2. SQM probe & enable/rollback/disable.
+	// 2. SQM probe (default + plan bandwidth forwarding + invalid plan rejection) & enable/rollback/disable.
 	probeResp := doMap(t, s, http.MethodPost, "/api/sqm/probe", map[string]any{})
 	chk(t, probeResp["ok"] == true, "SQM probe failed: ", probeResp)
 	repMap, _ := probeResp["report"].(map[string]any)
-	chk(t, repMap != nil && repMap["recommendedMode"] == "upload_only", "unexpected probe report: ", probeResp)
+	chk(t, repMap != nil && repMap["recommendedMode"] == "upload_only" && repMap["probeValid"] == true && repMap["probeTarget"] == "223.5.5.5:443", "unexpected probe report: ", probeResp)
+
+	planProbe := doMap(t, s, http.MethodPost, "/api/sqm/probe", map[string]any{"planUploadMbps": 100, "planDownloadMbps": 1000})
+	planRep, _ := planProbe["report"].(map[string]any)
+	chk(t, planRep["recommendedMode"] == "bidirectional" && planRep["recommendedUploadKbps"] == float64(88000) && planRep["recommendedDownloadKbps"] == float64(880000), "plan bandwidth forwarding failed: ", planProbe)
+	mustCode(t, s, http.MethodPost, "/api/sqm/probe", map[string]any{"planUploadMbps": -10}, http.StatusBadRequest)
+	mustCode(t, s, http.MethodPost, "/api/sqm/probe", map[string]any{"planDownloadMbps": 20000}, http.StatusBadRequest)
 
 	mustCode(t, s, http.MethodPut, "/api/sqm", map[string]any{"enabled": true, "interface": "bad;iface", "uploadKbps": 42000}, http.StatusBadRequest)
 

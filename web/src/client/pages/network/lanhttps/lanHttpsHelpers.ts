@@ -39,14 +39,17 @@ export function maskTargetUrl(target: string, privacyMask: boolean): string {
 
 export function buildHttpsUrl(host: string, listenPort?: number): string {
   const cleanHost = (host || '').trim().replace(/^\*\./, '');
+  const formattedHost = cleanHost.includes(':') && !cleanHost.startsWith('[') ? `[${cleanHost}]` : cleanHost;
   const portSuffix = listenPort && listenPort !== 443 ? `:${listenPort}` : '';
-  return `https://${cleanHost}${portSuffix}`;
+  return `https://${formattedHost}${portSuffix}`;
 }
 
 export function buildMaskedHttpsLabel(host: string, listenPort: number | undefined, privacyMask: boolean): string {
   const maskedHost = maskRouteHost(host, privacyMask);
+  const formattedHost =
+    !privacyMask && maskedHost.includes(':') && !maskedHost.startsWith('[') ? `[${maskedHost}]` : maskedHost;
   const portSuffix = listenPort && listenPort !== 443 ? `:${listenPort}` : '';
-  return `https://${maskedHost}${portSuffix}`;
+  return `https://${formattedHost}${portSuffix}`;
 }
 
 export function formatDnsEngineLabel(engine?: string): string {

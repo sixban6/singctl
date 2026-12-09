@@ -27,6 +27,11 @@ func TestRootCmd_MountsSQMAndLANHTTPSCommands(t *testing.T) {
 		if err != nil || c == nil || c.Name() != sub {
 			t.Fatalf("sqm %q lookup failed: %v %v", sub, c, err)
 		}
+		if sub == "probe" {
+			if c.Flags().Lookup("plan-up") == nil || c.Flags().Lookup("plan-down") == nil {
+				t.Fatal("sqm probe missing --plan-up / --plan-down flags")
+			}
+		}
 	}
 	for _, sub := range []string{"status", "enable", "disable", "renew", "ca-cert"} {
 		c, _, err := root.Find([]string{"https", sub})

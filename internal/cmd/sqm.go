@@ -17,18 +17,28 @@ func NewSQMCmd(defaultConfigPath string) *cobra.Command {
 	})
 
 	var wanIface string
+	var planUp, planDown int
 	probeCmd := newCmd("probe", nil, "执行 Bufferbloat 并发测速并自动判断建议模式与带宽阈值", cobra.NoArgs, func(cmd *cobra.Command, _ []string) error {
+		if planUp < 0 || planUp > 10000 || planDown < 0 || planDown > 10000 {
+			return fmt.Errorf("签约宽带带宽范围应为 0 ~ 10000 Mbps")
+		}
 		cfg := loadCfgOrEmpty(cmd, defaultConfigPath).SQM.Clone()
 		if wanIface != "" {
 			cfg.Interface = wanIface
 		}
-		rep, err := svc.Probe(cmd.Context(), cfg)
+		rep, err := svc.Probe(cmd.Context(), cfg, sqm.ProbeOptions{
+			WANInterface:     cfg.Interface,
+			PlanUploadMbps:   planUp,
+			PlanDownloadMbps: planDown,
+		})
 		if err != nil {
 			return err
 		}
 		return writeJSONStdout(cmd.OutOrStdout(), rep)
 	})
 	probeCmd.Flags().StringVar(&wanIface, "iface", "", "指定待测速 WAN 接口名（默认自动探测）")
+	probeCmd.Flags().IntVar(&planUp, "plan-up", 0, "宽带签约上行带宽 (Mbps，可选，用于避免测速偏低)")
+	probeCmd.Flags().IntVar(&planDown, "plan-down", 0, "宽带签约下行带宽 (Mbps，可选，用于下行整形参考)")
 
 	var upKbps, downKbps, overhead int
 	var ifaceFlag, diffserv, linkLayer string

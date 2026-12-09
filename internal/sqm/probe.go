@@ -1,11 +1,9 @@
-// 文件职责：实现零外部重型依赖的纯 Go Bufferbloat 缓冲膨胀探测（空载/下载/上传并发 UDP 延迟与丢包采样）及 CAKE 启用自动判定算法。
+// 文件职责：实现零外部重型依赖的纯 Go Bufferbloat 缓冲膨胀探测（空载/下载/上传并发国内直连 TCP SYN-ACK 延迟采样与国内镜像源饱和测速）及防误锁 CAKE 判定算法。
 package sqm
 
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -23,12 +21,31 @@ import (
 )
 
 const (
-	defaultProbeAddr     = "223.5.5.5:53"
-	defaultDownloadURL   = "https://speed.cloudflare.com/__down?bytes=25000000"
 	defaultUploadURL     = "https://speed.cloudflare.com/__up"
 	defaultPhaseDuration = 5 * time.Second
 	streamChunkSize      = 64 * 1024
+	probeUserAgent       = "singctl-sqm-probe/1.0"
+	maxPlanBandwidthMbps = 10000
+	tcpSampleTimeout     = 600 * time.Millisecond
 )
+
+var defaultProbeTargets = []string{
+	"223.5.5.5:443",
+	"119.29.29.29:443",
+	"180.76.76.76:443",
+}
+
+type downloadSourceCandidate struct {
+	Label string
+	URL   string
+}
+
+var defaultDownloadSources = []downloadSourceCandidate{
+	{Label: "阿里云镜像 (mirrors.aliyun.com)", URL: "https://mirrors.aliyun.com/ubuntu/ls-lR.gz"},
+	{Label: "腾讯云镜像 (mirrors.cloud.tencent.com)", URL: "https://mirrors.cloud.tencent.com/ubuntu/ls-lR.gz"},
+	{Label: "清华大学镜像 (mirrors.tuna.tsinghua.edu.cn)", URL: "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/ls-lR.gz"},
+	{Label: "Cloudflare Speed (兜底)", URL: "https://speed.cloudflare.com/__down?bytes=25000000"},
+}
 
 type ProbeOptions struct {
 	WANInterface     string
@@ -38,12 +55,18 @@ type ProbeOptions struct {
 	PhaseDuration    time.Duration
 	Streams          int
 	CPUCount         int
+	PlanUploadMbps   int
+	PlanDownloadMbps int
 	HTTPClient       *http.Client
 	DisableSysfsRead bool
+	DialRTTFunc      func(ctx context.Context, addr string) (time.Duration, error)
 }
 
 type BufferbloatReport struct {
 	WANInterface            string    `json:"wanInterface,omitempty"`
+	ProbeValid              bool      `json:"probeValid"`
+	ProbeTarget             string    `json:"probeTarget,omitempty"`
+	DownloadSource          string    `json:"downloadSource,omitempty"`
 	IdleRTTMs               float64   `json:"idleRttMs"`
 	IdleLossPct             float64   `json:"idleLossPct"`
 	DownloadRTTMs           float64   `json:"downloadRttMs"`
@@ -63,11 +86,47 @@ type BufferbloatReport struct {
 	CheckedAt               time.Time `json:"checkedAt"`
 }
 
-// EvaluateBufferbloat 根据空载与上下行满载时的延迟膨胀、丢包率及宿主机 CPU 核数给出自动建议。
+func calcShapedKbps(measuredMbps float64, planMbps, minKbps, roundStep int) int {
+	baseMbps := measuredMbps
+	if planMbps > 0 {
+		baseMbps = float64(min(planMbps, maxPlanBandwidthMbps))
+	}
+	if baseMbps <= 0 {
+		return 0
+	}
+	raw := max(int(baseMbps*1000*0.88), minKbps)
+	rounded := ((raw + roundStep/2) / roundStep) * roundStep
+	return min(rounded, 10_000_000)
+}
+
+// EvaluateBufferbloat 根据空载与上下行满载时的延迟膨胀、丢包率及宿主机 CPU 核数给出自动建议（向后兼容入口）。
 func EvaluateBufferbloat(rep BufferbloatReport, cpuCores int) BufferbloatReport {
+	return EvaluateBufferbloatWithPlan(rep, cpuCores, 0, 0)
+}
+
+// EvaluateBufferbloatWithPlan 在 EvaluateBufferbloat 基础上结合用户可选的签约宽带带宽与防采样失真/千兆防误锁护栏输出安全建议。
+func EvaluateBufferbloatWithPlan(rep BufferbloatReport, cpuCores, planUploadMbps, planDownloadMbps int) BufferbloatReport {
 	if cpuCores <= 0 {
 		cpuCores = runtime.NumCPU()
 	}
+
+	// Corrupted sampling guard: extreme loss with virtually zero latency delta indicates probe rate-limiting or hijack, not real bufferbloat.
+	invalidSample := rep.IdleLossPct >= 30 ||
+		(rep.DownloadLossPct >= 40 && rep.DownloadDeltaMs < 15) ||
+		(rep.UploadLossPct >= 40 && rep.UploadDeltaMs < 15)
+	if invalidSample {
+		rep.ProbeValid = false
+		rep.Grade = "N/A"
+		rep.ShouldEnable = false
+		rep.RecommendedMode = "invalid_probe"
+		rep.RecommendedUploadKbps = 0
+		rep.RecommendedDownloadKbps = 0
+		rep.Reason = fmt.Sprintf("本次探针采样异常（空载丢包 %.1f%%，下行 +%0.1fms/%.1f%% 丢包，上行 +%0.1fms/%.1f%% 丢包），疑似探针节点限速或中间链路干扰而非真实队列拥堵，已中止限速建议以防误锁宽带；请稍后重试或填写签约带宽后再测。",
+			rep.IdleLossPct, rep.DownloadDeltaMs, rep.DownloadLossPct, rep.UploadDeltaMs, rep.UploadLossPct)
+		return rep
+	}
+
+	rep.ProbeValid = true
 	maxDelta := max(rep.UploadDeltaMs, rep.DownloadDeltaMs)
 	maxLoss := max(rep.UploadLossPct, rep.DownloadLossPct)
 
@@ -86,8 +145,9 @@ func EvaluateBufferbloat(rep BufferbloatReport, cpuCores int) BufferbloatReport 
 		rep.Grade = "F"
 	}
 
-	uploadIssue := rep.UploadDeltaMs >= 25 || rep.UploadLossPct >= 3
-	downloadIssue := rep.DownloadDeltaMs >= 35 || rep.DownloadLossPct >= 5
+	// Require genuine latency bloat; never trigger solely on +0.0ms delta.
+	uploadIssue := rep.UploadDeltaMs >= 25 || (rep.UploadDeltaMs >= 15 && rep.UploadLossPct >= 3)
+	downloadIssue := rep.DownloadDeltaMs >= 45 || (rep.DownloadDeltaMs >= 25 && rep.DownloadLossPct >= 5)
 
 	if !uploadIssue && !downloadIssue {
 		rep.ShouldEnable = false
@@ -98,42 +158,68 @@ func EvaluateBufferbloat(rep BufferbloatReport, cpuCores int) BufferbloatReport 
 		return rep
 	}
 
-	rep.ShouldEnable = true
-	upKbps := max(int(rep.UploadMbps*1000*0.88), 5000)
-	// Round to nearest 500 kbps for clean UI defaults.
-	upKbps = ((upKbps + 250) / 500) * 500
-	rep.RecommendedUploadKbps = upKbps
+	const downloadProtectHint = "为防止测速源或代理链路偏低导致误锁家庭高带宽下载，建议下行保持 0（不限速）；如确需下行整形，请填入真实宽带签约下行带宽后再测或手动填写。"
+	protectDownload := planDownloadMbps <= 0 && (cpuCores <= 4 || rep.DownloadMbps < 250)
 
-	// Protect low-power <= 4-core routers on >300Mbps downlinks from software shaping CPU bottleneck.
-	highDownlinkLowCPU := rep.DownloadMbps > 300 && cpuCores <= 4
-	if downloadIssue && !highDownlinkLowCPU && rep.DownloadMbps > 0 {
-		downKbps := max(int(rep.DownloadMbps*1000*0.88), 10000)
-		downKbps = ((downKbps + 500) / 1000) * 1000
-		rep.RecommendedDownloadKbps = downKbps
-		rep.RecommendedMode = "bidirectional"
-		rep.Reason = fmt.Sprintf("检测到双向缓冲拥堵（上行 +%0.1fms/%.1f%% 丢包，下行 +%0.1fms/%.1f%% 丢包），建议开启双向 CAKE（上行 %d Mbps / 下行 %d Mbps）。",
-			rep.UploadDeltaMs, rep.UploadLossPct, rep.DownloadDeltaMs, rep.DownloadLossPct, upKbps/1000, downKbps/1000)
+	upKbps := calcShapedKbps(rep.UploadMbps, planUploadMbps, 5000, 500)
+	if upKbps == 0 && uploadIssue {
+		upKbps = 5000
+	}
+
+	switch {
+	case uploadIssue && downloadIssue:
+		rep.ShouldEnable = true
+		rep.RecommendedUploadKbps = upKbps
+		if !protectDownload && (planDownloadMbps > 0 || rep.DownloadMbps > 0) {
+			downKbps := calcShapedKbps(rep.DownloadMbps, planDownloadMbps, 10000, 1000)
+			rep.RecommendedDownloadKbps = downKbps
+			rep.RecommendedMode = "bidirectional"
+			rep.Reason = fmt.Sprintf("检测到双向缓冲拥堵（上行 +%0.1fms/%.1f%% 丢包，下行 +%0.1fms/%.1f%% 丢包），建议开启双向 CAKE（上行 %d Mbps / 下行 %d Mbps）。",
+				rep.UploadDeltaMs, rep.UploadLossPct, rep.DownloadDeltaMs, rep.DownloadLossPct, upKbps/1000, downKbps/1000)
+			return rep
+		}
+		rep.RecommendedMode = "upload_only"
+		rep.RecommendedDownloadKbps = 0
+		rep.Reason = fmt.Sprintf("检测到双向缓冲拥堵（上行 +%0.1fms/%.1f%% 丢包，下行 +%0.1fms/%.1f%% 丢包），建议优先开启「仅上行 CAKE（%d Mbps）」。%s",
+			rep.UploadDeltaMs, rep.UploadLossPct, rep.DownloadDeltaMs, rep.DownloadLossPct, upKbps/1000, downloadProtectHint)
+		return rep
+
+	case uploadIssue:
+		rep.ShouldEnable = true
+		rep.RecommendedMode = "upload_only"
+		rep.RecommendedUploadKbps = upKbps
+		rep.RecommendedDownloadKbps = 0
+		rep.Reason = fmt.Sprintf("检测到上行缓冲拥堵（延迟 +%0.1fms，丢包 %.1f%%），强烈建议开启「仅上行 CAKE（%d Mbps）」，下行保持 0（不限速）以保留满速下载。",
+			rep.UploadDeltaMs, rep.UploadLossPct, upKbps/1000)
+		return rep
+
+	default: // !uploadIssue && downloadIssue
+		if !protectDownload && (planDownloadMbps > 0 || rep.DownloadMbps > 0) {
+			downKbps := calcShapedKbps(rep.DownloadMbps, planDownloadMbps, 10000, 1000)
+			rep.ShouldEnable = true
+			rep.RecommendedMode = "bidirectional"
+			rep.RecommendedUploadKbps = 0
+			if planUploadMbps > 0 {
+				rep.RecommendedUploadKbps = upKbps
+			}
+			rep.RecommendedDownloadKbps = downKbps
+			rep.Reason = fmt.Sprintf("检测到下行缓冲拥堵（下行 +%0.1fms/%.1f%% 丢包，上行表现正常），建议开启下行 CAKE 整形（下行 %d Mbps）。",
+				rep.DownloadDeltaMs, rep.DownloadLossPct, downKbps/1000)
+			return rep
+		}
+		rep.ShouldEnable = false
+		rep.RecommendedMode = "not_needed"
+		rep.RecommendedUploadKbps = 0
+		rep.RecommendedDownloadKbps = 0
+		rep.Reason = fmt.Sprintf("检测到下行延迟波动（下行 +%0.1fms/%.1f%% 丢包，上行表现正常）。%s",
+			rep.DownloadDeltaMs, rep.DownloadLossPct, downloadProtectHint)
 		return rep
 	}
-
-	rep.RecommendedMode = "upload_only"
-	rep.RecommendedDownloadKbps = 0
-	if highDownlinkLowCPU && downloadIssue {
-		rep.Reason = fmt.Sprintf("检测到上/下行拥堵（评级 %s），且下行较高（%.0f Mbps）当前设备为 %d 核：建议采用「仅上行 CAKE（%d Mbps）」，在不牺牲千兆下载的前提下消除拥堵丢包。",
-			rep.Grade, rep.DownloadMbps, cpuCores, upKbps/1000)
-	} else {
-		rep.Reason = fmt.Sprintf("检测到上行瓶颈或运营商硬限速丢包（延迟 +%0.1fms，丢包 %.1f%%），强烈建议开启「仅上行 CAKE（%d Mbps）」平滑队列。",
-			rep.UploadDeltaMs, rep.UploadLossPct, upKbps/1000)
-	}
-	return rep
 }
 
-// ProbeBufferbloat 执行空载 → 下行压测 → 上行压测三阶段 UDP RTT 采样并输出自动判定结果。
+// ProbeBufferbloat 执行空载 → 下行压测 → 上行压测三阶段 TCP SYN-ACK RTT 采样并输出自动判定结果。
 func ProbeBufferbloat(ctx context.Context, opts ProbeOptions) (BufferbloatReport, error) {
 	ctx = cmp.Or(ctx, context.Background())
-	probeAddr := cmp.Or(strings.TrimSpace(opts.ProbeAddr), defaultProbeAddr)
-	dlURL := cmp.Or(strings.TrimSpace(opts.DownloadURL), defaultDownloadURL)
-	ulURL := cmp.Or(strings.TrimSpace(opts.UploadURL), defaultUploadURL)
 	dur := opts.PhaseDuration
 	if dur <= 0 {
 		dur = defaultPhaseDuration
@@ -149,16 +235,28 @@ func ProbeBufferbloat(ctx context.Context, opts ProbeOptions) (BufferbloatReport
 			},
 		}
 	}
+	dialRTT := opts.DialRTTFunc
+	if dialRTT == nil {
+		dialRTT = tcpDialRTT
+	}
 
-	// Phase 1: Idle baseline RTT & loss.
+	// Phase 1: Select reachable domestic direct TCP 443 RTT probe & sample idle baseline.
+	probeAddr, err := selectProbeTarget(ctx, opts.ProbeAddr, dialRTT)
+	if err != nil {
+		return BufferbloatReport{}, err
+	}
 	idleDur := min(dur, 2*time.Second)
-	idleRTT, idleLoss, err := sampleUDPRTT(ctx, probeAddr, idleDur, 150*time.Millisecond)
+	idleRTT, idleLoss, err := sampleTCPRTT(ctx, probeAddr, idleDur, 150*time.Millisecond, dialRTT)
 	if err != nil {
 		return BufferbloatReport{}, fmt.Errorf("空载探测失败 (%s): %w", probeAddr, err)
 	}
 
-	// Phase 2: Download saturation + concurrent UDP probe.
-	dlRTT, dlLoss, dlMbps := runLoadPhase(ctx, false, dlURL, probeAddr, dur, streams, opts.WANInterface, opts.DisableSysfsRead, client)
+	// Select fast domestic direct download mirror (falls back cleanly to Cloudflare).
+	dlSrc := selectDownloadSource(ctx, client, opts.DownloadURL)
+	ulURL := cmp.Or(strings.TrimSpace(opts.UploadURL), defaultUploadURL)
+
+	// Phase 2: Download saturation + concurrent TCP SYN-ACK RTT probe.
+	dlRTT, dlLoss, dlMbps := runLoadPhase(ctx, false, dlSrc.URL, probeAddr, dur, streams, opts.WANInterface, opts.DisableSysfsRead, client, dialRTT)
 
 	// Brief settle gap so residual queues drain before upload phase.
 	select {
@@ -167,11 +265,13 @@ func ProbeBufferbloat(ctx context.Context, opts ProbeOptions) (BufferbloatReport
 	case <-time.After(min(dur/3, 600*time.Millisecond)):
 	}
 
-	// Phase 3: Upload saturation + concurrent UDP probe.
-	ulRTT, ulLoss, ulMbps := runLoadPhase(ctx, true, ulURL, probeAddr, dur, streams, opts.WANInterface, opts.DisableSysfsRead, client)
+	// Phase 3: Upload saturation + concurrent TCP SYN-ACK RTT probe.
+	ulRTT, ulLoss, ulMbps := runLoadPhase(ctx, true, ulURL, probeAddr, dur, streams, opts.WANInterface, opts.DisableSysfsRead, client, dialRTT)
 
 	rep := BufferbloatReport{
 		WANInterface:    opts.WANInterface,
+		ProbeTarget:     probeAddr,
+		DownloadSource:  dlSrc.Label,
 		IdleRTTMs:       round1(idleRTT),
 		IdleLossPct:     round1(idleLoss),
 		DownloadRTTMs:   round1(dlRTT),
@@ -184,10 +284,58 @@ func ProbeBufferbloat(ctx context.Context, opts ProbeOptions) (BufferbloatReport
 		UploadMbps:      round1(ulMbps),
 		CheckedAt:       time.Now().UTC(),
 	}
-	return EvaluateBufferbloat(rep, opts.CPUCount), nil
+	return EvaluateBufferbloatWithPlan(rep, opts.CPUCount, opts.PlanUploadMbps, opts.PlanDownloadMbps), nil
 }
 
-func runLoadPhase(ctx context.Context, isUpload bool, targetURL, probeAddr string, dur time.Duration, streams int, wanIface string, disableSysfs bool, client *http.Client) (avgRTTMs, lossPct, mbps float64) {
+func selectProbeTarget(ctx context.Context, explicit string, dialRTT func(context.Context, string) (time.Duration, error)) (string, error) {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return trimmed, nil
+	}
+	for _, target := range defaultProbeTargets {
+		pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		_, err := dialRTT(pCtx, target)
+		cancel()
+		if err == nil {
+			return target, nil
+		}
+	}
+	return "", fmt.Errorf("无法连接国内直连 TCP 延迟探针节点 (%s)", strings.Join(defaultProbeTargets, ", "))
+}
+
+func selectDownloadSource(ctx context.Context, client *http.Client, explicitURL string) downloadSourceCandidate {
+	if trimmed := strings.TrimSpace(explicitURL); trimmed != "" {
+		return downloadSourceCandidate{Label: "custom", URL: trimmed}
+	}
+	for _, cand := range defaultDownloadSources {
+		if probeDownloadCandidate(ctx, client, cand.URL) {
+			return cand
+		}
+	}
+	return defaultDownloadSources[len(defaultDownloadSources)-1]
+}
+
+func probeDownloadCandidate(ctx context.Context, client *http.Client, rawURL string) bool {
+	pCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", probeUserAgent)
+	req.Header.Set("Range", "bytes=0-65535")
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return false
+	}
+	n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+	return n >= 1024
+}
+
+func runLoadPhase(ctx context.Context, isUpload bool, targetURL, probeAddr string, dur time.Duration, streams int, wanIface string, disableSysfs bool, client *http.Client, dialRTT func(context.Context, string) (time.Duration, error)) (avgRTTMs, lossPct, mbps float64) {
 	phaseCtx, cancel := context.WithTimeout(ctx, dur)
 	defer cancel()
 
@@ -225,7 +373,7 @@ func runLoadPhase(ctx context.Context, isUpload bool, targetURL, probeAddr strin
 	case <-time.After(warm):
 	}
 	sampleDur := max(dur-warm, 150*time.Millisecond)
-	avgRTTMs, lossPct, _ = sampleUDPRTT(ctx, probeAddr, sampleDur, 120*time.Millisecond)
+	avgRTTMs, lossPct, _ = sampleTCPRTT(ctx, probeAddr, sampleDur, 150*time.Millisecond, dialRTT)
 
 	cancel()
 	wg.Wait()
@@ -249,11 +397,15 @@ func doDownloadStream(ctx context.Context, client *http.Client, dlURL string) in
 	if err != nil {
 		return 0
 	}
+	req.Header.Set("User-Agent", probeUserAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return 0
+	}
 	buf := make([]byte, streamChunkSize)
 	n, _ := io.CopyBuffer(io.Discard, resp.Body, buf)
 	return n
@@ -269,6 +421,7 @@ func doUploadStream(ctx context.Context, client *http.Client, ulURL string) int6
 		return 0
 	}
 	req.ContentLength = maxPerReq
+	req.Header.Set("User-Agent", probeUserAgent)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	resp, err := client.Do(req)
 	if resp != nil {
@@ -303,40 +456,39 @@ func (r *ctxPatternReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func sampleUDPRTT(ctx context.Context, addr string, duration, interval time.Duration) (avgMs, lossPct float64, err error) {
-	dialer := net.Dialer{Timeout: 2 * time.Second}
-	conn, err := dialer.DialContext(ctx, "udp", addr)
+func tcpDialRTT(ctx context.Context, addr string) (time.Duration, error) {
+	dialer := net.Dialer{Timeout: tcpSampleTimeout}
+	t0 := time.Now()
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return 0, 100, err
+		return 0, err
 	}
-	defer conn.Close()
+	rtt := time.Since(t0)
+	_ = conn.Close()
+	return rtt, nil
+}
 
+func sampleTCPRTT(ctx context.Context, addr string, duration, interval time.Duration, dialRTT func(context.Context, string) (time.Duration, error)) (avgMs, lossPct float64, err error) {
 	if interval <= 0 {
-		interval = 120 * time.Millisecond
+		interval = 150 * time.Millisecond
 	}
 	deadline := time.Now().Add(duration)
 	var rtts []float64
 	sent, lost := 0, 0
-	pkt := make([]byte, 32)
-	respBuf := make([]byte, 512)
 
 	for time.Now().Before(deadline) || sent < 4 {
 		if ctx.Err() != nil {
 			break
 		}
 		sent++
-		txID := buildDNSProbeQuery(pkt)
 		t0 := time.Now()
-		_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
-		if _, wErr := conn.Write(pkt); wErr != nil {
-			lost++
-			continue
-		}
-		n, rErr := conn.Read(respBuf)
-		if rErr != nil || n < 2 || binary.BigEndian.Uint16(respBuf[:2]) != txID {
+		sCtx, sCancel := context.WithTimeout(ctx, tcpSampleTimeout)
+		rtt, dErr := dialRTT(sCtx, addr)
+		sCancel()
+		if dErr != nil {
 			lost++
 		} else {
-			rtts = append(rtts, float64(time.Since(t0).Microseconds())/1000.0)
+			rtts = append(rtts, float64(rtt.Microseconds())/1000.0)
 		}
 		if time.Now().After(deadline) && sent >= 4 {
 			break
@@ -350,33 +502,19 @@ func sampleUDPRTT(ctx context.Context, addr string, duration, interval time.Dura
 		}
 	}
 	if sent == 0 {
-		return 0, 100, errors.New("no UDP probe samples sent")
+		return 0, 100, errors.New("no TCP RTT probe samples sent")
 	}
 	lossPct = (float64(lost) * 100.0) / float64(sent)
 	if len(rtts) == 0 {
-		return 0, lossPct, errors.New("all UDP probe samples timed out")
+		return 0, lossPct, errors.New("all TCP RTT probe samples timed out")
 	}
 	slices.Sort(rtts)
-	// Use median + mean blend to reject single OS scheduling jitter spikes while staying sensitive to queueing.
 	sum := 0.0
 	for _, v := range rtts {
 		sum += v
 	}
 	avgMs = sum / float64(len(rtts))
 	return avgMs, lossPct, nil
-}
-
-func buildDNSProbeQuery(dst []byte) uint16 {
-	var idBuf [2]byte
-	_, _ = rand.Read(idBuf[:])
-	txID := binary.BigEndian.Uint16(idBuf[:])
-	clear(dst)
-	binary.BigEndian.PutUint16(dst[0:2], txID)
-	binary.BigEndian.PutUint16(dst[2:4], 0x0100)
-	binary.BigEndian.PutUint16(dst[4:6], 1)
-	// Query "." IN NS (minimal 17-byte tail, accepted by 223.5.5.5 and mock echo).
-	copy(dst[12:], []byte{0x00, 0x00, 0x02, 0x00, 0x01})
-	return txID
 }
 
 func readIfaceBytes(iface string, disabled bool) (rx, tx uint64) {

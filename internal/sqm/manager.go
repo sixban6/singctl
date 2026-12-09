@@ -459,17 +459,22 @@ func (s *Service) EnsureRuntime(ctx context.Context, cfg config.SQMConfig) (bool
 	return true, warns
 }
 
-func (s *Service) Probe(ctx context.Context, cfg config.SQMConfig) (BufferbloatReport, error) {
+func (s *Service) Probe(ctx context.Context, cfg config.SQMConfig, extra ...ProbeOptions) (BufferbloatReport, error) {
 	ctx = cmp.Or(ctx, context.Background())
-	wanIface := cmp.Or(strings.TrimSpace(cfg.Interface), s.detectDefaultWANInterface(ctx))
+	var opts ProbeOptions
+	if len(extra) > 0 {
+		opts = extra[0]
+	}
+	wanIface := cmp.Or(strings.TrimSpace(opts.WANInterface), strings.TrimSpace(cfg.Interface), s.detectDefaultWANInterface(ctx))
 	probeFn := ProbeBufferbloat
 	if s != nil && s.deps.ProbeFunc != nil {
 		probeFn = s.deps.ProbeFunc
 	}
-	rep, err := probeFn(ctx, ProbeOptions{
-		WANInterface: wanIface,
-		CPUCount:     s.cpuCount(),
-	})
+	opts.WANInterface = wanIface
+	if opts.CPUCount <= 0 {
+		opts.CPUCount = s.cpuCount()
+	}
+	rep, err := probeFn(ctx, opts)
 	if err != nil {
 		return BufferbloatReport{}, err
 	}

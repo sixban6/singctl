@@ -1,5 +1,5 @@
 import React from 'react';
-import { ExternalLink, Globe, Lock, Plus, RotateCcw, Trash2 } from 'lucide-react';
+import { ExternalLink, Globe, Info, Lock, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { Badge, Button, CopyButton } from '../../../../ui';
 import { copyPlainText } from '../../../lib/leakProbes';
 import { ClientLANHTTPSEffectiveRoute } from '../../../types';
@@ -15,6 +15,8 @@ export interface LanHttpsRoutesPanelProps {
   routes: ClientLANHTTPSEffectiveRoute[];
   excludedHosts: string[];
   enabled: boolean;
+  running: boolean;
+  lanIp?: string;
   listenPort: number;
   privacyMask: boolean;
   disabled: boolean;
@@ -30,6 +32,8 @@ export const LanHttpsRoutesPanel: React.FC<LanHttpsRoutesPanelProps> = ({
   routes,
   excludedHosts,
   enabled,
+  running,
+  lanIp,
   listenPort,
   privacyMask,
   disabled,
@@ -40,6 +44,9 @@ export const LanHttpsRoutesPanel: React.FC<LanHttpsRoutesPanelProps> = ({
   onRestoreAll,
   onRestoreOne,
 }) => {
+  const cleanLanIp = (lanIp || '').trim();
+  const directIpUrl = cleanLanIp ? buildHttpsUrl(cleanLanIp, listenPort) : '';
+  const directIpLabel = cleanLanIp ? buildMaskedHttpsLabel(cleanLanIp, listenPort, privacyMask) : '';
   return (
     <div className="space-y-2.5 pt-1">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -170,6 +177,39 @@ export const LanHttpsRoutesPanel: React.FC<LanHttpsRoutesPanelProps> = ({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {running && cleanLanIp && (
+        <div className="rounded-xl border border-sky-500/20 bg-sky-500/[0.05] px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
+          <div className="flex items-start sm:items-center gap-2 min-w-0 text-secondary leading-relaxed">
+            <Info className="w-3.5 h-3.5 text-sky-400 shrink-0 mt-0.5 sm:mt-0" />
+            <span className="min-w-0">
+              <strong className="text-primary">IP 直连备用入口：</strong>
+              <a
+                href={directIpUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 font-mono text-sky-300 hover:text-sky-200 hover:underline mx-1"
+              >
+                <span>{directIpLabel}</span>
+                <ExternalLink className="w-3 h-3 shrink-0" />
+              </a>
+              <span className="text-slate-400">
+                · 若设备位于下级路由后导致 <code className="font-mono">.home</code> DNS 被拦截，可直接用此 IP 入口、改用 Cloudflare 真域名，或在下级路由转发 <code className="font-mono">.home</code>。
+              </span>
+            </span>
+          </div>
+          <CopyButton
+            size="xs"
+            variant="ghost"
+            text={directIpUrl}
+            label="复制 IP 入口"
+            copiedLabel="已复制"
+            toastMsg={`已复制 ${directIpLabel}`}
+            copyFn={copyPlainText}
+            className="shrink-0 self-end sm:self-center"
+          />
         </div>
       )}
 
