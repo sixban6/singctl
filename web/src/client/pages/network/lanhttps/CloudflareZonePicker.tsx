@@ -5,10 +5,22 @@ import { clientApi } from '../../../api';
 import { ClientLANHTTPSCFZone } from '../../../types';
 import { buildMaskedHttpsLabel, maskRouteHost } from './lanHttpsHelpers';
 
-const PREFIX_OPTIONS = ['home', 'lan', 'int'] as const;
-type SubdomainPrefix = (typeof PREFIX_OPTIONS)[number];
+const PREFIX_OPTIONS = [
+  { value: 'home', label: 'home' },
+  { value: 'lan', label: 'lan' },
+  { value: 'int', label: 'int' },
+  { value: '', label: '主域名（最短）' },
+] as const;
+type SubdomainPrefix = (typeof PREFIX_OPTIONS)[number]['value'];
 
+const NON_EMPTY_PREFIXES = ['home', 'lan', 'int'] as const;
 const PREVIEW_SUBHOSTS = ['singctl', 'luci', 'router', 'adguard'] as const;
+
+function buildZoneDomain(zoneName: string, pfx: SubdomainPrefix): string {
+  const cleanZone = zoneName.trim().toLowerCase().replace(/\.$/, '');
+  if (!cleanZone) return '';
+  return pfx ? `${pfx}.${cleanZone}` : cleanZone;
+}
 
 export interface CloudflareZonePickerProps {
   domain: string;
@@ -49,21 +61,29 @@ export const CloudflareZonePicker: React.FC<CloudflareZonePickerProps> = ({
     const cleanZone = zoneName.trim().toLowerCase().replace(/\.$/, '');
     if (!cleanZone) return;
     setSelectedZoneName(cleanZone);
-    onDomainChange(`${pfx}.${cleanZone}`);
+    onDomainChange(buildZoneDomain(cleanZone, pfx));
   };
 
   const handlePrefixChange = (nextPrefix: SubdomainPrefix) => {
     setPrefix(nextPrefix);
     const matchedZone =
       selectedZoneName ||
-      zones.find((z) => cleanDomain === `${prefix}.${z.name.toLowerCase()}` || cleanDomain.endsWith(`.${z.name.toLowerCase()}`))?.name;
+      zones.find((z) => {
+        const zn = z.name.toLowerCase();
+        return cleanDomain === zn || cleanDomain.endsWith(`.${zn}`);
+      })?.name;
     if (matchedZone) {
       applyZoneWithPrefix(matchedZone, nextPrefix);
       return;
     }
-    const existingPrefix = PREFIX_OPTIONS.find((p) => cleanDomain.startsWith(`${p}.`));
+    const existingPrefix = NON_EMPTY_PREFIXES.find((p) => cleanDomain.startsWith(`${p}.`));
     if (existingPrefix && cleanDomain.split('.').length >= 3) {
-      onDomainChange(`${nextPrefix}.${cleanDomain.slice(existingPrefix.length + 1)}`);
+      const base = cleanDomain.slice(existingPrefix.length + 1);
+      onDomainChange(buildZoneDomain(base, nextPrefix));
+      return;
+    }
+    if (nextPrefix && cleanDomain && cleanDomain.includes('.') && !cleanDomain.startsWith(`${nextPrefix}.`)) {
+      onDomainChange(buildZoneDomain(cleanDomain, nextPrefix));
     }
   };
 
@@ -72,7 +92,8 @@ export const CloudflareZonePicker: React.FC<CloudflareZonePickerProps> = ({
     setProbing(true);
     setProbeError(null);
     try {
-      const res = await clientApi.probeLANHTTPSCFZones(cfDnsKey.trim() || undefined, prefix);
+      const useApex = prefix === '';
+      const res = await clientApi.probeLANHTTPSCFZones(cfDnsKey.trim() || undefined, prefix, useApex);
       const list = Array.isArray(res?.zones) ? res.zones : [];
       setZones(list);
       if (list.length === 0) {
@@ -81,13 +102,15 @@ export const CloudflareZonePicker: React.FC<CloudflareZonePickerProps> = ({
       }
       if (list.length === 1) {
         const only = list[0];
-        const generated = only.suggestedSubdomain || `${prefix}.${only.name}`;
+        const generated = useApex
+          ? only.name.toLowerCase()
+          : only.suggestedSubdomain || buildZoneDomain(only.name, prefix);
         setSelectedZoneName(only.name.toLowerCase());
         onDomainChange(generated);
         success(`已探测到 ${maskRouteHost(only.name, privacyMask)}，并生成 ${maskRouteHost(generated, privacyMask)}`);
         return;
       }
-      toast(`已探测到 ${list.length} 个可用域名，点击下方域名即可一键生成内网子域`, 'info');
+      toast(`已探测到 ${list.length} 个可用域名，点击下方域名即可一键生成内网域名`, 'info');
     } catch (err: unknown) {
       const raw = err instanceof Error ? err.message : '探测 Cloudflare 域名失败';
       const isAuthErr = /\b(401|403)\b|unauthorized|forbidden|permission|auth|认证|权限/i.test(raw);
@@ -160,23 +183,25 @@ export const CloudflareZonePicker: React.FC<CloudflareZonePickerProps> = ({
           label={
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <span>内网基础域名</span>
-              <div className="inline-flex items-center gap-1" role="group" aria-label="快捷子域前缀">
+              <div className="inline-flex items-center gap-1 flex-wrap" role="group" aria-label="快捷子域前缀">
                 <span className="text-[10px] text-slate-400">前缀:</span>
-                {PREFIX_OPTIONS.map((pfx) => {
-                  const active = prefix === pfx;
+                {PREFIX_OPTIONS.map((opt) => {
+                  const active = prefix === opt.value;
                   return (
                     <button
-                      key={pfx}
+                      key={opt.value || 'apex'}
                       type="button"
                       disabled={disabled || probing}
-                      onClick={() => handlePrefixChange(pfx)}
-                      className={`px-1.5 py-0.5 rounded text-[10px] font-mono border transition-colors cursor-pointer disabled:opacity-50 ${
+                      onClick={() => handlePrefixChange(opt.value)}
+                      className={`px-1.5 py-0.5 rounded text-[10px] border transition-colors cursor-pointer disabled:opacity-50 ${
+                        opt.value ? 'font-mono' : ''
+                      } ${
                         active
                           ? 'bg-sky-500/20 text-sky-300 border-sky-400/45 font-semibold'
                           : 'bg-slate-900/70 text-slate-400 border-slate-700/70 hover:text-slate-200 hover:border-slate-600'
                       }`}
                     >
-                      {pfx}
+                      {opt.label}
                     </button>
                   );
                 })}
@@ -191,7 +216,7 @@ export const CloudflareZonePicker: React.FC<CloudflareZonePickerProps> = ({
             value={domain}
             disabled={disabled}
             onChange={(e) => onDomainChange(e.target.value)}
-            placeholder={`${prefix}.example.com`}
+            placeholder={prefix ? `${prefix}.example.com` : 'example.com'}
             className={`${FIELD_CLS} font-mono`}
           />
         </FormField>
@@ -207,11 +232,14 @@ export const CloudflareZonePicker: React.FC<CloudflareZonePickerProps> = ({
         <div className="space-y-1.5">
           <div className="text-[11px] text-sky-300 flex items-center gap-1.5">
             <Sparkles className="w-3.5 h-3.5 shrink-0" />
-            <span>检测到 {zones.length} 个 Cloudflare 域名，点选一键生成 <code className="font-mono">{prefix}.&lt;域名&gt;</code>：</span>
+            <span>
+              检测到 {zones.length} 个 Cloudflare 域名，点选一键生成{' '}
+              {prefix ? <code className="font-mono">{prefix}.&lt;域名&gt;</code> : <strong>主域名（最短 2 级）</strong>}：
+            </span>
           </div>
           <div className="flex flex-wrap gap-1.5">
             {zones.map((z) => {
-              const target = `${prefix}.${z.name.toLowerCase()}`;
+              const target = buildZoneDomain(z.name, prefix);
               const active = cleanDomain === target || selectedZoneName === z.name.toLowerCase();
               return (
                 <button

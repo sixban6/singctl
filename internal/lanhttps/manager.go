@@ -247,6 +247,12 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "unknown LAN HTTPS host "+host, http.StatusNotFound)
 }
 
+func (s *Service) setLastErr(msg string) {
+	s.mu.Lock()
+	s.lastErr = msg
+	s.mu.Unlock()
+}
+
 func (s *Service) Apply(ctx context.Context, cfg *config.Config) (ApplyResult, error) {
 	ctx = cmp.Or(ctx, context.Background())
 	if cfg == nil {
@@ -256,12 +262,16 @@ func (s *Service) Apply(ctx context.Context, cfg *config.Config) (ApplyResult, e
 		return s.Disable(cfg)
 	}
 	if err := ValidateConfig(cfg.LANHTTPS, s.webUIUpstream()); err != nil {
+		s.setLastErr(err.Error())
+		logger.Warn("[LAN-HTTPS] 配置校验失败: %v", err)
 		return ApplyResult{}, err
 	}
 
 	bindAddrs := s.bindAddrs()
 	routes := ResolveEffectiveRoutes(cfg, s.webUIUpstream(), s.lanIP(), true)
 	if err := s.ensureAndLoadCert(ctx, cfg, routes, bindAddrs, false); err != nil {
+		s.setLastErr(err.Error())
+		logger.Warn("[LAN-HTTPS] 签发或加载证书失败: %v", err)
 		return ApplyResult{}, err
 	}
 	s.tablePtr.Store(compileProxyTable(routes, cfg.LANHTTPS.ExcludedHosts, s.webUIUpstream()))
@@ -277,6 +287,7 @@ func (s *Service) Apply(ctx context.Context, cfg *config.Config) (ApplyResult, e
 		ls, err := startPrivateTLSListeners(desiredPort, bindAddrs, http.HandlerFunc(s.serveHTTP), &s.certPtr, s.deps.ListenPortZero)
 		if err != nil {
 			s.lastErr = err.Error()
+			logger.Warn("[LAN-HTTPS] 启动私网 TLS 监听失败: %v", err)
 			return ApplyResult{}, err
 		}
 		s.activeLS = ls
@@ -326,8 +337,11 @@ func (s *Service) RenewCert(ctx context.Context, cfg *config.Config) (StatusRepo
 	bindAddrs := s.bindAddrs()
 	routes := ResolveEffectiveRoutes(cfg, s.webUIUpstream(), s.lanIP(), true)
 	if err := s.ensureAndLoadCert(ctx, cfg, routes, bindAddrs, true); err != nil {
+		s.setLastErr(err.Error())
+		logger.Warn("[LAN-HTTPS] 续签内网 HTTPS 证书失败: %v", err)
 		return s.Status(cfg), err
 	}
+	s.setLastErr("")
 	return s.Status(cfg), nil
 }
 
@@ -361,12 +375,12 @@ func (s *Service) ensureAndLoadCert(ctx context.Context, cfg *config.Config, rou
 	needIssue := force
 	if !needIssue {
 		sum, err := acmedns.InspectCertFile(certPath)
-		if err != nil || !sum.Valid || sum.DaysRemaining < 30 || !slicesEqualFoldSet(sum.SANs, sans) {
+		if err != nil || !sum.Valid || sum.DaysRemaining < 30 || sum.NotAfter.Sub(sum.NotBefore) > 397*24*time.Hour || !slicesEqualFoldSet(sum.SANs, sans) {
 			needIssue = true
 		}
 	}
 	if needIssue {
-		bundle, err := acmedns.IssueLocalLeafCert(caDir, sans, 398)
+		bundle, err := acmedns.IssueLocalLeafCert(caDir, sans, 365)
 		if err != nil {
 			return err
 		}
@@ -379,7 +393,7 @@ func (s *Service) ensureAndLoadCert(ctx context.Context, cfg *config.Config, rou
 	}
 	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil {
-		bundle, iErr := acmedns.IssueLocalLeafCert(caDir, sans, 398)
+		bundle, iErr := acmedns.IssueLocalLeafCert(caDir, sans, 365)
 		if iErr != nil {
 			return iErr
 		}
@@ -422,13 +436,19 @@ func (s *Service) ensureACMECert(ctx context.Context, cfg *config.Config, force 
 	}
 	obtainFn := s.deps.ACMEObtainFunc
 	if obtainFn == nil {
+		acctKeyPath := filepath.Join(dir, "account.key")
 		obtainFn = func(c context.Context, token, email string, doms []string) ([]byte, []byte, error) {
-			return acmedns.NewCloudflareDNS01Client(token, acmedns.CFOptions{}).ObtainCertificate(c, email, doms)
+			return acmedns.NewCloudflareDNS01Client(token, acmedns.CFOptions{
+				AccountKeyPath: acctKeyPath,
+			}).ObtainCertificate(c, email, doms)
 		}
 	}
 	certPEM, keyPEM, err := obtainFn(ctx, cfg.LANHTTPS.CFDNSKey, "", domains)
 	if err != nil {
-		return fmt.Errorf("ACME DNS-01 签发证书失败: %w", err)
+		err = fmt.Errorf("ACME DNS-01 签发证书失败: %w", err)
+		s.setLastErr(err.Error())
+		logger.Warn("[LAN-HTTPS] %v", err)
+		return err
 	}
 	if err := fsx.WriteAtomic0600(keyPath, keyPEM); err != nil {
 		return err

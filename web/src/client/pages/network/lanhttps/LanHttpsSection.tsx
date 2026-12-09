@@ -356,10 +356,14 @@ export const LanHttpsSection: React.FC<{
               title="内置 Root CA 信任指引（2 步全设备绿锁，使用 Cloudflare 真证书可免此步）"
               defaultOpen={false}
             >
-              <div className="text-[11px] text-secondary space-y-1 leading-relaxed">
+              <div className="text-[11px] text-secondary space-y-1.5 leading-relaxed">
                 <p>
-                  <strong className="text-primary">Apple (iPhone / iPad / Mac)：</strong>
+                  <strong className="text-primary">iPhone / iPad：</strong>
                   点击上方下载 <code className="font-mono text-sky-300">.mobileconfig</code> 并安装，再于「设置 → 通用 → 关于本机 → 证书信任设置」开启完全信任。
+                </p>
+                <p>
+                  <strong className="text-primary">macOS：</strong>
+                  macOS 导入后若浏览器仍提示不安全，请在「钥匙串访问 → 登录」双击 <code className="font-mono text-sky-300">SingCtl LAN Root CA</code> → 展开「信任」→ 将「安全套接字层 (SSL)」改为「始终信任」并重开浏览器。
                 </p>
                 <p>
                   <strong className="text-primary">Windows / Android / Linux：</strong>

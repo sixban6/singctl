@@ -110,7 +110,7 @@ export const LanHttpsSettingsBlock: React.FC<LanHttpsSettingsBlockProps> = ({
               title: '内置私有 Root CA（.home 免域名）',
               tag: '零公网域名',
               icon: <KeyRound className="w-4 h-4 text-emerald-400" />,
-              desc: '无需域名或 Cloudflare，自动签发 398 天私网证书覆盖 .home 与路由内网 IP，搭配 Apple 描述文件一键信任。',
+              desc: '无需域名或 Cloudflare，自动签发 365 天私网证书覆盖 .home 与路由内网 IP，搭配 Apple 描述文件一键信任。',
               footer: 'ECDSA P-256 · TLS 1.3 · 开箱即用',
             },
           ]}

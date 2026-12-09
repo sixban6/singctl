@@ -124,8 +124,8 @@ func IssueLocalLeafCert(dir string, sans []string, validDays int) (LocalLeafBund
 	if err != nil {
 		return LocalLeafBundle{}, err
 	}
-	if validDays <= 0 || validDays > 825 {
-		validDays = 398
+	if validDays <= 0 || validDays > 397 {
+		validDays = 365
 	}
 
 	var dnsNames []string

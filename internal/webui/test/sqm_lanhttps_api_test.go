@@ -523,6 +523,14 @@ func TestWebUI_LANHTTPS_DeleteRestore_DNSSync_HomeDomainCrossSync_AndCFZones(t *
 	savedZones, _ := zSaved["zones"].([]any)
 	chk(t, zSaved["ok"] == true && len(savedZones) == 2 && savedZones[0].(map[string]any)["suggestedSubdomain"] == "home.example.com", "cf-zones saved fallback mismatch: ", zSaved)
 
+	// Explicit empty prefix or useApex=true returns bare apex domain directly (example.com).
+	zApex1 := doMap(t, s, http.MethodPost, "/api/lan-https/cf-zones", map[string]any{"prefix": ""})
+	apexZones1, _ := zApex1["zones"].([]any)
+	chk(t, zApex1["ok"] == true && len(apexZones1) == 2 && apexZones1[0].(map[string]any)["suggestedSubdomain"] == "example.com", "cf-zones empty prefix apex mismatch: ", zApex1)
+	zApex2 := doMap(t, s, http.MethodPost, "/api/lan-https/cf-zones", map[string]any{"prefix": "", "useApex": true})
+	apexZones2, _ := zApex2["zones"].([]any)
+	chk(t, zApex2["ok"] == true && len(apexZones2) == 2 && apexZones2[0].(map[string]any)["suggestedSubdomain"] == "example.com", "cf-zones useApex mismatch: ", zApex2)
+
 	// 8. Disable LAN HTTPS cleans up auto DNS rewrites, restores nas.home -> 192.168.1.20, and preserves saved CFDNSKey.
 	dnsEng.reset()
 	_ = doMap(t, s, http.MethodPut, "/api/lan-https", map[string]any{"enabled": false})

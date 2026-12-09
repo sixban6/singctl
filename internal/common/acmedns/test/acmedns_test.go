@@ -8,8 +8,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -295,5 +297,344 @@ func TestCloudflareDNS01_ListZones(t *testing.T) {
 		if _, err := badCli.ListZones(t.Context()); err == nil {
 			t.Errorf("expected validation error for token %q", tok)
 		}
+	}
+}
+
+func TestParseDoHTXTResponse_AndDoHLookupFallback(t *testing.T) {
+	t.Parallel()
+
+	// 1. Parse single quoted, multi-chunk quoted, unquoted, and ignore non-TXT (type != 16).
+	raw := []byte(`{
+		"Status": 0,
+		"Answer": [
+			{"name": "_acme-challenge.example.com", "type": 1, "data": "192.0.2.1"},
+			{"name": "_acme-challenge.example.com", "type": 16, "data": "\"token-one\""},
+			{"name": "_acme-challenge.example.com", "type": 16, "data": "\"chunkA\" \"chunkB\""},
+			{"name": "_acme-challenge.example.com", "type": 16, "data": "unquoted-val"}
+		]
+	}`)
+	txts, err := acmedns.ParseDoHTXTResponse(raw)
+	if err != nil {
+		t.Fatalf("ParseDoHTXTResponse: %v", err)
+	}
+	want := []string{"token-one", "chunkAchunkB", "unquoted-val"}
+	if !slices.Equal(txts, want) {
+		t.Fatalf("ParseDoHTXTResponse = %v, want %v", txts, want)
+	}
+
+	// 2. DoH lookup queries primary endpoint and falls back to secondary endpoint on primary error.
+	var cfHits, googHits int
+	var mu sync.Mutex
+	badDoH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		cfHits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer badDoH.Close()
+
+	goodDoH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		googHits++
+		mu.Unlock()
+		if r.URL.Query().Get("name") != "_acme-challenge.lan.example.com" || r.URL.Query().Get("type") != "TXT" || r.Header.Get("Accept") != "application/dns-json" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/dns-json")
+		_, _ = w.Write([]byte(`{"Status":0,"Answer":[{"type":16,"data":"\"doh-txt-ok\""}]}`))
+	}))
+	defer goodDoH.Close()
+
+	cfAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/zones"):
+			if r.URL.Query().Get("name") == "example.com" {
+				_, _ = w.Write([]byte(`{"success":true,"result":[{"id":"z1","name":"example.com"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":true,"result":[]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/zones/z1/dns_records":
+			_, _ = w.Write([]byte(`{"success":true,"result":{"id":"r1"}}`))
+		case r.Method == http.MethodDelete && r.URL.Path == "/zones/z1/dns_records/r1":
+			_, _ = w.Write([]byte(`{"success":true,"result":{"id":"r1"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cfAPI.Close()
+
+	cli := acmedns.NewCloudflareDNS01Client("cf-test-token", acmedns.CFOptions{
+		CFAPIBaseURL:       cfAPI.URL,
+		DoHEndpoints:       []string{badDoH.URL, goodDoH.URL},
+		HTTPClient:         goodDoH.Client(),
+		PropagationTimeout: 3 * time.Second,
+		PollInterval:       10 * time.Millisecond,
+	})
+	cleanup, err := cli.PresentAndWait(t.Context(), "lan.example.com", "doh-txt-ok")
+	if err != nil {
+		t.Fatalf("PresentAndWait via DoH fallback failed: %v", err)
+	}
+	if err := cleanup(t.Context()); err != nil {
+		t.Fatalf("cleanup failed: %v", err)
+	}
+	mu.Lock()
+	if cfHits == 0 || googHits == 0 {
+		t.Fatalf("expected primary DoH attempt + secondary DoH fallback, got cf=%d goog=%d", cfHits, googHits)
+	}
+	mu.Unlock()
+}
+
+func TestCloudflareDNS01_FindZonePreservesError_AccountKeyPersist_And365DayLeaf(t *testing.T) {
+	t.Parallel()
+
+	// 1. findZoneID must preserve real Cloudflare API error (403) instead of swallowing it as "not found".
+	errCF := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"success":false,"errors":[{"message":"Forbidden"}]}`))
+	}))
+	defer errCF.Close()
+	errCli := acmedns.NewCloudflareDNS01Client("cf-test-token", acmedns.CFOptions{
+		CFAPIBaseURL: errCF.URL,
+		HTTPClient:   errCF.Client(),
+	})
+	if _, err := errCli.PresentAndWait(t.Context(), "lan.example.com", "v"); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected preserved 403 Cloudflare error from findZoneID, got %v", err)
+	}
+
+	// 2. Account key persistence creates 0600 file and reuses identical key across calls.
+	acctPath := filepath.Join(t.TempDir(), "acme-cf", "account.key")
+	k1, err := acmedns.LoadOrCreateACMEAccountKey(acctPath)
+	if err != nil || k1 == nil {
+		t.Fatalf("LoadOrCreateACMEAccountKey(1): %v", err)
+	}
+	fi, err := os.Stat(acctPath)
+	if err != nil || fi.Mode().Perm() != 0600 {
+		t.Fatalf("account.key perm = %v (err=%v), want 0600", fi.Mode().Perm(), err)
+	}
+	k2, err := acmedns.LoadOrCreateACMEAccountKey(acctPath)
+	if err != nil || !k1.Equal(k2) {
+		t.Fatalf("LoadOrCreateACMEAccountKey(2) did not reuse saved key: err=%v", err)
+	}
+
+	// 3. Default IssueLocalLeafCert validity (validDays=0) must be 365 days (strictly <= 397 days for Apple/Chrome compliance).
+	leaf, err := acmedns.IssueLocalLeafCert(t.TempDir(), []string{"singctl.home"}, 0)
+	if err != nil {
+		t.Fatalf("IssueLocalLeafCert(default): %v", err)
+	}
+	sum, err := acmedns.InspectCertFile(leaf.CertPath)
+	if err != nil {
+		t.Fatalf("InspectCertFile: %v", err)
+	}
+	if dur := sum.NotAfter.Sub(sum.NotBefore); dur > 366*24*time.Hour || dur < 364*24*time.Hour {
+		t.Fatalf("default local leaf cert lifetime = %v, want ~365d (strictly < 398d)", dur)
+	}
+}
+
+func TestCloudflareDNS01_ObtainCertificate_BatchWildcardApexAndCSRCN(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	var createdTXTs []string
+	var deletedIDs []string
+	var txtsAtFirstAccept int
+	var gotCSRCN string
+	var gotCSRSANs []string
+
+	// Mock Cloudflare DNS API + DoH server that serves all currently active TXT records.
+	activeTXTs := map[string]string{}
+	var recSeq int
+	cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/dns-query":
+			mu.Lock()
+			var answers []map[string]any
+			for _, v := range activeTXTs {
+				answers = append(answers, map[string]any{"type": 16, "data": `"` + v + `"`})
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"Status": 0, "Answer": answers})
+		case r.Method == http.MethodGet && r.URL.Path == "/zones":
+			if r.URL.Query().Get("name") == "example.com" {
+				_, _ = w.Write([]byte(`{"success":true,"result":[{"id":"z1","name":"example.com"}]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":true,"result":[]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/zones/z1/dns_records":
+			var body struct {
+				Name    string `json:"name"`
+				Content string `json:"content"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			recSeq++
+			id := fmt.Sprintf("rec-%d", recSeq)
+			activeTXTs[id] = body.Content
+			createdTXTs = append(createdTXTs, body.Name+"="+body.Content)
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"success":true,"result":{"id":%q}}`, id)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/zones/z1/dns_records/"):
+			id := strings.TrimPrefix(r.URL.Path, "/zones/z1/dns_records/")
+			mu.Lock()
+			delete(activeTXTs, id)
+			deletedIDs = append(deletedIDs, id)
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"success":true,"result":{"id":%q}}`, id)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cfSrv.Close()
+
+	// Minimal offline RFC 8555 ACME mock server issuing a cert from the submitted CSR.
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Mock ACME CA"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTpl, caTpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var issuedCertPEM []byte
+	var acmeSrv *httptest.Server
+	acmeSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Replay-Nonce", "test-nonce-12345")
+		w.Header().Set("Content-Type", "application/json")
+		base := acmeSrv.URL
+		switch r.URL.Path {
+		case "/directory":
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"newNonce":   base + "/nonce",
+				"newAccount": base + "/acct",
+				"newOrder":   base + "/order",
+			})
+		case "/nonce":
+			w.WriteHeader(http.StatusOK)
+		case "/acct":
+			w.Header().Set("Location", base+"/acct/1")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"status":"valid"}`))
+		case "/order":
+			w.Header().Set("Location", base+"/order/1")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":         "pending",
+				"authorizations": []string{base + "/authz/wild", base + "/authz/apex"},
+				"finalize":       base + "/finalize",
+			})
+		case "/order/1":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":         "ready",
+				"authorizations": []string{base + "/authz/wild", base + "/authz/apex"},
+				"finalize":       base + "/finalize",
+			})
+		case "/authz/wild":
+			mu.Lock()
+			status := "pending"
+			if txtsAtFirstAccept > 0 {
+				status = "valid"
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":     status,
+				"identifier": map[string]string{"type": "dns", "value": "*.lan.example.com"},
+				"challenges": []map[string]any{{"type": "dns-01", "status": status, "url": base + "/chal/wild", "token": "tok-wild"}},
+			})
+		case "/authz/apex":
+			mu.Lock()
+			status := "pending"
+			if txtsAtFirstAccept > 0 {
+				status = "valid"
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":     status,
+				"identifier": map[string]string{"type": "dns", "value": "lan.example.com"},
+				"challenges": []map[string]any{{"type": "dns-01", "status": status, "url": base + "/chal/apex", "token": "tok-apex"}},
+			})
+		case "/chal/wild", "/chal/apex":
+			mu.Lock()
+			if txtsAtFirstAccept == 0 {
+				txtsAtFirstAccept = len(activeTXTs)
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"type": "dns-01", "status": "valid", "url": base + r.URL.Path})
+		case "/finalize":
+			var jws struct {
+				Payload string `json:"payload"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&jws)
+			rawPay, _ := base64.RawURLEncoding.DecodeString(jws.Payload)
+			var req struct {
+				CSR string `json:"csr"`
+			}
+			_ = json.Unmarshal(rawPay, &req)
+			csrDER, _ := base64.RawURLEncoding.DecodeString(req.CSR)
+			csr, pErr := x509.ParseCertificateRequest(csrDER)
+			if pErr != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			gotCSRCN = csr.Subject.CommonName
+			gotCSRSANs = slices.Clone(csr.DNSNames)
+			mu.Unlock()
+			leafTpl := &x509.Certificate{
+				SerialNumber: big.NewInt(9), Subject: csr.Subject, DNSNames: csr.DNSNames,
+				NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(90 * 24 * time.Hour),
+				ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			}
+			leafDER, _ := x509.CreateCertificate(rand.Reader, leafTpl, caCert, csr.PublicKey, caKey)
+			issuedCertPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "valid", "certificate": base + "/cert/1"})
+		case "/cert/1":
+			w.Header().Set("Content-Type", "application/pem-certificate-chain")
+			_, _ = w.Write(issuedCertPEM)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer acmeSrv.Close()
+
+	acctPath := filepath.Join(t.TempDir(), "acme-cf", "account.key")
+	cli := acmedns.NewCloudflareDNS01Client("cf-test-token", acmedns.CFOptions{
+		CFAPIBaseURL:       cfSrv.URL,
+		ACMEDirectoryURL:   acmeSrv.URL + "/directory",
+		DoHEndpoints:       []string{cfSrv.URL + "/dns-query"},
+		AccountKeyPath:     acctPath,
+		HTTPClient:         acmeSrv.Client(),
+		PropagationTimeout: 3 * time.Second,
+		PollInterval:       10 * time.Millisecond,
+	})
+
+	// Pass wildcard FIRST to prove CSR CommonName still chooses non-wildcard apex "lan.example.com"!
+	certPEM, keyPEM, err := cli.ObtainCertificate(t.Context(), "", []string{"*.lan.example.com", "lan.example.com"})
+	if err != nil || len(certPEM) == 0 || len(keyPEM) == 0 {
+		t.Fatalf("ObtainCertificate batch wildcard+apex failed: err=%v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(createdTXTs) != 2 || txtsAtFirstAccept != 2 || len(deletedIDs) != 2 {
+		t.Fatalf("expected batch creation of 2 TXT records before first Accept and full cleanup: created=%v atFirstAccept=%d deleted=%v",
+			createdTXTs, txtsAtFirstAccept, deletedIDs)
+	}
+	if gotCSRCN != "lan.example.com" || !slices.Contains(gotCSRSANs, "*.lan.example.com") || !slices.Contains(gotCSRSANs, "lan.example.com") {
+		t.Fatalf("expected non-wildcard CSR CN lan.example.com, got CN=%q SANs=%v", gotCSRCN, gotCSRSANs)
+	}
+	fi, statErr := os.Stat(acctPath)
+	if statErr != nil || fi.Mode().Perm() != 0600 {
+		t.Fatalf("account.key must be persisted with 0600 perms: statErr=%v perm=%v", statErr, fi.Mode().Perm())
 	}
 }

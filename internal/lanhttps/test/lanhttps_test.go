@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"singctl/internal/common/acmedns"
 	"singctl/internal/config"
@@ -450,5 +451,41 @@ func TestBuildManagedDNSRewrites_AndStatusFieldsAndListCFZones(t *testing.T) {
 	}
 	if _, err := svc.ListCFZones(t.Context(), ""); err == nil {
 		t.Fatal("expected error for empty token in ListCFZones")
+	}
+
+	// Verify local_ca issues <= 366-day leaf cert and Apply records lastErr into Status.Warnings on ACME error.
+	caDir := t.TempDir()
+	caSvc := lanhttps.NewService(lanhttps.Deps{
+		StateDir:       caDir,
+		WebUIUpstream:  "http://127.0.0.1:8090",
+		BindAddrsFn:    func() []string { return []string{"127.0.0.1"} },
+		LANIPFunc:      func() string { return "192.168.1.1" },
+		ListenPortZero: true,
+	})
+	defer func() { _ = caSvc.Close() }()
+	localCfg := &config.Config{LANHTTPS: config.LANHTTPSConfig{Enabled: true, CertMode: config.LANHTTPSCertModeLocalCA}}
+	localRes, err := caSvc.Apply(t.Context(), localCfg)
+	if err != nil || localRes.Status.Cert == nil {
+		t.Fatalf("local Apply failed: err=%v res=%+v", err, localRes)
+	}
+	if lifetime := localRes.Status.Cert.NotAfter.Sub(localRes.Status.Cert.NotBefore); lifetime > 366*24*time.Hour {
+		t.Fatalf("local_ca leaf lifetime %v exceeds 366d (Apple 398d cap)", lifetime)
+	}
+
+	failACMESvc := lanhttps.NewService(lanhttps.Deps{
+		StateDir:      t.TempDir(),
+		WebUIUpstream: "http://127.0.0.1:8090",
+		BindAddrsFn:   func() []string { return []string{"127.0.0.1"} },
+		ACMEObtainFunc: func(context.Context, string, string, []string) ([]byte, []byte, error) {
+			return nil, nil, context.DeadlineExceeded
+		},
+	})
+	failCfg := &config.Config{LANHTTPS: config.LANHTTPSConfig{Enabled: true, CertMode: config.LANHTTPSCertModeACMECF, Domain: "lan.example.com", CFDNSKey: "cf-test-token"}}
+	if _, err := failACMESvc.Apply(t.Context(), failCfg); err == nil {
+		t.Fatal("expected ACME failure")
+	}
+	failSt := failACMESvc.Status(failCfg)
+	if len(failSt.Warnings) == 0 || !strings.Contains(failSt.Warnings[0], "ACME") {
+		t.Fatalf("expected Apply error recorded in Status.Warnings, got %+v", failSt.Warnings)
 	}
 }

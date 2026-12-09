@@ -35,8 +35,9 @@ type lanHTTPSRestoreRequest struct {
 }
 
 type lanHTTPSCFZonesRequest struct {
-	CFDNSKey string `json:"cfDnsKey"`
-	Prefix   string `json:"prefix"`
+	CFDNSKey string  `json:"cfDnsKey"`
+	Prefix   *string `json:"prefix"`
+	UseApex  bool    `json:"useApex"`
 }
 
 type lanHTTPSCFZoneView struct {
@@ -147,10 +148,11 @@ func (s *Server) applyLANHTTPSMutationTx(ctx context.Context, mutate func(cfg *c
 	updatedCfg, err := s.updateConfigTx(configTxOptions{
 		SaveErrPrefix: "保存内网 HTTPS 配置失败: ",
 		LiveApply: func(cfg *config.Config) error {
-			applyCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+			applyCtx, cancel := context.WithTimeout(ctx, 180*time.Second)
 			defer cancel()
 			res, aErr := svc.Apply(applyCtx, cfg)
 			if aErr != nil {
+				logger.Warn("[LAN-HTTPS] 配置应用失败（已自动回滚）: %v", aErr)
 				return aErr
 			}
 			syncRes := s.syncHomeDomainAll(applyCtx, cfg, prevManaged, prevSuffix, prevExtra)
@@ -340,7 +342,15 @@ func (s *Server) handleLANHTTPSCFZonesPost(r *http.Request, req lanHTTPSCFZonesR
 	if tok == "" {
 		return nil, httpx.BadRequest("请先填写 Cloudflare DNS API Token（或先保存 Token 后再探测）")
 	}
-	prefix := sanitizeCFSubdomainPrefix(req.Prefix)
+	useApex := req.UseApex || (req.Prefix != nil && strings.TrimSpace(*req.Prefix) == "")
+	prefix := ""
+	if !useApex {
+		rawPrefix := ""
+		if req.Prefix != nil {
+			rawPrefix = *req.Prefix
+		}
+		prefix = sanitizeCFSubdomainPrefix(rawPrefix)
+	}
 	qCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	zones, err := s.lanHTTPSService().ListCFZones(qCtx, tok)
@@ -350,11 +360,15 @@ func (s *Server) handleLANHTTPSCFZonesPost(r *http.Request, req lanHTTPSCFZonesR
 	}
 	views := make([]lanHTTPSCFZoneView, 0, len(zones))
 	for _, z := range zones {
+		suggested := z.Name
+		if prefix != "" {
+			suggested = prefix + "." + z.Name
+		}
 		views = append(views, lanHTTPSCFZoneView{
 			ID:                 z.ID,
 			Name:               z.Name,
 			Status:             z.Status,
-			SuggestedSubdomain: prefix + "." + z.Name,
+			SuggestedSubdomain: suggested,
 		})
 	}
 	return map[string]any{
@@ -365,10 +379,11 @@ func (s *Server) handleLANHTTPSCFZonesPost(r *http.Request, req lanHTTPSCFZonesR
 
 func (s *Server) handleLANHTTPSRenewPost(r *http.Request, _ struct{}) (any, error) {
 	cfg := s.readConfigOrEmpty()
-	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 180*time.Second)
 	defer cancel()
 	st, err := s.lanHTTPSService().RenewCert(ctx, cfg)
 	if err != nil {
+		logger.Warn("[LAN-HTTPS] 证书续签失败: %v", err)
 		return nil, httpx.BadRequest("内网 HTTPS 证书续签失败: " + err.Error())
 	}
 	s.invalidateStatusCache()
