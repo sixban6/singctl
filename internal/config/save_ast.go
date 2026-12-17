@@ -46,6 +46,9 @@ var defaultSaveCleanupRules = []ASTSubtreeCleanupRule{
 		DropParentWhenEmpty: func(cfg *Config) bool { return cfg.Audit.IsEmpty() }},
 	{Name: "firewall_stale_children", When: alwaysNonNil, TargetDoc: "dst", ParentKey: "firewall",
 		DropChild: dropChildPreds(map[string]func(*Config) bool{
+			"ssh_rate_limit":    func(c *Config) bool { return c.Firewall.SSHRateLimit == nil },
+			"ssh_rate_per_hour": func(c *Config) bool { return c.Firewall.SSHRatePerHour == 0 },
+			"ssh_rate_burst":    func(c *Config) bool { return c.Firewall.SSHRateBurst == 0 },
 			"whitelist":         func(c *Config) bool { return len(c.Firewall.Whitelist) == 0 },
 			"extra_forever_ban": func(c *Config) bool { return len(c.Firewall.ExtraForeverBan) == 0 },
 			"protected_ports":   func(c *Config) bool { return len(c.Firewall.ProtectedPorts) == 0 },

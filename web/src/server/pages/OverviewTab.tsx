@@ -4,7 +4,7 @@ import { DoctorReport, ServerStatusResponse, TabKey, TelemetrySnapshot } from '.
 import { api, getBasePath } from '../api';
 import { useAsyncAction } from '../../hooks';
 import { useToast } from '../../ui';
-import { CertHealthStrip, CoreServicesSummaryGrid, DoctorReportModal, HardwareMetricsGrid, TelemetryCockpit } from './overview/OverviewSections';
+import { CertHealthStrip, CoreServicesSummaryGrid, DoctorReportModal, FirewallDriftStrip, HardwareMetricsGrid, TelemetryCockpit } from './overview/OverviewSections';
 
 export const OverviewTab: React.FC<{ status: ServerStatusResponse | null; onRefresh: () => void; onNavigate: (tab: TabKey) => void }> = ({ status, onRefresh, onNavigate }) => {
   const { success, error } = useToast();
@@ -72,6 +72,7 @@ export const OverviewTab: React.FC<{ status: ServerStatusResponse | null; onRefr
         </div>
       </div>
 
+      <FirewallDriftStrip status={status} onNavigate={onNavigate} />
       <CertHealthStrip certs={status?.certs} onNavigate={onNavigate} />
       <TelemetryCockpit telemetry={telemetry} telemetryStreamLive={telemetryStreamLive} enablingTelemetry={isKeyBusy('telemetry')} switchingDomain={switchingDomain}
         onEnableTelemetry={() => void run('telemetry', () => api.enableTelemetry(), { errorMessage: '开启实时流量遥测失败', successMessage: (r) => r.message || '实时遥测已开启', onSuccess: (r) => setTelemetry(r.snapshot) })}

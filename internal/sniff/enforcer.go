@@ -58,7 +58,7 @@ func BuildNFTBlockBatchScript(ops []NFTBlockOp) (string, error) {
 	for _, op := range ops {
 		switch op.Action {
 		case NFTActionFlushAll:
-			b.WriteString("flush set inet security blocklist_ip4\nflush set inet security blocklist_ip6\nflush set inet security blocklist_ip4_forever\n")
+			b.WriteString("flush set inet security blocklist_ip4\nflush set inet security blocklist_ip6\nflush set inet security ssh_rate_v4\nflush set inet security ssh_rate_v6\n")
 		case NFTActionBlockIP, NFTActionUnblock:
 			addr, err := netip.ParseAddr(strings.TrimSpace(op.Target))
 			if err != nil {
@@ -75,14 +75,16 @@ func BuildNFTBlockBatchScript(ops []NFTBlockOp) (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("invalid CIDR target %q: %w", op.Target, err)
 			}
-			if pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()).Masked(); !pfx.Addr().Is4() {
-				continue
+			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()).Masked()
+			setName := "blocklist_ip4_forever"
+			if pfx.Addr().Is6() {
+				setName = "blocklist_ip6_forever"
 			}
 			verb := "add"
 			if op.Action == NFTActionUnblockCIDR {
 				verb = "delete"
 			}
-			fmt.Fprintf(&b, "%s element inet security blocklist_ip4_forever { %s }\n", verb, pfx.String())
+			fmt.Fprintf(&b, "%s element inet security %s { %s }\n", verb, setName, pfx.String())
 		default:
 			return "", fmt.Errorf("unsupported nft block action %q", op.Action)
 		}
@@ -190,27 +192,52 @@ func (t *Tracker) commitStateMutation(now time.Time, fn func()) {
 	t.mu.Unlock()
 	t.persistSnapshot(raw, seq, 25*time.Millisecond)
 }
+type BlockOptions struct {
+	Target            string
+	NodeScope         string
+	OperatorIP        string
+	ExtraProtectedIPs []string
+	TTL               time.Duration
+	Permanent         bool
+}
+
 func (t *Tracker) BlockTargetForNode(ctx context.Context, target, nodeScope, operatorIP string, extraProtectedIPs ...string) (string, int, error) {
-	ctx, nodeScope = cmp.Or(ctx, context.Background()), cmp.Or(strings.TrimSpace(nodeScope), "all")
-	protectedSet, rp := t.collectProtectedIPSet(operatorIP, extraProtectedIPs...)
-	spec, err := ValidateBlockTarget(target, protectedSet, true)
+	return t.BlockTargetWithOptions(ctx, BlockOptions{
+		Target:            target,
+		NodeScope:         nodeScope,
+		OperatorIP:        operatorIP,
+		ExtraProtectedIPs: extraProtectedIPs,
+		TTL:               7 * 24 * time.Hour,
+	})
+}
+
+func (t *Tracker) BlockTargetWithOptions(ctx context.Context, opts BlockOptions) (string, int, error) {
+	ctx, nodeScope := cmp.Or(ctx, context.Background()), cmp.Or(strings.TrimSpace(opts.NodeScope), "all")
+	protectedSet, rp := t.collectProtectedIPSet(opts.OperatorIP, opts.ExtraProtectedIPs...)
+	spec, err := ValidateBlockTarget(opts.Target, protectedSet, true)
 	if err != nil {
 		return "", 0, err
+	}
+	ttl := opts.TTL
+	if ttl <= 0 && !opts.Permanent {
+		ttl = 7 * 24 * time.Hour
 	}
 	applyLocal, remoteNodes, now := nodeScope == "all" || nodeScope == "local", selectScopeRemoteTargets(rp, nodeScope), time.Now()
 	t.commitStateMutation(now, func() { t.applyBlockStateLocked(spec, nodeScope, applyLocal, remoteNodes, now) })
 	appliedNodes := 0
 	var localNFTErr error
 	if applyLocal {
-		if spec.IsCIDR {
-			if spec.IsIPv4 {
-				localNFTErr = applyLocalNFTOp(4*time.Second, true, NFTBlockOp{Action: NFTActionBlockCIDR, Target: spec.Canonical, IsIPv4: true})
+		if spec.IsCIDR || opts.Permanent {
+			targetExpr := spec.Canonical
+			if !strings.Contains(targetExpr, "/") {
+				targetExpr += ternaryCIDRSuffix(spec.IsIPv4)
 			}
+			localNFTErr = applyLocalNFTOp(4*time.Second, true, NFTBlockOp{Action: NFTActionBlockCIDR, Target: targetExpr, IsIPv4: spec.IsIPv4})
 		} else {
 			if t.limiter != nil {
-				t.limiter.BanManual(spec.Canonical, 7*24*time.Hour)
+				t.limiter.BanManual(spec.Canonical, ttl)
 			}
-			localNFTErr = ApplyNFTBlockIP(spec.Canonical, spec.IsIPv4)
+			localNFTErr = applyLocalNFTOp(4*time.Second, true, NFTBlockOp{Action: NFTActionBlockIP, Target: spec.Canonical, IsIPv4: spec.IsIPv4, Timeout: ttl})
 		}
 		if localNFTErr == nil || os.Geteuid() != 0 {
 			appliedNodes++
@@ -219,7 +246,7 @@ func (t *Tracker) BlockTargetForNode(ctx context.Context, target, nodeScope, ope
 		}
 	}
 	if len(remoteNodes) > 0 && rp != nil && rp.Exec != nil {
-		if script := BuildRemoteNFTBlockScript(spec.Canonical, spec.IsCIDR, spec.IsIPv4); script != "" {
+		if script := BuildRemoteNFTBlockScriptWithTTL(spec.Canonical, spec.IsCIDR, spec.IsIPv4, ttl, opts.Permanent); script != "" {
 			appliedNodes += runRemoteNFTScripts(ctx, rp.Exec, remoteNodes, script, 5*time.Second)
 		}
 	}
@@ -227,6 +254,12 @@ func (t *Tracker) BlockTargetForNode(ctx context.Context, target, nodeScope, ope
 		return spec.Canonical, 0, fmt.Errorf("本机内核防火墙写入封禁规则失败: %w", localNFTErr)
 	}
 	return spec.Canonical, appliedNodes, nil
+}
+func ternaryCIDRSuffix(isIPv4 bool) string {
+	if isIPv4 {
+		return "/32"
+	}
+	return "/128"
 }
 func (t *Tracker) applyBlockStateLocked(spec BlockTargetSpec, nodeScope string, applyLocal bool, remoteNodes []RemoteTarget, now time.Time) {
 	targetIDs := make([]string, 0, 1+len(remoteNodes))
@@ -285,16 +318,22 @@ func markSubnetStatusInMap(nodeMap map[string]*sniffRecord, parsedNet *net.IPNet
 	}
 }
 func BuildRemoteNFTBlockScript(canonicalTarget string, isCIDR, isIPv4 bool) string {
-	if isCIDR {
+	return BuildRemoteNFTBlockScriptWithTTL(canonicalTarget, isCIDR, isIPv4, 7*24*time.Hour, false)
+}
+
+func BuildRemoteNFTBlockScriptWithTTL(canonicalTarget string, isCIDR, isIPv4 bool, ttl time.Duration, permanent bool) string {
+	if isCIDR || permanent {
+		setName := "blocklist_ip4_forever"
 		if !isIPv4 {
-			return ""
+			setName = "blocklist_ip6_forever"
 		}
-		return fmt.Sprintf("if command -v nft >/dev/null 2>&1; then\n%s\nnft add element inet security blocklist_ip4_forever '{ %s }' 2>/dev/null || nft get element inet security blocklist_ip4_forever '{ %s }' >/dev/null 2>&1\nfi\n",
-			remoteEnsureSecurityNFTBlock, canonicalTarget, canonicalTarget)
+		return fmt.Sprintf("if command -v nft >/dev/null 2>&1; then\n%s\nnft add element inet security %s '{ %s }' 2>/dev/null || nft get element inet security %s '{ %s }' >/dev/null 2>&1\nfi\n",
+			remoteEnsureSecurityNFTBlock, setName, canonicalTarget, setName, canonicalTarget)
 	}
+	sec := max(int64(60), int64(ttl.Seconds()))
 	setName := nftIPSetName(isIPv4)
-	return fmt.Sprintf("if command -v nft >/dev/null 2>&1; then\n%s\nnft delete element inet security %s '{ %s }' 2>/dev/null || true\nnft add element inet security %s '{ %s timeout 7d }'\nfi\n",
-		remoteEnsureSecurityNFTBlock, setName, canonicalTarget, setName, canonicalTarget)
+	return fmt.Sprintf("if command -v nft >/dev/null 2>&1; then\n%s\nnft delete element inet security %s '{ %s }' 2>/dev/null || true\nnft add element inet security %s '{ %s timeout %ds }'\nfi\n",
+		remoteEnsureSecurityNFTBlock, setName, canonicalTarget, setName, canonicalTarget, sec)
 }
 func ensureLocalSecurityNFTTable(ctx context.Context) error {
 	if exec.CommandContext(ctx, "nft", "list", "table", "inet", "security").Run() == nil {
@@ -306,10 +345,15 @@ func ensureLocalSecurityNFTTable(ctx context.Context) error {
 			break
 		}
 	}
-	if _, err := os.Stat(constant.SingBoxNftablesFile); err == nil &&
-		exec.CommandContext(ctx, "nft", "-c", "-f", constant.SingBoxNftablesFile).Run() == nil &&
-		exec.CommandContext(ctx, "nft", "-f", constant.SingBoxNftablesFile).Run() == nil {
-		return nil
+	for _, nftPath := range []string{constant.FirewallNftablesFile, constant.SingBoxNftablesFile} {
+		if strings.TrimSpace(nftPath) == "" {
+			continue
+		}
+		if _, err := os.Stat(nftPath); err == nil &&
+			exec.CommandContext(ctx, "nft", "-c", "-f", nftPath).Run() == nil &&
+			exec.CommandContext(ctx, "nft", "-f", nftPath).Run() == nil {
+			return nil
+		}
 	}
 	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(firewall.BuildMinimalBlocklistNFT())
@@ -372,14 +416,13 @@ func (t *Tracker) UnblockTargetForNode(ctx context.Context, target, nodeScope st
 	if applyLocal {
 		appliedNodes++
 		if spec.IsCIDR {
-			if spec.IsIPv4 {
-				_ = applyLocalNFTOp(2*time.Second, false, NFTBlockOp{Action: NFTActionUnblockCIDR, Target: spec.Canonical, IsIPv4: true})
-			}
+			_ = applyLocalNFTOp(2*time.Second, false, NFTBlockOp{Action: NFTActionUnblockCIDR, Target: spec.Canonical, IsIPv4: spec.IsIPv4})
 		} else {
 			if t.limiter != nil {
 				t.limiter.Unban(spec.Canonical)
 			}
 			_ = applyLocalNFTOp(2*time.Second, false, NFTBlockOp{Action: NFTActionUnblock, Target: spec.Canonical, IsIPv4: spec.IsIPv4})
+			_ = firewall.RemoveBanLive(spec.Canonical, "")
 			if _, err := exec.LookPath("fail2ban-client"); err == nil {
 				fCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = exec.CommandContext(fCtx, "fail2ban-client", "unban", spec.Canonical).Run()
@@ -458,14 +501,19 @@ func runRemoteNFTScripts(ctx context.Context, execFn RemoteExecFunc, remoteNodes
 }
 func BuildRemoteNFTUnblockScript(canonicalTarget string, isCIDR, isIPv4 bool) string {
 	if isCIDR {
+		setName := "blocklist_ip4_forever"
 		if !isIPv4 {
-			return ""
+			setName = "blocklist_ip6_forever"
 		}
-		return fmt.Sprintf("if command -v nft >/dev/null 2>&1; then nft delete element inet security blocklist_ip4_forever '{ %s }' 2>/dev/null || true; fi\n", canonicalTarget)
+		return fmt.Sprintf("if command -v nft >/dev/null 2>&1; then nft delete element inet security %s '{ %s }' 2>/dev/null || true; fi\n", setName, canonicalTarget)
 	}
-	return fmt.Sprintf("if command -v nft >/dev/null 2>&1; then nft delete element inet security %s '{ %s }' 2>/dev/null || true; fi\nif command -v fail2ban-client >/dev/null 2>&1; then fail2ban-client unban %s >/dev/null 2>&1 || true; fi\n",
-		nftIPSetName(isIPv4), canonicalTarget, canonicalTarget)
+	rateSet := "ssh_rate_v4"
+	if !isIPv4 {
+		rateSet = "ssh_rate_v6"
+	}
+	return fmt.Sprintf("if command -v nft >/dev/null 2>&1; then nft delete element inet security %s '{ %s }' 2>/dev/null || true; nft delete element inet security %s '{ %s }' 2>/dev/null || true; fi\nif command -v fail2ban-client >/dev/null 2>&1; then fail2ban-client unban %s >/dev/null 2>&1 || true; fi\n",
+		nftIPSetName(isIPv4), canonicalTarget, rateSet, canonicalTarget, canonicalTarget)
 }
 func BuildRemoteNFTFlushScript() string {
-	return "if command -v nft >/dev/null 2>&1; then nft flush set inet security blocklist_ip4 2>/dev/null || true; nft flush set inet security blocklist_ip6 2>/dev/null || true; nft flush set inet security blocklist_ip4_forever 2>/dev/null || true; fi\n"
+	return "if command -v nft >/dev/null 2>&1; then nft flush set inet security blocklist_ip4 2>/dev/null || true; nft flush set inet security blocklist_ip6 2>/dev/null || true; nft flush set inet security ssh_rate_v4 2>/dev/null || true; nft flush set inet security ssh_rate_v6 2>/dev/null || true; fi\n"
 }

@@ -1,3 +1,4 @@
+import { connectionsApi } from './connections';
 import { derpApi } from './derp';
 import { fleetApi } from './fleet';
 import { ApiError, getBasePath, serverHttp, setOnUnauthorized } from './http';
@@ -19,6 +20,7 @@ export {
   fleetApi,
   securityApi,
   derpApi,
+  connectionsApi,
 };
 
 export const api = {
@@ -29,4 +31,5 @@ export const api = {
   ...fleetApi,
   ...securityApi,
   ...derpApi,
+  ...connectionsApi,
 };

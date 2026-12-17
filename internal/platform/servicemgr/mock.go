@@ -2,19 +2,26 @@ package servicemgr
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"sync"
+	"time"
 )
 
 type MockManager struct {
 	mu      sync.Mutex
 	active  map[string]bool
 	enabled map[string]bool
+	props   map[string]map[string]string
 	calls   []string
 }
 
 func NewMock() *MockManager {
-	return &MockManager{active: make(map[string]bool), enabled: make(map[string]bool)}
+	return &MockManager{
+		active:  make(map[string]bool),
+		enabled: make(map[string]bool),
+		props:   make(map[string]map[string]string),
+	}
 }
 
 func (m *MockManager) recordOp(op, name string, setActive, setEnabled *bool) error {
@@ -42,6 +49,15 @@ func (m *MockManager) SetEnabled(name string, v bool) {
 		m.enabled = make(map[string]bool)
 	}
 	m.enabled[name] = v
+	m.mu.Unlock()
+}
+
+func (m *MockManager) SetProperties(name string, props map[string]string) {
+	m.mu.Lock()
+	if m.props == nil {
+		m.props = make(map[string]map[string]string)
+	}
+	m.props[name] = maps.Clone(props)
 	m.mu.Unlock()
 }
 
@@ -106,4 +122,26 @@ func (m *MockManager) InstallUnit(_ context.Context, spec UnitSpec) error {
 }
 func (m *MockManager) RemoveUnit(_ context.Context, spec UnitSpec) error {
 	return m.recordOp("remove-unit", spec.Name, &mockFalse, &mockFalse)
+}
+
+func (m *MockManager) ResetFailed(_ context.Context, name string) error {
+	return m.recordOp("reset-failed", name, nil, nil)
+}
+
+func (m *MockManager) ShowProperties(_ context.Context, _ time.Duration, name string, props ...string) (map[string]string, error) {
+	if err := ValidateUnitName(name); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	stored := m.props[name]
+	out := make(map[string]string, len(props))
+	for _, p := range props {
+		if stored != nil {
+			if v, ok := stored[p]; ok {
+				out[p] = v
+			}
+		}
+	}
+	return out, nil
 }

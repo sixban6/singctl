@@ -475,14 +475,39 @@ func (sbs *SingBoxServer) renderSingboxConfig() error {
 	}
 	return fsx.WriteAtomic0600(constant.SingBoxConfigFile, []byte(content))
 }
+func CleanupSingboxArtifacts(dir string) error {
+	cleanDir := strings.TrimSpace(dir)
+	if cleanDir == "" {
+		return nil
+	}
+	owned := []string{
+		"config.json",
+		"cache.db",
+		"singbox.nft",
+		"sing-box.profile",
+		".config.json.singctl-base",
+		".telemetry_secret",
+		"rule_sets",
+	}
+	for _, name := range owned {
+		p := filepath.Join(cleanDir, name)
+		if err := os.RemoveAll(p); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove %s: %w", p, err)
+		}
+	}
+	// 仅在目录已空时删除目录，绝不连带误删兄弟防火墙文件（如 legacy sec_block.nft）。
+	_ = os.Remove(cleanDir)
+	return nil
+}
+
 func UninstallSingbox() error {
 	logger.Info("Uninstalling sing-box server...")
 	_ = serviceMgr().RemoveUnit(context.Background(), servicemgrUnitSpec("sing-box", constant.SingBoxSystemdService))
 	if err := os.Remove(constant.SingBoxInstallDir); err != nil && !os.IsNotExist(err) {
 		logger.Warn("Failed to remove sing-box executable: %v", err)
 	}
-	if err := os.RemoveAll(constant.SingBoxConfigDir); err != nil {
-		logger.Warn("Failed to remove sing-box config directory: %v", err)
+	if err := CleanupSingboxArtifacts(constant.SingBoxConfigDir); err != nil {
+		logger.Warn("Failed to remove sing-box config artifacts: %v", err)
 	}
 	logger.Success("Sing-box uninstallation completed.")
 	return nil

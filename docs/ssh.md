@@ -170,8 +170,10 @@ singctl ssh config clean
 [步骤 5: 最终收紧] <──── [关卡 2: 验证 2222 端口免密] <──── [步骤 3 & 4: 放行防火墙/SELinux, 开启双端口 22+2222]
   - 移出 22 端口监听             │ (探测失败触发熔断)
   - 彻底关闭密码认证             ▼
-  - 回写 ~/.ssh/config      【安全熔断回滚】
-                         - 恢复仅监听 22 端口并保留密码登录
+  - 同步防火墙与 Fail2ban  【安全熔断回滚】
+  - 回写 ~/.ssh/config     - 从 0700 目录快照恢复 sshd_config + sshd_config.d
                          - 告警提示: 2222 端口不通 (检查外部安全组)
                          - 保障通道完好, 绝不失联
 ```
+
+> **别名/隧道防失联增强（v2）**：对 `ssh-init.yaml` 中的 `alias`（含 `ProxyCommand wstunnel` 穿透隧道）主机，写盘前先执行 `0700` 目录快照备份与 `sshd -T` 生效端口强校验，并在远端预置定时自动回滚保险丝；只有在客户端真实完成目标端口握手提交解锁后，才拆除回滚保险丝并同步更新本地 `singctl.yaml`、`/etc/singctl/sec_block.nft`、`fail2ban sshd` 监狱与 `wstunnel`。

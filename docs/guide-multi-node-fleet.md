@@ -206,7 +206,8 @@ nodes:
 | **毫秒级零 SSH 日志探活与证书检测** | `singctl fl probe` | 仅对子节点 `:443` 发起轻量 TLS + HEAD 握手，更新在线状态、延迟与证书剩余天数，远端 `sshd` 零日志 |
 | **并发给所有子节点做深度体检** | `singctl fl doc`（加 `-v` 看完整报告） | 无影响（并发检查证书、BBR、流媒体解锁） |
 | **全网一键换密码/换密钥救灾** | `singctl fl reset`（或单台 `singctl fl reset jp`） | 主控自动收回新链接更新订阅池；家里软路由看门狗检测到节点指纹变更后**自动预校验并无感热重载** |
-| **发新版本后全网一键升级** | `singctl fl up` | 所有子节点并发升级重启服务，主控同步最新版本号 |
+| **全网对齐防火墙模板与 Fail2ban** | `singctl fl fw-sync` | 先试运行并校准首台节点，确认幂等且 `sshd` 端口与 `/etc/singctl/sec_block.nft` 哈希一致后并发同步其余节点 |
+| **发新版本后全网一键升级** | `singctl fl up` | 所有子节点并发升级重启服务，并自动同步防火墙规则与最新版本 |
 | **全网三层安全漏洞自愈** | `singctl fl heal`（加 `--enable-timer` 开启每日凌晨 04:00 守护） | 并发无感热修复组件与系统安全补丁；若需加载新内核，严格按**单台串行滚动重启 + 异常熔断**执行，全网不断流 |
 | **某台 VPS 到期不续费下线** | `singctl fl rm jp`（保留 DNS 加 `--keep-dns`） | 自动从 `fleet.yaml` 除名、从总订阅池删除 `fleet_jp`，并自动清理自动创建的 Cloudflare DNS 记录 |
 | **看主控自己本机的状态/换密码** | `singctl sr doc` / `singctl sr top` / `singctl sr reset sb && singctl sr sync` | `fl` 管名下子节点，`sr` 管主控本机，职责分明 |

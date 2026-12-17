@@ -437,7 +437,7 @@ func ClassifyAuditCategory(action string) string {
 	switch {
 	case containsAny(action, "登录", "密码", "凭证", "路径"):
 		return "login"
-	case containsAny(action, "拉黑", "封禁", "解封", "自愈", "抗探测", "备份", "灾备", "快照", "恢复"):
+	case containsAny(action, "拉黑", "封禁", "解封", "自愈", "抗探测", "备份", "灾备", "快照", "恢复", "断开", "踢断", "白名单", "防火墙"):
 		return "security"
 	case containsAny(action, "舰队", "子节点"):
 		return "fleet"

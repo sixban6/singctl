@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"singctl/internal/common/fsx"
 	"singctl/internal/config"
+	"singctl/internal/firewall"
 	"singctl/internal/logger"
 	"singctl/internal/platform/servicemgr"
 	"strconv"
@@ -41,7 +42,17 @@ func restartUnit(unit string, daemonReload, enable bool) error {
 	}
 	return mgr.Restart(ctx, unit)
 }
+type CommonDeployDeps struct {
+	RunScript         func(scriptName string, env []string) error
+	ReconcileFirewall func(ctx context.Context, cfg *config.Config) error
+	SyncFail2ban      func(ctx context.Context, cfg *config.Config) error
+}
+
 func DeployCommonWithOutput(cfg *config.Config, out io.Writer) error {
+	return DeployCommonWithDeps(cfg, out, CommonDeployDeps{})
+}
+
+func DeployCommonWithDeps(cfg *config.Config, out io.Writer, deps CommonDeployDeps) error {
 	logger.Info("Running common deployment script (Firewall, Sysctl BBR, SSH hardening)...")
 	var env []string
 	if cfg != nil {
@@ -58,8 +69,33 @@ func DeployCommonWithOutput(cfg *config.Config, out io.Writer) error {
 			env = append(env, fmt.Sprintf("VLESS_PORT=%d", p))
 		}
 	}
-	if err := runEmbeddedScriptWithIO("deploy_common.sh", env, out); err != nil {
+	runFn := deps.RunScript
+	if runFn == nil {
+		runFn = func(name string, e []string) error {
+			return runEmbeddedScriptWithIO(name, e, out)
+		}
+	}
+	if err := runFn("deploy_common.sh", env); err != nil {
 		return err
+	}
+	ctx := context.Background()
+	if deps.ReconcileFirewall != nil {
+		if err := deps.ReconcileFirewall(ctx, cfg); err != nil {
+			logger.Warn("Post-deploy firewall reconcile warning: %v", err)
+		}
+	} else {
+		if _, err := firewall.Reconcile(ctx, firewall.ReconcileOptions{OnlyIfManaged: true, PersistWhitelist: true}); err != nil {
+			logger.Warn("Post-deploy firewall reconcile warning: %v", err)
+		}
+	}
+	if deps.SyncFail2ban != nil {
+		if err := deps.SyncFail2ban(ctx, cfg); err != nil {
+			logger.Warn("Post-deploy fail2ban sync warning: %v", err)
+		}
+	} else {
+		if _, err := firewall.SyncFail2banIfNeeded(ctx, cfg); err != nil {
+			logger.Warn("Post-deploy fail2ban sync warning: %v", err)
+		}
 	}
 	logger.Success("Common deployment script finished.")
 	return nil

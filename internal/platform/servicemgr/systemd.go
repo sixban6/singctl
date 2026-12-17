@@ -76,6 +76,9 @@ func (m *SystemdManager) Enable(ctx context.Context, name string) error {
 func (m *SystemdManager) Disable(ctx context.Context, name string) error {
 	return m.runAction(ctx, "disable", name)
 }
+func (m *SystemdManager) ResetFailed(ctx context.Context, name string) error {
+	return m.runAction(ctx, "reset-failed", name)
+}
 
 func (m *SystemdManager) DaemonReload(ctx context.Context) error {
 	if out, err := m.runner.CombinedOutput(ctx, defaultActionTimeout, "systemctl", "daemon-reload"); err != nil {

@@ -58,6 +58,14 @@ mkdir -p /etc/singctl
 printf '%s' '{{.CfgB64}}' | base64 -d > /etc/singctl/singctl.yaml
 chmod 600 /etc/singctl/singctl.yaml
 {{.InstallEnvPrefix}}singctl sr install >/dev/null 2>&1
+MASTER_IP=$(printf '%s' "${SSH_CLIENT:-}" | awk '{print $1}')
+if command -v nft >/dev/null 2>&1; then
+  if [ -n "$MASTER_IP" ]; then
+    singctl fw reconcile --persist-caller-ip --whitelist-add "$MASTER_IP" >/dev/null 2>&1 || singctl fw enable >/dev/null 2>&1 || true
+  else
+    singctl fw enable >/dev/null 2>&1 || true
+  fi
+fi
 if command -v systemctl >/dev/null 2>&1; then
   for _i in $(seq 1 30); do
     if systemctl is-active --quiet caddy && systemctl is-active --quiet sing-box; then

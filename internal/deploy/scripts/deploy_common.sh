@@ -55,33 +55,72 @@ configure_firewall_nftables() {
         systemctl start nftables || true
     fi
 
-    nft add table inet filter 2>/dev/null || true
-    nft add chain inet filter input '{ type filter hook input priority 0; policy accept; }' 2>/dev/null || true
-
-    # Allow established and loopback
-    nft add rule inet filter input ct state related,established accept 2>/dev/null || true
-    nft add rule inet filter input iifname "lo" accept 2>/dev/null || true
-
-    # Keep port 22 open and allow target SSH port
-    nft add rule inet filter input tcp dport 22 accept 2>/dev/null || true
+    local extra_ports_v4_tcp="" extra_ports_v4_udp=""
     if [ "${SSH_PORT}" != "22" ] && [ "${SKIP_SSH_PORT_CHANGE}" != "true" ]; then
-        nft add rule inet filter input tcp dport "${SSH_PORT}" accept 2>/dev/null || true
+        extra_ports_v4_tcp="${SSH_PORT}"
     fi
 
-    for port in 80 443; do
-        nft add rule inet filter input tcp dport "${port}" accept 2>/dev/null || true
-        nft add rule inet filter input udp dport "${port}" accept 2>/dev/null || true
-    done
+    if nft list table inet filter 2>/dev/null | grep -q 'policy drop'; then
+        nft list chain inet filter input 2>/dev/null | grep -Fq 'ct state' || nft add rule inet filter input ct state related,established accept 2>/dev/null || true
+        nft list chain inet filter input 2>/dev/null | grep -Fq 'iifname "lo"' || nft add rule inet filter input iifname "lo" accept 2>/dev/null || true
+        nft list chain inet filter input 2>/dev/null | grep -Fq 'tcp dport 22 ' || nft add rule inet filter input tcp dport 22 accept 2>/dev/null || true
+        if [ -n "${extra_ports_v4_tcp}" ]; then
+            nft list chain inet filter input 2>/dev/null | grep -Fq "tcp dport ${extra_ports_v4_tcp} " || nft add rule inet filter input tcp dport "${extra_ports_v4_tcp}" accept 2>/dev/null || true
+        fi
+        for port in 80 443; do
+            nft list chain inet filter input 2>/dev/null | grep -Fq "tcp dport ${port} " || nft add rule inet filter input tcp dport "${port}" accept 2>/dev/null || true
+            nft list chain inet filter input 2>/dev/null | grep -Fq "udp dport ${port} " || nft add rule inet filter input udp dport "${port}" accept 2>/dev/null || true
+        done
+        if [ "${VLESS_PORT}" != "443" ] && [ "${VLESS_PORT}" != "80" ]; then
+            nft list chain inet filter input 2>/dev/null | grep -Fq "tcp dport ${VLESS_PORT} " || nft add rule inet filter input tcp dport "${VLESS_PORT}" accept 2>/dev/null || true
+        fi
+        if [ "${HY2_PORT}" != "443" ] && [ "${HY2_PORT}" != "80" ]; then
+            nft list chain inet filter input 2>/dev/null | grep -Fq "udp dport ${HY2_PORT} " || nft add rule inet filter input udp dport "${HY2_PORT}" accept 2>/dev/null || true
+        fi
+        return 0
+    fi
+
+    # 使用独立幂等片段替代全表覆盖 /etc/nftables.conf，绝不破坏 inet security / inet f2b-table。
+    mkdir -p /etc/nftables.d
+    local tmp_nft
+    tmp_nft="$(mktemp)"
+    cat > "${tmp_nft}" <<EOF
+add table inet singctl_ports
+flush table inet singctl_ports
+table inet singctl_ports {
+    chain input {
+        type filter hook input priority 0; policy accept;
+        ct state related,established accept
+        iifname "lo" accept
+        tcp dport 22 accept
+EOF
+    if [ -n "${extra_ports_v4_tcp}" ]; then
+        printf '        tcp dport %s accept\n' "${extra_ports_v4_tcp}" >> "${tmp_nft}"
+    fi
+    cat >> "${tmp_nft}" <<EOF
+        tcp dport { 80, 443 } accept
+        udp dport { 80, 443 } accept
+EOF
     if [ "${VLESS_PORT}" != "443" ] && [ "${VLESS_PORT}" != "80" ]; then
-        nft add rule inet filter input tcp dport "${VLESS_PORT}" accept 2>/dev/null || true
+        printf '        tcp dport %s accept\n' "${VLESS_PORT}" >> "${tmp_nft}"
     fi
     if [ "${HY2_PORT}" != "443" ] && [ "${HY2_PORT}" != "80" ]; then
-        nft add rule inet filter input udp dport "${HY2_PORT}" accept 2>/dev/null || true
+        printf '        udp dport %s accept\n' "${HY2_PORT}" >> "${tmp_nft}"
     fi
-
-    # Persist ruleset if /etc/nftables.conf is present
-    if [ -f /etc/nftables.conf ]; then
-        nft list ruleset > /etc/nftables.conf 2>/dev/null || true
+    cat >> "${tmp_nft}" <<'EOF'
+    }
+}
+EOF
+    if nft -c -f "${tmp_nft}"; then
+        mv "${tmp_nft}" /etc/nftables.d/10-singctl-ports.nft
+        chmod 644 /etc/nftables.d/10-singctl-ports.nft
+        nft -f /etc/nftables.d/10-singctl-ports.nft
+        if [ -f /etc/nftables.conf ] && ! grep -Fq 'include "/etc/nftables.d/*.nft"' /etc/nftables.conf; then
+            printf '\ninclude "/etc/nftables.d/*.nft"\n' >> /etc/nftables.conf
+        fi
+    else
+        rm -f "${tmp_nft}"
+        echo "WARN: nft syntax check failed for 10-singctl-ports.nft, skipped apply"
     fi
 }
 
@@ -329,6 +368,83 @@ configure_ssh_openwrt() {
     /etc/init.d/dropbear restart
 }
 
+snapshot_sshd_config() {
+    local snap
+    snap="$(mktemp -d /tmp/singctl-sshd-bak.XXXXXX)"
+    chmod 700 "${snap}"
+    [ -f /etc/ssh/sshd_config ] && cp -a /etc/ssh/sshd_config "${snap}/sshd_config" || true
+    [ -d /etc/ssh/sshd_config.d ] && cp -a /etc/ssh/sshd_config.d "${snap}/sshd_config.d" || true
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet ssh.socket 2>/dev/null; then
+        : > "${snap}/ssh_socket_was_active"
+    fi
+    printf '%s' "${snap}"
+}
+
+restore_sshd_snapshot() {
+    local snap="$1"
+    [ -n "${snap}" ] && [ -d "${snap}" ] || return 0
+    if [ -f "${snap}/sshd_config" ]; then
+        cp -a "${snap}/sshd_config" /etc/ssh/sshd_config
+    fi
+    if [ -d "${snap}/sshd_config.d" ]; then
+        rm -rf /etc/ssh/sshd_config.d
+        cp -a "${snap}/sshd_config.d" /etc/ssh/sshd_config.d
+    fi
+    if [ -f "${snap}/ssh_socket_was_active" ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl enable --now ssh.socket 2>/dev/null || true
+    fi
+    rm -rf "${snap}"
+}
+
+prepare_sshd_include_and_neutralize() {
+    mkdir -p /etc/ssh/sshd_config.d
+    rm -f /etc/ssh/sshd_config.d/99-singctl-hardening.conf
+    rm -f /etc/ssh/sshd_config.d/99-ctrl.conf
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now ssh.socket 2>/dev/null || true
+    fi
+    if [ -f /etc/ssh/sshd_config ] && ! grep -Eiq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
+        local tmp_cfg
+        tmp_cfg="$(mktemp)"
+        {
+            printf 'Include /etc/ssh/sshd_config.d/*.conf\n'
+            cat /etc/ssh/sshd_config
+        } > "${tmp_cfg}"
+        mv "${tmp_cfg}" /etc/ssh/sshd_config
+        chmod 644 /etc/ssh/sshd_config
+    fi
+    local conf
+    for conf in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+        [ -f "${conf}" ] || continue
+        [ "${conf}" = "/etc/ssh/sshd_config.d/00-singctl-hardening.conf" ] && continue
+        if sed --version >/dev/null 2>&1; then
+            sed -i -E 's/^[[:space:]]*Port[[:space:]=]+[0-9]+/# &/I; s/^[[:space:]]*PermitRootLogin[[:space:]=]+yes/# &/I; s/^[[:space:]]*X11Forwarding[[:space:]=]+yes/# &/I; s/^[[:space:]]*PasswordAuthentication[[:space:]=]+yes/# &/I; s/^[[:space:]]*KbdInteractiveAuthentication[[:space:]=]+yes/# &/I; s/^[[:space:]]*ChallengeResponseAuthentication[[:space:]=]+yes/# &/I' "${conf}"
+        else
+            sed -i -E 's/^[[:space:]]*Port[[:space:]=]+[0-9]+/# &/g; s/^[[:space:]]*PermitRootLogin[[:space:]=]+yes/# &/g; s/^[[:space:]]*X11Forwarding[[:space:]=]+yes/# &/g; s/^[[:space:]]*PasswordAuthentication[[:space:]=]+yes/# &/g; s/^[[:space:]]*KbdInteractiveAuthentication[[:space:]=]+yes/# &/g; s/^[[:space:]]*ChallengeResponseAuthentication[[:space:]=]+yes/# &/g' "${conf}"
+        fi
+    done
+}
+
+verify_sshd_effective_or_restore() {
+    local sshd_bin="$1"
+    local snap="$2"
+    local want_port="$3"
+    if ! "${sshd_bin}" -t; then
+        echo "ERROR: sshd -t syntax check failed, restoring snapshot..." >&2
+        restore_sshd_snapshot "${snap}"
+        return 1
+    fi
+    local eff
+    eff="$("${sshd_bin}" -T 2>/dev/null || true)"
+    if ! printf '%s\n' "${eff}" | grep -Eq "^port[[:space:]]+${want_port}$" || ! printf '%s\n' "${eff}" | grep -Eq '^pubkeyauthentication[[:space:]]+yes$'; then
+        echo "ERROR: sshd -T missing expected port ${want_port} or pubkeyauthentication yes, restoring snapshot..." >&2
+        restore_sshd_snapshot "${snap}"
+        return 1
+    fi
+    rm -rf "${snap}"
+    return 0
+}
+
 configure_ssh_debian_like() {
     echo "Configuring SSH for Debian/Ubuntu (OpenSSH)..."
 
@@ -337,28 +453,13 @@ configure_ssh_debian_like() {
         return 1
     fi
 
-    mkdir -p /etc/ssh/sshd_config.d
-    rm -f /etc/ssh/sshd_config.d/99-singctl-hardening.conf
-    rm -f /etc/ssh/sshd_config.d/99-ctrl.conf
+    local snap
+    snap="$(snapshot_sshd_config)"
+    prepare_sshd_include_and_neutralize
 
-    if ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
-        echo "Include /etc/ssh/sshd_config.d/*.conf" >> /etc/ssh/sshd_config
-    fi
-
-    # Make sure old active Port and Password directives do not override hardening.
-    local conf
-    for conf in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
-        [ -f "${conf}" ] || continue
-        [ "${conf}" = "/etc/ssh/sshd_config.d/00-singctl-hardening.conf" ] && continue
-        sed -i -E 's/^[[:space:]]*Port[[:space:]]+[0-9]+/# &/g' "${conf}"
-        sed -i -E 's/^[[:space:]]*PermitRootLogin[[:space:]]+yes/# &/g' "${conf}"
-        sed -i -E 's/^[[:space:]]*X11Forwarding[[:space:]]+yes/# &/g' "${conf}"
-        sed -i -E 's/^[[:space:]]*PasswordAuthentication[[:space:]]+yes/# &/g' "${conf}"
-        sed -i -E 's/^[[:space:]]*KbdInteractiveAuthentication[[:space:]]+yes/# &/g' "${conf}"
-        sed -i -E 's/^[[:space:]]*ChallengeResponseAuthentication[[:space:]]+yes/# &/g' "${conf}"
-    done
-
+    local want_port="${SSH_PORT}"
     if [ "${SKIP_SSH_PORT_CHANGE}" = "true" ] || [ "${SSH_PORT}" = "22" ]; then
+        want_port="22"
         echo "Keeping standard SSH Port 22..."
         cat > /etc/ssh/sshd_config.d/00-singctl-hardening.conf <<EOF
 Port 22
@@ -411,7 +512,7 @@ EOF
         sshd_bin="/usr/sbin/sshd"
     fi
 
-    "${sshd_bin}" -t
+    verify_sshd_effective_or_restore "${sshd_bin}" "${snap}" "${want_port}"
 
     if command -v systemctl >/dev/null 2>&1; then
         systemctl restart ssh || systemctl restart sshd
@@ -428,27 +529,13 @@ configure_ssh_rhel() {
         return 1
     fi
 
-    mkdir -p /etc/ssh/sshd_config.d
-    rm -f /etc/ssh/sshd_config.d/99-singctl-hardening.conf
-    rm -f /etc/ssh/sshd_config.d/99-ctrl.conf
+    local snap
+    snap="$(snapshot_sshd_config)"
+    prepare_sshd_include_and_neutralize
 
-    if ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
-        echo "Include /etc/ssh/sshd_config.d/*.conf" >> /etc/ssh/sshd_config
-    fi
-
-    local conf
-    for conf in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
-        [ -f "${conf}" ] || continue
-        [ "${conf}" = "/etc/ssh/sshd_config.d/00-singctl-hardening.conf" ] && continue
-        sed -i -E 's/^[[:space:]]*Port[[:space:]]+[0-9]+/# &/g' "${conf}"
-        sed -i -E 's/^[[:space:]]*PermitRootLogin[[:space:]]+yes/# &/g' "${conf}"
-        sed -i -E 's/^[[:space:]]*X11Forwarding[[:space:]]+yes/# &/g' "${conf}"
-        sed -i -E 's/^[[:space:]]*PasswordAuthentication[[:space:]]+yes/# &/g' "${conf}"
-        sed -i -E 's/^[[:space:]]*KbdInteractiveAuthentication[[:space:]]+yes/# &/g' "${conf}"
-        sed -i -E 's/^[[:space:]]*ChallengeResponseAuthentication[[:space:]]+yes/# &/g' "${conf}"
-    done
-
+    local want_port="${SSH_PORT}"
     if [ "${SKIP_SSH_PORT_CHANGE}" = "true" ] || [ "${SSH_PORT}" = "22" ]; then
+        want_port="22"
         echo "Keeping standard SSH Port 22..."
         cat > /etc/ssh/sshd_config.d/00-singctl-hardening.conf <<EOF
 Port 22
@@ -517,7 +604,7 @@ EOF
         sshd_bin="/usr/sbin/sshd"
     fi
 
-    "${sshd_bin}" -t
+    verify_sshd_effective_or_restore "${sshd_bin}" "${snap}" "${want_port}"
 
     if command -v systemctl >/dev/null 2>&1; then
         systemctl restart sshd 2>/dev/null || systemctl restart ssh
@@ -563,6 +650,40 @@ verify_ssh_settings() {
     esac
 }
 
+install_fail2ban() {
+    local os_name="$1"
+    case "${os_name}" in
+        debian|ubuntu)
+            if ! command -v fail2ban-client >/dev/null 2>&1; then
+                echo "Installing fail2ban (server security baseline)..."
+                DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fail2ban || echo "WARN: fail2ban install failed, nftables rate-limit still protects SSH."
+            fi
+            if [ ! -f /var/log/auth.log ] && command -v dpkg >/dev/null 2>&1 && ! dpkg -s python3-systemd >/dev/null 2>&1; then
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-systemd >/dev/null 2>&1 || true
+            fi
+            if command -v systemctl >/dev/null 2>&1 && command -v fail2ban-client >/dev/null 2>&1; then
+                systemctl enable fail2ban >/dev/null 2>&1 || true
+            fi
+            ;;
+        rhel)
+            if ! command -v fail2ban-client >/dev/null 2>&1; then
+                echo "Installing fail2ban (server security baseline)..."
+                if command -v dnf >/dev/null 2>&1; then
+                    dnf install -y -q fail2ban || true
+                elif command -v yum >/dev/null 2>&1; then
+                    yum install -y -q fail2ban || true
+                fi
+            fi
+            if command -v systemctl >/dev/null 2>&1 && command -v fail2ban-client >/dev/null 2>&1; then
+                systemctl enable fail2ban >/dev/null 2>&1 || true
+            fi
+            ;;
+        *)
+            ;;
+    esac
+}
+
 OS_NAME="$(detect_os)"
 echo "Detected OS: ${OS_NAME}"
 
@@ -571,5 +692,6 @@ configure_sysctl "${OS_NAME}"
 echo "Hardening SSH access..."
 harden_ssh_access "${OS_NAME}"
 verify_ssh_settings "${OS_NAME}"
+install_fail2ban "${OS_NAME}"
 
 echo "Common deployment completed successfully."

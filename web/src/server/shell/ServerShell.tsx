@@ -1,7 +1,7 @@
 import React, { useRef, useState } from 'react';
 import {
   Activity, AlertCircle, ArrowRight, Check, Globe, LayoutDashboard, Link2,
-  Lock, LogOut, MoreHorizontal, Network, Radar, Server, Shield, ShieldCheck, Split, Terminal, User, X,
+  Lock, LogOut, MoreHorizontal, Network, Radar, Radio, Server, Shield, ShieldCheck, Split, Terminal, User, X,
 } from 'lucide-react';
 import { api } from '../api';
 import { SERVER_TAB_KEYS, ServerStatusResponse, TabKey } from '../types';
@@ -101,6 +101,7 @@ export const LoginModal: React.FC<{ isOpen: boolean; onSuccess: (username: strin
 
 const TABS: { key: TabKey; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }>; desc: string }[] = [
   { key: 'overview', label: '总览与监控', shortLabel: '总览', icon: LayoutDashboard, desc: '实时流量遥测、健康评分与解锁看板' },
+  { key: 'connections', label: '连接与封禁管控', shortLabel: '连接', icon: Radio, desc: '代理隧道、宿主机外网会话实时透视与一键踢断封禁' },
   { key: 'services', label: '核心服务管控', shortLabel: '服务', icon: Server, desc: '四核守护进程生命周期与配置在线编辑' },
   { key: 'warp', label: 'WARP 智能分流', shortLabel: 'WARP 分流', icon: Split, desc: 'MissAV / AI / 流媒体秒切 WARP 与实时连接调度' },
   { key: 'subscriptions', label: '节点与订阅分发', shortLabel: '订阅', icon: Link2, desc: '全平台订阅链接、防盗刷审计与二维码' },

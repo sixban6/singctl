@@ -6,3 +6,4 @@ export * from './types/fleet';
 export * from './types/security';
 export * from './types/warp';
 export * from './types/derp';
+export * from './types/connections';

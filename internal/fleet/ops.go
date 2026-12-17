@@ -217,8 +217,18 @@ if [ -n "$MASTER_IP" ]; then
   if command -v nft >/dev/null 2>&1 && nft list table inet security >/dev/null 2>&1; then
     nft delete element inet security protected_ports { 1080 } >/dev/null 2>&1 || true
     [ -n "$LOCAL_SSH_PORT" ] && nft delete element inet security protected_ports { "$LOCAL_SSH_PORT" } >/dev/null 2>&1 || true
-    nft add element inet security whitelist_ip { "$MASTER_IP" } >/dev/null 2>&1 || true
-    nft delete element inet security blocklist_ip4 { "$MASTER_IP" } >/dev/null 2>&1 || true
+    case "$MASTER_IP" in
+      *:*)
+        nft add element inet security whitelist_ip6 { "$MASTER_IP" } >/dev/null 2>&1 || true
+        nft delete element inet security blocklist_ip6 { "$MASTER_IP" } >/dev/null 2>&1 || true
+        nft delete element inet security ssh_rate_v6 { "$MASTER_IP" } >/dev/null 2>&1 || true
+        ;;
+      *)
+        nft add element inet security whitelist_ip { "$MASTER_IP" } >/dev/null 2>&1 || true
+        nft delete element inet security blocklist_ip4 { "$MASTER_IP" } >/dev/null 2>&1 || true
+        nft delete element inet security ssh_rate_v4 { "$MASTER_IP" } >/dev/null 2>&1 || true
+        ;;
+    esac
   fi
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qw active; then
     ufw delete deny from "$MASTER_IP" to any port 2222 >/dev/null 2>&1 || true
@@ -237,7 +247,31 @@ SUB_B64=""
 if [ -f /etc/sub-store/sub-store.json ]; then
   SUB_B64=$(base64 /etc/sub-store/sub-store.json | tr -d '\r\n')
 fi
-printf "SINGCTL_VER=%s\nSINGCTL_LOAD=%s\nSINGCTL_MEM=%s\nSINGCTL_CC=%s\nSINGCTL_SUB_B64=%s\n" "$VER" "$LOAD" "$MEM" "$CC" "$SUB_B64"
+FW_STATUS=""
+FW_VER="0"
+FW_DRIFT="false"
+if command -v singctl >/dev/null 2>&1; then
+  FW_JSON=$(singctl fw status --json 2>/dev/null || true)
+  if [ -n "$FW_JSON" ]; then
+    FW_VER=$(printf '%s' "$FW_JSON" | sed -n 's/.*"templateVersion":\([0-9][0-9]*\).*/\1/p')
+    [ -z "$FW_VER" ] && FW_VER="0"
+    if printf '%s' "$FW_JSON" | grep -q '"enabled":true'; then
+      if printf '%s' "$FW_JSON" | grep -q '"unitFailed":true' || printf '%s' "$FW_JSON" | grep -q '"kernelActive":false'; then
+        FW_STATUS="broken"
+        FW_DRIFT="true"
+      elif printf '%s' "$FW_JSON" | grep -q '"drifted":true'; then
+        FW_STATUS="drifted"
+        FW_DRIFT="true"
+      else
+        FW_STATUS="healthy"
+        FW_DRIFT="false"
+      fi
+    else
+      FW_STATUS="disabled"
+    fi
+  fi
+fi
+printf "SINGCTL_VER=%s\nSINGCTL_LOAD=%s\nSINGCTL_MEM=%s\nSINGCTL_CC=%s\nSINGCTL_SUB_B64=%s\nSINGCTL_FW_STATUS=%s\nSINGCTL_FW_VER=%s\nSINGCTL_FW_DRIFT=%s\n" "$VER" "$LOAD" "$MEM" "$CC" "$SUB_B64" "$FW_STATUS" "$FW_VER" "$FW_DRIFT"
 `
 
 func (m *Manager) SyncNode(ctx context.Context, id string) NodeActionResult {
@@ -280,6 +314,9 @@ func (m *Manager) syncNodeObj(ctx context.Context, node Node) NodeActionResult {
 	}
 	inferredDomain := extractFirstURIHost(uris)
 	inferredHy2Port, inferredVlessPort := extractProtocolURIPort(uris, "hysteria2://", "hy2://"), extractProtocolURIPort(uris, "vless://")
+	fwVer, _ := strconv.Atoi(kv["SINGCTL_FW_VER"])
+	fwStatus := strings.TrimSpace(kv["SINGCTL_FW_STATUS"])
+	fwDrift := strings.EqualFold(strings.TrimSpace(kv["SINGCTL_FW_DRIFT"]), "true")
 	_, _ = m.Store.UpdateRuntimeState(node.ID, func(n *Node) {
 		n.Online, n.LastError, n.LastSyncAt, n.LatencyMs = true, "", nowStr, rtt
 		n.SingctlVersion = cmp.Or(verStr, n.SingctlVersion)
@@ -291,6 +328,9 @@ func (m *Manager) syncNodeObj(ctx context.Context, node Node) NodeActionResult {
 			n.VlessPort = inferredVlessPort
 		}
 		n.CPULoad, n.MemPercent, n.BBREnabled, n.SyncedNodes, n.Protocols = kv["SINGCTL_LOAD"], memPct, strings.EqualFold(kv["SINGCTL_CC"], "bbr"), len(uris), protos
+		if fwStatus != "" {
+			n.FirewallStatus, n.FirewallTemplateVersion, n.FirewallDrifted = fwStatus, fwVer, fwDrift
+		}
 	})
 	msg := fmt.Sprintf("在线 (%d ms)，远端暂未读取到自动生成节点", rtt)
 	if len(uris) > 0 {
@@ -339,6 +379,13 @@ func extractAutoURIsFromSubStoreB64(b64 string) ([]string, []string) {
 	return uris, protos
 }
 func (m *Manager) RunAcross(ctx context.Context, action string, targetIDs []string) ([]NodeActionResult, error) {
+	if action == "fw-sync" {
+		rep, err := m.SyncFirewallFleet(ctx, targetIDs)
+		if err != nil {
+			return nil, err
+		}
+		return rep.Results, nil
+	}
 	nodes, err := m.Store.List()
 	if err != nil {
 		return nil, err
@@ -419,7 +466,7 @@ func (m *Manager) resetNodeObj(ctx context.Context, node Node) NodeActionResult 
 		})
 }
 func (m *Manager) updateNodeObj(ctx context.Context, node Node) NodeActionResult {
-	const script = "set -e\nsingctl update self >/dev/null 2>&1\n[ -f /etc/sing-box/sec_block.nft ] && command -v nft >/dev/null 2>&1 && singctl fw enable >/dev/null 2>&1 || true\nsystemctl list-unit-files singctl-sub.service >/dev/null 2>&1 && systemctl restart singctl-sub >/dev/null 2>&1 || true\nsingctl sr ui restart >/dev/null 2>&1 || true\n"
+	const script = "set -e\nsingctl update self >/dev/null 2>&1\nsingctl fw reconcile --if-managed --persist-caller-ip >/dev/null 2>&1\nsingctl fw sync-f2b >/dev/null 2>&1\nsystemctl list-unit-files singctl-sub.service >/dev/null 2>&1 && systemctl restart singctl-sub >/dev/null 2>&1 || true\nsingctl sr ui restart >/dev/null 2>&1 || true\n"
 	return m.runCommandAndSync(ctx, node, 90*time.Second, script, "远端升级失败: ",
 		func(r NodeActionResult) string {
 			return fmt.Sprintf("已升级至 %s 并同步状态", cmp.Or(r.SingctlVersion, "最新版"))

@@ -21,8 +21,10 @@ singctl fw enable
 **效果**：
 - 自动识别 OpenSSH（`sshd_config`）与 OpenWrt Dropbear（`/etc/config/dropbear`）监听中的 SSH 端口并自动豁免，防止远程管理锁死
 - 默认信任 RFC1918 局域网段、`100.64.0.0/10`（Tailscale）、回环及隧道接口（`lo`、`tailscale0`、`wg*`、`tun*`）与当前操作源 IP
-- 在 `standard` 模式下启用常见高危端口诱捕，触发探测即自动关押进 `blocklist_ip4` / `blocklist_ip6` 动态黑名单（默认 7 天）
-- 拦截内置高危恶意威胁网段（`blocklist_ip4_forever`）
+- 在 `standard` 模式下启用常见高危端口诱捕（含 IPv4 + IPv6 双栈），触发探测即自动关押进 `blocklist_ip4` / `blocklist_ip6` 动态黑名单（默认 7 天）
+- **模板 v2（标准规范路径 `/etc/singctl/sec_block.nft`，自动迁移清理旧路径 `/etc/sing-box/sec_block.nft`）**：自动识别真实 SSH 端口并在 `inet security` 表启用新建连接速率防护（`ssh_rate_v4` / `ssh_rate_v6`，默认每小时 20 次、突发 15，超限自动关押 2 小时，白名单与已建立连接豁免）
+- 拦截内置高危恶意威胁网段（`blocklist_ip4_forever` / `blocklist_ip6_forever`）
+- 与 `fail2ban` 自动联动：`singctl` 服务端部署时自动安装并托管 `fail2ban`（Debian/Ubuntu 无 `auth.log` 时自动装配 `python3-systemd` + systemd backend），自动将 `sshd` 监狱端口与真实 SSH 端口对齐并验证内核跳转链生效
 
 ---
 
@@ -49,15 +51,33 @@ singctl fw disable
 
 ---
 
+### `singctl fw status` / `reconcile` / `sync-f2b` — 漂移巡检与自动对齐
+
+```bash
+# 查看规则文件、systemd 单元、模板版本/SHA-256 与 SSH 速率规则状态
+singctl fw status
+
+# 自动重建丢失/漂移的 /etc/singctl/sec_block.nft 并激活开机自启
+singctl fw reconcile
+
+# 将 fail2ban sshd 监狱端口、ignoreip 白名单与内核 nft/iptables 链对齐并验证
+singctl fw sync-f2b
+```
+
+---
+
 ## `singctl.yaml` 持久化配置示例
 
-以下为客户端 `firewall` 可选配置段（所有示例地址均为 RFC 5737 测试占位段，`singctl` 以 `0600` 权限落盘）：
+以下为客户端/服务端 `firewall` 可选配置段（所有示例地址均为 RFC 5737 测试占位段，`singctl` 以 `0600` 权限落盘）：
 
 ```yaml
 firewall:
-  mode: standard          # standard（高危端口诱捕 + 黑名单）| minimal（仅黑名单）
+  mode: standard          # standard（高危端口诱捕 + 黑名单 + SSH 速率封禁）| minimal（仅黑名单）
   ban_timeout_days: 7     # 动态黑名单封禁天数 (1~30)
   ping_limit_per_sec: 10  # ICMP Echo 限速 (1~100 / 秒)
+  ssh_rate_limit: true    # 是否在真实 SSH 端口启用速率封禁（默认 true）
+  ssh_rate_per_hour: 20   # 单 IP 每小时允许新建 SSH 连接阈值 (5~600)
+  ssh_rate_burst: 15      # 单 IP SSH 突发配额 (3~100)
   # protected_ports: [20, 21, 22, 23, 25, 110, 465, 587, 993, 995, 1433, 1434, 1521, 3306, 3389, 6379]
   whitelist:
     - "203.0.113.10"

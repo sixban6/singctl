@@ -95,7 +95,7 @@ func TestSniffEnforcer_And_NFTBatch(t *testing.T) {
 		}
 	}
 	flush, err := sniff.BuildNFTBlockBatchScript([]sniff.NFTBlockOp{{Action: sniff.NFTActionFlushAll}})
-	if err != nil || !strings.Contains(flush, "flush set inet security blocklist_ip4") || !strings.Contains(flush, "flush set inet security blocklist_ip6") || !strings.Contains(flush, "flush set inet security blocklist_ip4_forever") {
+	if err != nil || !strings.Contains(flush, "flush set inet security blocklist_ip4") || !strings.Contains(flush, "flush set inet security blocklist_ip6") || !strings.Contains(flush, "flush set inet security ssh_rate_v4") || strings.Contains(flush, "blocklist_ip4_forever") {
 		t.Fatalf("flush batch: %q err=%v", flush, err)
 	}
 	for _, bad := range []string{"", "203.0.113.1; flush ruleset", "203.0.113.1\ndrop", "not-an-ip"} {

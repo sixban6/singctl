@@ -18,10 +18,12 @@ export const createInitialFleetForm = (mode: ModalMode = 'bootstrap', defaultTar
   nodeTag: '', sni: '', hardenSsh: true, targetSshPort: defaultTargetSshPort, extraAuthorizedKeys: '',
 });
 
+export type FleetActionKind = 'sync' | 'probe' | 'doctor' | 'reset' | 'update' | 'fw-sync';
+
 export const FleetToolbarAndDrawer: React.FC<{
   summary: FleetSummary; hasNodes: boolean; runningKey: string | null; actionResults: FleetActionResult[] | null;
   actionBannerTitle: string; onClearResults: () => void; onOpenAddModal: (mode: ModalMode) => void;
-  onFleetHeal: () => void; onRunAction: (action: 'sync' | 'probe' | 'doctor' | 'reset' | 'update', ids?: string[], label?: string) => void;
+  onFleetHeal: () => void; onRunAction: (action: FleetActionKind, ids?: string[], label?: string) => void;
 }> = ({ summary, hasNodes, runningKey, actionResults, actionBannerTitle, onClearResults, onOpenAddModal, onFleetHeal, onRunAction }) => {
   const kpis = [
     { label: '纳管子节点总数', val: summary.total, cls: 'text-white', sub: '无 Agent 原生 SSH 编排' },
@@ -29,9 +31,10 @@ export const FleetToolbarAndDrawer: React.FC<{
     { label: '全网平均健康分', val: summary.avgDoctorScore > 0 ? `${summary.avgDoctorScore} / 100` : '--', cls: 'text-purple-300', sub: '并发全链路 Doctor 评分' },
     { label: '已自动汇入 SubHub', val: summary.totalSyncedEndpoints, cls: 'text-sky-300', sub: '一条订阅链接统管全球' },
   ];
-  const batchActions: { key: 'probe' | 'sync' | 'doctor' | 'reset' | 'update'; label: string; report: string; icon: React.ComponentType<{ className?: string }>; cls: string; iconCls: string; spin?: boolean }[] = [
+  const batchActions: { key: FleetActionKind; label: string; report: string; icon: React.ComponentType<{ className?: string }>; cls: string; iconCls: string; spin?: boolean }[] = [
     { key: 'probe', label: '秒级探活', report: '全网 HTTPS :443 毫秒级探活报告', icon: Zap, cls: 'bg-sky-500/15 hover:bg-sky-500/25 border-sky-500/30 text-sky-200 font-medium', iconCls: 'text-sky-400' },
     { key: 'sync', label: '同步订阅', report: '全网节点同步报告', icon: RefreshCw, cls: 'bg-slate-900 hover:bg-slate-800 border-slate-700/70 text-slate-200', iconCls: 'text-emerald-400', spin: true },
+    { key: 'fw-sync', label: '同步防火墙', report: '全网防火墙模板与 Fail2ban 对齐报告', icon: ShieldCheck, cls: 'bg-teal-500/15 hover:bg-teal-500/25 border-teal-500/30 text-teal-200 font-medium', iconCls: 'text-teal-400', spin: false },
     { key: 'doctor', label: '全网体检', report: '全网并发体检报告', icon: Stethoscope, cls: 'bg-purple-500/15 hover:bg-purple-500/25 border-purple-500/30 text-purple-200 font-medium', iconCls: '', spin: true },
     { key: 'reset', label: '全网换血', report: '全网凭据换血与自动同步报告', icon: RotateCcw, cls: 'bg-amber-500/10 hover:bg-amber-500/20 border-amber-500/30 text-amber-200 font-medium', iconCls: '', spin: true },
     { key: 'update', label: '升级版本', report: '全网 SingCtl 升级报告', icon: ArrowUpCircle, cls: 'bg-slate-900 hover:bg-slate-800 border-slate-700/70 text-slate-300', iconCls: 'text-sky-400', spin: true },
@@ -78,8 +81,9 @@ export const FleetToolbarAndDrawer: React.FC<{
   );
 };
 
-const NODE_ACTIONS: { key: 'sync' | 'doctor' | 'reset' | 'update'; label: string; titlePrefix: string; icon: React.ComponentType<{ className?: string }>; cls: string }[] = [
+const NODE_ACTIONS: { key: FleetActionKind; label: string; titlePrefix: string; icon: React.ComponentType<{ className?: string }>; cls: string }[] = [
   { key: 'sync', label: '同步', titlePrefix: '同步节点', icon: RefreshCw, cls: 'bg-emerald-500/10 hover:bg-emerald-500/20 border-emerald-500/25 text-emerald-300' },
+  { key: 'fw-sync', label: '护盾', titlePrefix: '对齐防火墙与 Fail2ban', icon: ShieldCheck, cls: 'bg-teal-500/10 hover:bg-teal-500/20 border-teal-500/25 text-teal-200' },
   { key: 'doctor', label: '体检', titlePrefix: '健康体检', icon: Stethoscope, cls: 'bg-purple-500/10 hover:bg-purple-500/20 border-purple-500/25 text-purple-200' },
   { key: 'reset', label: '换血', titlePrefix: '凭据换血', icon: RotateCcw, cls: 'bg-amber-500/10 hover:bg-amber-500/20 border-amber-500/25 text-amber-200' },
   { key: 'update', label: '升级', titlePrefix: '升级 SingCtl', icon: ArrowUpCircle, cls: 'bg-slate-900 hover:bg-slate-800 border-slate-800 text-slate-300' },
@@ -88,7 +92,7 @@ const NODE_ACTIONS: { key: 'sync' | 'doctor' | 'reset' | 'update'; label: string
 export const FleetNodesGrid: React.FC<{
   nodes: FleetNode[]; runningKey: string | null; onOpenAddModal: (mode: ModalMode) => void;
   onOpenEditModal: (n: FleetNode) => void; onDeleteNode: (n: FleetNode) => void;
-  onRunAction: (action: 'sync' | 'probe' | 'doctor' | 'reset' | 'update', ids?: string[], label?: string) => void;
+  onRunAction: (action: FleetActionKind, ids?: string[], label?: string) => void;
 }> = ({ nodes, runningKey, onOpenAddModal, onOpenEditModal, onDeleteNode, onRunAction }) => !nodes.length ? (
   <div className="p-8 sm:p-10 rounded-2xl glass-card text-center space-y-4">
     <div className="w-12 h-12 rounded-2xl bg-sky-500/10 border border-sky-500/20 flex items-center justify-center text-sky-400 mx-auto"><Server className="w-6 h-6" /></div>
@@ -106,7 +110,7 @@ export const FleetNodesGrid: React.FC<{
         <div className="space-y-3">
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap"><span className="text-base font-bold text-white">{n.name}</span><span className="px-2 py-0.5 rounded-md text-[10px] font-mono bg-slate-800 text-emerald-300">#{n.id}</span><span className="px-2 py-0.5 rounded-md text-[10px] font-mono bg-slate-900 border border-slate-700/80 text-slate-400">{AUTH_LABELS[n.authType] || n.authType}</span></div>
+              <div className="flex items-center gap-2 flex-wrap"><span className="text-base font-bold text-white">{n.name}</span><span className="px-2 py-0.5 rounded-md text-[10px] font-mono bg-slate-800 text-emerald-300">#{n.id}</span><span className="px-2 py-0.5 rounded-md text-[10px] font-mono bg-slate-900 border border-slate-700/80 text-slate-400">{AUTH_LABELS[n.authType] || n.authType}</span>{(n.firewallDrifted || n.firewallTemplateVersion) && <span className={`px-2 py-0.5 rounded-md text-[10px] font-mono border ${n.firewallDrifted ? 'bg-amber-500/15 border-amber-500/30 text-amber-300' : 'bg-teal-500/10 border-teal-500/25 text-teal-300'}`}>{n.firewallDrifted ? `FW 漂移 v${n.firewallTemplateVersion || 0}` : `FW v${n.firewallTemplateVersion}`}</span>}</div>
               <div className="text-xs font-mono text-slate-400 mt-1 break-all">{n.authType === 'ssh_alias' ? `SSH Alias: ${n.sshAlias || n.host}` : `${n.user}@${n.host}:${n.port || 22}`}</div>
               {n.domain && (
                 <div className="inline-flex items-center gap-1.5 mt-1.5 px-2 py-0.5 rounded-md bg-sky-500/10 border border-sky-500/20 text-[11px] font-mono text-sky-300 break-all">

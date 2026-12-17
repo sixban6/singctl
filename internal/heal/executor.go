@@ -13,6 +13,8 @@ import (
 	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/deploy"
+	"singctl/internal/firewall"
+	"singctl/internal/notify"
 	"singctl/internal/platform/servicemgr"
 	"singctl/internal/updater"
 	"slices"
@@ -227,6 +229,9 @@ type Deps struct {
 	CoreHealer        *CoreHealer
 	SyncHysteria2Cert func(cfg *config.Config) (bool, string, error)
 	SyncWarpConfig    func() (bool, string, error)
+	ReconcileFirewall func(ctx context.Context, cfg *config.Config, singctlUpdated bool) (firewall.ReconcileResult, error)
+	SyncFail2ban      func(ctx context.Context, cfg *config.Config) (firewall.Fail2banSyncResult, error)
+	NotifyEmit        func(ev notify.Event)
 	ServiceMgr        servicemgr.Manager
 	HasBinary         func(name string) bool
 	IsOpenWrt         func() bool
@@ -300,7 +305,7 @@ type healRunState struct {
 	cfg                          *config.Config
 	initial                      StatusReport
 	actions                      []LayerActionDetail
-	allOK                        bool
+	allOK, singctlUpdated        bool
 	updatedCount, rollbackCount  int
 }
 
@@ -335,8 +340,11 @@ var defaultHealPipeline = []struct {
 			}
 			act := st.deps.CoreHealer.HealComponent(ctx, st.cfg, st.cfgPath, comp, st.opts.AsyncWebRestart)
 			st.recordAction(act)
-			if act.Updated && comp.Name == "singctl" && comp.LatestVersion != "" {
-				st.effectiveSingctlVer = comp.LatestVersion
+			if act.Updated && comp.Name == "singctl" {
+				st.singctlUpdated = true
+				if comp.LatestVersion != "" {
+					st.effectiveSingctlVer = comp.LatestVersion
+				}
 			}
 		}
 	}},
@@ -348,6 +356,8 @@ var defaultHealPipeline = []struct {
 		healed, msg, err := st.deps.SyncWarpConfig()
 		st.recordSync("warp-tunnel", "WARP 隧道自愈异常", healed, msg, err)
 	}},
+	{applies: func(st *healRunState) bool { return st.deps.GOOS == "linux" }, run: stepHealFirewallLayer},
+	{applies: func(st *healRunState) bool { return st.deps.GOOS == "linux" && !st.deps.IsOpenWrt() }, run: stepHealFail2banLayer},
 	{applies: func(st *healRunState) bool { return st.deps.GOOS == "linux" }, run: stepHealOSLayer},
 }
 

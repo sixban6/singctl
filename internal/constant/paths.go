@@ -8,6 +8,8 @@ import (
 	"singctl/internal/common/sysinfo"
 )
 
+const Fail2banCanaryIP = "198.19.254.254"
+
 var (
 	// Sing-box paths
 	SingBoxInstallDir     string
@@ -29,8 +31,12 @@ var (
 	SysupgradeConfFile           string
 
 	// Firewall
-	FirewallSystemdService string
-	FirewallInitdScript    string
+	FirewallNftablesFile     string
+	FirewallSystemdService   string
+	FirewallInitdScript      string
+	SSHHardeningConfPath     string
+	Fail2banJailDropinPath   string
+	Fail2banSystemdDropinPath string
 
 	// Sub-store / Native SubHub
 	SubStoreDir          string
@@ -74,8 +80,12 @@ func init() {
 		DropbearTailscaleInitdScript = "/etc/init.d/dropbear-tailscale"
 		SysupgradeConfFile = "/etc/sysupgrade.conf"
 
+		FirewallNftablesFile = "/etc/singctl/sec_block.nft"
 		FirewallSystemdService = "/etc/systemd/system/singctl-firewall.service"
 		FirewallInitdScript = "/etc/init.d/singctl-firewall"
+		SSHHardeningConfPath = "/etc/ssh/sshd_config.d/00-singctl-hardening.conf"
+		Fail2banJailDropinPath = "/etc/fail2ban/jail.d/99-singctl-sshd.local"
+		Fail2banSystemdDropinPath = "/etc/systemd/system/fail2ban.service.d/10-singctl-ordering.conf"
 
 		SubStoreDir = "/etc/sub-store"
 		SubStoreFile = "/etc/sub-store/sub-store.json"

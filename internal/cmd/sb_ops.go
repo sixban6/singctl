@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -19,6 +20,67 @@ import (
 )
 
 func NewFirewallCmd() *cobra.Command {
+	var statusJSON bool
+	statusCmd := newCmd("status", []string{"st"}, "查看主机安全防火墙状态与模板版本 / Inspect host firewall status", nil, func(c *cobra.Command, _ []string) error {
+		st := firewall.InspectQuickStatusWith(c.Context(), nil)
+		if statusJSON {
+			b, err := json.Marshal(st)
+			if err != nil {
+				return err
+			}
+			fmt.Println(string(b))
+			return nil
+		}
+		logger.Info("防火墙后端: %s | 启用=%v | 内核激活=%v | 规则文件=%s (exists=%v) | 模板 v%d/v%d | 漂移=%v | SSH限速=%v",
+			cmp.Or(st.Backend, "none"), st.Enabled, st.KernelActive, cmp.Or(st.RuleFilePath, "-"), st.RuleFileExists,
+			st.TemplateVersion, st.ExpectedTemplateVersion, st.Drifted, st.SSHRateLimitActive)
+		return nil
+	})
+	statusCmd.Flags().BoolVar(&statusJSON, "json", false, "以 JSON 输出防火墙状态")
+
+	var onlyIfManaged, persistCallerIP bool
+	var whitelistAdd []string
+	reconcileCmd := newCmd("reconcile", []string{"sync"}, "调谐并重建安全防火墙 Template v2 与开机自启 / Reconcile sec_block.nft", nil, func(c *cobra.Command, _ []string) error {
+		resolvedCfg := resolveConfigFlag(c, firewall.DefaultConfigPath)
+		caller := ""
+		if fields := strings.Fields(strings.TrimSpace(os.Getenv("SSH_CONNECTION"))); len(fields) >= 1 {
+			caller = fields[0]
+		}
+		res, err := firewall.Reconcile(c.Context(), firewall.ReconcileOptions{
+			OnlyIfManaged:    onlyIfManaged,
+			PersistWhitelist: persistCallerIP,
+			CallerIP:         caller,
+			ExtraWhitelist:   whitelistAdd,
+			ConfigPath:       resolvedCfg,
+		})
+		if err != nil {
+			return err
+		}
+		if res.Skipped {
+			logger.Info("安全防火墙未纳管，已跳过调谐")
+			return nil
+		}
+		logger.Success("安全防火墙已完成调谐 (path=%s, v%d, recovered=%v, legacyCleaned=%v)", res.RuleFilePath, res.TemplateVersion, res.RecoveredMissingOrFailed, res.LegacyCleaned)
+		return nil
+	})
+	reconcileCmd.Flags().BoolVar(&onlyIfManaged, "if-managed", false, "仅在防火墙已纳管时执行调谐")
+	reconcileCmd.Flags().BoolVar(&persistCallerIP, "persist-caller-ip", false, "将当前 SSH 来源/主控 IP 持久化至防火墙白名单")
+	reconcileCmd.Flags().StringSliceVar(&whitelistAdd, "whitelist-add", nil, "额外持久化加入白名单的 IP 或 CIDR")
+
+	syncF2BCmd := newCmd("sync-f2b", []string{"f2b"}, "同步 fail2ban sshd 监狱端口与内核规则校验 / Sync fail2ban sshd jail", nil, func(c *cobra.Command, _ []string) error {
+		cfg := loadCfgOrEmpty(c, "")
+		res, err := firewall.SyncFail2banIfNeeded(c.Context(), cfg)
+		if err != nil {
+			return err
+		}
+		if res.Skipped {
+			logger.Info("宿主机未安装 fail2ban 或为 OpenWrt 环境，已跳过")
+			return nil
+		}
+		logger.Success("Fail2ban sshd 监狱已同步 (backend=%s, ports=%v, updated=%v, canaryVerified=%v)", res.Backend, res.Ports, res.Updated, res.CanaryVerified)
+		return nil
+	})
+
 	return parentCmd("firewall", []string{"fw"}, "规则  : 管理透明代理防火墙规则", "",
 		newCmd("enable", []string{"e"}, "启用透明代理防火墙规则 / Enable TProxy firewall rules", nil, func(c *cobra.Command, _ []string) error {
 			return firewall.EnableWithOptions(firewall.OptionsFromConfig(loadCfgOrEmpty(c, ""), ""), true)
@@ -26,6 +88,9 @@ func NewFirewallCmd() *cobra.Command {
 		newCmd("disable", []string{"d"}, "停用透明代理防火墙规则 / Disable TProxy firewall rules", nil, func(*cobra.Command, []string) error {
 			return firewall.Disable()
 		}),
+		statusCmd,
+		reconcileCmd,
+		syncF2BCmd,
 	)
 }
 

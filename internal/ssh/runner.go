@@ -3,17 +3,86 @@ package ssh
 import (
 	"cmp"
 	"fmt"
+	"regexp"
 	"singctl/internal/common/table"
 	"singctl/internal/logger"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 )
 
-type Runner struct{}
+type RunnerDeps struct {
+	CreateExecutor func(h *Host, port int, usePrivateKey bool) (Executor, error)
+	ProbeKey       func(h *Host, port int, timeout time.Duration) (bool, error)
+}
+
+type Runner struct {
+	deps RunnerDeps
+}
 
 func NewRunner() *Runner {
 	return &Runner{}
+}
+
+func NewRunnerWithDeps(deps RunnerDeps) *Runner {
+	return &Runner{deps: deps}
+}
+
+func (r *Runner) createExecutor(h *Host, port int, usePrivateKey bool) (Executor, error) {
+	if r != nil && r.deps.CreateExecutor != nil {
+		return r.deps.CreateExecutor(h, port, usePrivateKey)
+	}
+	return CreateExecutor(h, port, usePrivateKey)
+}
+
+func (r *Runner) probeHostKey(h *Host, port int) (bool, error) {
+	if r != nil && r.deps.ProbeKey != nil {
+		return r.deps.ProbeKey(h, port, h.Timeout)
+	}
+	return probeHostKey(h, port)
+}
+
+var proxyCmdPortRe = regexp.MustCompile(`(?:stdio://)?(?:127\.0\.0\.1|localhost):(\d{1,5})`)
+
+// ExtractProxyCommandPort 从 ProxyCommand（如 wstunnel stdio://127.0.0.1:2222）提取目标转发端口。
+func ExtractProxyCommandPort(proxyCmd string) int {
+	if m := proxyCmdPortRe.FindStringSubmatch(proxyCmd); len(m) == 2 {
+		if p, err := strconv.Atoi(m[1]); err == nil && p > 0 && p <= 65535 {
+			return p
+		}
+	}
+	return 0
+}
+
+// ResolveEffectiveHardenTargetPort 在别名模式下优先使用远端 sshd -T 实际端口，防止 ssh -G 默认回落 22。
+func ResolveEffectiveHardenTargetPort(h *Host, overridePort int, remoteInfo *RemoteSshdInfo) (targetPort int, currentPorts []int, err error) {
+	if remoteInfo != nil && len(remoteInfo.Ports) > 0 {
+		currentPorts = slices.Clone(remoteInfo.Ports)
+	}
+	if overridePort > 0 {
+		if err := validateTCPPort(overridePort); err != nil {
+			return 0, currentPorts, err
+		}
+		return overridePort, currentPorts, nil
+	}
+	if h != nil && h.IsAliasMode && !h.HasExplicitTargetPort {
+		if len(currentPorts) > 0 {
+			for _, p := range currentPorts {
+				if p != 22 {
+					return p, currentPorts, nil
+				}
+			}
+			return currentPorts[0], currentPorts, nil
+		}
+		if p := ExtractProxyCommandPort(h.ProxyCommand); p > 0 {
+			return p, currentPorts, nil
+		}
+	}
+	if h == nil {
+		return 0, currentPorts, fmt.Errorf("nil host")
+	}
+	return h.TargetPort, currentPorts, nil
 }
 func runWorkerPool[R any](hosts []*Host, concurrency int, fn func(*Host) R) []R {
 	if concurrency <= 0 {
@@ -115,14 +184,14 @@ func (r *Runner) executeInitHost(h *Host, dryRun bool) *HostResult {
 	}
 	if h.IsAliasMode {
 		logger.Info("[%s] 🌐 检测到 ~/.ssh/config 中已配置的主机 (别名: %s)", h.Name, h.Alias)
-		executor, err := CreateExecutor(h, h.CurrentPort, false)
+		executor, err := r.createExecutor(h, h.CurrentPort, false)
 		if err != nil {
 			res.Error, res.Duration = fmt.Errorf("alias client init failed: %w", err), time.Since(start)
 			return res
 		}
 		defer executor.Close()
 		if dryRun {
-			if !ProbeAliasLogin(h, h.Timeout) {
+			if ok, _ := r.probeHostKey(h, h.CurrentPort); !ok {
 				return fail(fmt.Errorf("alias '%s' connection probe failed", h.Alias), "[%s] ❌ [DRY-RUN] 连接失败", h.Name)
 			}
 			res.Status, res.KeyPushed, res.KeyVerified, res.Duration = StatusSuccess, true, true, time.Since(start)
@@ -134,17 +203,34 @@ func (r *Runner) executeInitHost(h *Host, dryRun bool) *HostResult {
 		}
 		res.KeyPushed = true
 		time.Sleep(500 * time.Millisecond)
-		if !ProbeAliasLogin(h, h.Timeout) {
+		if ok, _ := r.probeHostKey(h, h.CurrentPort); !ok {
 			return fail(fmt.Errorf("verification of key login via alias '%s' failed", h.Alias), "[%s] ❌ 免密登录验证失败 (中止加固以防失联)", h.Name)
 		}
 		res.KeyVerified = true
-		if err := NewSshdHarden(executor).FinalizeHardening(h.TargetPort, h.DisablePasswordAuth); err != nil {
-			return fail(fmt.Errorf("finalize hardening failed: %w", err), "[%s] ❌ 安全加固失败: %v", h.Name, err)
+		remoteInfo, _ := InspectRemoteSshd(executor)
+		targetPort, _, tErr := ResolveEffectiveHardenTargetPort(h, 0, remoteInfo)
+		if tErr != nil {
+			return fail(tErr, "[%s] ❌ 无法解析目标 SSH 端口: %v", h.Name, tErr)
+		}
+		h.TargetPort = targetPort
+		fw, harden := NewFirewallManager(executor), NewSshdHarden(executor)
+		_ = harden.ArmDeadManRollback(30)
+		if h.ManageFirewall {
+			_ = fw.AllowPort(h.TargetPort)
+			res.FirewallConfigured = true
+		}
+		if err := harden.FinalizeHardening(h.TargetPort, h.DisablePasswordAuth); err != nil {
+			_ = harden.TriggerImmediateRollback()
+			return fail(fmt.Errorf("finalize hardening failed: %w", err), "[%s] ❌ 安全加固失败 (已自动回滚): %v", h.Name, err)
 		}
 		time.Sleep(500 * time.Millisecond)
-		if !ProbeAliasLogin(h, h.Timeout) {
-			return fail(fmt.Errorf("post-hardening key login verification via alias '%s' failed", h.Alias), "[%s] ❌ 加固后通道免密验证失败", h.Name)
+		if ok, _ := r.probeHostKey(h, h.TargetPort); !ok {
+			_ = harden.TriggerImmediateRollback()
+			res.Error, res.Status, res.WarningMsg, res.Duration = fmt.Errorf("post-hardening key login verification via alias '%s' failed", h.Alias), StatusWarning, "Post verification failed in alias mode; automatic rollback triggered.", time.Since(start)
+			return res
 		}
+		_ = harden.DisarmDeadManRollback()
+		_ = harden.SyncDownstream(h.TargetPort)
 		res.FinalPort, res.PasswordDisabled, res.Status, res.Duration = h.TargetPort, h.DisablePasswordAuth, StatusSuccess, time.Since(start)
 		logger.Success("[%s] 🎉 ~/.ssh/config 已配置主机加固完成！", h.Name)
 		return res
@@ -178,6 +264,7 @@ func (r *Runner) executeInitHost(h *Host, dryRun bool) *HostResult {
 	if h.TargetPort != h.CurrentPort && h.ManageFirewall {
 		_ = fw.DisallowPort(h.CurrentPort)
 	}
+	_ = harden.SyncDownstream(h.TargetPort)
 	res.FinalPort, res.PasswordDisabled, res.Status, res.Duration = h.TargetPort, h.DisablePasswordAuth, StatusSuccess, time.Since(start)
 	logger.Success("[%s] 🎉 该节点全流程加固完成！", h.Name)
 	return res
@@ -268,9 +355,9 @@ func (r *Runner) RunHarden(hosts []*Host, concurrency, overridePort int, disable
 		}
 		res := &HostResult{
 			Host: h, InitialPort: h.CurrentPort, FinalPort: h.CurrentPort, Status: StatusFailed}
-		executor, err := CreateExecutor(h, h.CurrentPort, true)
+		executor, err := r.createExecutor(h, h.CurrentPort, true)
 		if err != nil && !h.IsAliasMode && h.TargetPort != h.CurrentPort {
-			if alt, altErr := CreateExecutor(h, h.TargetPort, true); altErr == nil {
+			if alt, altErr := r.createExecutor(h, h.TargetPort, true); altErr == nil {
 				executor, h.CurrentPort = alt, h.TargetPort
 			}
 		}
@@ -282,30 +369,57 @@ func (r *Runner) RunHarden(hosts []*Host, concurrency, overridePort int, disable
 		if err := executor.InjectPublicKey(h.IdentityFile); err != nil {
 			logger.Warn("[%s] 注入公钥提示: %v", h.Name, err)
 		}
-		if ok, _ := probeHostKey(h, h.CurrentPort); !ok {
+		if ok, _ := r.probeHostKey(h, h.CurrentPort); !ok {
 			res.Error, res.Duration = fmt.Errorf("pre-check key authentication failed on port %d, aborting hardening to prevent lockout", h.CurrentPort), time.Since(start)
 			return res
 		}
 		res.KeyVerified = true
 		fw, harden := NewFirewallManager(executor), NewSshdHarden(executor)
-		if !h.IsAliasMode && !tryDualPortSwitch(fw, harden, h, res, start) {
+		if h.IsAliasMode {
+			remoteInfo, _ := InspectRemoteSshd(executor)
+			targetPort, curPorts, tErr := ResolveEffectiveHardenTargetPort(h, overridePort, remoteInfo)
+			if tErr != nil {
+				res.Error, res.Duration = tErr, time.Since(start)
+				return res
+			}
+			h.TargetPort = targetPort
+			if len(curPorts) > 0 && !slices.Contains(curPorts, h.CurrentPort) {
+				h.CurrentPort, res.InitialPort = curPorts[0], curPorts[0]
+			}
+			_ = harden.ArmDeadManRollback(30)
+			if h.ManageFirewall {
+				_ = fw.AllowPort(h.TargetPort)
+				res.FirewallConfigured = true
+			}
+		} else if !tryDualPortSwitch(fw, harden, h, res, start) {
 			return res
 		}
 		if err := harden.FinalizeHardening(h.TargetPort, h.DisablePasswordAuth); err != nil {
+			if h.IsAliasMode {
+				_ = harden.TriggerImmediateRollback()
+			}
 			res.Error, res.Duration = fmt.Errorf("finalize hardening failed: %w", err), time.Since(start)
 			return res
 		}
 		time.Sleep(500 * time.Millisecond)
-		if ok, _ := probeHostKey(h, h.TargetPort); !ok {
-			if !h.IsAliasMode && h.TargetPort != h.CurrentPort {
+		if ok, _ := r.probeHostKey(h, h.TargetPort); !ok {
+			if h.IsAliasMode {
+				_ = harden.TriggerImmediateRollback()
+				res.Error, res.Status, res.WarningMsg, res.Duration = fmt.Errorf("post-hardening key login verification failed on port %d", h.TargetPort), StatusWarning, "Post verification failed in alias mode; automatic rollback triggered.", time.Since(start)
+				return res
+			}
+			if h.TargetPort != h.CurrentPort {
 				_ = harden.EnableDualPort(h.CurrentPort, h.TargetPort)
 			}
 			res.Error, res.Status, res.WarningMsg, res.Duration = fmt.Errorf("post-hardening key login verification failed on port %d", h.TargetPort), StatusWarning, "Post verification failed; dual-port safely maintained to prevent lockout.", time.Since(start)
 			return res
 		}
-		if !h.IsAliasMode && h.TargetPort != h.CurrentPort && h.ManageFirewall {
+		if h.IsAliasMode {
+			_ = harden.DisarmDeadManRollback()
+		} else if h.TargetPort != h.CurrentPort && h.ManageFirewall {
 			_ = fw.DisallowPort(h.CurrentPort)
 		}
+		_ = harden.SyncDownstream(h.TargetPort)
 		res.FinalPort, res.PasswordDisabled, res.Status, res.Duration = h.TargetPort, h.DisablePasswordAuth, StatusSuccess, time.Since(start)
 		return res
 	})

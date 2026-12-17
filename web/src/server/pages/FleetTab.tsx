@@ -6,7 +6,7 @@ import { peekCachedQuery, useAsyncAction, useVisibilityInterval, writeCachedQuer
 import { useToast } from '../../ui';
 import {
   CachedFleetList, createInitialFleetForm, DEFAULT_SUMMARY, FLEET_PROBE_COOLDOWN_MS,
-  FleetNodesGrid, FleetToolbarAndDrawer, FleetUpsertModal, ModalMode,
+  FleetActionKind, FleetNodesGrid, FleetToolbarAndDrawer, FleetUpsertModal, ModalMode,
 } from './fleet/FleetSections';
 
 export const FleetTab: React.FC<{ active?: boolean }> = ({ active = true }) => {
@@ -78,7 +78,7 @@ export const FleetTab: React.FC<{ active?: boolean }> = ({ active = true }) => {
     }, { errorMessage: '提交失败', successMessage: (m) => m, onSuccess: async () => { setShowModal(false); await loadFleet(true); } });
   };
 
-  const handleRunAction = (action: 'sync' | 'probe' | 'doctor' | 'reset' | 'update', ids?: string[], label?: string) => {
+  const handleRunAction = (action: FleetActionKind, ids?: string[], label?: string) => {
     if (action === 'reset' && !window.confirm(`确定要对 ${ids?.length === 1 ? `子节点 [${ids[0]}]` : '全部在线子节点'} 执行「一键换血重置凭据」吗？\n\n该操作将在目标服务器重新生成 UUID、Reality 密钥对与 Hysteria2 密码，并自动将全新节点同步回主控 SubHub 订阅池（客户端刷新订阅即可无感恢复）。`)) return;
     void run(ids?.length === 1 ? `${action}:${ids[0]}` : `${action}:all`, () => api.runFleetAction(action, ids), {
       errorMessage: '执行舰队操作失败', successMessage: (r) => r.message,

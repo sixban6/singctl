@@ -4,11 +4,12 @@ import { clearCachedQuery, useAsyncAction, useHashRoute, useVisibilityInterval }
 import { CardSkeleton, CopyButton, ErrorBoundary, lazyWithReload, ToastProvider } from '../ui';
 import { ApiError, api, setOnUnauthorized } from './api';
 import { OverviewTab } from './pages/OverviewTab';
-import { prefetchFleetTab, prefetchSecurityTab, prefetchSubscriptionsTab, prefetchWarpTab } from './prefetch';
+import { CONN_CACHE_KEY, prefetchConnectionsTab, prefetchFleetTab, prefetchSecurityTab, prefetchSubscriptionsTab, prefetchWarpTab } from './prefetch';
 import { Header, LoginModal, Navigation } from './shell/ServerShell';
 import { SERVER_TAB_KEYS, ServerStatusResponse, TabKey } from './types';
 
 const ServicesTab = lazyWithReload(() => import('./pages/ServicesTab').then((m) => ({ default: m.ServicesTab })), 'server-services');
+const ConnectionsTab = lazyWithReload(() => import('./pages/ConnectionsTab').then((m) => ({ default: m.ConnectionsTab })), 'server-connections');
 const SubscriptionsTab = lazyWithReload(() => import('./pages/SubscriptionsTab').then((m) => ({ default: m.SubscriptionsTab })), 'server-subscriptions');
 const FleetTab = lazyWithReload(() => import('./pages/FleetTab').then((m) => ({ default: m.FleetTab })), 'server-fleet');
 const LogsTab = lazyWithReload(() => import('./pages/LogsTab').then((m) => ({ default: m.LogsTab })), 'server-logs');
@@ -18,7 +19,7 @@ const CamouflageTab = lazyWithReload(() => import('./pages/CamouflageTab').then(
 const WarpTab = lazyWithReload(() => import('./pages/WarpTab').then((m) => ({ default: m.WarpTab })), 'server-warp');
 
 const KEEP_ALIVE_PREFETCHERS: Partial<Record<TabKey, () => void>> = {
-  warp: prefetchWarpTab, subscriptions: prefetchSubscriptionsTab, fleet: prefetchFleetTab, security: prefetchSecurityTab,
+  connections: prefetchConnectionsTab, warp: prefetchWarpTab, subscriptions: prefetchSubscriptionsTab, fleet: prefetchFleetTab, security: prefetchSecurityTab,
 };
 const HOVER_CHUNK_WARMERS: Partial<Record<TabKey, () => void>> = {
   services: () => { void import('./pages/ServicesTab'); }, logs: () => { void import('./pages/LogsTab'); },
@@ -56,7 +57,7 @@ const DashboardContent: React.FC = () => {
   const handleHoverTab = useCallback((tab: TabKey) => { KEEP_ALIVE_PREFETCHERS[tab]?.(); HOVER_CHUNK_WARMERS[tab]?.(); }, []);
 
   useEffect(() => {
-    setOnUnauthorized(() => { clearCachedQuery('server:'); isAuthenticatedRef.current = false; setIsAuthenticated(false); setInitNetError(null); setIsCheckingAuth(false); });
+    setOnUnauthorized(() => { clearCachedQuery('server:'); try { sessionStorage.removeItem(CONN_CACHE_KEY); } catch { /* ignore */ } isAuthenticatedRef.current = false; setIsAuthenticated(false); setInitNetError(null); setIsCheckingAuth(false); });
     void fetchStatus();
   }, [fetchStatus]);
 
@@ -98,6 +99,7 @@ const DashboardContent: React.FC = () => {
   }
 
   const keepAlivePanels: { key: TabKey; el: React.ReactNode }[] = [
+    { key: 'connections', el: <ConnectionsTab active={currentTab === 'connections'} /> },
     { key: 'warp', el: <WarpTab active={currentTab === 'warp'} onRefreshParent={() => fetchStatus(false)} /> },
     { key: 'subscriptions', el: <SubscriptionsTab active={currentTab === 'subscriptions'} /> },
     { key: 'fleet', el: <FleetTab active={currentTab === 'fleet'} /> },
@@ -107,7 +109,7 @@ const DashboardContent: React.FC = () => {
   return (
     <div className="min-h-dvh flex flex-col bg-[#080d1a] text-slate-100 animate-fade-in">
       <Header status={status} lastOk={lastOk} linkDown={linkDown}
-        onLogout={() => void run('logout', () => api.logout(), { errorMessage: '登出失败', successMessage: '已安全退出', onSuccess: () => { clearCachedQuery('server:'); setVisitedTabs(new Set([currentTab])); setStatus(null); isAuthenticatedRef.current = false; setIsAuthenticated(false); setInitNetError(null); setLinkDown(false); } })} />
+        onLogout={() => void run('logout', () => api.logout(), { errorMessage: '登出失败', successMessage: '已安全退出', onSuccess: () => { clearCachedQuery('server:'); try { sessionStorage.removeItem(CONN_CACHE_KEY); } catch { /* ignore */ } setVisitedTabs(new Set([currentTab])); setStatus(null); isAuthenticatedRef.current = false; setIsAuthenticated(false); setInitNetError(null); setLinkDown(false); } })} />
       {linkDown && <div className="bg-amber-500/10 border-b border-amber-500/30 text-amber-200 text-xs font-mono px-4 py-2 text-center">连接中断，正在重试{lastOk ? `。上次成功刷新 ${lastOk.toLocaleTimeString()}` : ''}</div>}
 
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-page-safe py-4 sm:py-6 pb-mobile-nav md:pb-8 space-y-5 sm:space-y-6">

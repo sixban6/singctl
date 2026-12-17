@@ -4,8 +4,13 @@
 package cmd
 
 import (
+	"context"
+	"os/exec"
+	"time"
+
 	"singctl/internal/common/netx"
 	"singctl/internal/subhub"
+	"singctl/internal/updater"
 
 	"github.com/spf13/cobra"
 )
@@ -22,6 +27,12 @@ func mountEditionCommands(_ *cobra.Command, cfgPath string, info BuildInfo, addG
 }
 
 func restartServerServicesAfterSelfUpdate(resolvedPath string) {
+	if exePath, err := updater.ResolveExecutablePath(); err == nil && exePath != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		_ = exec.CommandContext(ctx, exePath, "fw", "reconcile", "--if-managed", "-c", resolvedPath).Run()
+		_ = exec.CommandContext(ctx, exePath, "fw", "sync-f2b", "-c", resolvedPath).Run()
+		cancel()
+	}
 	if subhub.IsRunning() {
 		_ = subhub.RestartService()
 	}

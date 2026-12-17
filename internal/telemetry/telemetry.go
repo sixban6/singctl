@@ -256,6 +256,10 @@ type Collector struct {
 	lastUpTotal, lastDnTotal      int64
 	lastUpBps, lastDnBps          int64
 	history                       []RatePoint
+	connCursors                   map[string]connRateCursor
+	connLastTotalSample           time.Time
+	connLastUpTotal, connLastDn   int64
+	connLastUpBps, connLastDnBps  int64
 	cfgMu                         sync.RWMutex
 	cachedCfgKey                  configStatKey
 	cachedAddr, cachedSecret      string

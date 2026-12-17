@@ -1,5 +1,6 @@
 export const SERVER_TAB_KEYS = [
   'overview',
+  'connections',
   'services',
   'warp',
   'subscriptions',

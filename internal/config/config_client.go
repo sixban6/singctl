@@ -231,6 +231,9 @@ type FirewallConfig struct {
 	Mode            string   `yaml:"mode,omitempty" json:"mode,omitempty"`
 	BanTimeoutDays  int      `yaml:"ban_timeout_days,omitempty" json:"banTimeoutDays,omitempty"`
 	PingLimitPerSec int      `yaml:"ping_limit_per_sec,omitempty" json:"pingLimitPerSec,omitempty"`
+	SSHRateLimit    *bool    `yaml:"ssh_rate_limit,omitempty" json:"sshRateLimit,omitempty"`
+	SSHRatePerHour  int      `yaml:"ssh_rate_per_hour,omitempty" json:"sshRatePerHour,omitempty"`
+	SSHRateBurst    int      `yaml:"ssh_rate_burst,omitempty" json:"sshRateBurst,omitempty"`
 	Whitelist       []string `yaml:"whitelist,omitempty" json:"whitelist,omitempty"`
 	ExtraForeverBan []string `yaml:"extra_forever_ban,omitempty" json:"extraForeverBan,omitempty"`
 	ProtectedPorts  []int    `yaml:"protected_ports,omitempty" json:"protectedPorts,omitempty"`
@@ -254,8 +257,21 @@ func (f FirewallConfig) EffectiveBanTimeoutDays() int {
 func (f FirewallConfig) EffectivePingLimitPerSec() int {
 	return clampPositiveInt(f.PingLimitPerSec, 1, 100, 10)
 }
+func (f FirewallConfig) IsSSHRateLimitEnabled(mode string) bool {
+	if f.SSHRateLimit != nil {
+		return *f.SSHRateLimit
+	}
+	return !strings.EqualFold(strings.TrimSpace(mode), "minimal")
+}
+func (f FirewallConfig) EffectiveSSHRatePerHour() int {
+	return clampPositiveInt(f.SSHRatePerHour, 5, 600, 20)
+}
+func (f FirewallConfig) EffectiveSSHRateBurst() int {
+	return clampPositiveInt(f.SSHRateBurst, 3, 100, 15)
+}
 func (f FirewallConfig) IsEmpty() bool {
 	return strings.TrimSpace(f.Mode) == "" && f.BanTimeoutDays == 0 && f.PingLimitPerSec == 0 &&
+		f.SSHRateLimit == nil && f.SSHRatePerHour == 0 && f.SSHRateBurst == 0 &&
 		len(f.Whitelist) == 0 && len(f.ExtraForeverBan) == 0 && len(f.ProtectedPorts) == 0
 }
 

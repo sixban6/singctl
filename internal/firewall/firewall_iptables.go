@@ -28,16 +28,20 @@ import (
 const (
 	BackendNFTables, BackendIPTables, BackendNone        = "nftables", "iptables", "none"
 	IPTablesSecurityChain                                = "SINGCTL_SECURITY"
-	DefaultIPTablesScriptPath, DefaultFirewallUserPath   = "/etc/sing-box/security-iptables.sh", "/etc/firewall.user"
-	SecurityFirewallUserBegin, SecurityFirewallUserEnd   = "# BEGIN SINGCTL_SECURITY_FW", "# END SINGCTL_SECURITY_FW"
-	iptablesMaxMultiportEntries, iptablesCmdTimeout      = 15, 5 * time.Second
-	logPrefixForeverV4, logPrefixBlockedV4List           = "[NFT] Ban Forever IPv4: ", "[NFT] Blocked IPv4 (listed): "
-	logPrefixBlockedV6List                               = "[NFT] Blocked IPv6 (listed): "
-	logPrefixHoneypotTCPV4, logPrefixHoneypotUDPv4       = "[NFT] Blocked IPv4 TCP: ", "[NFT] Blocked IPv4 UDP: "
-	logPrefixHoneypotTCPV6, logPrefixHoneypotUDPv6       = "[NFT] Blocked IPv6 TCP: ", "[NFT] Blocked IPv6 UDP: "
-	commentForeverV4, commentDynamicV4, commentDynamicV6 = "singctl-fw:forever_v4", "singctl-fw:dynamic_v4", "singctl-fw:dynamic_v6"
-	commentHoneypotTCPV4, commentHoneypotUDPv4           = "singctl-fw:honeypot_tcp_v4", "singctl-fw:honeypot_udp_v4"
-	commentHoneypotTCPV6, commentHoneypotUDPv6           = "singctl-fw:honeypot_tcp_v6", "singctl-fw:honeypot_udp_v6"
+	DefaultIPTablesScriptPath, LegacyIPTablesScriptPath = "/etc/singctl/security-iptables.sh", "/etc/sing-box/security-iptables.sh"
+	DefaultFirewallUserPath                             = "/etc/firewall.user"
+	SecurityFirewallUserBegin, SecurityFirewallUserEnd    = "# BEGIN SINGCTL_SECURITY_FW", "# END SINGCTL_SECURITY_FW"
+	iptablesMaxMultiportEntries, iptablesCmdTimeout       = 15, 5 * time.Second
+	logPrefixForeverV4, logPrefixForeverV6                = "[NFT] Ban Forever IPv4: ", "[NFT] Ban Forever IPv6: "
+	logPrefixBlockedV4List, logPrefixBlockedV6List        = "[NFT] Blocked IPv4 (listed): ", "[NFT] Blocked IPv6 (listed): "
+	logPrefixSSHRateV4, logPrefixSSHRateV6                = "[NFT] SSH RateLimit IPv4: ", "[NFT] SSH RateLimit IPv6: "
+	logPrefixHoneypotTCPV4, logPrefixHoneypotUDPv4        = "[NFT] Blocked IPv4 TCP: ", "[NFT] Blocked IPv4 UDP: "
+	logPrefixHoneypotTCPV6, logPrefixHoneypotUDPv6        = "[NFT] Blocked IPv6 TCP: ", "[NFT] Blocked IPv6 UDP: "
+	commentForeverV4, commentForeverV6                    = "singctl-fw:forever_v4", "singctl-fw:forever_v6"
+	commentDynamicV4, commentDynamicV6                    = "singctl-fw:dynamic_v4", "singctl-fw:dynamic_v6"
+	commentSSHRateV4, commentSSHRateV6                    = "singctl-fw:ssh_rate_v4", "singctl-fw:ssh_rate_v6"
+	commentHoneypotTCPV4, commentHoneypotUDPv4            = "singctl-fw:honeypot_tcp_v4", "singctl-fw:honeypot_udp_v4"
+	commentHoneypotTCPV6, commentHoneypotUDPv6            = "singctl-fw:honeypot_tcp_v6", "singctl-fw:honeypot_udp_v6"
 )
 
 type CmdRunner func(ctx context.Context, stdin string, name string, args ...string) ([]byte, error)
@@ -119,10 +123,21 @@ func failCmd(action string, err error, out []byte) error {
 func prepareSecurityTemplateData(opts BuildOptions) nftSecurityTemplateData {
 	whitelistV4, whitelistV6 := collectNormalizedWhitelists(opts)
 	protectedPorts := collectProtectedPorts(opts)
+	foreverV4, foreverV6 := collectForeverBlocklists(opts.ExtraForeverBan)
+	sshPorts := make([]int, 0, len(opts.ActiveSSHPorts))
+	for _, p := range opts.ActiveSSHPorts {
+		sshPorts = appendUniquePort(sshPorts, p)
+	}
+	isMinimal := strings.EqualFold(strings.TrimSpace(opts.Mode), "minimal")
+	sshRateEnabled := len(sshPorts) > 0 && ((opts.SSHRateLimit != nil && *opts.SSHRateLimit) || (opts.SSHRateLimit == nil && !isMinimal))
 	return nftSecurityTemplateData{
-		ForeverV4: collectForeverBlocklistV4(opts.ExtraForeverBan), BanTimeoutDays: clampDefaultInt(opts.BanTimeoutDays, 7, 1, 30),
-		WhitelistV4: whitelistV4, WhitelistV6: whitelistV6, ProtectedPorts: protectedPorts, PingLimitPerSec: clampDefaultInt(opts.PingLimitPerSec, 10, 1, 100),
-		EnableHoneypot: !strings.EqualFold(strings.TrimSpace(opts.Mode), "minimal") && len(protectedPorts) > 0,
+		ForeverV4: foreverV4, ForeverV6: foreverV6, BanTimeoutDays: clampDefaultInt(opts.BanTimeoutDays, 7, 1, 30),
+		WhitelistV4: whitelistV4, WhitelistV6: whitelistV6, ProtectedPorts: protectedPorts, SSHPorts: sshPorts,
+		PingLimitPerSec:    clampDefaultInt(opts.PingLimitPerSec, 10, 1, 100),
+		SSHRatePerHour:     clampDefaultInt(opts.SSHRatePerHour, 20, 5, 600),
+		SSHRateBurst:       clampDefaultInt(opts.SSHRateBurst, 15, 3, 100),
+		EnableHoneypot:     !isMinimal && len(protectedPorts) > 0,
+		EnableSSHRateLimit: sshRateEnabled,
 	}
 }
 func chunkProtectedPorts(ports []int, chunkSize int) []string {
@@ -160,11 +175,25 @@ func buildIPTablesChainRules(isV6 bool, data nftSecurityTemplateData) []iptRuleS
 	type rulePrefix struct{ setOrProto, prefix, comment string }
 	drops := []rulePrefix{{"blocklist_ip4_forever", logPrefixForeverV4, commentForeverV4}, {"blocklist_ip4", logPrefixBlockedV4List, commentDynamicV4}}
 	if isV6 {
-		drops = []rulePrefix{{"blocklist_ip6", logPrefixBlockedV6List, commentDynamicV6}}
+		drops = []rulePrefix{{"blocklist_ip6_forever", logPrefixForeverV6, commentForeverV6}, {"blocklist_ip6", logPrefixBlockedV6List, commentDynamicV6}}
 	}
 	for _, d := range drops {
+		bestEff := d.setOrProto == "blocklist_ip6_forever"
 		add(true, "-m", "set", "--match-set", d.setOrProto, "src", "-m", "limit", "--limit", "10/min", "-j", "LOG", "--log-prefix", d.prefix)
-		add(false, "-m", "set", "--match-set", d.setOrProto, "src", "-m", "comment", "--comment", d.comment, "-j", "DROP")
+		add(bestEff, "-m", "set", "--match-set", d.setOrProto, "src", "-m", "comment", "--comment", d.comment, "-j", "DROP")
+	}
+	if data.EnableSSHRateLimit && len(data.SSHPorts) > 0 {
+		setName := ternaryStr(isV6, "blocklist_ip6", "blocklist_ip4")
+		pfx := ternaryStr(isV6, logPrefixSSHRateV6, logPrefixSSHRateV4)
+		cmt := ternaryStr(isV6, commentSSHRateV6, commentSSHRateV4)
+		limitName := ternaryStr(isV6, "singctl_ssh_v6", "singctl_ssh_v4")
+		above := fmt.Sprintf("%d/hour", data.SSHRatePerHour)
+		burst := strconv.Itoa(data.SSHRateBurst)
+		for _, chunk := range chunkProtectedPorts(data.SSHPorts, iptablesMaxMultiportEntries) {
+			add(true, "-p", "tcp", "--syn", "-m", "conntrack", "--ctstate", "NEW", "-m", "multiport", "--dports", chunk, "-m", "hashlimit", "--hashlimit-above", above, "--hashlimit-burst", burst, "--hashlimit-mode", "srcip", "--hashlimit-name", limitName, "--hashlimit-htable-expire", "7200000", "-j", "SET", "--add-set", setName, "src", "--exist")
+			add(true, "-p", "tcp", "--syn", "-m", "conntrack", "--ctstate", "NEW", "-m", "multiport", "--dports", chunk, "-m", "hashlimit", "--hashlimit-above", above, "--hashlimit-burst", burst, "--hashlimit-mode", "srcip", "--hashlimit-name", limitName, "--hashlimit-htable-expire", "7200000", "-j", "LOG", "--log-prefix", pfx)
+			add(true, "-p", "tcp", "--syn", "-m", "conntrack", "--ctstate", "NEW", "-m", "multiport", "--dports", chunk, "-m", "set", "--match-set", setName, "src", "-m", "comment", "--comment", cmt, "-j", "DROP")
+		}
 	}
 	if data.EnableHoneypot {
 		setName := ternaryStr(isV6, "blocklist_ip6", "blocklist_ip4")
@@ -197,6 +226,7 @@ type staticSetData struct {
 func ipsetCreateSpecs(timeoutStr string) []ipsetCreateSpec {
 	return []ipsetCreateSpec{
 		{"blocklist_ip4_forever", []string{"create", "blocklist_ip4_forever", "hash:net", "family", "inet", "maxelem", "65535", "-exist"}, true},
+		{"blocklist_ip6_forever", []string{"create", "blocklist_ip6_forever", "hash:net", "family", "inet6", "maxelem", "65535", "-exist"}, false},
 		{"blocklist_ip4", []string{"create", "blocklist_ip4", "hash:ip", "family", "inet", "timeout", timeoutStr, "-exist"}, true},
 		{"blocklist_ip6", []string{"create", "blocklist_ip6", "hash:ip", "family", "inet6", "timeout", timeoutStr, "-exist"}, false},
 		{"whitelist_ip", []string{"create", "whitelist_ip", "hash:net", "family", "inet", "-exist"}, true},
@@ -204,7 +234,12 @@ func ipsetCreateSpecs(timeoutStr string) []ipsetCreateSpec {
 	}
 }
 func staticSetsFromData(data nftSecurityTemplateData) []staticSetData {
-	return []staticSetData{{"blocklist_ip4_forever", data.ForeverV4, true}, {"whitelist_ip", data.WhitelistV4, true}, {"whitelist_ip6", data.WhitelistV6, false}}
+	return []staticSetData{
+		{"blocklist_ip4_forever", data.ForeverV4, true},
+		{"blocklist_ip6_forever", data.ForeverV6, false},
+		{"whitelist_ip", data.WhitelistV4, true},
+		{"whitelist_ip6", data.WhitelistV6, false},
+	}
 }
 func (b *IPTablesBackend) RenderScript(opts BuildOptions) string {
 	data := prepareSecurityTemplateData(opts)
@@ -230,7 +265,7 @@ func (b *IPTablesBackend) RenderScript(opts BuildOptions) string {
 			for i, a := range r.args {
 				parts[i] = ternaryStr(strings.ContainsAny(a, " \t"), fmt.Sprintf("%q", a), a)
 			}
-			fmt.Fprintf(&sb, "%s%s -A %s %s%s\n", indent, bin, IPTablesSecurityChain, strings.Join(parts, " "), ternaryStr(r.bestEffort && slices.Contains(r.args, "SET"), " 2>/dev/null || true", ""))
+			fmt.Fprintf(&sb, "%s%s -A %s %s%s\n", indent, bin, IPTablesSecurityChain, strings.Join(parts, " "), ternaryStr(r.bestEffort && (slices.Contains(r.args, "SET") || slices.Contains(r.args, "hashlimit") || slices.Contains(r.args, "blocklist_ip6_forever")), " 2>/dev/null || true", ""))
 		}
 		fmt.Fprintf(&sb, "%s%s -C INPUT -j %s 2>/dev/null || %s -I INPUT 1 -j %s\n", indent, bin, IPTablesSecurityChain, bin, IPTablesSecurityChain)
 	}
@@ -271,6 +306,7 @@ func (b *IPTablesBackend) EnableWithOptions(opts BuildOptions, preserveDynamic b
 	if b.hasBinary("ip6tables") {
 		_ = b.applyChainLive(ctx, "ip6tables", true, data)
 	}
+	b.persistAutostart(ctx, scriptPath)
 	if preserveDynamic {
 		for _, pair := range []struct {
 			setName string
@@ -283,7 +319,9 @@ func (b *IPTablesBackend) EnableWithOptions(opts BuildOptions, preserveDynamic b
 			}
 		}
 	}
-	b.persistAutostart(ctx, scriptPath)
+	if scriptPath == DefaultIPTablesScriptPath {
+		_ = os.Remove(LegacyIPTablesScriptPath)
+	}
 	return nil
 }
 func (b *IPTablesBackend) repopulateStaticSet(ctx context.Context, setName string, entries []string) error {
@@ -336,7 +374,7 @@ func (b *IPTablesBackend) persistAutostart(ctx context.Context, scriptPath strin
 	}
 }
 
-var managedIPSetNames = []string{"blocklist_ip4_forever", "blocklist_ip4", "blocklist_ip6", "whitelist_ip", "whitelist_ip6"}
+var managedIPSetNames = []string{"blocklist_ip4_forever", "blocklist_ip6_forever", "blocklist_ip4", "blocklist_ip6", "whitelist_ip", "whitelist_ip6"}
 
 func (b *IPTablesBackend) Disable() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -366,6 +404,9 @@ func (b *IPTablesBackend) Disable() error {
 		_, _ = b.run(ctx, "", "ipset", "destroy", setName)
 	}
 	_ = os.Remove(b.scriptPath())
+	if b.scriptPath() == DefaultIPTablesScriptPath {
+		_ = os.Remove(LegacyIPTablesScriptPath)
+	}
 	return nil
 }
 func syncManagedFirewallUserFile(targetPath, beginMarker, endMarker, newBlock string) error {
@@ -459,8 +500,11 @@ func ParseIPTablesSecuritySnapshot(v4ChainOut, v6ChainOut string, ipsetLists map
 		honeypot bool
 	}{
 		{false, "", commentForeverV4, "blocklist_ip4_forever", &snap.Stats.ForeverBlocked, false},
+		{true, "", commentForeverV6, "blocklist_ip6_forever", &snap.Stats.ForeverV6Blocked, false},
 		{false, "", commentDynamicV4, "match-set blocklist_ip4 ", &snap.Stats.DynamicV4Blocked, false},
 		{true, "", commentDynamicV6, "match-set blocklist_ip6 ", &snap.Stats.DynamicV6Blocked, false},
+		{false, "tcp", commentSSHRateV4, "singctl_ssh_v4", &snap.Stats.SSHRateLimitedV4, false},
+		{true, "tcp", commentSSHRateV6, "singctl_ssh_v6", &snap.Stats.SSHRateLimitedV6, false},
 		{false, "tcp", commentHoneypotTCPV4, "multiport", &snap.Stats.HoneypotTCPV4, true},
 		{false, "udp", commentHoneypotUDPv4, "multiport", &snap.Stats.HoneypotUDPv4, true},
 		{true, "tcp", commentHoneypotTCPV6, "multiport", &snap.Stats.HoneypotTCPV6, true},
@@ -520,7 +564,8 @@ func ParseIPTablesSecuritySnapshot(v4ChainOut, v6ChainOut string, ipsetLists map
 		dynDst      *[]BanItem
 		strDst      *[]string
 	}{
-		{"blocklist_ip4_forever", "", nil, &snap.ForeverV4}, {"blocklist_ip4", "dynamic_v4", &snap.DynamicV4, nil}, {"blocklist_ip6", "dynamic_v6", &snap.DynamicV6, nil},
+		{"blocklist_ip4_forever", "", nil, &snap.ForeverV4}, {"blocklist_ip6_forever", "", nil, &snap.ForeverV6},
+		{"blocklist_ip4", "dynamic_v4", &snap.DynamicV4, nil}, {"blocklist_ip6", "dynamic_v6", &snap.DynamicV6, nil},
 		{"whitelist_ip", "", nil, &snap.WhitelistV4}, {"whitelist_ip6", "", nil, &snap.WhitelistV6},
 	} {
 		if raw, ok := ipsetLists[s.name]; ok {
@@ -538,6 +583,7 @@ func ParseIPTablesSecuritySnapshot(v4ChainOut, v6ChainOut string, ipsetLists map
 		}
 	}
 	sort.Strings(snap.ForeverV4)
+	sort.Strings(snap.ForeverV6)
 	sort.Strings(snap.WhitelistV4)
 	sort.Strings(snap.WhitelistV6)
 	finalizeKernelSnapshot(snap, hasHoneypot)
@@ -638,8 +684,9 @@ func (b *IPTablesBackend) AddLiveBan(target, scope string, timeoutDays int, call
 	}
 	err = b.withActiveIPTables(func(ctx context.Context) error {
 		if strings.EqualFold(scope, "forever") {
-			if out, err := b.run(ctx, "", "ipset", "add", "blocklist_ip4_forever", norm, "-exist"); err != nil {
-				return failCmd("ipset add blocklist_ip4_forever", err, out)
+			setName := ternaryStr(isV6, "blocklist_ip6_forever", "blocklist_ip4_forever")
+			if out, err := b.run(ctx, "", "ipset", "add", setName, norm, "-exist"); err != nil {
+				return failCmd("ipset add "+setName, err, out)
 			}
 			return nil
 		}

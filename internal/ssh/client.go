@@ -246,6 +246,8 @@ func (f *FirewallManager) configurePort(port int, allow bool) {
 			fmt.Sprintf("firewall-cmd --permanent --add-port=%d/tcp && firewall-cmd --reload", port), fmt.Sprintf("firewall-cmd --permanent --remove-port=%d/tcp 2>/dev/null; firewall-cmd --reload", port)},
 		{"command -v iptables >/dev/null 2>&1 && iptables -S 2>/dev/null | grep -q -- '-P INPUT DROP' && echo drop_policy || true", "drop_policy",
 			fmt.Sprintf("iptables -C INPUT -p tcp --dport %d -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p tcp --dport %d -j ACCEPT", port, port), fmt.Sprintf("iptables -D INPUT -p tcp --dport %d -j ACCEPT 2>/dev/null || true", port)},
+		{"command -v nft >/dev/null 2>&1 && nft list table inet filter 2>/dev/null | grep -q 'policy drop' && echo nft_drop || true", "nft_drop",
+			fmt.Sprintf("nft list chain inet filter input 2>/dev/null | grep -Fq 'tcp dport %d accept' || nft add rule inet filter input tcp dport %d accept 2>/dev/null || true", port, port), ""},
 	}
 	for _, r := range rules {
 		if out, err := f.executor.Run(r.probe); err == nil && strings.TrimSpace(out) == r.want {
@@ -253,8 +255,23 @@ func (f *FirewallManager) configurePort(port int, allow bool) {
 			if allow {
 				cmd = r.allowCmd
 			}
-			_, _ = f.executor.Run(cmd)
+			if cmd != "" {
+				_, _ = f.executor.Run(cmd)
+			}
 		}
+	}
+	if allow {
+		// 同步放行 inet security 表（移除旧蜜罐误伤端口并把当前主控管理源 IP 加入白名单、清除速率桶）。
+		_, _ = f.executor.Run(fmt.Sprintf(`if command -v nft >/dev/null 2>&1 && nft list table inet security >/dev/null 2>&1; then
+    nft delete element inet security protected_ports { %d } 2>/dev/null || true
+    CIP="${SSH_CLIENT%%%% *}"
+    if [ -n "$CIP" ]; then
+        case "$CIP" in
+            *:*) nft add element inet security whitelist_ip6 { "$CIP" } 2>/dev/null || true; nft delete element inet security blocklist_ip6 { "$CIP" } 2>/dev/null || true; nft delete element inet security ssh_rate_v6 { "$CIP" } 2>/dev/null || true ;;
+            *) nft add element inet security whitelist_ip { "$CIP" } 2>/dev/null || true; nft delete element inet security blocklist_ip4 { "$CIP" } 2>/dev/null || true; nft delete element inet security ssh_rate_v4 { "$CIP" } 2>/dev/null || true ;;
+        esac
+    fi
+fi`, port))
 	}
 }
 
@@ -297,37 +314,67 @@ func InspectRemoteSshd(executor Executor) (*RemoteSshdInfo, error) {
 	return info, nil
 }
 
-type SshdHarden struct{ executor Executor }
+type SshdHarden struct {
+	executor     Executor
+	snapDir      string
+	commitMarker string
+}
 
-func NewSshdHarden(executor Executor) *SshdHarden { return &SshdHarden{executor: executor} }
+func NewSshdHarden(executor Executor) *SshdHarden {
+	id := time.Now().UnixNano()
+	return &SshdHarden{
+		executor:     executor,
+		snapDir:      fmt.Sprintf("/tmp/singctl-sshd-bak-%d", id),
+		commitMarker: fmt.Sprintf("/tmp/singctl-sshd-ok-%d", id),
+	}
+}
 func (s *SshdHarden) PrepareSshdConfigEnv() error {
-	_, err := s.executor.Run(`set -e
-mkdir -p /etc/ssh/sshd_config.d
-rm -f /etc/ssh/sshd_config.d/99-singctl-hardening.conf /etc/ssh/sshd_config.d/99-ctrl.conf
-if [ -f /etc/ssh/sshd_config ]; then
-    grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config || echo "Include /etc/ssh/sshd_config.d/*.conf" >> /etc/ssh/sshd_config
-    for conf in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
-        [ -f "${conf}" ] || continue
-        [ "${conf}" = "/etc/ssh/sshd_config.d/00-singctl-hardening.conf" ] && continue
-        sed -i -E 's/^[[:space:]]*Port[[:space:]]+[0-9]+/# &/g; s/^[[:space:]]*PasswordAuthentication[[:space:]]+yes/# &/g; s/^[[:space:]]*KbdInteractiveAuthentication[[:space:]]+yes/# &/g; s/^[[:space:]]*ChallengeResponseAuthentication[[:space:]]+yes/# &/g' "${conf}"
-    done
-fi`)
+	_, err := s.executor.Run(BuildPrepareSshdConfigScript(s.snapDir))
 	return err
 }
-func (s *SshdHarden) writeConfAndReload(confContent, label string) error {
+func (s *SshdHarden) ArmDeadManRollback(delaySec int) error {
+	if err := s.PrepareSshdConfigEnv(); err != nil {
+		return err
+	}
+	_, err := s.executor.Run(BuildArmDeadManRollbackScript(s.snapDir, s.commitMarker, delaySec))
+	return err
+}
+func (s *SshdHarden) DisarmDeadManRollback() error {
+	_, err := s.executor.Run(BuildDisarmDeadManScript(s.snapDir, s.commitMarker))
+	return err
+}
+func (s *SshdHarden) TriggerImmediateRollback() error {
+	_, err := s.executor.Run(BuildRestoreSnapshotScript(s.snapDir))
+	return err
+}
+func (s *SshdHarden) SyncDownstream(targetPort int) error {
+	_, err := s.executor.Run(BuildDownstreamSyncScript(targetPort))
+	return err
+}
+func (s *SshdHarden) writeConfAndReload(confContent, label string, requiredPorts ...int) error {
 	if _, err := s.executor.Run(fmt.Sprintf("cat << 'EOF' > %s\n%sEOF\n", HardeningConfPath, confContent)); err != nil {
+		_, _ = s.executor.Run(BuildRestoreSnapshotScript(s.snapDir))
 		return fmt.Errorf("failed to write %s configuration: %w", label, err)
 	}
-	_, err := s.executor.Run(`set -e
-sshd_bin="$(command -v sshd || echo '/usr/sbin/sshd')"
-[ -x "$sshd_bin" ] && "$sshd_bin" -t
-if command -v systemctl >/dev/null 2>&1; then
-    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || systemctl restart sshd
-elif command -v service >/dev/null 2>&1; then
-    service ssh reload 2>/dev/null || service sshd reload 2>/dev/null || service ssh restart 2>/dev/null || service sshd restart
-else
-    /etc/init.d/ssh reload 2>/dev/null || /etc/init.d/sshd reload 2>/dev/null || /etc/init.d/ssh restart 2>/dev/null || /etc/init.d/sshd restart
-fi`)
+	if _, err := s.executor.Run(BuildSyntaxCheckScript(s.snapDir)); err != nil {
+		return fmt.Errorf("sshd syntax check failed on %s configuration: %w", label, err)
+	}
+	info, err := InspectRemoteSshd(s.executor)
+	if err != nil {
+		_, _ = s.executor.Run(BuildRestoreSnapshotScript(s.snapDir))
+		return fmt.Errorf("sshd -T verification failed on %s: %w", label, err)
+	}
+	for _, p := range requiredPorts {
+		if !slices.Contains(info.Ports, p) {
+			_, _ = s.executor.Run(BuildRestoreSnapshotScript(s.snapDir))
+			return fmt.Errorf("sshd -T effective port check failed on %s: expected port %d, got %v", label, p, info.Ports)
+		}
+	}
+	if !info.PubkeyAuth {
+		_, _ = s.executor.Run(BuildRestoreSnapshotScript(s.snapDir))
+		return fmt.Errorf("sshd -T disabled PubkeyAuthentication unexpectedly on %s", label)
+	}
+	_, err = s.executor.Run(BuildReloadSshdScript())
 	return err
 }
 func (s *SshdHarden) EnableDualPort(currentPort, targetPort int) error {
@@ -338,10 +385,12 @@ func (s *SshdHarden) EnableDualPort(currentPort, targetPort int) error {
 		return fmt.Errorf("prepare sshd config environment failed: %w", err)
 	}
 	conf := fmt.Sprintf("Port %d\nPubkeyAuthentication yes\n", targetPort)
+	required := []int{targetPort}
 	if currentPort != targetPort {
 		conf = fmt.Sprintf("Port %d\nPort %d\nPubkeyAuthentication yes\n", currentPort, targetPort)
+		required = []int{currentPort, targetPort}
 	}
-	if err := s.writeConfAndReload(conf, "dual-port"); err != nil {
+	if err := s.writeConfAndReload(conf, "dual-port", required...); err != nil {
 		return fmt.Errorf("sshd syntax check or reload failed on dual-port configuration: %w", err)
 	}
 	return nil
@@ -350,7 +399,7 @@ func (s *SshdHarden) RollbackToPort(safePort int) error {
 	if safePort <= 0 || safePort > 65535 {
 		safePort = 22
 	}
-	return s.writeConfAndReload(fmt.Sprintf("Port %d\nPubkeyAuthentication yes\n", safePort), "rollback")
+	return s.writeConfAndReload(fmt.Sprintf("Port %d\nPubkeyAuthentication yes\n", safePort), "rollback", safePort)
 }
 func (s *SshdHarden) FinalizeHardening(targetPort int, disablePassword bool) error {
 	if targetPort <= 0 || targetPort > 65535 {
@@ -360,11 +409,11 @@ func (s *SshdHarden) FinalizeHardening(targetPort int, disablePassword bool) err
 		return fmt.Errorf("prepare sshd config environment failed: %w", err)
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Port %d\nPubkeyAuthentication yes\n", targetPort)
+	fmt.Fprintf(&sb, "Port %d\nPubkeyAuthentication yes\nPermitRootLogin prohibit-password\nMaxAuthTries 3\nX11Forwarding no\nClientAliveInterval 60\nClientAliveCountMax 3\n", targetPort)
 	if disablePassword {
 		sb.WriteString("PasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication no\n")
 	}
-	if err := s.writeConfAndReload(sb.String(), "hardened sshd"); err != nil {
+	if err := s.writeConfAndReload(sb.String(), "hardened sshd", targetPort); err != nil {
 		return fmt.Errorf("sshd syntax check or reload failed during final hardening: %w", err)
 	}
 	return nil

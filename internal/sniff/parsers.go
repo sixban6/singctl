@@ -106,7 +106,9 @@ func IsIgnoredInternalIP(ipStr string) bool {
 		return true
 	}
 	if v4 := ip.To4(); v4 != nil {
-		return (v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) || v4[0] == 255
+		return (v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) ||
+			(v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)) ||
+			v4[0] == 255
 	}
 	return false
 }

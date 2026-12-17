@@ -13,6 +13,7 @@ import (
 	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/deploy"
+	"singctl/internal/firewall"
 	"singctl/internal/subhub"
 	"slices"
 	"strings"
@@ -83,7 +84,57 @@ func defaultServerChecks() []Check {
 		{ID: "server.subhub", Scope: ScopeServer, Run: checkSubhubItems},
 		{ID: "server.warp_unlock", Scope: ScopeServer, Run: checkWARPAndUnlockItems},
 		{ID: "server.web_terminal", Scope: ScopeServer, Run: checkWebTerminalItems},
+		{ID: "server.firewall", Scope: ScopeServer, Run: checkServerFirewallItems},
+		{ID: "server.ssh_fail2ban", Scope: ScopeServer, Run: checkServerSSHFail2banItems},
 	}
+}
+
+func CheckServerFirewallItemsForTest(ctx context.Context, cfg *config.Config, deps Deps) []DoctorItem {
+	return checkServerFirewallItems(ctx, cfg, deps)
+}
+
+func CheckServerSSHFail2banItemsForTest(ctx context.Context, cfg *config.Config, deps Deps) []DoctorItem {
+	return checkServerSSHFail2banItems(ctx, cfg, deps)
+}
+
+func checkServerFirewallItems(ctx context.Context, cfg *config.Config, deps Deps) []DoctorItem {
+	if deps.GOOS != "linux" {
+		return nil
+	}
+	st := deps.InspectFirewall(ctx)
+	if !st.Supported || !st.Enabled {
+		return docItem("主机安全防火墙", "security", "ok", "防火墙未启用（或由外部规则管理）", "")
+	}
+	if st.UnitFailed || !st.RuleFileExists || !st.KernelActive {
+		return docItem("主机安全防火墙", "security", "fail",
+			fmt.Sprintf("安全防火墙失效 (unitFailed=%v, fileExists=%v, kernelActive=%v)", st.UnitFailed, st.RuleFileExists, st.KernelActive),
+			"请运行 'singctl fw reconcile' 或 'singctl sr heal' 自动重建 sec_block.nft 并恢复 singctl-firewall.service")
+	}
+	if firewall.EvaluateDrift(st, cfg) {
+		return docItem("主机安全防火墙", "security", "warn",
+			fmt.Sprintf("安全防火墙模板存在漂移 (当前 v%d / 期望 v%d, legacy=%v, sshRate=%v)", st.TemplateVersion, st.ExpectedTemplateVersion, st.LegacyPathExists, st.SSHRateLimitActive),
+			"请运行 'singctl fw reconcile' 升级至 Template v2 并开启 SSH 速率封禁")
+	}
+	return docItem("主机安全防火墙", "security", "ok",
+		fmt.Sprintf("安全防火墙 v%d 运行正常 (%s · SSH 速率封禁=%v)", max(st.TemplateVersion, 2), cmp.Or(st.Backend, "nftables"), st.SSHRateLimitActive), "")
+}
+
+func checkServerSSHFail2banItems(ctx context.Context, cfg *config.Config, deps Deps) []DoctorItem {
+	if deps.GOOS != "linux" {
+		return nil
+	}
+	ports := deps.DetectSSHPorts(ctx, cfg)
+	f2b := deps.InspectFail2ban(ctx)
+	if !f2b.Supported || !f2b.Installed {
+		return docItem("SSH Fail2ban 防护", "security", "ok", fmt.Sprintf("未安装 fail2ban（活跃 SSH 端口 %v 由 nftables 速率规则兜底）", ports), "")
+	}
+	if !f2b.ServiceActive || !f2b.JailActive || !f2b.KernelVerified || f2b.Drifted {
+		return docItem("SSH Fail2ban 防护", "security", "fail",
+			fmt.Sprintf("Fail2ban sshd 监狱异常: %s (configured=%q, sshd=%v, kernel=%v)", cmp.Or(f2b.DriftReason, "未激活"), f2b.ConfiguredPort, f2b.EffectivePorts, f2b.KernelVerified),
+			"请运行 'singctl fw sync-f2b' 同步 sshd 端口并校验内核封禁链")
+	}
+	return docItem("SSH Fail2ban 防护", "security", "ok",
+		fmt.Sprintf("Fail2ban (%s) 已同步 SSH 端口 %v 且内核链校验通过", cmp.Or(f2b.Backend, "nftables"), f2b.EffectivePorts), "")
 }
 func checkSystemItems(_ context.Context, _ *config.Config, deps Deps) []DoctorItem {
 	osName := deps.GOOS

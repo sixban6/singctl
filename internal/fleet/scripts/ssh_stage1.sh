@@ -46,8 +46,18 @@ if command -v nft >/dev/null 2>&1 && nft list table inet security >/dev/null 2>&
   nft delete element inet security protected_ports { 1080 } >/dev/null 2>&1 || true
   nft delete element inet security protected_ports { "$TARGET_PORT" } >/dev/null 2>&1 || true
   if [ -n "$MASTER_IP" ]; then
-    nft add element inet security whitelist_ip { "$MASTER_IP" } >/dev/null 2>&1 || true
-    nft delete element inet security blocklist_ip4 { "$MASTER_IP" } >/dev/null 2>&1 || true
+    case "$MASTER_IP" in
+      *:*)
+        nft add element inet security whitelist_ip6 { "$MASTER_IP" } >/dev/null 2>&1 || true
+        nft delete element inet security blocklist_ip6 { "$MASTER_IP" } >/dev/null 2>&1 || true
+        nft delete element inet security ssh_rate_v6 { "$MASTER_IP" } >/dev/null 2>&1 || true
+        ;;
+      *)
+        nft add element inet security whitelist_ip { "$MASTER_IP" } >/dev/null 2>&1 || true
+        nft delete element inet security blocklist_ip4 { "$MASTER_IP" } >/dev/null 2>&1 || true
+        nft delete element inet security ssh_rate_v4 { "$MASTER_IP" } >/dev/null 2>&1 || true
+        ;;
+    esac
   fi
 fi
 
@@ -67,22 +77,38 @@ if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet ssh.socke
   systemctl enable --now ssh.service >/dev/null 2>&1 || systemctl enable --now ssh >/dev/null 2>&1 || true
 fi
 
+SNAP_DIR=$(mktemp -d /tmp/singctl-sshd-bak.XXXXXX)
+chmod 700 "$SNAP_DIR"
+[ -f /etc/ssh/sshd_config ] && cp -a /etc/ssh/sshd_config "$SNAP_DIR/sshd_config" || true
+[ -d /etc/ssh/sshd_config.d ] && cp -a /etc/ssh/sshd_config.d "$SNAP_DIR/sshd_config.d" || true
+restore_sshd_snapshot() {
+  [ -d "$SNAP_DIR" ] || return 0
+  [ -f "$SNAP_DIR/sshd_config" ] && cp -a "$SNAP_DIR/sshd_config" /etc/ssh/sshd_config || true
+  if [ -d "$SNAP_DIR/sshd_config.d" ]; then
+    rm -rf /etc/ssh/sshd_config.d
+    cp -a "$SNAP_DIR/sshd_config.d" /etc/ssh/sshd_config.d
+  fi
+  rm -rf "$SNAP_DIR"
+}
+
 mkdir -p /etc/ssh/sshd_config.d
 rm -f /etc/ssh/sshd_config.d/99-singctl-hardening.conf /etc/ssh/sshd_config.d/99-ctrl.conf
 
 if [ -f /etc/ssh/sshd_config ]; then
-  if ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
-    printf '\nInclude /etc/ssh/sshd_config.d/*.conf\n' >> /etc/ssh/sshd_config
+  if ! grep -Eiq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' /etc/ssh/sshd_config; then
+    TMP_INC=$(mktemp)
+    { printf 'Include /etc/ssh/sshd_config.d/*.conf\n'; cat /etc/ssh/sshd_config; } > "$TMP_INC"
+    mv "$TMP_INC" /etc/ssh/sshd_config
+    chmod 644 /etc/ssh/sshd_config
   fi
   for conf in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
     [ -f "$conf" ] || continue
     [ "$conf" = "/etc/ssh/sshd_config.d/00-singctl-hardening.conf" ] && continue
-    sed -i -E 's/^[[:space:]]*Port[[:space:]]+[0-9]+/# &/g' "$conf"
-    sed -i -E 's/^[[:space:]]*PermitRootLogin[[:space:]]+yes/# &/g' "$conf"
-    sed -i -E 's/^[[:space:]]*X11Forwarding[[:space:]]+yes/# &/g' "$conf"
-    sed -i -E 's/^[[:space:]]*PasswordAuthentication[[:space:]]+yes/# &/g' "$conf"
-    sed -i -E 's/^[[:space:]]*KbdInteractiveAuthentication[[:space:]]+yes/# &/g' "$conf"
-    sed -i -E 's/^[[:space:]]*ChallengeResponseAuthentication[[:space:]]+yes/# &/g' "$conf"
+    if sed --version >/dev/null 2>&1; then
+      sed -i -E 's/^[[:space:]]*Port[[:space:]=]+[0-9]+/# &/I; s/^[[:space:]]*PermitRootLogin[[:space:]=]+yes/# &/I; s/^[[:space:]]*X11Forwarding[[:space:]=]+yes/# &/I; s/^[[:space:]]*PasswordAuthentication[[:space:]=]+yes/# &/I; s/^[[:space:]]*KbdInteractiveAuthentication[[:space:]=]+yes/# &/I; s/^[[:space:]]*ChallengeResponseAuthentication[[:space:]=]+yes/# &/I' "$conf"
+    else
+      sed -i -E 's/^[[:space:]]*Port[[:space:]=]+[0-9]+/# &/g' "$conf"
+    fi
   done
 fi
 
@@ -102,7 +128,13 @@ fi
 [ -n "$LOCAL_SSH_PORT" ] && printf 'SINGCTL_LOCAL_SSH_PORT=%s\n' "$LOCAL_SSH_PORT" || true
 
 SSHD_BIN="$(command -v sshd || echo '/usr/sbin/sshd')"
-[ -x "$SSHD_BIN" ] && "$SSHD_BIN" -t
+if [ -x "$SSHD_BIN" ]; then
+  if ! "$SSHD_BIN" -t || ! "$SSHD_BIN" -T 2>/dev/null | grep -Eq "^port[[:space:]]+${TARGET_PORT}$"; then
+    restore_sshd_snapshot
+    exit 1
+  fi
+fi
+rm -rf "$SNAP_DIR"
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || systemctl restart sshd

@@ -18,6 +18,7 @@ import (
 	"syscall"
 
 	"singctl/internal/constant"
+	"singctl/internal/firewall"
 	"singctl/internal/fleet"
 	"singctl/internal/heal"
 	"singctl/internal/logger"
@@ -63,6 +64,7 @@ func NewFleetCmd(configPath string) *cobra.Command {
 		newFleetDoctorCmd(fc),
 		newFleetBatchCmd(fc, "reset", nil, "全网一键轮换所有子节点代理密码/Reality密钥并自动同步至总订阅", "reset", false),
 		newFleetBatchCmd(fc, "update", []string{"up", "upgrade"}, "全网并发升级所有子节点的 SingCtl 至官方最新版", "update", false),
+		newFleetFirewallSyncCmd(fc),
 		newFleetBootstrapCmd(fc), newFleetHealCmd(fc),
 	)
 	return cmd
@@ -188,7 +190,39 @@ func runFleetBatchAction(c *cobra.Command, fc *fleetCmdContext, action string, a
 			fmt.Println(r.Output + "\n")
 		}
 	}
+	if action == "update" && len(args) == 0 {
+		if res, rErr := firewall.Reconcile(c.Context(), firewall.ReconcileOptions{
+			OnlyIfManaged: true,
+			ConfigPath:    resolveConfigFlag(c, fc.defaultConfigPath),
+		}); rErr != nil {
+			logger.Warn("主控本机防火墙调谐提示: %v", rErr)
+		} else if res.Applied {
+			logger.Success("✓ [主控本机] 安全防火墙已同步至 Template v%d", res.TemplateVersion)
+		}
+		_, _ = firewall.SyncFail2banIfNeeded(c.Context(), nil)
+	}
 	return nil
+}
+
+func newFleetFirewallSyncCmd(fc *fleetCmdContext) *cobra.Command {
+	return newCmd("fw-sync [id...]", []string{"firewall-sync"}, "金丝雀优先滚动同步全舰队 sec_block.nft v2 与 fail2ban（含 30s 回滚熔断）", nil, func(c *cobra.Command, args []string) error {
+		logger.Info("正在执行舰队安全防火墙与 fail2ban 金丝雀优先同步...")
+		rep, err := fc.buildManager(c).SyncFirewallFleet(c.Context(), args)
+		if err != nil {
+			return err
+		}
+		for _, r := range rep.Results {
+			if r.Success {
+				logger.Success("✓ [%s (%s)] %s", r.Name, r.ID, r.Message)
+			} else {
+				logger.Error("✗ [%s (%s)] %s", r.Name, r.ID, r.Message)
+			}
+		}
+		if rep.CircuitBreakerHit {
+			return fmt.Errorf("%s", rep.CircuitBreakerNote)
+		}
+		return nil
+	})
 }
 
 func newFleetDoctorCmd(fc *fleetCmdContext) *cobra.Command {

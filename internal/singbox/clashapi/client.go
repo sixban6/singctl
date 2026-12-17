@@ -79,14 +79,23 @@ type ProxyItem struct {
 
 // ConnectionMetadata 描述 Clash /connections 中单条活跃连接的五元组与嗅探元数据。
 type ConnectionMetadata struct {
-	Network         string `json:"network"`
-	Type            string `json:"type"`
-	SourceIP        string `json:"sourceIP"`
-	DestinationIP   string `json:"destinationIP"`
-	SourcePort      string `json:"sourcePort,omitempty"`
-	DestinationPort string `json:"destinationPort"`
-	Host            string `json:"host"`
-	SniffHost       string `json:"sniffHost"`
+	Network           string `json:"network"`
+	Type              string `json:"type"`
+	SourceIP          string `json:"sourceIP"`
+	DestinationIP     string `json:"destinationIP"`
+	SourcePort        string `json:"sourcePort,omitempty"`
+	DestinationPort   string `json:"destinationPort"`
+	Host              string `json:"host"`
+	SniffHost         string `json:"sniffHost"`
+	Inbound           string `json:"inbound,omitempty"`
+	InboundName       string `json:"inboundName,omitempty"`
+	InboundPort       string `json:"inboundPort,omitempty"`
+	InboundUser       string `json:"inboundUser,omitempty"`
+	User              string `json:"user,omitempty"`
+	Process           string `json:"process,omitempty"`
+	ProcessPath       string `json:"processPath,omitempty"`
+	RemoteDestination string `json:"remoteDestination,omitempty"`
+	DNSMode           string `json:"dnsMode,omitempty"`
 }
 
 // Connection 描述 Clash /connections 中的单条活跃连接。

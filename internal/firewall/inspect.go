@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"os"
 	"os/exec"
 	"runtime"
 	"slices"
@@ -24,15 +25,24 @@ import (
 )
 
 type QuickStatus struct {
-	Supported        bool   `json:"supported"`
-	Enabled          bool   `json:"enabled"`
-	KernelActive     bool   `json:"kernelActive"`
-	AutostartEnabled bool   `json:"autostartEnabled"`
-	Drifted          bool   `json:"drifted"`
-	Mode             string `json:"mode"`
-	Backend          string `json:"backend,omitempty"`
-	NFTAvailable     bool   `json:"nftAvailable"`
-	IsOpenWrt        bool   `json:"isOpenWrt"`
+	Supported               bool   `json:"supported"`
+	Enabled                 bool   `json:"enabled"`
+	KernelActive            bool   `json:"kernelActive"`
+	AutostartEnabled        bool   `json:"autostartEnabled"`
+	Drifted                 bool   `json:"drifted"`
+	Mode                    string `json:"mode"`
+	Backend                 string `json:"backend,omitempty"`
+	NFTAvailable            bool   `json:"nftAvailable"`
+	IsOpenWrt               bool   `json:"isOpenWrt"`
+	RuleFilePath            string `json:"ruleFilePath,omitempty"`
+	RuleFileExists          bool   `json:"ruleFileExists"`
+	LegacyPathExists        bool   `json:"legacyPathExists,omitempty"`
+	UnitState               string `json:"unitState,omitempty"`
+	UnitFailed              bool   `json:"unitFailed,omitempty"`
+	TemplateVersion         int    `json:"templateVersion,omitempty"`
+	ExpectedTemplateVersion int    `json:"expectedTemplateVersion,omitempty"`
+	TemplateDrifted         bool   `json:"templateDrifted,omitempty"`
+	SSHRateLimitActive      bool   `json:"sshRateLimitActive"`
 }
 type CounterStat struct {
 	Packets int64 `json:"packets"`
@@ -42,8 +52,11 @@ type SecurityStats struct {
 	TotalBlockedPackets int64       `json:"totalBlockedPackets"`
 	TotalBlockedBytes   int64       `json:"totalBlockedBytes"`
 	ForeverBlocked      CounterStat `json:"foreverBlocked"`
+	ForeverV6Blocked    CounterStat `json:"foreverV6Blocked"`
 	DynamicV4Blocked    CounterStat `json:"dynamicV4Blocked"`
 	DynamicV6Blocked    CounterStat `json:"dynamicV6Blocked"`
+	SSHRateLimitedV4    CounterStat `json:"sshRateLimitedV4"`
+	SSHRateLimitedV6    CounterStat `json:"sshRateLimitedV6"`
 	HoneypotTCPV4       CounterStat `json:"honeypotTcpV4"`
 	HoneypotUDPv4       CounterStat `json:"honeypotUdpV4"`
 	HoneypotTCPV6       CounterStat `json:"honeypotTcpV6"`
@@ -53,6 +66,8 @@ type SecurityStats struct {
 	ForeverCount        int         `json:"foreverCount"`
 	ProtectedPortCount  int         `json:"protectedPortCount"`
 	WhitelistCount      int         `json:"whitelistCount"`
+	SSHRateV4Count      int         `json:"sshRateV4Count"`
+	SSHRateV6Count      int         `json:"sshRateV6Count"`
 }
 type PreflightInfo struct {
 	CallerIP           string   `json:"callerIp,omitempty"`
@@ -112,13 +127,15 @@ type NFTLogEvent struct {
 	DstPort  int    `json:"dstPort,omitempty"`
 }
 type KernelSnapshot struct {
-	Active                              bool
-	Mode                                string
-	BanTimeoutDays, PingLimitPerSec     int
-	Stats                               SecurityStats
-	DynamicV4, DynamicV6                []BanItem
-	ForeverV4, WhitelistV4, WhitelistV6 []string
-	ProtectedPorts                      []int
+	Active                                         bool
+	Mode                                           string
+	BanTimeoutDays, PingLimitPerSec                int
+	Stats                                          SecurityStats
+	DynamicV4, DynamicV6                           []BanItem
+	ForeverV4, ForeverV6, WhitelistV4, WhitelistV6 []string
+	ProtectedPorts, SSHPorts                       []int
+	SSHRateV4, SSHRateV6                           []string
+	SSHRateLimitActive                             bool
 }
 
 var (
@@ -135,19 +152,76 @@ var (
 const defaultNFTReadTimeout = 3 * time.Second
 
 func InspectQuickStatus() QuickStatus {
+	return InspectQuickStatusWith(context.Background(), nil)
+}
+func InspectQuickStatusWith(ctx context.Context, mgr servicemgr.Manager) QuickStatus {
 	st := QuickStatus{Mode: "standard", IsOpenWrt: servicemgr.IsOpenWrt()}
 	if runtime.GOOS != "linux" {
 		return st
 	}
 	backend := DetectBackend()
 	st.Backend, st.Supported, st.NFTAvailable = backend, true, backend == BackendNFTables
-	st.AutostartEnabled = slices.ContainsFunc([]string{constant.SingBoxNftablesFile, DefaultIPTablesScriptPath, constant.FirewallSystemdService, constant.FirewallInitdScript}, fileExists)
+	if backend == BackendNFTables {
+		st.ExpectedTemplateVersion = CurrentTemplateVersion
+		newExists, legacyExists := fileExists(constant.FirewallNftablesFile), fileExists(constant.SingBoxNftablesFile)
+		st.LegacyPathExists = legacyExists
+		switch {
+		case newExists:
+			st.RuleFilePath, st.RuleFileExists = constant.FirewallNftablesFile, true
+		case legacyExists:
+			st.RuleFilePath, st.RuleFileExists = constant.SingBoxNftablesFile, true
+		default:
+			st.RuleFilePath = constant.FirewallNftablesFile
+		}
+	} else if backend == BackendIPTables {
+		newExists, legacyExists := fileExists(DefaultIPTablesScriptPath), fileExists(LegacyIPTablesScriptPath)
+		st.LegacyPathExists = legacyExists
+		switch {
+		case newExists:
+			st.RuleFilePath, st.RuleFileExists = DefaultIPTablesScriptPath, true
+		case legacyExists:
+			st.RuleFilePath, st.RuleFileExists = LegacyIPTablesScriptPath, true
+		default:
+			st.RuleFilePath = DefaultIPTablesScriptPath
+		}
+	}
+	if st.RuleFileExists {
+		meta := ParseDiskTemplateMeta(st.RuleFilePath)
+		st.TemplateVersion = meta.Version
+		if backend == BackendNFTables && meta.Hash != "" {
+			if raw, err := os.ReadFile(st.RuleFilePath); err == nil && meta.Hash != ComputeTemplateHash(string(raw)) {
+				st.TemplateDrifted = true
+			}
+		}
+	}
+	st.AutostartEnabled = slices.ContainsFunc([]string{
+		constant.FirewallNftablesFile, constant.SingBoxNftablesFile,
+		DefaultIPTablesScriptPath, LegacyIPTablesScriptPath,
+		constant.FirewallSystemdService, constant.FirewallInitdScript,
+	}, fileExists)
+	if !st.IsOpenWrt {
+		if mgr == nil {
+			mgr = servicemgr.NewSystemd(nil)
+		}
+		if insp, ok := mgr.(servicemgr.UnitInspector); ok {
+			if props, err := insp.ShowProperties(ctx, 800*time.Millisecond, "singctl-firewall.service", "ActiveState", "SubState", "Result", "UnitFileState"); err == nil {
+				st.UnitState = strings.TrimSpace(props["ActiveState"])
+				st.UnitFailed = st.UnitState == "failed" || strings.TrimSpace(props["SubState"]) == "failed"
+				if ufs := strings.TrimSpace(props["UnitFileState"]); ufs == "enabled" || ufs == "static" {
+					st.AutostartEnabled = true
+				}
+			}
+		}
+	}
 	if backend != BackendNone {
 		if snap, err := readLiveSecurityTable(true); err == nil && snap != nil && snap.Active {
 			st.KernelActive, st.Mode = true, cmp.Or(snap.Mode, st.Mode)
+			st.SSHRateLimitActive = snap.SSHRateLimitActive || len(snap.SSHPorts) > 0
 		}
 	}
-	st.Enabled, st.Drifted = st.KernelActive || st.AutostartEnabled, st.AutostartEnabled != st.KernelActive
+	st.Enabled = st.KernelActive || st.AutostartEnabled
+	st.TemplateDrifted = st.TemplateDrifted || EvaluateDrift(st, nil)
+	st.Drifted = st.TemplateDrifted || (st.AutostartEnabled != st.KernelActive)
 	return st
 }
 func IsSecurityTableActive() bool {
@@ -272,12 +346,34 @@ func applyNFTSetEntry(snap *KernelSnapshot, raw json.RawMessage) bool {
 		return false
 	}
 	switch s.Name {
-	case "blocklist_ip4_forever", "whitelist_ip", "whitelist_ip6":
-		dst := map[string]*[]string{"blocklist_ip4_forever": &snap.ForeverV4, "whitelist_ip": &snap.WhitelistV4, "whitelist_ip6": &snap.WhitelistV6}[s.Name]
+	case "blocklist_ip4_forever", "blocklist_ip6_forever", "whitelist_ip", "whitelist_ip6":
+		dst := map[string]*[]string{
+			"blocklist_ip4_forever": &snap.ForeverV4,
+			"blocklist_ip6_forever": &snap.ForeverV6,
+			"whitelist_ip":          &snap.WhitelistV4,
+			"whitelist_ip6":         &snap.WhitelistV6,
+		}[s.Name]
 		for _, re := range s.Elem {
 			if val, _ := parseNFTAddrElem(re); val != "" {
 				*dst = append(*dst, val)
 			}
+		}
+	case "ssh_rate_v4", "ssh_rate_v6":
+		snap.SSHRateLimitActive = true
+		dst := ternaryStr(s.Name == "ssh_rate_v6", "v6", "v4")
+		for _, re := range s.Elem {
+			if val, _ := parseNFTAddrElem(re); val != "" {
+				if dst == "v6" {
+					snap.SSHRateV6 = append(snap.SSHRateV6, val)
+				} else {
+					snap.SSHRateV4 = append(snap.SSHRateV4, val)
+				}
+			}
+		}
+	case "ssh_ports":
+		snap.SSHRateLimitActive = true
+		for _, re := range s.Elem {
+			snap.SSHPorts = append(snap.SSHPorts, parseNFTPortElem(re)...)
 		}
 	case "blocklist_ip4", "blocklist_ip6":
 		if s.Timeout > 0 {
@@ -345,7 +441,9 @@ func applyNFTRuleEntry(snap *KernelSnapshot, raw json.RawMessage) {
 		substr string
 		target *CounterStat
 	}{
-		{"Ban Forever IPv4", &snap.Stats.ForeverBlocked}, {"Blocked IPv4 (listed)", &snap.Stats.DynamicV4Blocked},
+		{"Ban Forever IPv4", &snap.Stats.ForeverBlocked}, {"Ban Forever IPv6", &snap.Stats.ForeverV6Blocked},
+		{"SSH RateLimit IPv4", &snap.Stats.SSHRateLimitedV4}, {"SSH RateLimit IPv6", &snap.Stats.SSHRateLimitedV6},
+		{"Blocked IPv4 (listed)", &snap.Stats.DynamicV4Blocked},
 		{"Blocked IPv6 (listed)", &snap.Stats.DynamicV6Blocked}, {"Blocked IPv4 TCP", &snap.Stats.HoneypotTCPV4},
 		{"Blocked IPv4 UDP", &snap.Stats.HoneypotUDPv4}, {"Blocked IPv6 TCP", &snap.Stats.HoneypotTCPV6}, {"Blocked IPv6 UDP", &snap.Stats.HoneypotUDPv6},
 	} {
@@ -361,9 +459,12 @@ func finalizeKernelSnapshot(snap *KernelSnapshot, hasProtectedPortsSet bool) {
 		snap.Mode = "standard"
 	}
 	sort.Ints(snap.ProtectedPorts)
-	snap.Stats.DynamicV4Count, snap.Stats.DynamicV6Count, snap.Stats.ForeverCount = len(snap.DynamicV4), len(snap.DynamicV6), len(snap.ForeverV4)
+	sort.Ints(snap.SSHPorts)
+	snap.Stats.DynamicV4Count, snap.Stats.DynamicV6Count = len(snap.DynamicV4), len(snap.DynamicV6)
+	snap.Stats.ForeverCount = len(snap.ForeverV4) + len(snap.ForeverV6)
 	snap.Stats.ProtectedPortCount, snap.Stats.WhitelistCount = len(snap.ProtectedPorts), len(snap.WhitelistV4)+len(snap.WhitelistV6)
-	for _, s := range []CounterStat{snap.Stats.ForeverBlocked, snap.Stats.DynamicV4Blocked, snap.Stats.DynamicV6Blocked, snap.Stats.HoneypotTCPV4, snap.Stats.HoneypotUDPv4, snap.Stats.HoneypotTCPV6, snap.Stats.HoneypotUDPv6} {
+	snap.Stats.SSHRateV4Count, snap.Stats.SSHRateV6Count = len(snap.SSHRateV4), len(snap.SSHRateV6)
+	for _, s := range []CounterStat{snap.Stats.ForeverBlocked, snap.Stats.ForeverV6Blocked, snap.Stats.DynamicV4Blocked, snap.Stats.DynamicV6Blocked, snap.Stats.SSHRateLimitedV4, snap.Stats.SSHRateLimitedV6, snap.Stats.HoneypotTCPV4, snap.Stats.HoneypotUDPv4, snap.Stats.HoneypotTCPV6, snap.Stats.HoneypotUDPv6} {
 		snap.Stats.TotalBlockedPackets += s.Packets
 		snap.Stats.TotalBlockedBytes += s.Bytes
 	}
@@ -459,9 +560,6 @@ func ValidateBanTarget(rawTarget, scope, callerIP string, cfg *config.Config) (n
 		return "", false, fmt.Errorf("无效的 IP 或 CIDR 格式: %q", rawTarget)
 	}
 	isV6 = prefix.Addr().Is6()
-	if strings.EqualFold(scope, "forever") && isV6 {
-		return "", true, fmt.Errorf("永久黑名单集合当前仅支持 IPv4 地址或网段")
-	}
 	if strings.EqualFold(scope, "dynamic") && !prefix.IsSingleIP() {
 		return "", isV6, fmt.Errorf("7 天动态黑名单仅支持单个 IP；如需封禁网段请选择「永久威胁段」")
 	}
@@ -519,16 +617,27 @@ func IsBuiltinWhitelist(norm string) bool {
 	return slices.Contains(defaultWhitelistV4, strings.TrimSpace(norm))
 }
 func banScopeCandidateSets(trimmed, scope string) []string {
+	isV6 := false
+	if addr, err := netip.ParseAddr(trimmed); err == nil && addr.Is6() {
+		isV6 = true
+	} else if p, err := netip.ParsePrefix(trimmed); err == nil && p.Addr().Is6() {
+		isV6 = true
+	} else if strings.Contains(trimmed, ":") {
+		isV6 = true
+	}
 	switch strings.ToLower(strings.TrimSpace(scope)) {
 	case "forever":
-		return []string{"blocklist_ip4_forever"}
+		return []string{ternaryStr(isV6, "blocklist_ip6_forever", "blocklist_ip4_forever")}
 	case "dynamic_v6":
 		return []string{"blocklist_ip6"}
 	case "dynamic_v4":
 		return []string{"blocklist_ip4"}
 	default:
-		if addr, err := netip.ParseAddr(trimmed); (err == nil && addr.Is6()) || strings.Contains(trimmed, ":") {
-			return []string{"blocklist_ip6"}
+		if isV6 {
+			if strings.Contains(trimmed, "/") || strings.Contains(trimmed, "-") {
+				return []string{"blocklist_ip6_forever"}
+			}
+			return []string{"blocklist_ip6", "blocklist_ip6_forever"}
 		}
 		if strings.Contains(trimmed, "/") || strings.Contains(trimmed, "-") {
 			return []string{"blocklist_ip4_forever"}
@@ -562,7 +671,7 @@ func AddBanLive(target, scope string, timeoutDays int, callerIP string, cfg *con
 		return defaultIPTablesBackend().AddLiveBan(target, scope, timeoutDays, callerIP, cfg)
 	}
 	if err = withActiveNFTSecurity(func(snap *KernelSnapshot) error {
-		setName, elemExpr := "blocklist_ip4_forever", norm
+		setName, elemExpr := ternaryStr(isV6, "blocklist_ip6_forever", "blocklist_ip4_forever"), norm
 		if !strings.EqualFold(scope, "forever") {
 			setName, elemExpr = ternaryStr(isV6, "blocklist_ip6", "blocklist_ip4"), fmt.Sprintf("%s timeout %dd", norm, min(30, max(1, cmp.Or(timeoutDays, snap.BanTimeoutDays))))
 		}
@@ -585,12 +694,22 @@ func RemoveBanLive(target, scope string) error {
 	}
 	return withActiveNFTSecurity(func(*KernelSnapshot) error {
 		var lastErr error
+		removed := false
 		for _, setName := range banScopeCandidateSets(trimmed, scope) {
 			if err := execNFTBatch(fmt.Sprintf("delete element inet security %s { %s }\n", setName, trimmed)); err == nil {
-				return nil
+				removed = true
+				break
 			} else {
 				lastErr = err
 			}
+		}
+		// 同步清理 SSH 速率计数桶，防止刚解封的合法 IP 下次连接即刻重触发封禁。
+		if !strings.Contains(trimmed, "/") && !strings.Contains(trimmed, "-") {
+			rateSet := ternaryStr(strings.Contains(trimmed, ":"), "ssh_rate_v6", "ssh_rate_v4")
+			_ = execNFTBatch(fmt.Sprintf("delete element inet security %s { %s }\n", rateSet, trimmed))
+		}
+		if removed {
+			return nil
 		}
 		if lastErr != nil && !strings.Contains(lastErr.Error(), "No such file or directory") {
 			return lastErr

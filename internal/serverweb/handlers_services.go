@@ -95,6 +95,12 @@ func (s *Server) handleUpgradeService(r *http.Request, body struct {
 		if err := updater.New(mirror, "").UpdateSelf(s.opts.ConfigPath, oldVer); err != nil {
 			return nil, httpx.Internal("SingCtl 自更新失败: " + err.Error())
 		}
+		if exePath, eErr := updater.ResolveExecutablePath(); eErr == nil && exePath != "" {
+			rCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			_ = exec.CommandContext(rCtx, exePath, "fw", "reconcile", "--if-managed", "-c", s.opts.ConfigPath).Run()
+			_ = exec.CommandContext(rCtx, exePath, "fw", "sync-f2b", "-c", s.opts.ConfigPath).Run()
+			cancel()
+		}
 		newVer := deploy.GetInstalledSubhubVersion()
 		if checkServiceRunning("singctl-sub") {
 			_ = s.serviceMgr().Restart(context.Background(), "singctl-sub")

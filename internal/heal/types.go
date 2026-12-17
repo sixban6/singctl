@@ -103,15 +103,16 @@ type HealHistoryItem struct {
 	RebootRequired bool                `json:"rebootRequired"`
 }
 type StatusReport struct {
-	CheckedAt    string            `json:"checkedAt"`
-	Posture      string            `json:"posture"`
-	PostureLabel string            `json:"postureLabel"`
-	Core         CoreLayerStatus   `json:"core"`
-	OS           OSLayerStatus     `json:"os"`
-	Kernel       KernelLayerStatus `json:"kernel"`
-	Timer        TimerStatus       `json:"timer"`
-	Policy       HealPolicy        `json:"policy"`
-	History      []HealHistoryItem `json:"history"`
+	CheckedAt    string               `json:"checkedAt"`
+	Posture      string               `json:"posture"`
+	PostureLabel string               `json:"postureLabel"`
+	Core         CoreLayerStatus      `json:"core"`
+	OS           OSLayerStatus        `json:"os"`
+	Kernel       KernelLayerStatus    `json:"kernel"`
+	Firewall     *FirewallLayerStatus `json:"firewall,omitempty"`
+	Timer        TimerStatus          `json:"timer"`
+	Policy       HealPolicy           `json:"policy"`
+	History      []HealHistoryItem    `json:"history"`
 }
 type RunOptions struct {
 	ConfigPath        string
@@ -323,23 +324,28 @@ func Scan(ctx context.Context, configPath string, currentSingctlVer string) Stat
 		coreStatus   CoreLayerStatus
 		osStatus     OSLayerStatus
 		kernelStatus KernelLayerStatus
+		fwStatus     *FirewallLayerStatus
 		timerStatus  TimerStatus
 		wg           sync.WaitGroup
 	)
 	wg.Go(func() { coreStatus = scanCoreLayer(ctx, cfg, currentSingctlVer) })
 	wg.Go(func() { osStatus = scanOSLayer(ctx) })
 	wg.Go(func() { kernelStatus = scanKernelLayer() })
+	wg.Go(func() { fwStatus = scanFirewallLayer(ctx, cfg) })
 	wg.Go(func() { timerStatus = GetTimerStatus(persisted.Policy.Schedule) })
 	wg.Wait()
 	policy := persisted.Policy
 	if timerStatus.Supported && timerStatus.Enabled {
 		policy.AutoHealEnabled = true
 	}
-	posture, label := evaluatePosture(coreStatus, osStatus, kernelStatus)
-	return StatusReport{CheckedAt: time.Now().Format(time.RFC3339), Posture: posture, PostureLabel: label, Core: coreStatus, OS: osStatus, Kernel: kernelStatus, Timer: timerStatus, Policy: policy, History: persisted.History}
+	posture, label := evaluatePostureWithFirewall(coreStatus, osStatus, kernelStatus, fwStatus)
+	return StatusReport{CheckedAt: time.Now().Format(time.RFC3339), Posture: posture, PostureLabel: label, Core: coreStatus, OS: osStatus, Kernel: kernelStatus, Firewall: fwStatus, Timer: timerStatus, Policy: policy, History: persisted.History}
 }
 func evaluatePosture(core CoreLayerStatus, osLayer OSLayerStatus, kernel KernelLayerStatus) (string, string) {
-	if !core.Healthy || !osLayer.Healthy {
+	return evaluatePostureWithFirewall(core, osLayer, kernel, nil)
+}
+func evaluatePostureWithFirewall(core CoreLayerStatus, osLayer OSLayerStatus, kernel KernelLayerStatus, fw *FirewallLayerStatus) (string, string) {
+	if !core.Healthy || !osLayer.Healthy || (fw != nil && !fw.Healthy) {
 		return PostureUpdatesPending, "发现待修复更新"
 	}
 	if !kernel.Healthy || kernel.RebootRequired {
@@ -533,10 +539,15 @@ func HasDeletedSharedLibInMaps(mapsContent string) bool {
 	}
 	return false
 }
+func MapProcessToServiceUnit(pid, comm string) string {
+	return mapProcessToServiceUnit(pid, comm)
+}
 func mapProcessToServiceUnit(pid, comm string) string {
 	switch comm {
 	case "sing-box", "caddy", "wireproxy", "sshd":
 		return comm
+	case "fail2ban-server":
+		return "fail2ban"
 	case "singctl":
 		cmdline, _ := os.ReadFile(filepath.Join("/proc", pid, "cmdline"))
 		s := strings.ReplaceAll(string(cmdline), "\x00", " ")

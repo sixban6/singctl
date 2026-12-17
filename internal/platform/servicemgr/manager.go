@@ -82,6 +82,12 @@ type Manager interface {
 	RemoveUnit(ctx context.Context, spec UnitSpec) error
 }
 
+// UnitInspector 是可选正交能力接口，提供 systemd 单元属性探测与 failed 状态重置。
+type UnitInspector interface {
+	ShowProperties(ctx context.Context, timeout time.Duration, name string, props ...string) (map[string]string, error)
+	ResetFailed(ctx context.Context, name string) error
+}
+
 var unitNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.@-]*$`)
 
 func ValidateUnitName(name string) error {

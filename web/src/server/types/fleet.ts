@@ -6,6 +6,7 @@ export interface FleetNode {
   addedAt?: string; lastSyncAt?: string; lastProbeAt?: string; probeStatus?: string; certDaysLeft?: number;
   online: boolean; lastError?: string; latencyMs: number; singctlVersion?: string; doctorScore: number;
   doctorSummary?: string; cpuLoad?: string; memPercent: number; bbrEnabled: boolean; syncedNodes: number; protocols?: string[];
+  firewallStatus?: string; firewallTemplateVersion?: number; firewallDrifted?: boolean;
 }
 export interface FleetSummary { total: number; online: number; totalSyncedEndpoints: number; avgDoctorScore: number; lastProbeAt?: string; patrolIntervalSec?: number; }
 export interface FleetListResponse { nodes: FleetNode[]; summary: FleetSummary; }

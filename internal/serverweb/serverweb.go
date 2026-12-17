@@ -71,6 +71,7 @@ type Deps struct {
 	SockTuneEnv                   *socktune.Env
 	CaddyAsyncRestartDelayForTest *time.Duration
 	DerpDeps                      *deploy.DerpDeps
+	ConnDeps                      *ConnDeps
 }
 
 // SessionRecord 记录管理员会话创建时间与最后活跃时间。
@@ -99,6 +100,8 @@ type Server struct {
 	sniff              *SniffTracker
 	warp               *warpRuntime
 	derp               *deploy.DerpManager
+	connCluster        *fleet.ConnClusterCoordinator
+	connCaches         *connCaches
 	caches             *statusCaches
 	deps               Deps
 	cliToken           string
@@ -172,6 +175,8 @@ func New(opts Options) *Server {
 	}
 	s.caches = newStatusCaches(s)
 	s.warp = newWarpRuntime(s)
+	s.connCluster = fleet.NewConnClusterCoordinator(fleetMgr)
+	s.connCaches = newConnCaches(s)
 	if initialCfg != nil {
 		s.updateConfigCache(initialCfg)
 	}
@@ -296,6 +301,12 @@ func (s *Server) SetDeps(d Deps) {
 	if d.DerpDeps != nil {
 		s.deps.DerpDeps = d.DerpDeps
 		s.derp = nil
+	}
+	if d.ConnDeps != nil {
+		s.deps.ConnDeps = d.ConnDeps
+		if s.connCaches != nil && s.connCaches.localSnap != nil {
+			s.connCaches.localSnap.Invalidate()
+		}
 	}
 	s.mu.Unlock()
 	if s.warp != nil {
@@ -442,6 +453,7 @@ func (s *Server) registerRoutes() {
 	}
 	s.Mux.HandleFunc("POST /api/server/login", s.handleLogin)
 	s.Mux.HandleFunc("POST /api/server/logout", s.handleLogout)
+	s.registerConnectionRoutes()
 }
 
 func (s *Server) ListenAndServe() error { return s.ServeContext(context.Background()) }
@@ -493,6 +505,20 @@ func (s *Server) buildLifecycle(patrolCtx context.Context, cancelPatrol context.
 				tryRunSingleFlight(&s.caches.heal.refreshing, 45*time.Second, func(bgCtx context.Context) {
 					s.runHealScanSync(bgCtx)
 				})
+				if s.caches != nil && s.caches.firewall != nil {
+					go func() {
+						fCtx, cancel := context.WithTimeout(patrolCtx, 2*time.Second)
+						defer cancel()
+						_, _ = s.caches.firewall.Get(fCtx)
+					}()
+				}
+				if s.connCaches != nil && s.connCaches.localSnap != nil {
+					go func() {
+						cCtx, cancel := context.WithTimeout(patrolCtx, 2*time.Second)
+						defer cancel()
+						_, _ = s.connCaches.localSnap.Get(cCtx)
+					}()
+				}
 				return nil
 			},
 		},
@@ -557,6 +583,12 @@ func (s *Server) invalidateStatusCaches() {
 	s.caches.serviceProbes.Invalidate()
 	s.caches.versions.Invalidate()
 	s.caches.certs.Invalidate()
+	if s.caches.firewall != nil {
+		s.caches.firewall.Invalidate()
+	}
+	if s.connCaches != nil && s.connCaches.localSnap != nil {
+		s.connCaches.localSnap.Invalidate()
+	}
 }
 
 func (s *Server) loadConfigSnapshot() (*config.Config, error) {

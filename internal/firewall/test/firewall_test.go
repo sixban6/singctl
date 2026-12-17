@@ -78,6 +78,12 @@ func TestBuildSecurityScripts_ModesClampingAndSyntax(t *testing.T) {
 	nft := firewall.BuildSecurityNFTWithOptions(opts)
 	for _, want := range []string{
 		"#!/usr/sbin/nft -f", "add table inet security", "flush table inet security", "table inet security",
+		"# singctl-fw-template-version: 2", "# singctl-fw-template-hash: ",
+		"set blocklist_ip6_forever", "set ssh_ports", "set ssh_rate_v4", "set ssh_rate_v6",
+		"limit rate over 20/hour burst 15 packets",
+		"[NFT] SSH RateLimit IPv4: ", "[NFT] SSH RateLimit IPv6: ", "[NFT] Ban Forever IPv6: ",
+		"meta nfproto ipv4 meta l4proto tcp tcp dport @protected_ports",
+		"meta nfproto ipv6 meta l4proto udp udp dport @protected_ports",
 		"timeout 14d", "limit rate 25/second counter accept", "192.0.2.55", "198.51.100.77", "203.0.113.10",
 		"2001:db8:cafe::/48", "198.51.100.0/24", "set whitelist_ip6", "set protected_ports", "23,", "5900",
 		"[NFT] Blocked IPv4 TCP: ", "[NFT] Blocked IPv6 UDP: ",
@@ -95,6 +101,12 @@ func TestBuildSecurityScripts_ModesClampingAndSyntax(t *testing.T) {
 		if strings.Contains(portBlock, forbidden) {
 			t.Fatalf("protected_ports leaked %s", forbidden)
 		}
+	}
+
+	// Empty ActiveSSHPorts guard: must not emit empty `elements = { }` for ssh_ports.
+	noSSHNFT := firewall.BuildSecurityNFTWithOptions(firewall.BuildOptions{Mode: "standard"})
+	if strings.Contains(noSSHNFT, "set ssh_ports") || strings.Contains(noSSHNFT, "set ssh_rate_v4") {
+		t.Fatalf("empty ActiveSSHPorts must omit ssh_ports/ssh_rate sets:\n%s", noSSHNFT)
 	}
 
 	minNFT := firewall.BuildSecurityNFTWithOptions(firewall.BuildOptions{Mode: "minimal", BanTimeoutDays: 999, PingLimitPerSec: 999})
@@ -226,7 +238,7 @@ func TestValidateTargets_SelfLockGuard(t *testing.T) {
 		{"", "dynamic"}, {"192.168.1.50", "dynamic"}, {"10.0.0.5", "dynamic"}, {"100.64.1.2", "dynamic"},
 		{"127.0.0.1", "dynamic"}, {"8.8.8.8", "dynamic"}, {"1.1.1.1", "forever"}, {"203.0.113.88", "dynamic"},
 		{"198.51.100.200", "dynamic"}, {"203.0.0.0/8", "forever"}, {"203.0.113.0/24", "dynamic"},
-		{"2001:db8::/48", "forever"}, {"not-an-ip", "dynamic"},
+		{"2001:db8::/16", "forever"}, {"not-an-ip", "dynamic"},
 	} {
 		if norm, _, err := firewall.ValidateBanTarget(tc[0], tc[1], "203.0.113.88", cfg); err == nil {
 			t.Fatalf("expected ValidateBanTarget(%q, %q) error, got %q", tc[0], tc[1], norm)
@@ -235,7 +247,7 @@ func TestValidateTargets_SelfLockGuard(t *testing.T) {
 	for _, tc := range []struct {
 		target, scope, caller, want string
 		wantV6                      bool
-	}{{"203.0.113.42", "dynamic", "203.0.113.88", "203.0.113.42", false}, {"2001:db8::42", "dynamic", "203.0.113.88", "2001:db8::42", true}, {"203.0.113.0/24", "forever", "198.51.100.1", "203.0.113.0/24", false}} {
+	}{{"203.0.113.42", "dynamic", "203.0.113.88", "203.0.113.42", false}, {"2001:db8::42", "dynamic", "203.0.113.88", "2001:db8::42", true}, {"203.0.113.0/24", "forever", "198.51.100.1", "203.0.113.0/24", false}, {"2001:db8::/48", "forever", "198.51.100.1", "2001:db8::/48", true}} {
 		if norm, isV6, err := firewall.ValidateBanTarget(tc.target, tc.scope, tc.caller, cfg); err != nil || isV6 != tc.wantV6 || norm != tc.want {
 			t.Fatalf("ValidateBanTarget(%q) = (%q, %v, %v)", tc.target, norm, isV6, err)
 		}

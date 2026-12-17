@@ -25,6 +25,7 @@ import (
 	"singctl/internal/component"
 	"singctl/internal/config"
 	"singctl/internal/deploy"
+	"singctl/internal/firewall"
 	"singctl/internal/logger"
 	"singctl/internal/platform/servicemgr"
 	"singctl/internal/sniff"
@@ -35,6 +36,7 @@ import (
 const (
 	statusCmdTimeout              = 1200 * time.Millisecond
 	statusSelectMaxWait           = 600 * time.Millisecond
+	firewallQuickMaxWait          = 150 * time.Millisecond
 	configSelectMaxWait           = 150 * time.Millisecond
 	configCacheTTL                = 5 * time.Second
 	serviceProbeCacheTTL          = 5 * time.Second
@@ -73,6 +75,7 @@ type statusCaches struct {
 	versions      *swrcache.Bounded[map[string]string]
 	certs         *swrcache.Bounded[[]CertHealth]
 	disk          *swrcache.Bounded[diskUsageSnapshot]
+	firewall      *swrcache.Bounded[firewall.QuickStatus]
 	heal          *healCacheState
 	sse           *sseFrameCache
 	subWarmup     atomic.Bool
@@ -121,6 +124,9 @@ func newStatusCaches(s *Server) *statusCaches {
 			return diskUsageSnapshot{}, errors.New("root statfs unavailable")
 		}
 		return diskUsageSnapshot{used: u, total: t, percent: p, ok: true}, nil
+	})
+	c.firewall = swrcache.NewBounded(serviceProbeCacheTTL, firewallQuickMaxWait, func(ctx context.Context) (firewall.QuickStatus, error) {
+		return firewall.InspectQuickStatusWith(ctx, s.serviceMgr()), nil
 	})
 	return c
 }
@@ -260,6 +266,7 @@ func (s *Server) handleStatus(_ *http.Request) (any, error) {
 	var vers map[string]string
 	var sysMetrics map[string]any
 	var certs []CertHealth
+	var fwStatus firewall.QuickStatus
 	var wg sync.WaitGroup
 	wg.Go(func() { probes = s.getCachedServiceProbes() })
 	wg.Go(func() {
@@ -267,6 +274,11 @@ func (s *Server) handleStatus(_ *http.Request) (any, error) {
 	})
 	wg.Go(func() { sysMetrics = s.getSystemMetricsBounded() })
 	wg.Go(func() { certs = s.getCachedCerts() })
+	wg.Go(func() {
+		if s.caches != nil && s.caches.firewall != nil {
+			fwStatus, _ = s.caches.firewall.GetWithFallback(context.Background(), firewallQuickMaxWait, firewall.QuickStatus{})
+		}
+	})
 	wg.Wait()
 
 	caddyP, sbP, subP, warpP := probes["caddy"], probes["sing-box"], probes["singctl-sub"], probes["wireproxy"]
@@ -289,7 +301,8 @@ func (s *Server) handleStatus(_ *http.Request) (any, error) {
 			"substoreAdminUrl": substoreAdminURL, "nodeTag": cfg.Server.NodeTag,
 			"sni": cfg.Server.Sni, "hasCFToken": cfg.Server.CFDNSKey != "",
 		},
-		"certs": certs,
+		"certs":    certs,
+		"firewall": fwStatus,
 	}
 	if s.audit != nil {
 		status["auditLogs"] = s.buildEnrichedAuditLogs()

@@ -138,7 +138,7 @@ func (s *Server) handleFleetAction(r *http.Request, body struct {
 }) (any, error) {
 	action := strings.ToLower(strings.TrimSpace(body.Action))
 	switch action {
-	case "sync", "probe", "doctor", "reset", "update":
+	case "sync", "probe", "doctor", "reset", "update", "fw-sync":
 	default:
 		return nil, httpx.BadRequest("不支持的舰队操作: " + action)
 	}

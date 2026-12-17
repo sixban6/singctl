@@ -53,7 +53,8 @@ type HostItem struct {
 }
 type Host struct {
 	Name, Host, IP, Alias, User, IdentityFile, PrivateKey string
-	IsAliasMode                                           bool
+	ProxyCommand                                          string
+	IsAliasMode, HasExplicitTargetPort                    bool
 	CurrentPort, TargetPort                               int
 	DisablePasswordAuth, ManageFirewall                   bool
 	StrictHostKeyChecking                                 bool
@@ -253,8 +254,10 @@ func LoadConfig(configPath string) (*Config, []*Host, error) {
 		}
 		seen[name] = true
 		hostVal, user, curPort := cmp.Or(strings.TrimSpace(item.Host), strings.TrimSpace(item.IP)), cmp.Or(item.User, d.User), cmp.Or(max(0, item.CurrentPort), d.CurrentPort)
+		proxyCmd := ""
 		if isAlias {
-			if ru, rh, rp, _, err := ResolveAliasConfig(alias); err == nil {
+			if ru, rh, rp, rpc, err := ResolveAliasConfig(alias); err == nil {
+				proxyCmd = rpc
 				if item.User == "" && ru != "" {
 					user = ru
 				}
@@ -284,7 +287,7 @@ func LoadConfig(configPath string) (*Config, []*Host, error) {
 			return nil, nil, fmt.Errorf("hosts[%s]: either auth.password or auth.key must be specified", name)
 		}
 		hosts = append(hosts, &Host{
-			Name: name, Host: hostVal, IP: hostVal, Alias: alias, IsAliasMode: isAlias, User: strings.TrimSpace(user),
+			Name: name, Host: hostVal, IP: hostVal, Alias: alias, ProxyCommand: proxyCmd, IsAliasMode: isAlias, HasExplicitTargetPort: item.TargetPort > 0, User: strings.TrimSpace(user),
 			CurrentPort: curPort, TargetPort: targetPort, IdentityFile: ExpandPath(cmp.Or(item.IdentityFile, d.IdentityFile)),
 			PrivateKey:          ExpandPath(cmp.Or(item.PrivateKey, d.PrivateKey)),
 			DisablePasswordAuth: boolOrDefault(item.DisablePasswordAuth, defDisablePass), ManageFirewall: boolOrDefault(item.ManageFirewall, defManageFw),

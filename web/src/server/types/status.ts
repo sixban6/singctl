@@ -18,13 +18,32 @@ export interface SystemMetrics {
 }
 export interface ServiceDetail { running: boolean; version?: string; pid?: string; uptime?: string; id?: string; engine?: string; socksPort?: number; }
 export interface CertHealthItem { domain: string; role: string; status: 'healthy' | 'expiring' | 'expired' | 'missing' | string; issuer?: string; notAfter?: string; daysRemaining: number; source?: string; message?: string; tlsVersion?: string; keyExchange?: string; pqcReady?: boolean; }
+export interface FirewallQuickStatus {
+  supported: boolean;
+  enabled: boolean;
+  kernelActive: boolean;
+  autostartEnabled: boolean;
+  drifted: boolean;
+  mode: string;
+  backend?: string;
+  nftAvailable: boolean;
+  ruleFilePath?: string;
+  ruleFileExists: boolean;
+  legacyPathExists?: boolean;
+  unitState?: string;
+  unitFailed?: boolean;
+  templateVersion?: number;
+  expectedTemplateVersion?: number;
+  templateDrifted?: boolean;
+  sshRateLimitActive: boolean;
+}
 export interface ServerStatusResponse {
   version: string; authEnabled: boolean; system: SystemMetrics;
   admin: { username: string; path: string; httpsUrl: string; port: number };
   initialCredentials?: { pending: boolean; username: string; password: string };
   services: { caddy: ServiceDetail; singbox: ServiceDetail; subhub: ServiceDetail; warp: ServiceDetail; derp?: ServerDerpQuickSummary };
   config: { nodeDomain: string; substoreDomain: string; substoreAdminUrl?: string; nodeTag: string; sni: string; hasCFToken: boolean };
-  certs?: CertHealthItem[]; auditLogs?: AuditLogItem[];
+  certs?: CertHealthItem[]; auditLogs?: AuditLogItem[]; firewall?: FirewallQuickStatus;
 }
 export interface CheckUpdateResponse { component: string; displayName: string; currentVersion: string; latestVersion: string; hasUpdate: boolean; message: string; }
 export interface DoctorCheckItem { name: string; category: string; status: 'ok' | 'warn' | 'fail'; summary: string; detail?: string; }

@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"singctl/internal/config"
 	"singctl/internal/deploy"
+	"singctl/internal/firewall"
 	"singctl/internal/logger"
 	"singctl/internal/platform/servicemgr"
 	"singctl/internal/subhub"
@@ -59,6 +60,9 @@ type Deps struct {
 	LookupValidCaddyCert func(domain string) (crtPath, keyPath string)
 	IsServiceActive      func(serviceName string) bool
 	CheckMediaUnlock     func() *MediaUnlockReport
+	InspectFirewall      func(ctx context.Context) firewall.QuickStatus
+	InspectFail2ban      func(ctx context.Context) firewall.Fail2banStatus
+	DetectSSHPorts       func(ctx context.Context, cfg *config.Config) []int
 }
 
 func DefaultDeps() Deps { return Deps{}.withDefaults() }
@@ -100,6 +104,19 @@ func (d Deps) withDefaults() Deps {
 	}
 	if d.CheckMediaUnlock == nil {
 		d.CheckMediaUnlock = CheckMediaUnlock
+	}
+	if d.InspectFirewall == nil {
+		d.InspectFirewall = func(ctx context.Context) firewall.QuickStatus {
+			return firewall.InspectQuickStatusWith(ctx, nil)
+		}
+	}
+	if d.InspectFail2ban == nil {
+		d.InspectFail2ban = func(ctx context.Context) firewall.Fail2banStatus {
+			return firewall.InspectFail2ban(ctx, firewall.Fail2banDeps{})
+		}
+	}
+	if d.DetectSSHPorts == nil {
+		d.DetectSSHPorts = firewall.DetectEffectiveSSHPorts
 	}
 	return d
 }

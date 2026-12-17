@@ -355,9 +355,19 @@ singctl fleet sync            # 全网同步（单台点名: singctl fleet sync 
 singctl fleet heal            # 全网三层安全自愈 + 内核漏洞 1-by-1 串行滚动重启（异常自动熔断！）
 singctl fleet heal --enable-timer  # 为主控与全体子节点开启每日 04:00 自动安全自愈
 singctl fleet reset           # 全网换血重置密码（单台点名: singctl fleet reset jp1）
+singctl fleet fw-sync         # 全网同步防火墙模板 v2、校验文件哈希并对齐 fail2ban
 singctl fleet update          # 全网升级（单台点名: singctl fleet update jp1）
 singctl fleet remove jp1      # 机器到期下线，自动清理 fleet.yaml、总订阅池及自动托管的 DNS 记录（加 --keep-dns 可保留 DNS）
 ```
+
+---
+
+### 服务端连接明细透视与 WebUI 封禁管控 (`singctl sr conn-ctl`)
+
+服务端管理后台提供「**连接与封禁管控**」专页（及底层 `singctl sr conn-ctl` 无 Agent RPC 协议），实现主机与代理双视角透明管控：
+- **代理隧道视角**：经本地回环遥测（`sing-box` Clash API）实时透视活跃连接、流量速率与出口（`DIRECT` / `WARP`），支持单条/批量/过滤条件一键断开及一键切流。
+- **宿主机外网会话视角**：通过 `ss -tunapH` / `/proc/net` 透视真实外部客户端 IP、SSH 端口并发与 `SYN-RECV` 半开扫描状态，按 **先写入 `nftables` / `fail2ban` 拦截、再执行 `ss -K` 强杀句柄** 顺序秒级踢断，内置多维管理员防锁死校验。
+- **统一封禁与白名单账本**：聚合 `nftables` 动态/永久黑名单、`fail2ban` 监狱与面板 `429` 限流记录，支持 `1h/24h/7d/30d/forever` TTL 封禁、单节点或全舰队广播解封与白名单持久化。
 
 > 📘 **实战保姆级指南**：请查阅 [单节点 VPS 部署与运维全解](guide-single-node.md) 与 [多节点 VPS 舰队 + 软路由闭环全解](guide-multi-node-fleet.md)。
 

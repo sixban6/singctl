@@ -52,9 +52,12 @@ type Node struct {
 	DoctorSummary  string   `json:"doctorSummary,omitempty" yaml:"doctor_summary,omitempty"`
 	CPULoad        string   `json:"cpuLoad,omitempty" yaml:"cpu_load,omitempty"`
 	MemPercent     float64  `json:"memPercent" yaml:"mem_percent,omitempty"`
-	BBREnabled     bool     `json:"bbrEnabled" yaml:"bbr_enabled,omitempty"`
-	SyncedNodes    int      `json:"syncedNodes" yaml:"synced_nodes,omitempty"`
-	Protocols      []string `json:"protocols,omitempty" yaml:"protocols,omitempty"`
+	BBREnabled              bool     `json:"bbrEnabled" yaml:"bbr_enabled,omitempty"`
+	SyncedNodes             int      `json:"syncedNodes" yaml:"synced_nodes,omitempty"`
+	Protocols               []string `json:"protocols,omitempty" yaml:"protocols,omitempty"`
+	FirewallStatus          string   `json:"firewallStatus,omitempty" yaml:"firewall_status,omitempty"`
+	FirewallTemplateVersion int      `json:"firewallTemplateVersion,omitempty" yaml:"firewall_template_version,omitempty"`
+	FirewallDrifted         bool     `json:"firewallDrifted,omitempty" yaml:"firewall_drifted,omitempty"`
 }
 
 func (n Node) PublicView() Node {

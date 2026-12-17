@@ -365,6 +365,9 @@ func newServerHealCmd(configPath, version string) *cobra.Command {
 			return nil
 		}
 		printHealReport(res, checkOnly)
+		if !checkOnly && triggerSource == "timer" && !res.Execution.Success {
+			return fmt.Errorf("scheduled heal completed with failures: %s", res.Execution.Summary)
+		}
 		return nil
 	})
 	cmd.Flags().BoolVar(&checkOnly, "check", false, "仅扫描三层安全态势，不执行任何写入或升级")
