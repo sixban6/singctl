@@ -1,3 +1,5 @@
+//go:build !lite
+
 // 文件职责：覆盖 doctor 服务端防火墙健康/模板漂移与 SSH/fail2ban 端口/内核链路诊断检查测试。
 package doctor_test
 
