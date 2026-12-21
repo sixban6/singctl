@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"singctl/internal/adguard"
 	"singctl/internal/common/fsx"
+	"singctl/internal/common/semver"
 	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/logger"
@@ -182,10 +183,11 @@ func (d *Daemon) maybeRunAutoUpdateAsync(force bool) {
 		return
 	}
 	if cfg := d.currentConfig(); cfg != nil && cfg.Watchdog.AutoUpdate.AnyEnabled() {
+		cfgSnap := cfg.Clone()
 		go func() {
 			ctx, cancel := context.WithTimeout(d.ctx, 10*time.Minute)
 			defer cancel()
-			d.autoUpdater.RunOnce(ctx, cfg, force)
+			d.autoUpdater.RunOnce(ctx, cfgSnap, force)
 		}()
 	}
 }
@@ -244,6 +246,15 @@ func failedAutoRes(comp, cur, latest string) AutoUpdateCheckResult {
 	return AutoUpdateCheckResult{
 		Component: comp, Installed: true, CurrentVersion: cur, LatestVersion: latest}
 }
+func validateAutoUpdateVersions(displayName, curVer, latestVer string) error {
+	if strings.TrimSpace(curVer) == "" {
+		return fmt.Errorf("%s 当前版本号为空，拒绝执行盲目重装", displayName)
+	}
+	if strings.TrimSpace(latestVer) == "" {
+		return fmt.Errorf("%s 最新版本号为空，拒绝执行更新", displayName)
+	}
+	return nil
+}
 func (d *Daemon) runSingBoxAutoUpdate(_ context.Context, cfg *config.Config) (AutoUpdateCheckResult, error) {
 	if !cfg.NeedsSingBox() {
 		return skipAutoRes(AutoUpdateComponentSingBox, false, "", "", "当前处于托管模式（免运行本机 sing-box），已跳过"), nil
@@ -260,6 +271,9 @@ func (d *Daemon) runSingBoxAutoUpdate(_ context.Context, cfg *config.Config) (Au
 	curVer, latestVer, upToDate, err := sb.CheckUpdate()
 	if err != nil {
 		return failedAutoRes(AutoUpdateComponentSingBox, curVer, ""), err
+	}
+	if err := validateAutoUpdateVersions("sing-box", curVer, latestVer); err != nil {
+		return failedAutoRes(AutoUpdateComponentSingBox, curVer, latestVer), err
 	}
 	if upToDate {
 		return upToDateRes(AutoUpdateComponentSingBox, curVer, latestVer), nil
@@ -298,23 +312,43 @@ func (d *Daemon) runSingBoxAutoUpdate(_ context.Context, cfg *config.Config) (Au
 	return updatedRes(AutoUpdateComponentSingBox, curVer, latestVer, fmt.Sprintf("已自动更新 %s → %s 并平滑切换", cmp.Or(curVer, "旧版"), latestVer)), nil
 }
 func (d *Daemon) runAdGuardAutoUpdate(ctx context.Context, cfg *config.Config) (AutoUpdateCheckResult, error) {
-	if !adguard.IsInstalled() {
-		return skipAutoRes(AutoUpdateComponentAdGuard, false, "", "", "未安装 AdGuard Home，已跳过"), nil
+	if cfg != nil {
+		if !cfg.DNS.IsEnabled() {
+			return skipAutoRes(AutoUpdateComponentAdGuard, false, "", "", "本地 DNS 已禁用，跳过 AdGuard Home 自动更新"), nil
+		}
+		if cfg.DNS.GetEngine() == constant.DNSEngineSmartDNS {
+			return skipAutoRes(AutoUpdateComponentAdGuard, false, "", "", "当前 DNS 引擎为 SmartDNS，跳过 AdGuard Home 自动更新"), nil
+		}
 	}
 	cfgPath := ""
+	var mgr *adguard.Manager
 	if d != nil {
 		cfgPath = d.configPath
+		if d.dnsDeps != nil && d.dnsDeps.AdGuardManager != nil {
+			mgr = d.dnsDeps.AdGuardManager
+		}
 	}
-	mgr := adguard.NewManager(cfg, cfgPath)
+	if mgr == nil {
+		if !adguard.IsInstalled() {
+			return skipAutoRes(AutoUpdateComponentAdGuard, false, "", "", "未安装 AdGuard Home，已跳过"), nil
+		}
+		mgr = adguard.NewManager(cfg.Clone(), cfgPath)
+	}
 	curVer, latestVer, upToDate, err := mgr.CheckLatestVersion(ctx)
 	if err != nil {
 		return failedAutoRes(AutoUpdateComponentAdGuard, curVer, ""), err
+	}
+	if curVer == "" && latestVer == "" && !upToDate {
+		return skipAutoRes(AutoUpdateComponentAdGuard, false, "", "", "未安装 AdGuard Home，已跳过"), nil
+	}
+	if err := validateAutoUpdateVersions("AdGuard Home", curVer, latestVer); err != nil {
+		return failedAutoRes(AutoUpdateComponentAdGuard, curVer, latestVer), err
 	}
 	if upToDate {
 		return upToDateRes(AutoUpdateComponentAdGuard, curVer, latestVer), nil
 	}
 	if _, err := mgr.Install(adguard.InstallOptions{
-		ConfigPath: cfgPath, NonInteractive: true, ForceDownload: true}); err != nil {
+		Context: ctx, ConfigPath: cfgPath, NonInteractive: true, ForceDownload: true, SkipAccessSummary: true}); err != nil {
 		return failedAutoRes(AutoUpdateComponentAdGuard, curVer, latestVer), err
 	}
 	return updatedRes(AutoUpdateComponentAdGuard, curVer, latestVer, fmt.Sprintf("已自动更新 %s → %s 并平滑重启", cmp.Or(curVer, "旧版"), latestVer)), nil
@@ -334,6 +368,9 @@ func runTailscaleAutoUpdate(ctx context.Context, cfg *config.Config) (AutoUpdate
 	if len(pre.BlockedReasons) > 0 {
 		return skipAutoRes(AutoUpdateComponentTailscale, true, pre.CurrentVersion, pre.LatestVersion, "安全预检拦截: "+strings.Join(pre.BlockedReasons, "；")), nil
 	}
+	if err := validateAutoUpdateVersions("Tailscale", pre.CurrentVersion, pre.LatestVersion); err != nil {
+		return failedAutoRes(AutoUpdateComponentTailscale, pre.CurrentVersion, pre.LatestVersion), err
+	}
 	if pre.UpToDate {
 		return upToDateRes(AutoUpdateComponentTailscale, pre.CurrentVersion, pre.LatestVersion), nil
 	}
@@ -348,7 +385,7 @@ func (d *Daemon) runSingCtlAutoUpdate(ctx context.Context, cfg *config.Config) (
 	if d != nil {
 		curVer, cfgPath = strings.TrimSpace(d.version), d.configPath
 	}
-	normCur := strings.TrimPrefix(curVer, "v")
+	normCur := semver.Normalize(curVer)
 	if normCur == "" || normCur == "dev" {
 		return skipAutoRes(AutoUpdateComponentSingCtl, true, curVer, "", "开发版跳过自动更新"), nil
 	}
@@ -356,6 +393,9 @@ func (d *Daemon) runSingCtlAutoUpdate(ctx context.Context, cfg *config.Config) (
 	latestVer, upToDate, err := up.CheckLatest(ctx, curVer)
 	if err != nil {
 		return failedAutoRes(AutoUpdateComponentSingCtl, curVer, ""), err
+	}
+	if strings.TrimSpace(latestVer) == "" {
+		return failedAutoRes(AutoUpdateComponentSingCtl, curVer, ""), fmt.Errorf("SingCtl 最新版本号为空，拒绝执行更新")
 	}
 	if upToDate {
 		return AutoUpdateCheckResult{

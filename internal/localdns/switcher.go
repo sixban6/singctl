@@ -42,6 +42,13 @@ func NewAdGuardEngine(cfg *config.Config, deps EngineDeps) *AdGuardEngine {
 			readMem := deps.ReadMemInfo
 			mgr.SetReadMemInfoForTest(func() sysinfo.MemInfo { mi, _ := readMem(); return mi })
 		}
+		if svc, ok := deps.ServiceMgr.(*servicemgr.MockManager); ok {
+			mgr.SetInstallHooksForTest(adguard.InstallHooks{
+				IsRunning:    func() bool { return svc.IsActive(context.Background(), "AdGuardHome") },
+				Stop:         func() error { return svc.Stop(context.Background(), "AdGuardHome") },
+				StartService: func() error { return svc.Start(context.Background(), "AdGuardHome") },
+			})
+		}
 	}
 	return &AdGuardEngine{cfg: cfg, deps: deps, mgr: mgr}
 }
@@ -107,8 +114,8 @@ func (e *AdGuardEngine) ResetCredentials(_ context.Context, newUsername string) 
 	}
 	return &CredentialsInfo{WebURL: e.mgr.Status().WebURL, Username: user, Password: pass}, nil
 }
-func (e *AdGuardEngine) Install(_ context.Context, opts InstallOptions) error {
-	_, err := e.mgr.Install(adguard.InstallOptions{ConfigPath: e.deps.ConfigPath, Username: opts.Username, NonInteractive: opts.NonInteractive, ForceDownload: opts.ForceDownload, ForceLowMemory: opts.ForceLowMemory})
+func (e *AdGuardEngine) Install(ctx context.Context, opts InstallOptions) error {
+	_, err := e.mgr.Install(adguard.InstallOptions{Context: ctx, ConfigPath: e.deps.ConfigPath, Username: opts.Username, NonInteractive: opts.NonInteractive, ForceDownload: opts.ForceDownload, ForceLowMemory: opts.ForceLowMemory})
 	return err
 }
 func (e *AdGuardEngine) Start(context.Context) error                   { return e.mgr.Start() }

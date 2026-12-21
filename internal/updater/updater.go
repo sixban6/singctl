@@ -16,6 +16,7 @@ import (
 	"singctl/configs"
 	"singctl/internal/common/fsx"
 	releasepkg "singctl/internal/common/release"
+	"singctl/internal/common/semver"
 	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/constant"
@@ -119,8 +120,8 @@ func (u *Updater) CheckLatest(ctx context.Context, currentVersion string) (strin
 	if err != nil {
 		return "", false, err
 	}
-	latest, cur := strings.TrimPrefix(strings.TrimSpace(info.TagName), "v"), strings.TrimPrefix(strings.TrimSpace(currentVersion), "v")
-	return latest, cur != "" && cur != "dev" && cur == latest, nil
+	latest, cur := semver.Normalize(info.TagName), semver.Normalize(currentVersion)
+	return latest, cur != "" && cur != "dev" && semver.IsUpToDate(cur, latest), nil
 }
 func (u *Updater) UpdateSelf(configPath, currentVersion string) error {
 	logger.Info("Checking for singctl updates...")
@@ -129,10 +130,10 @@ func (u *Updater) UpdateSelf(configPath, currentVersion string) error {
 	if err != nil {
 		return fmt.Errorf("无法直连 GitHub API 获取版本信息（为保证供应链安全，元数据不走镜像）: %w", err)
 	}
-	cur, latest := strings.TrimPrefix(currentVersion, "v"), strings.TrimPrefix(info.TagName, "v")
+	cur, latest := semver.Normalize(currentVersion), semver.Normalize(info.TagName)
 	if cur != "" && cur != "dev" {
 		logger.Info("Latest singctl version: %s, current: %s", latest, cur)
-		if cur == latest {
+		if semver.IsUpToDate(cur, latest) {
 			logger.Success("✅ singctl 已是最新版本 (当前: %s)", cur)
 			return nil
 		}

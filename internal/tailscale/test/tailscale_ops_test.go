@@ -614,3 +614,60 @@ func TestTailscale_TarXzPreferencePreflightAndStreamStage(t *testing.T) {
 		t.Fatalf("staged .tar.xz payload mismatch: got=%q err=%v", string(got), err)
 	}
 }
+
+func TestTailscale_PreflightUpgradeSemverNoDowngrade(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/"+constant.GitHubRepo+"/releases/tags/tailscale-latest" {
+			_ = json.NewEncoder(w).Encode(releasepkg.Info{
+				TagName: "tailscale-latest",
+				Assets: []releasepkg.Asset{{
+					Name:   "tailscale_1.104.7_arm64.tgz",
+					Size:   6 << 20,
+					Digest: "sha256:" + strings.Repeat("a", 64),
+				}},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	relCli := &releasepkg.Client{APIBase: srv.URL, DLBase: srv.URL, HTTP: srv.Client(), DirectFirst: true}
+	ts := tailscale.New("", &config.TailscaleConfig{})
+
+	for _, tc := range []struct {
+		name, clientVer, daemonVer string
+		wantUpToDate               bool
+	}{
+		{"ahead_stable_no_downgrade", "1.104.8", "1.104.8", true},
+		{"prerelease_same_core_upgrades", "1.104.7-t8b5c6e7f8", "1.104.7-t8b5c6e7f8", false},
+		{"prerelease_higher_core_no_downgrade", "1.104.8-t8b5c6e7f8", "1.104.8-t8b5c6e7f8", true},
+		{"mismatched_client_daemon_updates", "1.104.8", "1.104.7", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			sbin, initF := filepath.Join(dir, "sbin"), filepath.Join(dir, "init")
+			testkit.AssertNoErr(t, os.MkdirAll(sbin, 0755))
+			testkit.AssertNoErr(t, os.WriteFile(filepath.Join(sbin, "tailscaled"), []byte(fmt.Sprintf(fakeCombinedBinaryScript, tc.daemonVer, tc.clientVer)), 0755))
+			testkit.AssertNoErr(t, os.Symlink("tailscaled", filepath.Join(sbin, "tailscale")))
+			testkit.AssertNoErr(t, os.WriteFile(initF, []byte("#!/bin/sh\nexit 0\n"), 0755))
+
+			paths := tailscale.UpgradePaths{
+				InstallDir: sbin, InitScript: initF,
+				StateFile: filepath.Join(dir, "state"), LogFile: filepath.Join(dir, "log"),
+				LockFile: filepath.Join(dir, "lock"), SocketPath: filepath.Join(dir, "s.sock"),
+			}
+			pre, err := ts.PreflightUpgrade(t.Context(), tailscale.UpgradeOptions{
+				Paths: paths, ArchOverride: "arm64", InitSystemOverride: "procd",
+				LinuxCheck: func() bool { return true }, ReleaseClient: relCli,
+				StatfsFn:  func(string) (uint64, error) { return 100 << 20, nil },
+				MemInfoFn: func() (uint64, uint64) { return 128 << 20, 0 },
+			})
+			testkit.AssertNoErr(t, err)
+			if pre.UpToDate != tc.wantUpToDate || pre.CanProceed != !tc.wantUpToDate {
+				t.Fatalf("%s: UpToDate=%v CanProceed=%v (cur=%q lat=%q), want UpToDate=%v", tc.name, pre.UpToDate, pre.CanProceed, pre.CurrentVersion, pre.LatestVersion, tc.wantUpToDate)
+			}
+		})
+	}
+}

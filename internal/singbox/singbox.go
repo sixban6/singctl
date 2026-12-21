@@ -14,6 +14,7 @@ import (
 	"singctl/internal/common/netx"
 	"singctl/internal/common/proc"
 	releasepkg "singctl/internal/common/release"
+	"singctl/internal/common/semver"
 	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/gateway"
@@ -361,17 +362,18 @@ func (sb *SingBox) selectSingBoxAsset(assetName string) bool {
 }
 func ParseSingBoxVersionOutput(raw string) (string, error) {
 	first, _, _ := strings.Cut(strings.TrimSpace(raw), "\n")
-	parts := strings.Fields(strings.TrimSpace(first))
-	if len(parts) == 0 {
-		return "", fmt.Errorf("unexpected sing-box version output: %q", raw)
+	if v := semver.Extract(first); v != "" {
+		return v, nil
 	}
-	return parts[len(parts)-1], nil
+	return "", fmt.Errorf("unexpected sing-box version output: %q", raw)
 }
 func (sb *SingBox) getCurrentVersion() (string, error) {
 	if sb.deps.CurrentVersionFn != nil {
 		return sb.deps.CurrentVersionFn()
 	}
-	out, err := exec.Command(sb.effectiveTargetPath(), "version").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, sb.effectiveTargetPath(), "version").Output()
 	if err != nil {
 		return "", fmt.Errorf("failed to run sing-box version: %w", err)
 	}
@@ -401,8 +403,7 @@ func (sb *SingBox) CheckUpdate() (currentVersion, latestVersion string, upToDate
 	if cErr != nil {
 		return "", latest, false, nil
 	}
-	same := strings.TrimPrefix(strings.TrimSpace(cur), "v") == strings.TrimPrefix(strings.TrimSpace(latest), "v")
-	return cur, latest, same, nil
+	return cur, latest, semver.IsUpToDate(cur, latest), nil
 }
 func (sb *SingBox) Update() error {
 	logger.Info("Checking for sing-box updates...")
@@ -416,7 +417,7 @@ func (sb *SingBox) Update() error {
 	}
 	if cur, curErr := sb.getCurrentVersion(); curErr != nil {
 		logger.Warn("无法获取当前版本 (%v)，继续执行更新...", curErr)
-	} else if latest != "unknown" && strings.TrimPrefix(cur, "v") == strings.TrimPrefix(latest, "v") {
+	} else if latest != "unknown" && semver.IsUpToDate(cur, latest) {
 		logger.Success("✅ sing-box 已是最新版本 (当前: %s)", cur)
 		return nil
 	} else if latest != "unknown" {

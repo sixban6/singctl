@@ -10,12 +10,12 @@ import (
 	"runtime"
 	"singctl/internal/common/fsx"
 	"singctl/internal/common/release"
+	"singctl/internal/common/semver"
 	"singctl/internal/component"
 	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/logger"
 	"singctl/internal/singbox"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -45,35 +45,8 @@ type CheckUpdateResult struct {
 	Message        string `json:"message"`
 }
 
-func leadingUint(s string) int {
-	end := 0
-	for end < len(s) && s[end] >= '0' && s[end] <= '9' {
-		end++
-	}
-	if end == 0 {
-		return 0
-	}
-	n, _ := strconv.Atoi(s[:end])
-	return n
-}
 func IsNewerVersion(localVer, remoteVer string) bool {
-	l, r := NormalizeVersion(localVer), NormalizeVersion(remoteVer)
-	if l == "" || r == "" || l == r {
-		return false
-	}
-	lParts, rParts := strings.Split(l, "."), strings.Split(r, ".")
-	partNum := func(p []string, i int) int {
-		if i < len(p) {
-			return leadingUint(p[i])
-		}
-		return 0
-	}
-	for i := range max(len(lParts), len(rParts)) {
-		if lNum, rNum := partNum(lParts, i), partNum(rParts, i); rNum != lNum {
-			return rNum > lNum
-		}
-	}
-	return false
+	return semver.IsNewer(localVer, remoteVer)
 }
 func upgradeResultToInfo(r *UpgradeResult) *component.UpgradeInfo {
 	if r == nil {

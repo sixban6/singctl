@@ -16,17 +16,44 @@ import (
 
 	"singctl/internal/common/netx"
 	"singctl/internal/common/proc"
+	"singctl/internal/common/semver"
 	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/logger"
 	"singctl/internal/platform/servicemgr"
 )
 
+type binVerCacheEntry struct {
+	mtimeNano int64
+	size      int64
+	version   string
+}
+
+type binVerFlightKey struct {
+	path      string
+	mtimeNano int64
+	size      int64
+}
+
+type binVerCall struct {
+	done chan struct{}
+	ver  string
+}
+
 var (
-	binVerCacheMu  sync.Mutex
-	binVerCacheKey string
-	binVerCached   string
+	binVerCacheMu  sync.RWMutex
+	binVerCache    = make(map[string]binVerCacheEntry)
+	binVerInflight = make(map[binVerFlightKey]*binVerCall)
 )
+
+func invalidateBinaryVersionCache(binPath string) {
+	if binPath == "" {
+		return
+	}
+	binVerCacheMu.Lock()
+	delete(binVerCache, binPath)
+	binVerCacheMu.Unlock()
+}
 
 func ComputeMemoryEnv(totalRAMBytes uint64) map[string]string {
 	const mib uint64 = 1024 * 1024
@@ -93,32 +120,58 @@ func EnsureMemoryLimitServiceEnv(initdPath, systemdPath string, totalRAMBytes ui
 	}
 	return false, "", nil
 }
+func ParseVersionOutput(raw string) string {
+	if v := semver.Extract(raw); v != "" {
+		return "v" + v
+	}
+	return ""
+}
+
 func CachedBinaryVersion(binPath string) string {
 	info, err := os.Stat(binPath)
 	if err != nil || info.IsDir() {
 		return ""
 	}
-	key := fmt.Sprintf("%s|%d|%d", binPath, info.ModTime().UnixNano(), info.Size())
+	mtime, size := info.ModTime().UnixNano(), info.Size()
+	binVerCacheMu.RLock()
+	if ent, ok := binVerCache[binPath]; ok && ent.mtimeNano == mtime && ent.size == size && ent.version != "" {
+		binVerCacheMu.RUnlock()
+		return ent.version
+	}
+	binVerCacheMu.RUnlock()
+
+	flightKey := binVerFlightKey{path: binPath, mtimeNano: mtime, size: size}
 	binVerCacheMu.Lock()
-	if binVerCacheKey == key && binVerCached != "" {
-		ver := binVerCached
+	if ent, ok := binVerCache[binPath]; ok && ent.mtimeNano == mtime && ent.size == size && ent.version != "" {
 		binVerCacheMu.Unlock()
-		return ver
+		return ent.version
 	}
+	if call, ok := binVerInflight[flightKey]; ok {
+		binVerCacheMu.Unlock()
+		<-call.done
+		return call.ver
+	}
+	call := &binVerCall{done: make(chan struct{})}
+	binVerInflight[flightKey] = call
 	binVerCacheMu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	out, err := exec.CommandContext(ctx, binPath, "--version").Output()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	out, execErr := exec.CommandContext(ctx, binPath, "--version").Output()
 	cancel()
-	if err != nil {
-		return ""
+	ver := ""
+	if execErr == nil {
+		ver = ParseVersionOutput(string(out))
 	}
-	if ver := strings.TrimSpace(string(out)); ver != "" {
-		binVerCacheMu.Lock()
-		binVerCacheKey, binVerCached = key, ver
-		binVerCacheMu.Unlock()
-		return ver
+
+	binVerCacheMu.Lock()
+	call.ver = ver
+	if ver != "" {
+		binVerCache[binPath] = binVerCacheEntry{mtimeNano: mtime, size: size, version: ver}
 	}
-	return ""
+	delete(binVerInflight, flightKey)
+	close(call.done)
+	binVerCacheMu.Unlock()
+	return ver
 }
 func BuildSystemdUnit(binPath, configFile, workDir string) string {
 	return fmt.Sprintf(`[Unit]
@@ -258,24 +311,27 @@ func (m *Manager) Start() error {
 	} else {
 		_, _ = SyncExistingConfig(m.aghConfigFile, m.baseSyncOpts(lanIP))
 	}
-	if err := m.installAndStartService(); err != nil {
+	if err := m.startService(); err != nil {
 		return err
 	}
-	if err := m.waitDNSReady(10 * time.Second); err != nil {
+	if err := m.waitReady(10 * time.Second); err != nil {
 		return err
 	}
 	_ = os.Chmod(m.aghConfigFile, 0600)
 	return nil
 }
 func (m *Manager) Stop() error {
+	if m.installHooks.Stop != nil {
+		return m.installHooks.Stop()
+	}
 	if _, svc := m.serviceManager(); svc != nil {
 		_ = svc.Stop(context.Background(), "AdGuardHome")
 	}
-	if isProcessRunning() {
-		_ = exec.Command("pkill", "-f", "AdGuardHome").Run()
+	if m.isRunning() {
+		_ = exec.Command("pkill", "-x", "AdGuardHome").Run()
 		_ = exec.Command("killall", "AdGuardHome").Run()
 		for range 10 {
-			if !isProcessRunning() {
+			if !m.isRunning() {
 				break
 			}
 			time.Sleep(200 * time.Millisecond)
@@ -386,7 +442,7 @@ func SelectAvailableWebPort(bindIP string, preferredPort int) int {
 	return preferredPort
 }
 func isProcessRunning() bool {
-	if proc.PgrepMatch("AdGuardHome") || exec.Command("pgrep", "-f", "AdGuardHome").Run() == nil {
+	if proc.PgrepMatch("AdGuardHome") {
 		return true
 	}
 	out, err := exec.Command("ps", "w").Output()
@@ -395,7 +451,12 @@ func isProcessRunning() bool {
 	}
 	if err == nil {
 		for line := range strings.SplitSeq(string(out), "\n") {
-			if strings.Contains(line, "AdGuardHome") && !strings.Contains(line, "grep") && !strings.Contains(line, "singctl") {
+			if strings.Contains(line, "AdGuardHome") &&
+				!strings.Contains(line, "grep") &&
+				!strings.Contains(line, "singctl") &&
+				!strings.Contains(line, "--version") &&
+				!strings.Contains(line, "--check-config") &&
+				!strings.Contains(line, ".test") {
 				return true
 			}
 		}

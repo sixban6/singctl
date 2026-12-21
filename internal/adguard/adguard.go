@@ -24,6 +24,7 @@ import (
 	"singctl/internal/common/fsx"
 	"singctl/internal/common/netx"
 	releasepkg "singctl/internal/common/release"
+	"singctl/internal/common/semver"
 	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/constant"
@@ -62,6 +63,14 @@ type InstallOptions struct {
 	ConfigPath, Username                          string
 	NonInteractive, ForceDownload, ForceLowMemory bool
 	Input                                         io.Reader
+	Context                                       context.Context
+	SkipAccessSummary                             bool
+}
+type InstallHooks struct {
+	IsRunning    func() bool
+	Stop         func() error
+	StartService func() error
+	WaitDNSReady func(time.Duration) error
 }
 type Manager struct {
 	cfg                                     *config.Config
@@ -73,6 +82,8 @@ type Manager struct {
 	probeUpstreamListFn                     func(ctx context.Context, upstreams []string, domain string, timeout time.Duration) []UpstreamProbeItem
 	lookupIPFn                              func(ctx context.Context, host string) ([]net.IP, error)
 	bypassFirewallFn                        func(ips []string)
+	releaseClient                           *releasepkg.Client
+	installHooks                            InstallHooks
 }
 type ConfigParams struct {
 	LANIP, Username, PasswordHash string
@@ -125,6 +136,32 @@ func (m *Manager) SetPathsForTest(binPath, aghConfigFile string) {
 }
 func (m *Manager) SetReadMemTotalForTest(fn func() uint64)         { m.readMemTotal = fn }
 func (m *Manager) SetReadMemInfoForTest(fn func() sysinfo.MemInfo) { m.readMemInfo = fn }
+func (m *Manager) SetReleaseClientForTest(c *releasepkg.Client)    { m.releaseClient = c }
+func (m *Manager) SetInstallHooksForTest(h InstallHooks)           { m.installHooks = h }
+func (m *Manager) isRunning() bool {
+	if m.installHooks.IsRunning != nil {
+		return m.installHooks.IsRunning()
+	}
+	return isProcessRunning()
+}
+func (m *Manager) stopService() error {
+	if m.installHooks.Stop != nil {
+		return m.installHooks.Stop()
+	}
+	return m.Stop()
+}
+func (m *Manager) startService() error {
+	if m.installHooks.StartService != nil {
+		return m.installHooks.StartService()
+	}
+	return m.installAndStartService()
+}
+func (m *Manager) waitReady(d time.Duration) error {
+	if m.installHooks.WaitDNSReady != nil {
+		return m.installHooks.WaitDNSReady(d)
+	}
+	return m.waitDNSReady(d)
+}
 func (m *Manager) SetUpstreamHooksForTest(
 	probeFn func(ctx context.Context, upstreams []string, domain string, timeout time.Duration) []UpstreamProbeItem,
 	lookupFn func(ctx context.Context, host string) ([]net.IP, error),
@@ -168,6 +205,10 @@ func PromptAdminUsername(r io.Reader) string {
 	return candidate
 }
 func (m *Manager) Install(opts InstallOptions) (*StatusInfo, error) {
+	ctx := cmp.Or(opts.Context, context.Background())
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !IsSupportedPlatform() {
 		return nil, fmt.Errorf("singctl dns 仅支持 Linux / OpenWrt 客户端环境 (当前: %s)", runtime.GOOS)
 	}
@@ -202,35 +243,75 @@ func (m *Manager) Install(opts InstallOptions) (*StatusInfo, error) {
 			logger.Warn("保存 DNS 凭据到 %s 失败: %v", m.configPath, err)
 		}
 	}
+
+	var (
+		bakPath        string
+		hasBackup      bool
+		wasRunning     bool
+		replacedBinary bool
+		startedNew     bool
+	)
 	if !alreadyHasBinary || opts.ForceDownload {
-		if err := m.downloadAndInstallBinary(context.Background()); err != nil {
+		if alreadyHasBinary {
+			wasRunning = m.isRunning()
+			if rbDir, mkErr := os.MkdirTemp("", "adguard-rollback-*"); mkErr == nil {
+				defer os.RemoveAll(rbDir)
+				bakPath = filepath.Join(rbDir, "AdGuardHome.bak")
+			}
+		}
+		backedUp, err := m.downloadAndInstallBinary(ctx, alreadyHasBinary, bakPath)
+		if err != nil {
 			return nil, err
 		}
+		hasBackup = backedUp
+		replacedBinary = true
 	} else {
 		logger.Info("检测到已安装 AdGuard Home (%s)，跳过重复下载", m.binPath)
 	}
+	rollback := func(cause error) error {
+		if !replacedBinary || !hasBackup || bakPath == "" {
+			return cause
+		}
+		if startedNew {
+			_ = m.stopService()
+		}
+		if restoreErr := fsx.InstallOrReplace(bakPath, m.binPath); restoreErr != nil {
+			return fmt.Errorf("%w（且自动回滚旧版失败: %v）", cause, restoreErr)
+		}
+		invalidateBinaryVersionCache(m.binPath)
+		if wasRunning {
+			if restartErr := m.startService(); restartErr != nil {
+				return fmt.Errorf("%w（已回滚旧版二进制，但重启服务失败: %v）", cause, restartErr)
+			}
+		}
+		logger.Warn("AdGuard Home 升级校验/启动失败，已自动回滚至旧版二进制 (%s)", m.binPath)
+		return fmt.Errorf("%w（已自动回滚旧版 AdGuard Home）", cause)
+	}
 	if err := m.ensureConfigFile(lanIP, firstInit || chosenUser != ""); err != nil {
-		return nil, err
+		return nil, rollback(err)
 	}
 	if !m.isBinaryPresent() {
-		return nil, errors.New("AdGuardHome 二进制不存在")
+		return nil, rollback(errors.New("AdGuardHome 二进制不存在"))
 	}
-	checkCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	out, checkErr := exec.CommandContext(checkCtx, m.binPath, "--check-config", "-c", m.aghConfigFile, "-w", m.aghWorkDir).CombinedOutput()
 	cancel()
 	if checkErr != nil {
-		return nil, fmt.Errorf("AdGuardHome 配置语法校验失败: %w\n%s", checkErr, strings.TrimSpace(string(out)))
+		return nil, rollback(fmt.Errorf("AdGuardHome 配置语法校验失败: %w\n%s", checkErr, strings.TrimSpace(string(out))))
 	}
-	if err := m.installAndStartService(); err != nil {
-		return nil, err
+	if err := m.startService(); err != nil {
+		return nil, rollback(err)
 	}
-	if err := m.waitDNSReady(10 * time.Second); err != nil {
-		return nil, err
+	startedNew = true
+	if err := m.waitReady(10 * time.Second); err != nil {
+		return nil, rollback(err)
 	}
 	_ = os.Chmod(m.aghConfigDir, 0700)
 	_ = os.Chmod(m.aghConfigFile, 0600)
 	st := m.Status()
-	m.PrintAccessSummary(st)
+	if !opts.SkipAccessSummary {
+		m.PrintAccessSummary(st)
+	}
 	return st, nil
 }
 func (m *Manager) LowMemoryGuardWarning() string {
@@ -265,6 +346,9 @@ func (m *Manager) isBinaryPresent() bool {
 	return m.binPath != "" && err == nil && !info.IsDir()
 }
 func (m *Manager) newReleaseClient() *releasepkg.Client {
+	if m.releaseClient != nil {
+		return m.releaseClient
+	}
 	c := releasepkg.NewClient(m.cfg.GitHub.MirrorURL)
 	c.DirectFirst = netx.CheckGoogleConnectivity()
 	return c
@@ -274,58 +358,110 @@ func (m *Manager) CheckLatestVersion(ctx context.Context) (currentVersion, lates
 		return "", "", false, nil
 	}
 	cur := strings.TrimSpace(CachedBinaryVersion(m.binPath))
+	if cur == "" {
+		return "", "", false, fmt.Errorf("无法解析本机 AdGuard Home 版本 (%s --version)", m.binPath)
+	}
 	info, fErr := m.newReleaseClient().FetchLatest(ctx, adGuardRepo)
 	if fErr != nil {
 		return cur, "", false, fErr
 	}
 	latest := strings.TrimSpace(info.TagName)
-	return cur, latest, cur != "" && strings.TrimPrefix(cur, "v") == strings.TrimPrefix(latest, "v"), nil
+	if latest == "" {
+		return cur, "", false, fmt.Errorf("上游 AdGuard Home 发布元数据缺少版本号")
+	}
+	return cur, latest, semver.IsUpToDate(cur, latest), nil
 }
-func (m *Manager) downloadAndInstallBinary(ctx context.Context) error {
-	assetName, err := SelectAssetName(runtime.GOOS, runtime.GOARCH)
+func copyExecutableBackup(src, dst string) error {
+	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0700)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		_ = os.Remove(dst)
+		return err
+	}
+	return nil
+}
+func (m *Manager) downloadAndInstallBinary(ctx context.Context, isUpgrade bool, backupPath string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	assetName, err := SelectAssetName(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return false, err
+	}
 	tempDir, err := os.MkdirTemp("", "adguard-install-*")
 	if err != nil {
-		return fmt.Errorf("create temp dir: %w", err)
+		return false, fmt.Errorf("create temp dir: %w", err)
 	}
 	defer os.RemoveAll(tempDir)
 	logger.Info("正在获取 AdGuard Home 最新稳定版发布信息 (%s)...", assetName)
 	client := m.newReleaseClient()
 	info, err := client.FetchLatest(ctx, adGuardRepo)
 	if err != nil {
-		return fmt.Errorf("无法直连 GitHub API 获取 AdGuard Home 发布元数据: %w", err)
+		return false, fmt.Errorf("无法直连 GitHub API 获取 AdGuard Home 发布元数据: %w", err)
 	}
 	idx := slices.IndexFunc(info.Assets, func(a releasepkg.Asset) bool { return a.Name == assetName })
 	if idx < 0 {
-		return fmt.Errorf("AdGuard Home %s 未提供当前架构安装包: %s", info.TagName, assetName)
+		return false, fmt.Errorf("AdGuard Home %s 未提供当前架构安装包: %s", info.TagName, assetName)
 	}
 	targetAsset := info.Assets[idx]
 	logger.Info("正在下载 AdGuard Home %s (%s)...", info.TagName, targetAsset.Name)
 	res, err := client.Download(ctx, targetAsset, tempDir)
 	if err != nil {
-		return fmt.Errorf("下载 AdGuard Home 失败: %w", err)
+		return false, fmt.Errorf("下载 AdGuard Home 失败: %w", err)
 	}
 	if res.SHA256Verified {
 		logger.Success("sha256 校验通过，与官方发布摘要一致 (%s)", targetAsset.Name)
 	}
 	extractDir := filepath.Join(tempDir, "extracted")
 	if err := releasepkg.Extract(res.Path, extractDir); err != nil {
-		return fmt.Errorf("解压 AdGuard Home 失败: %w", err)
+		return false, fmt.Errorf("解压 AdGuard Home 失败: %w", err)
 	}
 	newExe, err := fsx.FindExecutable(extractDir, "AdGuardHome")
 	if err != nil {
-		return fmt.Errorf("解压包中未找到 AdGuardHome 可执行文件: %w", err)
+		return false, fmt.Errorf("解压包中未找到 AdGuardHome 可执行文件: %w", err)
 	}
-	if isProcessRunning() {
-		_ = m.Stop()
+	preCtx, preCancel := context.WithTimeout(ctx, 10*time.Second)
+	preOut, vErr := exec.CommandContext(preCtx, newExe, "--version").CombinedOutput()
+	preCancel()
+	if vErr != nil {
+		if !errors.Is(vErr, os.ErrPermission) {
+			return false, fmt.Errorf("新下载的 AdGuardHome 二进制预检失败 (%w): %s", vErr, strings.TrimSpace(string(preOut)))
+		}
+		logger.Warn("临时目录无执行权限 (%v)，跳过下载前 --version 预检", vErr)
+	} else if ParseVersionOutput(string(preOut)) == "" {
+		return false, fmt.Errorf("新下载的 AdGuardHome 版本输出无法解析: %q", strings.TrimSpace(string(preOut)))
+	}
+	backedUp := false
+	if isUpgrade && backupPath != "" {
+		if copyErr := copyExecutableBackup(m.binPath, backupPath); copyErr != nil {
+			logger.Warn("备份旧版 AdGuard Home 二进制失败（继续升级）: %v", copyErr)
+		} else {
+			backedUp = true
+		}
+	}
+	stopped := false
+	if m.isRunning() {
+		_ = m.stopService()
+		stopped = true
 	}
 	if err := fsx.InstallOrReplace(newExe, m.binPath); err != nil {
-		return fmt.Errorf("安装二进制到 %s 失败: %w", m.binPath, err)
+		if stopped {
+			_ = m.startService()
+		}
+		return backedUp, fmt.Errorf("安装二进制到 %s 失败: %w", m.binPath, err)
 	}
+	invalidateBinaryVersionCache(m.binPath)
 	logger.Success("AdGuard Home 核心已安装至 %s", m.binPath)
-	return nil
+	return backedUp, nil
 }
 func (m *Manager) baseSyncOpts(lanIP string) SyncOptions {
 	return SyncOptions{LANIP: sanitizeWebBindIP(lanIP), WebPort: m.cfg.DNS.GetWebPort(), DNSPort: m.cfg.DNS.GetDNSPort(), DisablePrivatePTR: new(true)}
@@ -370,7 +506,7 @@ func (m *Manager) SyncGatewayMode(lanIP string) error {
 		return nil
 	}
 	changed, err := SyncExistingConfig(m.aghConfigFile, m.baseSyncOpts(lanIP))
-	if err == nil && changed && m.isBinaryPresent() && isProcessRunning() {
+	if err == nil && changed && m.isBinaryPresent() && m.isRunning() {
 		return m.Restart()
 	}
 	return err
@@ -394,7 +530,7 @@ func (m *Manager) ResetCredentials(newUsername string) (string, string, error) {
 		if err := m.ensureConfigFile(sanitizeWebBindIP(netx.GetPrimaryLANIPv4()), true); err != nil {
 			return "", "", err
 		}
-		if isProcessRunning() {
+		if m.isRunning() {
 			if err := m.Restart(); err != nil {
 				return "", "", err
 			}
@@ -434,7 +570,7 @@ func (m *Manager) Status() *StatusInfo {
 		})
 		wg.Go(func() { st.WebHealthy = ProbeTCPPort(webAddr, 350*time.Millisecond) })
 		wg.Wait()
-		st.Running = st.DNSHealthy || st.WebHealthy || isProcessRunning()
+		st.Running = st.DNSHealthy || st.WebHealthy || m.isRunning()
 	}
 	return st
 }

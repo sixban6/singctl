@@ -106,6 +106,31 @@ func TestDeploy_VersionsSubstoreWireguardTemplatesAndMasksite(t *testing.T) {
 		existing != "" && json.Unmarshal([]byte(existing), &diskMeta) == nil && diskMeta.BlogTitle == wMeta.BlogTitle && len(titles) >= 3, "masksite")
 }
 
+func TestDeploy_IsNewerVersionSemver(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		local, remote string
+		want          bool
+	}{
+		{"1.14.0-rc.1", "1.14.0", true},
+		{"1.14.0", "1.14.0-rc.1", false},
+		{"1.14.5", "1.14.4", false},
+		{"", "1.14.5", false},
+		{"1.14.5", "", false},
+		{"v1.14.259-local", "v1.14.258", false},
+		{"v1.14.259-local", "v1.14.259", true},
+	} {
+		if got := deploy.IsNewerVersion(tc.local, tc.remote); got != tc.want {
+			t.Errorf("IsNewerVersion(%q, %q) = %v, want %v", tc.local, tc.remote, got, tc.want)
+		}
+	}
+	for _, tc := range [][2]string{{"V1.2.3", "1.2.3"}, {"version", "version"}, {"vv1.2.3", "vv1.2.3"}} {
+		if got := deploy.NormalizeVersion(tc[0]); got != tc[1] {
+			t.Errorf("NormalizeVersion(%q) = %q, want %q", tc[0], got, tc[1])
+		}
+	}
+}
+
 func TestRelease_ChecksumsFullExtractAndTamperMatrix(t *testing.T) {
 	sums := release.ParseChecksums([]byte("# c\nabc123  file-a.tar.gz\n\nDEF456\t\tfile b.zip\n*fed789  file-c.tgz\n"))
 	chk(t, sums["file-a.tar.gz"] == "abc123" && sums["file b.zip"] == "def456" && sums["file-c.tgz"] == "fed789" && len(sums) == 3, "ParseChecksums=%v", sums)

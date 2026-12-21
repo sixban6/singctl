@@ -2,7 +2,13 @@
 package daemon_test
 
 import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -21,11 +27,13 @@ import (
 
 	"singctl/internal/adguard"
 	"singctl/internal/audit"
+	releasepkg "singctl/internal/common/release"
 	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/constant"
 	"singctl/internal/daemon"
 	"singctl/internal/localdns"
+	"singctl/internal/logger"
 	"singctl/internal/notify"
 	"singctl/internal/ntp"
 	"singctl/internal/platform/servicemgr"
@@ -940,4 +948,216 @@ func TestDaemon_GuardSQMOnce(t *testing.T) {
 
 	dOn.GuardSQMOnce(t.Context())
 	chk(t, tcApplyCalls.Load() == 1, "expected idempotent second SQM guard call, calls:", tcApplyCalls.Load())
+}
+
+type syncedLogBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncedLogBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+func (b *syncedLogBuf) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+func (b *syncedLogBuf) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
+func buildDaemonAdGuardArchive(t *testing.T, assetName string, binContent []byte) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	if strings.HasSuffix(assetName, ".zip") {
+		zw := zip.NewWriter(&buf)
+		hdr := &zip.FileHeader{Name: "AdGuardHome/AdGuardHome", Method: zip.Deflate}
+		hdr.SetMode(0755)
+		fw, err := zw.CreateHeader(hdr)
+		testkit.AssertNoErr(t, err)
+		_, err = fw.Write(binContent)
+		testkit.AssertNoErr(t, err)
+		testkit.AssertNoErr(t, zw.Close())
+	} else {
+		gw := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gw)
+		testkit.AssertNoErr(t, tw.WriteHeader(&tar.Header{Name: "AdGuardHome/AdGuardHome", Mode: 0755, Size: int64(len(binContent)), Typeflag: tar.TypeReg}))
+		_, err := tw.Write(binContent)
+		testkit.AssertNoErr(t, err)
+		testkit.AssertNoErr(t, tw.Close())
+		testkit.AssertNoErr(t, gw.Close())
+	}
+	raw := buf.Bytes()
+	sum := sha256.Sum256(raw)
+	return raw, hex.EncodeToString(sum[:])
+}
+
+func TestAutoUpdater_AdGuardEndToEnd(t *testing.T) {
+	var logBuf syncedLogBuf
+	logger.SetColor(false)
+	logger.SetOutput(&logBuf)
+	t.Cleanup(logger.ResetOutput)
+
+	assetName, err := adguard.SelectAssetName(runtime.GOOS, runtime.GOARCH)
+	testkit.AssertNoErr(t, err)
+	newBinScript := []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'AdGuard Home, version v1.0.2'; exit 0; fi\nexit 0\n")
+	arc, sha := buildDaemonAdGuardArchive(t, assetName, newBinScript)
+
+	var metaHits, dlHits atomic.Int32
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/AdguardTeam/AdGuardHome/releases/latest":
+			metaHits.Add(1)
+			_ = json.NewEncoder(w).Encode(releasepkg.Info{
+				TagName: "v1.0.2",
+				Assets: []releasepkg.Asset{{
+					Name:               assetName,
+					Size:               int64(len(arc)),
+					Digest:             "sha256:" + sha,
+					BrowserDownloadURL: srvURL + "/dl/" + assetName,
+				}},
+			})
+		case "/dl/" + assetName:
+			dlHits.Add(1)
+			_, _ = w.Write(arc)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+	relCli := &releasepkg.Client{APIBase: srv.URL, DLBase: srv.URL, HTTP: srv.Client(), DirectFirst: true}
+
+	const secretPass = "AutoUpdateTestPass888"
+	mkMgr := func(t *testing.T, cfg *config.Config, binBody string) (*adguard.Manager, string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		binPath := filepath.Join(dir, "AdGuardHome")
+		aghYAML := filepath.Join(dir, "AdGuardHome.yaml")
+		cfgPath := filepath.Join(dir, "singctl.yaml")
+		testkit.AssertNoErr(t, os.WriteFile(binPath, []byte(binBody), 0755))
+		m := adguard.NewManager(cfg.Clone(), cfgPath)
+		m.SetPathsForTest(binPath, aghYAML)
+		m.SetReadMemInfoForTest(func() sysinfo.MemInfo { return sysinfo.MemInfo{TotalBytes: 2 << 30, AvailableBytes: 1 << 30} })
+		m.SetReleaseClientForTest(relCli)
+		m.SetInstallHooksForTest(adguard.InstallHooks{
+			IsRunning:    func() bool { return true },
+			Stop:         func() error { return nil },
+			StartService: func() error { return nil },
+			WaitDNSReady: func(time.Duration) error { return nil },
+		})
+		return m, binPath, cfgPath
+	}
+
+	// 1. v1.0.2 == v1.0.2 -> up_to_date, zero download, zero credential log
+	t.Run("up_to_date_no_download", func(t *testing.T) {
+		metaHits.Store(0)
+		dlHits.Store(0)
+		logBuf.Reset()
+		cfg := &config.Config{
+			DNS:      config.ClientDNSConfig{Username: "root", Password: secretPass},
+			Watchdog: config.WatchdogConfig{AutoUpdate: config.ComponentAutoUpdateConfig{AdGuardHome: true}},
+		}
+		mgr, _, cfgPath := mkMgr(t, cfg, "#!/bin/sh\necho 'AdGuard Home, version v1.0.2'\n")
+		d, paths := newTestDaemon(t, cfg, func(o *daemon.DaemonOptions) {
+			o.ConfigPath = cfgPath
+			o.DNSDeps = &localdns.EngineDeps{AdGuardManager: mgr}
+		})
+		stStore := daemon.NewStateStore(paths)
+		u := daemon.NewComponentAutoUpdater(daemon.AutoUpdaterOptions{Targets: daemon.DefaultAutoUpdateTargets(d), StateStore: stStore})
+		res := u.RunOnce(t.Context(), cfg, false)
+		snap := stStore.Load().AutoUpdate[daemon.AutoUpdateComponentAdGuard]
+		chk(t, len(res) == 1 && !res[0].Updated && !res[0].Skipped && snap.Status == "up_to_date" &&
+			snap.CurrentVersion == "v1.0.2" && snap.LatestVersion == "v1.0.2" && dlHits.Load() == 0 && !strings.Contains(logBuf.String(), secretPass),
+			"up_to_date mismatch:", res, snap, dlHits.Load())
+	})
+
+	// 2. Unreadable local version -> returns error, enters failure cooldown (2nd RunOnce skipped)
+	t.Run("unreadable_version_enters_cooldown", func(t *testing.T) {
+		metaHits.Store(0)
+		dlHits.Store(0)
+		now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+		cfg := &config.Config{
+			DNS:      config.ClientDNSConfig{Username: "root", Password: secretPass},
+			Watchdog: config.WatchdogConfig{AutoUpdate: config.ComponentAutoUpdateConfig{AdGuardHome: true}},
+		}
+		mgr, _, cfgPath := mkMgr(t, cfg, "#!/bin/sh\necho 'garbage banner'\n")
+		d, paths := newTestDaemon(t, cfg, func(o *daemon.DaemonOptions) {
+			o.ConfigPath = cfgPath
+			o.DNSDeps = &localdns.EngineDeps{AdGuardManager: mgr}
+		})
+		stStore := daemon.NewStateStore(paths)
+		u := daemon.NewComponentAutoUpdater(daemon.AutoUpdaterOptions{
+			Targets:         daemon.DefaultAutoUpdateTargets(d),
+			Now:             func() time.Time { return now },
+			StateStore:      stStore,
+			FailureCooldown: 2 * time.Hour,
+		})
+		r1 := u.RunOnce(t.Context(), cfg, false)
+		r2 := u.RunOnce(t.Context(), cfg, false)
+		snap := stStore.Load().AutoUpdate[daemon.AutoUpdateComponentAdGuard]
+		chk(t, len(r1) == 1 && !r1[0].Updated && snap.Status == "failed" && snap.LastError != "" &&
+			len(r2) == 0 && metaHits.Load() == 0 && dlHits.Load() == 0,
+			"cooldown mismatch:", r1, r2, snap, metaHits.Load(), dlHits.Load())
+	})
+
+	// 3. SmartDNS active or dns.enabled=false -> Skipped=true with zero network calls
+	for _, tc := range []struct {
+		name    string
+		dns     config.ClientDNSConfig
+		wantSub string
+	}{
+		{"smartdns_active", config.ClientDNSConfig{Engine: constant.DNSEngineSmartDNS}, "SmartDNS"},
+		{"dns_disabled", config.ClientDNSConfig{Enabled: new(false)}, "已禁用"},
+	} {
+		t.Run("skip_"+tc.name, func(t *testing.T) {
+			metaHits.Store(0)
+			dlHits.Store(0)
+			cfg := &config.Config{
+				DNS:      tc.dns,
+				Watchdog: config.WatchdogConfig{AutoUpdate: config.ComponentAutoUpdateConfig{AdGuardHome: true}},
+			}
+			mgr, _, cfgPath := mkMgr(t, cfg, "#!/bin/sh\necho 'AdGuard Home, version v0.107.80'\n")
+			d, paths := newTestDaemon(t, cfg, func(o *daemon.DaemonOptions) {
+				o.ConfigPath = cfgPath
+				o.DNSDeps = &localdns.EngineDeps{AdGuardManager: mgr}
+			})
+			u := daemon.NewComponentAutoUpdater(daemon.AutoUpdaterOptions{Targets: daemon.DefaultAutoUpdateTargets(d), StateStore: daemon.NewStateStore(paths)})
+			res := u.RunOnce(t.Context(), cfg, false)
+			chk(t, len(res) == 1 && res[0].Skipped && !res[0].Updated && strings.Contains(res[0].Message, tc.wantSub) && metaHits.Load() == 0 && dlHits.Load() == 0,
+				tc.name, res, metaHits.Load(), dlHits.Load())
+		})
+	}
+
+	// 4. Default config (Enabled==nil, Engine=="") with v0.107.80 -> v1.0.2 upgrades cleanly,
+	//    passes SkipAccessSummary: true (no plaintext password logged) and does not mutate caller's cfg snapshot.
+	t.Run("upgrade_default_cfg_no_password_log_no_mutation", func(t *testing.T) {
+		metaHits.Store(0)
+		dlHits.Store(0)
+		logBuf.Reset()
+		cfg := &config.Config{
+			DNS:      config.ClientDNSConfig{Username: "root", Password: secretPass}, // Enabled nil, Engine ""
+			Watchdog: config.WatchdogConfig{AutoUpdate: config.ComponentAutoUpdateConfig{AdGuardHome: true}},
+		}
+		mgr, binPath, cfgPath := mkMgr(t, cfg, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'AdGuard Home, version v0.107.80'; exit 0; fi\nexit 0\n")
+		d, paths := newTestDaemon(t, cfg, func(o *daemon.DaemonOptions) {
+			o.ConfigPath = cfgPath
+			o.DNSDeps = &localdns.EngineDeps{AdGuardManager: mgr}
+		})
+		stStore := daemon.NewStateStore(paths)
+		u := daemon.NewComponentAutoUpdater(daemon.AutoUpdaterOptions{Targets: daemon.DefaultAutoUpdateTargets(d), StateStore: stStore})
+		res := u.RunOnce(t.Context(), cfg, false)
+		snap := stStore.Load().AutoUpdate[daemon.AutoUpdateComponentAdGuard]
+		gotBin, _ := os.ReadFile(binPath)
+		chk(t, len(res) == 1 && res[0].Updated && !res[0].Skipped && snap.Status == "updated" &&
+			res[0].LatestVersion == "v1.0.2" && dlHits.Load() == 1 && bytes.Equal(gotBin, newBinScript) &&
+			!strings.Contains(logBuf.String(), secretPass) && cfg.DNS.Enabled == nil && cfg.DNS.WebPort == 0,
+			"upgrade mismatch:", res, snap, dlHits.Load(), "leaked:", strings.Contains(logBuf.String(), secretPass), "cfgMutated:", cfg.DNS.Enabled != nil || cfg.DNS.WebPort != 0)
+	})
 }

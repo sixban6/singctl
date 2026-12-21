@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"singctl/internal/common/semver"
 	"singctl/internal/component"
 	"singctl/internal/config"
 	"singctl/internal/constant"
@@ -16,7 +17,7 @@ import (
 
 var ReleaseClient *http.Client
 
-func NormalizeVersion(v string) string { return strings.TrimPrefix(strings.TrimSpace(v), "v") }
+func NormalizeVersion(v string) string { return semver.Normalize(v) }
 func parseVersionField(raw, label string, reverse bool) (string, error) {
 	firstLine, _, _ := strings.Cut(strings.TrimSpace(raw), "\n")
 	fields := strings.Fields(strings.TrimSpace(firstLine))

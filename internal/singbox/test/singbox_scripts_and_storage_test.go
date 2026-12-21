@@ -787,3 +787,92 @@ wait
 	lOut, lErr := lCmd.CombinedOutput()
 	chk(t, lErr == nil && strings.TrimSpace(string(lOut)) == "SOFT=65536 HARD=65536 CALLS=n:65536;", "linux setup_singbox_nofile_limit: err=%v out=%q", lErr, string(lOut))
 }
+
+func TestSingBoxVersionParseAndSemverCheckUpdate(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		in, want string
+		wantErr  bool
+	}{
+		{"sing-box version 1.13.0-rc.1 (linux/arm64)", "1.13.0-rc.1", false},
+		{"sing-box version 1.14.6\nEnvironment: go1.27", "1.14.6", false},
+		{"127.0.0.1", "", true},
+		{"listen 127.0.0.1:5353", "", true},
+		{"garbage output", "", true},
+		{"sing-box version dev", "", true},
+		{"", "", true},
+	} {
+		got, err := singbox.ParseSingBoxVersionOutput(tc.in)
+		chk(t, (err != nil) == tc.wantErr && got == tc.want, "ParseSingBoxVersionOutput(%q) = (%q, %v), want (%q, err=%v)", tc.in, got, err, tc.want, tc.wantErr)
+	}
+
+	upArc145, upSHA145 := buildSingBoxTarGz(t, "sing-box-1.14.5-linux-arm64/sing-box", "upstream-1.14.5")
+	upArc140, upSHA140 := buildSingBoxTarGz(t, "sing-box-1.14.0-linux-arm64/sing-box", "upstream-1.14.0")
+	var remoteVer atomic.Value
+	remoteVer.Store("1.14.5")
+	var dlHits atomic.Int32
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/SagerNet/sing-box/releases/latest":
+			rv := remoteVer.Load().(string)
+			arc, sha := upArc145, upSHA145
+			if rv == "1.14.0" {
+				arc, sha = upArc140, upSHA140
+			}
+			_ = json.NewEncoder(w).Encode(releasepkg.Info{
+				TagName: "v" + rv,
+				Assets: []releasepkg.Asset{{
+					Name:               fmt.Sprintf("sing-box-%s-linux-arm64.tar.gz", rv),
+					Size:               int64(len(arc)),
+					Digest:             "sha256:" + sha,
+					BrowserDownloadURL: srvURL + "/dl/" + rv + ".tgz",
+				}},
+			})
+		case "/dl/1.14.5.tgz":
+			dlHits.Add(1)
+			_, _ = w.Write(upArc145)
+		case "/dl/1.14.0.tgz":
+			dlHits.Add(1)
+			_, _ = w.Write(upArc140)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	root := t.TempDir()
+	targetBin := filepath.Join(root, "sing-box")
+	wFile(t, targetBin, "local-1.14.6", 0755)
+	isLite, directFirst := false, true
+	const gib uint64 = 1 << 30
+	mkSB := func(cur string) *singbox.SingBox {
+		return singbox.NewWithDeps(&config.Config{}, singbox.InstallDeps{
+			GOOS: "linux", GOARCH: "arm64", IsLiteBinary: &isLite,
+			ReadTotalRAMBytes: func() uint64 { return 2 * gib },
+			StatDiskSpace:     func(string) (sysinfo.DiskSpace, error) { return sysinfo.DiskSpace{AvailBytes: 4 * gib}, nil },
+			Getenv:            func(string) string { return "" },
+			TargetPath:        targetBin, TempDir: root,
+			CurrentVersionFn: func() (string, error) { return cur, nil },
+			APIBase: srv.URL, DLBase: srv.URL, HTTPClient: srv.Client(), DirectFirst: &directFirst,
+		})
+	}
+
+	// Local 1.14.6 vs remote 1.14.5 -> upToDate=true and zero download (no downgrade)
+	sbAhead := mkSB("1.14.6")
+	cur, lat, up, err := sbAhead.CheckUpdate()
+	chk(t, err == nil && cur == "1.14.6" && lat == "1.14.5" && up, "ahead CheckUpdate = (%q, %q, %v, %v)", cur, lat, up, err)
+	ok(t, sbAhead.Update())
+	gotBin, _ := os.ReadFile(targetBin)
+	chk(t, dlHits.Load() == 0 && string(gotBin) == "local-1.14.6", "ahead Update must not downgrade: hits=%d bin=%q", dlHits.Load(), string(gotBin))
+
+	// Local 1.14.0-rc.1 vs remote 1.14.0 -> upToDate=false and upgrades
+	remoteVer.Store("1.14.0")
+	sbRC := mkSB("1.14.0-rc.1")
+	cur, lat, up, err = sbRC.CheckUpdate()
+	chk(t, err == nil && cur == "1.14.0-rc.1" && lat == "1.14.0" && !up, "rc CheckUpdate = (%q, %q, %v, %v)", cur, lat, up, err)
+	ok(t, sbRC.Update())
+	gotBin, _ = os.ReadFile(targetBin)
+	chk(t, dlHits.Load() == 1 && string(gotBin) == "upstream-1.14.0", "rc Update should upgrade: hits=%d bin=%q", dlHits.Load(), string(gotBin))
+}

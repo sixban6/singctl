@@ -414,3 +414,52 @@ func mustRead(t *testing.T, p string) []byte {
 	}
 	return b
 }
+
+func TestUpdater_SemverCheckLatestAndNoDowngrade(t *testing.T) {
+	t.Parallel()
+	const gib uint64 = 1 << 30
+	newBin := "#!/bin/sh\necho singctl-new\n"
+	arc, sha := buildTestTarGz(t, map[string]string{"singctl-linux-arm64/singctl": newBin})
+	assets := []mockAsset{{name: "singctl-linux-arm64.tar.gz", data: arc, sha: sha}}
+
+	mkUpdater := func(t *testing.T, srv *httptest.Server, exePath string) *updater.Updater {
+		t.Helper()
+		return updater.NewWithDeps("", srv.URL, updater.Deps{
+			APIBase: srv.URL, DLBase: srv.URL, HTTPClient: srv.Client(), Repo: "test/singctl",
+			GOOS: "linux", GOARCH: "arm64", IsLite: new(false),
+			ReadTotalRAMBytes: func() uint64 { return 2 * gib },
+			IsLowFlashHost:    func() bool { return false },
+			ResolveExePath:    func() (string, error) { return exePath, nil },
+			TempDir:           t.TempDir(),
+		})
+	}
+
+	// 1. v1.14.259-local vs v1.14.258 -> upToDate=true (no downgrade)
+	srv258, getDls258 := newMockReleaseSrv(t, "v1.14.258", assets, "")
+	exe258 := filepath.Join(t.TempDir(), "singctl")
+	testkit.AssertNoErr(t, os.WriteFile(exe258, []byte("local-259-build"), 0755))
+	u258 := mkUpdater(t, srv258, exe258)
+	if lat, up, err := u258.CheckLatest(t.Context(), "v1.14.259-local"); err != nil || lat != "1.14.258" || !up {
+		t.Fatalf("CheckLatest(v1.14.259-local vs v1.14.258) = (%q, %v, %v), want (1.14.258, true, nil)", lat, up, err)
+	}
+	testkit.AssertNoErr(t, u258.UpdateSelf("", "v1.14.259-local"))
+	if dls := getDls258(); len(dls) != 0 || string(mustRead(t, exe258)) != "local-259-build" {
+		t.Fatalf("expected zero downloads on ahead local build, got dls=%v", dls)
+	}
+
+	// 2. v1.14.259-local vs v1.14.259 -> upToDate=false (upgrades) & dev -> upToDate=false
+	srv259, getDls259 := newMockReleaseSrv(t, "v1.14.259", assets, "")
+	exe259 := filepath.Join(t.TempDir(), "singctl")
+	testkit.AssertNoErr(t, os.WriteFile(exe259, []byte("local-259-build"), 0755))
+	u259 := mkUpdater(t, srv259, exe259)
+	if lat, up, err := u259.CheckLatest(t.Context(), "v1.14.259-local"); err != nil || lat != "1.14.259" || up {
+		t.Fatalf("CheckLatest(v1.14.259-local vs v1.14.259) = (%q, %v, %v), want (1.14.259, false, nil)", lat, up, err)
+	}
+	if lat, up, err := u259.CheckLatest(t.Context(), "dev"); err != nil || lat != "1.14.259" || up {
+		t.Fatalf("CheckLatest(dev vs v1.14.259) = (%q, %v, %v), want (1.14.259, false, nil)", lat, up, err)
+	}
+	testkit.AssertNoErr(t, u259.UpdateSelf("", "v1.14.259-local"))
+	if dls := getDls259(); len(dls) != 1 || string(mustRead(t, exe259)) != newBin {
+		t.Fatalf("expected upgrade from v1.14.259-local to v1.14.259, got dls=%v", dls)
+	}
+}

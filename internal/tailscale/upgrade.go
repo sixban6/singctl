@@ -26,6 +26,7 @@ import (
 	"singctl/internal/common/netx"
 	"singctl/internal/common/proc"
 	releasepkg "singctl/internal/common/release"
+	"singctl/internal/common/semver"
 	"singctl/internal/common/sysinfo"
 	"singctl/internal/constant"
 	"singctl/internal/logger"
@@ -262,7 +263,7 @@ func (t *Tailscale) PreflightUpgrade(ctx context.Context, opts UpgradeOptions) (
 	arch, archErr := t.resolveArch(opts.ArchOverride)
 	clientVer, clientErr := t.getInstalledVersionOf(filepath.Join(paths.InstallDir, "tailscale"))
 	daemonVer, daemonErr := t.getInstalledVersionOf(filepath.Join(paths.InstallDir, "tailscaled"))
-	installedEqual, currentVer := clientErr == nil && daemonErr == nil && clientVer != "" && clientVer == daemonVer, cmp.Or(clientVer, daemonVer)
+	installedEqual, currentVer := clientErr == nil && daemonErr == nil && semver.Normalize(clientVer) != "" && semver.Normalize(clientVer) == semver.Normalize(daemonVer), cmp.Or(clientVer, daemonVer)
 	var backendState string
 	var tsRunning bool
 	qCtx, qCancel := context.WithTimeout(ctx, 3*time.Second)
@@ -336,7 +337,7 @@ func (t *Tailscale) PreflightUpgrade(ctx context.Context, opts UpgradeOptions) (
 	if !pre.HasOfficialDigest {
 		pre.Warnings = append(pre.Warnings, "上游发布元数据未提供 SHA256 digest，将仅校验文件大小与可执行性")
 	}
-	pre.UpToDate = pre.LatestVersion != "" && currentVer == pre.LatestVersion && installedEqual
+	pre.UpToDate = installedEqual && semver.IsUpToDate(currentVer, pre.LatestVersion)
 	pre.CanForceProceed = pre.Supported && len(pre.BlockedReasons) == 0 && pre.selectedAsset != nil
 	pre.CanProceed = pre.CanForceProceed && !pre.UpToDate
 	return pre, nil

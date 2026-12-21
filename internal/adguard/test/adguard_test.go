@@ -2,25 +2,37 @@
 package adguard_test
 
 import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"gopkg.in/yaml.v3"
 	"singctl/internal/adguard"
+	releasepkg "singctl/internal/common/release"
 	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
+	"singctl/internal/logger"
 	"singctl/internal/testkit"
 )
 
@@ -37,6 +49,12 @@ func newTestAGHManager(t *testing.T, cfg *config.Config, singctlYAML, aghYAMLCon
 	}
 	mgr := adguard.NewManager(cfg, singctlYAML)
 	mgr.SetPathsForTest(fakeBin, aghYAML)
+	mgr.SetInstallHooksForTest(adguard.InstallHooks{
+		IsRunning:    func() bool { return false },
+		Stop:         func() error { return nil },
+		StartService: func() error { return nil },
+		WaitDNSReady: func(time.Duration) error { return nil },
+	})
 	return mgr, fakeBin, aghYAML
 }
 
@@ -537,5 +555,427 @@ func TestSetDNSUpstreams_HotAPIDomainFallbackAndQUIC(t *testing.T) {
 	if infos, _, notes, err := mgr.SetDNSUpstreams(t.Context(), []string{"quic://223.5.5.5", "h3://223.6.6.6"}, "parallel", false); err != nil || probeCalls != 0 || len(infos) != 2 ||
 		infos[0].Address != "quic://223.5.5.5:853" || infos[1].Address != "h3://223.6.6.6/dns-query" || !slices.Contains(bypassedIPs, "223.5.5.5") || !slices.Contains(bypassedIPs, "223.6.6.6") || len(notes) == 0 {
 		t.Fatalf("QUIC/H3 failed: %+v %d %v %v %v", infos, probeCalls, bypassedIPs, notes, err)
+	}
+}
+
+func buildAdGuardMockArchive(t *testing.T, assetName string, binContent []byte) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	if strings.HasSuffix(assetName, ".zip") {
+		zw := zip.NewWriter(&buf)
+		hdr := &zip.FileHeader{Name: "AdGuardHome/AdGuardHome", Method: zip.Deflate}
+		hdr.SetMode(0755)
+		fw, err := zw.CreateHeader(hdr)
+		testkit.AssertNoErr(t, err)
+		_, err = fw.Write(binContent)
+		testkit.AssertNoErr(t, err)
+		testkit.AssertNoErr(t, zw.Close())
+	} else {
+		gw := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gw)
+		testkit.AssertNoErr(t, tw.WriteHeader(&tar.Header{
+			Name:     "AdGuardHome/AdGuardHome",
+			Mode:     0755,
+			Size:     int64(len(binContent)),
+			Typeflag: tar.TypeReg,
+		}))
+		_, err := tw.Write(binContent)
+		testkit.AssertNoErr(t, err)
+		testkit.AssertNoErr(t, tw.Close())
+		testkit.AssertNoErr(t, gw.Close())
+	}
+	raw := buf.Bytes()
+	sum := sha256.Sum256(raw)
+	return raw, hex.EncodeToString(sum[:])
+}
+
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLogBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *lockedLogBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+func (l *lockedLogBuffer) Reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.buf.Reset()
+}
+
+func TestParseVersionOutputAndCachedBinaryVersion(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		raw, want string
+	}{
+		{"AdGuard Home, version v1.0.2\n", "v1.0.2"},
+		{"AdGuard Home, version v0.108.0-b.56", "v0.108.0-b.56"},
+		{"1.0.2", "v1.0.2"},
+		{"127.0.0.1", ""},
+		{"garbage output", ""},
+		{"", ""},
+	} {
+		if got := adguard.ParseVersionOutput(tc.raw); got != tc.want {
+			t.Errorf("ParseVersionOutput(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	dir := t.TempDir()
+	if got := adguard.CachedBinaryVersion(filepath.Join(dir, "missing")); got != "" {
+		t.Fatalf("missing path returned %q", got)
+	}
+	if got := adguard.CachedBinaryVersion(dir); got != "" {
+		t.Fatalf("dir path returned %q", got)
+	}
+
+	binA := filepath.Join(dir, "agh-a")
+	cntA := filepath.Join(dir, "cnt-a")
+	writeVerScript := func(path, cntPath, line string, exitCode int) {
+		body := fmt.Sprintf("#!/bin/sh\necho x >> %q\necho %q\nexit %d\n", cntPath, line, exitCode)
+		testkit.AssertNoErr(t, os.WriteFile(path, []byte(body), 0755))
+	}
+	writeVerScript(binA, cntA, "AdGuard Home, version v1.0.2", 0)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if got := adguard.CachedBinaryVersion(binA); got != "v1.0.2" {
+				t.Errorf("concurrent CachedBinaryVersion = %q, want v1.0.2", got)
+			}
+		})
+	}
+	wg.Wait()
+	if rawCnt, _ := os.ReadFile(cntA); len(strings.Fields(string(rawCnt))) != 1 {
+		t.Fatalf("expected exec count == 1 across concurrent calls, got %d (%q)", len(strings.Fields(string(rawCnt))), string(rawCnt))
+	}
+
+	// File update + mtime change invalidates cache
+	writeVerScript(binA, cntA, "AdGuard Home, version v1.0.3", 0)
+	fut := time.Now().Add(2 * time.Second)
+	testkit.AssertNoErr(t, os.Chtimes(binA, fut, fut))
+	if got := adguard.CachedBinaryVersion(binA); got != "v1.0.3" {
+		t.Fatalf("post-update CachedBinaryVersion = %q, want v1.0.3", got)
+	}
+
+	// Failing / garbage script returns "" and is NOT cached
+	binBad := filepath.Join(dir, "agh-bad")
+	cntBad := filepath.Join(dir, "cnt-bad")
+	writeVerScript(binBad, cntBad, "AdGuard Home, version v1.0.4", 1)
+	if got := adguard.CachedBinaryVersion(binBad); got != "" {
+		t.Fatalf("failing script returned %q", got)
+	}
+	writeVerScript(binBad, cntBad, "broken garbage output", 0)
+	if got := adguard.CachedBinaryVersion(binBad); got != "" {
+		t.Fatalf("garbage script returned %q", got)
+	}
+	writeVerScript(binBad, cntBad, "AdGuard Home, version v1.0.4", 0)
+	if got := adguard.CachedBinaryVersion(binBad); got != "v1.0.4" {
+		t.Fatalf("recovered script returned %q, want v1.0.4", got)
+	}
+
+	// Multi-path concurrent isolation (no single-slot thrashing)
+	bin1, cnt1 := filepath.Join(dir, "agh-multi-1"), filepath.Join(dir, "cnt-multi-1")
+	bin2, cnt2 := filepath.Join(dir, "agh-multi-2"), filepath.Join(dir, "cnt-multi-2")
+	writeVerScript(bin1, cnt1, "AdGuard Home, version v1.0.2", 0)
+	writeVerScript(bin2, cnt2, "AdGuard Home, version v1.0.3", 0)
+	var wgMulti sync.WaitGroup
+	for range 8 {
+		wgMulti.Go(func() {
+			if got := adguard.CachedBinaryVersion(bin1); got != "v1.0.2" {
+				t.Errorf("bin1 = %q, want v1.0.2", got)
+			}
+			if got := adguard.CachedBinaryVersion(bin2); got != "v1.0.3" {
+				t.Errorf("bin2 = %q, want v1.0.3", got)
+			}
+		})
+	}
+	wgMulti.Wait()
+	c1, _ := os.ReadFile(cnt1)
+	c2, _ := os.ReadFile(cnt2)
+	if len(strings.Fields(string(c1))) != 1 || len(strings.Fields(string(c2))) != 1 {
+		t.Fatalf("multi-path cache thrashing detected: cnt1=%d cnt2=%d", len(strings.Fields(string(c1))), len(strings.Fields(string(c2))))
+	}
+}
+
+func TestCheckLatestVersion(t *testing.T) {
+	t.Parallel()
+	var httpHits atomic.Int32
+	var remoteTag atomic.Value
+	var statusCode atomic.Int32
+	remoteTag.Store("v1.0.2")
+	statusCode.Store(http.StatusOK)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		if sc := int(statusCode.Load()); sc != http.StatusOK {
+			http.Error(w, "upstream failure", sc)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(releasepkg.Info{TagName: remoteTag.Load().(string)})
+	}))
+	defer srv.Close()
+	relCli := &releasepkg.Client{APIBase: srv.URL, DLBase: srv.URL, HTTP: srv.Client(), DirectFirst: true}
+
+	// 1. Binary missing -> ("", "", false, nil) and zero HTTP hits
+	missDir := t.TempDir()
+	mgrMiss := adguard.NewManager(&config.Config{}, filepath.Join(missDir, "singctl.yaml"))
+	mgrMiss.SetPathsForTest(filepath.Join(missDir, "missing-agh"), filepath.Join(missDir, "AdGuardHome.yaml"))
+	mgrMiss.SetReleaseClientForTest(relCli)
+	if cur, lat, up, err := mgrMiss.CheckLatestVersion(t.Context()); err != nil || cur != "" || lat != "" || up || httpHits.Load() != 0 {
+		t.Fatalf("missing binary: (%q, %q, %v, %v) hits=%d", cur, lat, up, err, httpHits.Load())
+	}
+
+	// 2. Binary present + unreadable/garbage version -> explicit error & zero HTTP hits
+	badDir := t.TempDir()
+	badBin := filepath.Join(badDir, "AdGuardHome")
+	testkit.AssertNoErr(t, os.WriteFile(badBin, []byte("#!/bin/sh\necho 'not-a-version'\n"), 0755))
+	mgrBad := adguard.NewManager(&config.Config{}, filepath.Join(badDir, "singctl.yaml"))
+	mgrBad.SetPathsForTest(badBin, filepath.Join(badDir, "AdGuardHome.yaml"))
+	mgrBad.SetReleaseClientForTest(relCli)
+	if cur, lat, up, err := mgrBad.CheckLatestVersion(t.Context()); err == nil || cur != "" || lat != "" || up || httpHits.Load() != 0 {
+		t.Fatalf("garbage binary: (%q, %q, %v, %v) hits=%d", cur, lat, up, err, httpHits.Load())
+	}
+
+	// 3. SemVer comparison matrix
+	for _, tc := range []struct {
+		name, localBanner, latest string
+		wantCur                   string
+		wantUpToDate              bool
+	}{
+		{"equal", "AdGuard Home, version v1.0.2", "v1.0.2", "v1.0.2", true},
+		{"local_newer_no_downgrade", "AdGuard Home, version v1.0.3", "v1.0.2", "v1.0.3", true},
+		{"upgrade_needed", "AdGuard Home, version v0.107.80", "v1.0.2", "v0.107.80", false},
+		{"beta_to_stable", "AdGuard Home, version v0.108.0-b.56", "v0.108.0", "v0.108.0-b.56", false},
+		{"beta_newer_than_old_stable", "AdGuard Home, version v0.108.0-b.56", "v0.107.80", "v0.108.0-b.56", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := t.TempDir()
+			bin := filepath.Join(d, "AdGuardHome")
+			testkit.AssertNoErr(t, os.WriteFile(bin, []byte("#!/bin/sh\necho '"+tc.localBanner+"'\n"), 0755))
+			remoteTag.Store(tc.latest)
+			statusCode.Store(http.StatusOK)
+			m := adguard.NewManager(&config.Config{}, filepath.Join(d, "singctl.yaml"))
+			m.SetPathsForTest(bin, filepath.Join(d, "AdGuardHome.yaml"))
+			m.SetReleaseClientForTest(relCli)
+			cur, lat, up, err := m.CheckLatestVersion(t.Context())
+			if err != nil || cur != tc.wantCur || lat != tc.latest || up != tc.wantUpToDate {
+				t.Fatalf("CheckLatestVersion = (%q, %q, %v, %v), want (%q, %q, %v, nil)", cur, lat, up, err, tc.wantCur, tc.latest, tc.wantUpToDate)
+			}
+		})
+	}
+
+	// 4. HTTP 500 -> error preserving cur
+	d500 := t.TempDir()
+	bin500 := filepath.Join(d500, "AdGuardHome")
+	testkit.AssertNoErr(t, os.WriteFile(bin500, []byte("#!/bin/sh\necho 'AdGuard Home, version v1.0.2'\n"), 0755))
+	statusCode.Store(http.StatusInternalServerError)
+	m500 := adguard.NewManager(&config.Config{}, filepath.Join(d500, "singctl.yaml"))
+	m500.SetPathsForTest(bin500, filepath.Join(d500, "AdGuardHome.yaml"))
+	m500.SetReleaseClientForTest(relCli)
+	if cur, lat, up, err := m500.CheckLatestVersion(t.Context()); err == nil || cur != "v1.0.2" || lat != "" || up {
+		t.Fatalf("HTTP 500: (%q, %q, %v, %v)", cur, lat, up, err)
+	}
+}
+
+func TestAdGuardInstall_ContextCancelPreVerifyAndRollback(t *testing.T) {
+	t.Parallel()
+	assetName, err := adguard.SelectAssetName(runtime.GOOS, runtime.GOARCH)
+	testkit.AssertNoErr(t, err)
+
+	origScript := []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'AdGuard Home, version v0.107.80'; exit 0; fi\nexit 0\n")
+	goodNewScript := []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'AdGuard Home, version v1.0.2'; exit 0; fi\nexit 0\n")
+	badCheckConfigScript := []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'AdGuard Home, version v1.0.2'; exit 0; fi\nif [ \"$1\" = \"--check-config\" ]; then echo 'syntax error' >&2; exit 1; fi\nexit 0\n")
+	corruptGarbageScript := []byte("#!/bin/sh\necho 'not-a-valid-version'\nexit 0\n")
+
+	setupMockSrv := func(t *testing.T, payload []byte) (*httptest.Server, *atomic.Int32) {
+		t.Helper()
+		arc, sha := buildAdGuardMockArchive(t, assetName, payload)
+		var dlHits atomic.Int32
+		var srvURL string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/repos/AdguardTeam/AdGuardHome/releases/latest":
+				_ = json.NewEncoder(w).Encode(releasepkg.Info{
+					TagName: "v1.0.2",
+					Assets: []releasepkg.Asset{{
+						Name:               assetName,
+						Size:               int64(len(arc)),
+						Digest:             "sha256:" + sha,
+						BrowserDownloadURL: srvURL + "/dl/" + assetName,
+					}},
+				})
+			case "/dl/" + assetName:
+				dlHits.Add(1)
+				_, _ = w.Write(arc)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		srvURL = srv.URL
+		t.Cleanup(srv.Close)
+		return srv, &dlHits
+	}
+
+	newIsolatedMgr := func(t *testing.T, srv *httptest.Server, hooks adguard.InstallHooks) (*adguard.Manager, string) {
+		t.Helper()
+		dir := t.TempDir()
+		binPath := filepath.Join(dir, "AdGuardHome")
+		aghYAML := filepath.Join(dir, "AdGuardHome.yaml")
+		testkit.AssertNoErr(t, os.WriteFile(binPath, origScript, 0755))
+		cfg := &config.Config{DNS: config.ClientDNSConfig{Username: "root", Password: "TestInstallPass123"}}
+		m := adguard.NewManager(cfg, filepath.Join(dir, "singctl.yaml"))
+		m.SetPathsForTest(binPath, aghYAML)
+		m.SetReadMemInfoForTest(func() sysinfo.MemInfo { return sysinfo.MemInfo{TotalBytes: 2 << 30, AvailableBytes: 1 << 30} })
+		m.SetReleaseClientForTest(&releasepkg.Client{APIBase: srv.URL, DLBase: srv.URL, HTTP: srv.Client(), DirectFirst: true})
+		m.SetInstallHooksForTest(hooks)
+		return m, binPath
+	}
+
+	// 1. Canceled opts.Context aborts download
+	t.Run("context_canceled", func(t *testing.T) {
+		srv, dlHits := setupMockSrv(t, goodNewScript)
+		var stopCalls atomic.Int32
+		m, binPath := newIsolatedMgr(t, srv, adguard.InstallHooks{
+			IsRunning:    func() bool { return true },
+			Stop:         func() error { stopCalls.Add(1); return nil },
+			StartService: func() error { return nil },
+			WaitDNSReady: func(time.Duration) error { return nil },
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := m.Install(adguard.InstallOptions{Context: ctx, NonInteractive: true, ForceDownload: true, SkipAccessSummary: true}); err == nil {
+			t.Fatal("expected error for canceled context")
+		}
+		got, _ := os.ReadFile(binPath)
+		if !bytes.Equal(got, origScript) || dlHits.Load() != 0 || stopCalls.Load() != 0 {
+			t.Fatalf("canceled install mutated state: dl=%d stop=%d", dlHits.Load(), stopCalls.Load())
+		}
+	})
+
+	// 2. Corrupt downloaded binary fails pre-check leaving old binary untouched & Stop never called
+	t.Run("corrupt_precheck_aborts_before_stop", func(t *testing.T) {
+		srv, _ := setupMockSrv(t, corruptGarbageScript)
+		var stopCalls atomic.Int32
+		m, binPath := newIsolatedMgr(t, srv, adguard.InstallHooks{
+			IsRunning:    func() bool { return true },
+			Stop:         func() error { stopCalls.Add(1); return nil },
+			StartService: func() error { return nil },
+			WaitDNSReady: func(time.Duration) error { return nil },
+		})
+		if _, err := m.Install(adguard.InstallOptions{Context: t.Context(), NonInteractive: true, ForceDownload: true, SkipAccessSummary: true}); err == nil {
+			t.Fatal("expected pre-check error for corrupt binary")
+		}
+		got, _ := os.ReadFile(binPath)
+		if !bytes.Equal(got, origScript) {
+			t.Fatalf("old binary was modified despite pre-check failure")
+		}
+		if stopCalls.Load() != 0 {
+			t.Fatalf("Stop was called %d times, want 0", stopCalls.Load())
+		}
+	})
+
+	// 3. Rollback on --check-config, StartService, and WaitDNSReady failures
+	for _, tc := range []struct {
+		name      string
+		payload   []byte
+		failStart bool
+		failReady bool
+		wantErr   string
+	}{
+		{"check_config_fail", badCheckConfigScript, false, false, "配置语法校验失败"},
+		{"start_service_fail", goodNewScript, true, false, "synthetic start failure"},
+		{"wait_dns_ready_fail", goodNewScript, false, true, "synthetic dns ready timeout"},
+	} {
+		t.Run("rollback_"+tc.name, func(t *testing.T) {
+			srv, _ := setupMockSrv(t, tc.payload)
+			var startCalls, stopCalls atomic.Int32
+			m, binPath := newIsolatedMgr(t, srv, adguard.InstallHooks{
+				IsRunning: func() bool { return true },
+				Stop:      func() error { stopCalls.Add(1); return nil },
+				StartService: func() error {
+					n := startCalls.Add(1)
+					if tc.failStart && n == 1 {
+						return errors.New("synthetic start failure")
+					}
+					return nil
+				},
+				WaitDNSReady: func(time.Duration) error {
+					if tc.failReady {
+						return errors.New("synthetic dns ready timeout")
+					}
+					return nil
+				},
+			})
+			_, err := m.Install(adguard.InstallOptions{Context: t.Context(), NonInteractive: true, ForceDownload: true, SkipAccessSummary: true})
+			if err == nil {
+				t.Fatalf("expected install error for %s", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) || !strings.Contains(err.Error(), "已自动回滚旧版 AdGuard Home") {
+				t.Fatalf("%s: unexpected error %q, want substrings %q and rollback marker", tc.name, err.Error(), tc.wantErr)
+			}
+			restored, rErr := os.ReadFile(binPath)
+			testkit.AssertNoErr(t, rErr)
+			if !bytes.Equal(restored, origScript) {
+				t.Fatalf("%s: binary not rolled back to original bytes (got %q)", tc.name, string(restored))
+			}
+			wantMinStarts := int32(1)
+			if tc.failStart || tc.failReady {
+				wantMinStarts = 2 // 1 failed/new start + 1 rollback restart
+			}
+			if startCalls.Load() < wantMinStarts {
+				t.Fatalf("%s: expected rollback restart (startCalls=%d, want >= %d)", tc.name, startCalls.Load(), wantMinStarts)
+			}
+		})
+	}
+}
+
+func TestAdGuardInstall_SkipAccessSummary(t *testing.T) {
+	var logBuf lockedLogBuffer
+	logger.SetColor(false)
+	logger.SetOutput(&logBuf)
+	t.Cleanup(logger.ResetOutput)
+
+	const secretPass = "UnitTestSecretPass999"
+	dir := t.TempDir()
+	binPath := filepath.Join(dir, "AdGuardHome")
+	aghYAML := filepath.Join(dir, "AdGuardHome.yaml")
+	testkit.AssertNoErr(t, os.WriteFile(binPath, []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'AdGuard Home, version v1.0.2'; exit 0; fi\nexit 0\n"), 0755))
+
+	cfg := &config.Config{DNS: config.ClientDNSConfig{Username: "root", Password: secretPass}}
+	m := adguard.NewManager(cfg, filepath.Join(dir, "singctl.yaml"))
+	m.SetPathsForTest(binPath, aghYAML)
+	m.SetReadMemInfoForTest(func() sysinfo.MemInfo { return sysinfo.MemInfo{TotalBytes: 2 << 30, AvailableBytes: 1 << 30} })
+	m.SetInstallHooksForTest(adguard.InstallHooks{
+		IsRunning:    func() bool { return false },
+		Stop:         func() error { return nil },
+		StartService: func() error { return nil },
+		WaitDNSReady: func(time.Duration) error { return nil },
+	})
+
+	// 1. SkipAccessSummary: true -> plaintext password MUST NOT appear in logger output
+	logBuf.Reset()
+	if _, err := m.Install(adguard.InstallOptions{Context: t.Context(), NonInteractive: true, SkipAccessSummary: true}); err != nil {
+		t.Fatalf("Install(SkipAccessSummary=true): %v", err)
+	}
+	if strings.Contains(logBuf.String(), secretPass) {
+		t.Fatalf("plaintext password leaked into logger output when SkipAccessSummary=true:\n%s", logBuf.String())
+	}
+
+	// 2. SkipAccessSummary: false -> plaintext password appears in summary
+	logBuf.Reset()
+	if _, err := m.Install(adguard.InstallOptions{Context: t.Context(), NonInteractive: true, SkipAccessSummary: false}); err != nil {
+		t.Fatalf("Install(SkipAccessSummary=false): %v", err)
+	}
+	if !strings.Contains(logBuf.String(), secretPass) {
+		t.Fatalf("expected access summary to include password when SkipAccessSummary=false:\n%s", logBuf.String())
 	}
 }

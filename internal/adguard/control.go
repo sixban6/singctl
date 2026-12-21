@@ -660,7 +660,7 @@ func (m *Manager) SyncBlockRules(ctx context.Context, blocks []config.BlockRule)
 		if yamlErr != nil {
 			return false, "yaml_error", yamlErr
 		}
-		if changed && isProcessRunning() {
+		if changed && m.isRunning() {
 			_ = m.Restart()
 		}
 		return true, "yaml_file", nil
