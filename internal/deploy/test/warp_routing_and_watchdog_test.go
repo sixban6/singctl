@@ -249,3 +249,115 @@ func TestWarpCtlAndWatchdog_ThreeStageSelfHeal(t *testing.T) {
 		t.Fatal("DegradedFallback not cleared")
 	}
 }
+
+func TestWarpRouting_HKUniversitiesDefaultPreset(t *testing.T) {
+	t.Parallel()
+	for _, tc := range [][2]string{
+		{"www.oge.cuhk.edu.hk", "cuhk.edu.hk"},
+		{"portal.polyu.edu.hk", "polyu.edu.hk"},
+		{"www.hku.hk", "hku.hk"},
+	} {
+		if got := config.ExtractRootDomain(tc[0]); got != tc[1] {
+			t.Fatalf("ExtractRootDomain(%q) = %q, want %q", tc[0], got, tc[1])
+		}
+	}
+
+	findHK := func(wr config.WarpRoutingConfig) (deploy.WarpPresetState, bool) {
+		for _, p := range deploy.BuildPresetStateList(wr) {
+			if p.ID == "hk_edu" {
+				return p, true
+			}
+		}
+		return deploy.WarpPresetState{}, false
+	}
+	hkDef, ok := findHK(config.WarpRoutingConfig{})
+	if !ok || hkDef.Group != "social" || !hkDef.DefaultEnabled || !hkDef.Enabled {
+		t.Fatalf("default hk_edu preset mismatch: ok=%v %+v", ok, hkDef)
+	}
+	hkOff, ok := findHK(config.WarpRoutingConfig{Presets: map[string]bool{"hk_edu": false}})
+	if !ok || !hkOff.DefaultEnabled || hkOff.Enabled {
+		t.Fatalf("disabled hk_edu preset mismatch: ok=%v %+v", ok, hkOff)
+	}
+
+	tpl, err := deploy.TemplateFiles.ReadFile("templates/server_config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSuffixes := []string{"edu.hk", "hku.hk", "ust.hk", "eduhk.hk", "hksyu.edu", "hkapa.edu"}
+	compileDoc := func(wr config.WarpRoutingConfig) parsedRouteDoc {
+		out, cErr := deploy.ApplyWarpRoutingToServerConfigJSON(tpl, wr)
+		if cErr != nil {
+			t.Fatal(cErr)
+		}
+		var doc parsedRouteDoc
+		if uErr := json.Unmarshal(out, &doc); uErr != nil {
+			t.Fatal(uErr)
+		}
+		return doc
+	}
+	warpSuffixes := func(doc parsedRouteDoc) []string {
+		var sfx []string
+		for _, r := range doc.Route.Rules {
+			if r.Outbound == "WARP" {
+				sfx = append(sfx, r.DomainSuffix...)
+			}
+		}
+		return sfx
+	}
+
+	defSfx := warpSuffixes(compileDoc(config.WarpRoutingConfig{}))
+	for _, want := range wantSuffixes {
+		if !slices.Contains(defSfx, want) {
+			t.Fatalf("default WARP rules missing hk_edu suffix %q (got %v)", want, defSfx)
+		}
+	}
+	offSfx := warpSuffixes(compileDoc(config.WarpRoutingConfig{Presets: map[string]bool{"hk_edu": false}}))
+	for _, s := range wantSuffixes {
+		if slices.Contains(offSfx, s) {
+			t.Fatalf("disabled hk_edu leaked suffix %q into WARP rules", s)
+		}
+	}
+	bypDoc := compileDoc(config.WarpRoutingConfig{Mode: config.WarpModeBypass})
+	if bypDoc.Route.Final != "DC" || slices.ContainsFunc(bypDoc.Route.Rules, func(r parsedRouteRule) bool { return r.Outbound == "WARP" }) {
+		t.Fatal("bypass mode must emit zero WARP rules even with hk_edu default-on")
+	}
+
+	for _, host := range []string{"www.oge.cuhk.edu.hk", "www.cuhk.edu.hk", "hkuspace.hku.hk", "www.ust.hk", "www.eduhk.hk", "www.hksyu.edu", "www.hkapa.edu"} {
+		if preset, matched := deploy.FindPresetByHost(host); !matched || preset.ID != "hk_edu" {
+			t.Fatalf("FindPresetByHost(%q) = (%+v, %v), want hk_edu", host, preset, matched)
+		}
+		if got := deploy.ExpectedTargetOutbound(config.WarpRoutingConfig{}, host, "198.51.100.1", ""); got != "WARP" {
+			t.Fatalf("default ExpectedTargetOutbound(%q) = %q, want WARP", host, got)
+		}
+		if got := deploy.ExpectedTargetOutbound(config.WarpRoutingConfig{Presets: map[string]bool{"hk_edu": false}}, host, "198.51.100.1", ""); got != "Direct" {
+			t.Fatalf("disabled ExpectedTargetOutbound(%q) = %q, want Direct", host, got)
+		}
+	}
+	if got := deploy.ExpectedTargetOutbound(config.WarpRoutingConfig{DirectDomains: []string{"full:www.oge.cuhk.edu.hk"}}, "www.oge.cuhk.edu.hk", "198.51.100.1", ""); got != "Direct" {
+		t.Fatalf("explicit direct override failed: %q", got)
+	}
+	for _, nonHK := range []string{"cuhk.edu.cn", "www.tsinghua.edu.cn", "example.com"} {
+		if _, matched := deploy.FindPresetByHost(nonHK); matched {
+			t.Fatalf("FindPresetByHost(%q) must not match hk_edu", nonHK)
+		}
+		if got := deploy.ExpectedTargetOutbound(config.WarpRoutingConfig{Mode: config.WarpModeSplit}, nonHK, "198.51.100.1", ""); got != "Direct" {
+			t.Fatalf("non-HK ExpectedTargetOutbound(%q) = %q, want Direct", nonHK, got)
+		}
+	}
+
+	nextOff, _, outOff, matchedOff, err := deploy.ComputeQuickSwitchRouting(config.WarpRoutingConfig{Mode: config.WarpModeSplit}, "https://www.oge.cuhk.edu.hk/sc/", "DC")
+	if err != nil || outOff != "DC" || matchedOff == "" || nextOff.Presets["hk_edu"] || nextOff.IsPresetEnabled("hk_edu", true) {
+		t.Fatalf("quick-switch DC failed: err=%v out=%q matched=%q wr=%+v", err, outOff, matchedOff, nextOff)
+	}
+	nextOn, _, outOn, matchedOn, err := deploy.ComputeQuickSwitchRouting(nextOff, "https://www.oge.cuhk.edu.hk/sc/", "WARP")
+	if err != nil || outOn != "WARP" || matchedOn == "" || !nextOn.Presets["hk_edu"] || !nextOn.IsPresetEnabled("hk_edu", true) {
+		t.Fatalf("quick-switch WARP failed: err=%v out=%q matched=%q wr=%+v", err, outOn, matchedOn, nextOn)
+	}
+
+	if !deploy.NeedsWarpTunnel(config.WarpRoutingConfig{Presets: map[string]bool{"reddit": false}}) {
+		t.Fatal("NeedsWarpTunnel should stay true while hk_edu is default-on")
+	}
+	if deploy.NeedsWarpTunnel(config.WarpRoutingConfig{Presets: map[string]bool{"reddit": false, "hk_edu": false}}) {
+		t.Fatal("NeedsWarpTunnel should be false when both reddit and hk_edu are disabled")
+	}
+}

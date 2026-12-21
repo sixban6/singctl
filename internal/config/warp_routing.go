@@ -198,7 +198,9 @@ func ExtractRootDomain(host string) string {
 	lastTwo := parts[len(parts)-2] + "." + parts[len(parts)-1]
 	switch lastTwo {
 	case "co.uk", "org.uk", "ac.uk", "co.jp", "ne.jp", "or.jp",
-		"com.cn", "net.cn", "org.cn", "gov.cn", "com.hk", "com.tw", "com.sg", "com.au", "com.br":
+		"com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+		"com.hk", "edu.hk", "gov.hk", "org.hk",
+		"com.tw", "edu.tw", "com.sg", "edu.sg", "com.au", "edu.au", "com.br":
 		if len(parts) >= 3 {
 			return parts[len(parts)-3] + "." + lastTwo
 		}

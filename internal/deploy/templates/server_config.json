@@ -198,6 +198,17 @@
           "rule-reddit"
         ],
         "outbound": "WARP"
+      },
+      {
+        "domain_suffix": [
+          "edu.hk",
+          "hku.hk",
+          "ust.hk",
+          "eduhk.hk",
+          "hksyu.edu",
+          "hkapa.edu"
+        ],
+        "outbound": "WARP"
       }
     ]
   },

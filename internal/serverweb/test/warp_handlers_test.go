@@ -57,8 +57,21 @@ func TestWarpRoutingHandlers_GuardAndQuickSwitch(t *testing.T) {
 	})
 
 	rec := testkit.CheckResp(t, testkit.DoServerReq(t, srv, http.MethodGet, "/api/server/warp/routing", nil), http.StatusOK)
-	if len(testkit.DecodeJSON[serverweb.WarpRoutingStatusResponse](t, rec).Presets) != 15 {
-		t.Fatal("expected 15 presets")
+	statusResp := testkit.DecodeJSON[serverweb.WarpRoutingStatusResponse](t, rec)
+	if len(statusResp.Presets) != 16 {
+		t.Fatalf("expected 16 presets, got %d", len(statusResp.Presets))
+	}
+	hkFound := false
+	for _, p := range statusResp.Presets {
+		if p.ID == "hk_edu" {
+			hkFound = true
+			if !p.DefaultEnabled || !p.Enabled {
+				t.Fatalf("expected hk_edu defaultEnabled=true enabled=true, got %+v", p)
+			}
+		}
+	}
+	if !hkFound {
+		t.Fatal("missing hk_edu preset in /api/server/warp/routing")
 	}
 	testkit.AssertStatus(t, testkit.DoServerReq(t, srv, http.MethodPost, "/api/server/warp/quick-switch", `{"target":"https://missav.ws/dm13/cn","outbound":"WARP"}`), http.StatusConflict)
 	warpHealthy = true
@@ -67,6 +80,17 @@ func TestWarpRoutingHandlers_GuardAndQuickSwitch(t *testing.T) {
 		t.Fatalf("evicted=%d preset=%v", evicted, loadedCfg.Server.WarpRouting)
 	}
 	testkit.CheckResp(t, testkit.DoServerReq(t, srv, http.MethodGet, "/api/server/warp/connections?q=missav", nil), http.StatusOK, "missav.ws")
+
+	putRec := testkit.CheckResp(t, testkit.DoServerReq(t, srv, http.MethodPut, "/api/server/warp/routing", `{"mode":"split","presets":{"hk_edu":false},"warpDomains":[],"warpCidrs":[],"directDomains":[],"directCidrs":[]}`), http.StatusOK)
+	putResp := testkit.DecodeJSON[serverweb.WarpRoutingStatusResponse](t, putRec)
+	for _, p := range putResp.Presets {
+		if p.ID == "hk_edu" && p.Enabled {
+			t.Fatalf("expected hk_edu disabled after PUT, got %+v", p)
+		}
+	}
+	if loadedCfg, _ := config.Load(filepath.Join(tmpDir, "singctl.yaml")); loadedCfg.Server.WarpRouting.IsPresetEnabled("hk_edu", true) {
+		t.Fatalf("expected hk_edu persisted false in singctl.yaml, got %+v", loadedCfg.Server.WarpRouting)
+	}
 }
 
 func TestWarpWatchdog_ThreeStageSelfHealAndAutoRecovery(t *testing.T) {

@@ -141,6 +141,7 @@ var ServerConfigYAML = []byte(`server: # 服务器部署配置
   #   mode: "split" # split | global_warp | bypass
   #   presets:
   #     reddit: true
+  #     hk_edu: true
   #   warp_domains: ["example.com"]
   #   warp_cidrs: ["198.51.100.0/24"]
 `)

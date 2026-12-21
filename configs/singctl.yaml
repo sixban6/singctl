@@ -86,6 +86,7 @@ server: # (可选) 服务器部署配置.当需要部署singbox服务端的时�
   #   mode: "split" # split (按需分流) | global_warp (全局 WARP) | bypass (全直出旁路)
   #   presets:
   #     reddit: true
+  #     hk_edu: true
   #   warp_domains:
   #     - "example.com"
   #   warp_cidrs:
