@@ -2,6 +2,8 @@
 package test
 
 import (
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -92,6 +94,7 @@ func TestSingBoxLitePruneScriptAndWorkflowGuards(t *testing.T) {
 	scriptText := string(scriptRaw)
 
 	requiredScriptTokens := []string{
+		"go-ast-stub.go",
 		"redirect.RegisterTProxy",
 		"redirect.RegisterRedirect",
 		"mixed.RegisterInbound",
@@ -112,7 +115,7 @@ func TestSingBoxLitePruneScriptAndWorkflowGuards(t *testing.T) {
 		".vendor-lite/sing-quic",
 		".vendor-lite/utls",
 		".vendor-lite/fswatch",
-		"find .vendor-lite/fswatch -maxdepth 1 -name '*.go' -delete",
+		"find .vendor-lite/fswatch -maxdepth 1 -name '*.go' ! -name 'watcher.go' -delete",
 		".vendor-lite/sing-tun",
 		"func autoRedirectOutputMarkMask(",
 	}
@@ -120,6 +123,10 @@ func TestSingBoxLitePruneScriptAndWorkflowGuards(t *testing.T) {
 		if !strings.Contains(scriptText, tok) {
 			t.Errorf("scripts/prune-singbox-lite.sh missing required token %q", tok)
 		}
+	}
+
+	if strings.Contains(scriptText, "func startDebugHTTPServer(options option.DebugOptions)") {
+		t.Errorf("scripts/prune-singbox-lite.sh must NOT hardcode startDebugHTTPServer signature (must use scripts/go-ast-stub.go)")
 	}
 
 	forbiddenScriptTokens := []string{
@@ -410,4 +417,327 @@ func TestSingCtlReleaseWorkflowGuards(t *testing.T) {
 	if strings.Contains(wfText, `cp -r ../configs "${package_name}/"`) {
 		t.Errorf("release.yml must NOT copy configs/*.go source files into release archives")
 	}
+}
+
+func TestGoASTStubTool(t *testing.T) {
+	root := repoRootDir(t)
+	toolSrc := filepath.Join(root, "scripts", "go-ast-stub.go")
+	if _, err := os.Stat(toolSrc); err != nil {
+		t.Fatalf("missing %s: %v", toolSrc, err)
+	}
+
+	binPath := filepath.Join(t.TempDir(), "go-ast-stub")
+	buildCmd := exec.CommandContext(t.Context(), "go", "build", "-o", binPath, toolSrc)
+	buildCmd.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build go-ast-stub.go failed: %v\n%s", err, string(out))
+	}
+
+	runStub := func(t *testing.T, args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), binPath, args...)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	assertParses := func(t *testing.T, path string) string {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		fset := token.NewFileSet()
+		if _, err := parser.ParseFile(fset, path, raw, parser.ParseComments); err != nil {
+			t.Fatalf("generated file %s failed go/parser: %v\n%s", path, err, string(raw))
+		}
+		return string(raw)
+	}
+
+	t.Run("adaptive_debug_http_signatures", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, sig string
+		}{
+			{"one_arg", "func startDebugHTTPServer(options DebugOptions) (*http.Server, error)"},
+			{"two_arg_v1_14_10", "func startDebugHTTPServer(logger Logger, options DebugOptions) (*http.Server, error)"},
+			{"three_arg_future", "func startDebugHTTPServer(ctx context.Context, logger Logger, options DebugOptions) (*http.Server, error)"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				src := "package box\n\nimport (\n\t\"context\"\n\t\"net/http\"\n\t_ \"net/http/pprof\"\n\n\t\"github.com/go-chi/chi/v5\"\n)\n\n" +
+					tc.sig + " {\n\t_ = chi.NewRouter()\n\t_ = context.Background()\n\treturn &http.Server{}, nil\n}\n\nfunc helperUnused() { _ = pprof.Index }\n"
+				p := filepath.Join(dir, "debug_http.go")
+				if err := os.WriteFile(p, []byte(src), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if out, err := runStub(t, "-keep-funcs", "startDebugHTTPServer", "-drop-blank-imports", "-mode", "noop", p); err != nil {
+					t.Fatalf("stub failed: %v\n%s", err, out)
+				}
+				got := assertParses(t, p)
+				if !strings.Contains(got, tc.sig) {
+					t.Errorf("expected preserved signature %q, got:\n%s", tc.sig, got)
+				}
+				if strings.Contains(got, "net/http/pprof") || strings.Contains(got, "go-chi/chi/v5") || strings.Contains(got, "helperUnused") {
+					t.Errorf("expected forbidden imports and helper removed, got:\n%s", got)
+				}
+				if tc.name != "three_arg_future" && strings.Contains(got, `"context"`) {
+					t.Errorf("expected unused context import pruned, got:\n%s", got)
+				}
+			})
+		}
+	})
+
+	t.Run("arbitrary_returns_error_shadow_and_guard", func(t *testing.T) {
+		dir := t.TempDir()
+		src := `package sample
+
+import (
+	"fmt"
+	"net/http"
+	"net/netip"
+)
+
+type ServerOptions struct {
+	Options struct{ Enabled bool }
+}
+
+func MultiRet(errors string) (*int, []byte, map[string]int, http.Handler, netip.AddrPort, bool, int, string, int, int, error) {
+	return nil, nil, nil, nil, netip.AddrPort{}, true, 1, fmt.Sprint(errors), 2, 3, nil
+}
+
+func NamedRet() (a, b int, err error) {
+	return 1, 2, fmt.Errorf("boom")
+}
+
+func NewServerWithOptions(options ServerOptions) (http.Handler, error) {
+	if !options.Options.Enabled {
+		return nil, nil
+	}
+	return http.NotFoundHandler(), nil
+}
+`
+		p := filepath.Join(dir, "sample.go")
+		if err := os.WriteFile(p, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runStub(t,
+			"-funcs", "MultiRet,NamedRet,NewServerWithOptions",
+			"-mode", "error",
+			"-err", "omitted in lite",
+			"-guard", "NewServerWithOptions=!options.Options.Enabled",
+			p,
+		); err != nil {
+			t.Fatalf("stub failed: %v\n%s", err, out)
+		}
+		got := assertParses(t, p)
+		for _, want := range []string{`_stubErrors "errors"`, `_stubErrors.New("omitted in lite")`, "if !options.Options.Enabled {", "return _stubRet0, nil"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("missing %q in:\n%s", want, got)
+			}
+		}
+		if strings.Contains(got, `"fmt"`) {
+			t.Errorf("expected unused fmt import pruned:\n%s", got)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/aststubtest\n\ngo 1.24\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		buildCheck := exec.CommandContext(t.Context(), "go", "build", ".")
+		buildCheck.Dir = dir
+		buildCheck.Env = append(os.Environ(), "GOWORK=off")
+		if out, err := buildCheck.CombinedOutput(); err != nil {
+			t.Fatalf("generated sample failed go build: %v\n%s\n%s", err, string(out), got)
+		}
+	})
+
+	t.Run("keep_funcs_drops_helpers_and_zip", func(t *testing.T) {
+		dir := t.TempDir()
+		src := `package clashapi
+
+import "archive/zip"
+
+type Server struct{}
+
+func (s *Server) checkAndDownloadExternalUI() {
+	_ = downloadZIPEntry(nil)
+}
+
+func downloadZIPEntry(f *zip.File) error {
+	_ = f
+	return nil
+}
+`
+		p := filepath.Join(dir, "server_resources.go")
+		if err := os.WriteFile(p, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runStub(t, "-keep-funcs", "checkAndDownloadExternalUI", "-mode", "noop", p); err != nil {
+			t.Fatalf("stub failed: %v\n%s", err, out)
+		}
+		got := assertParses(t, p)
+		if strings.Contains(got, "archive/zip") || strings.Contains(got, "downloadZIPEntry") {
+			t.Errorf("expected zip import and helper dropped:\n%s", got)
+		}
+		if !strings.Contains(got, "func (s *Server) checkAndDownloadExternalUI()") {
+			t.Errorf("expected method signature preserved:\n%s", got)
+		}
+	})
+
+	t.Run("clear_struct_keep_exported_and_error_func", func(t *testing.T) {
+		dir := t.TempDir()
+		src := `package realm
+
+import (
+	"context"
+	"net/netip"
+	"runtime/pprof"
+
+	"github.com/huin/goupnp"
+)
+
+const DefaultTTL = 60
+
+var globalMapper = &PortMapper{}
+
+type helperState struct{ x int }
+
+type PortMapper struct {
+	client *goupnp.MaybeRootDevice
+	state  helperState
+}
+
+func NewPortMapper(ctx context.Context) (*PortMapper, error) {
+	_ = pprof.Profiles()
+	_ = ctx
+	return &PortMapper{}, nil
+}
+
+func (m *PortMapper) ExternalAddr() netip.AddrPort { return netip.AddrPort{} }
+func (m *PortMapper) internalHelper() error        { return nil }
+func (h *helperState) touch()                      {}
+`
+		p := filepath.Join(dir, "portmap.go")
+		if err := os.WriteFile(p, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runStub(t,
+			"-clear-struct-fields", "PortMapper",
+			"-keep-exported",
+			"-drop-unexported-types",
+			"-drop-all-vars",
+			"-mode", "noop",
+			"-error-funcs", "NewPortMapper",
+			"-err", "UPnP omitted",
+			p,
+		); err != nil {
+			t.Fatalf("stub failed: %v\n%s", err, out)
+		}
+		got := assertParses(t, p)
+		for _, want := range []string{"const DefaultTTL = 60", "type PortMapper struct{}", "func NewPortMapper(", `UPnP omitted`, "func (m *PortMapper) ExternalAddr() netip.AddrPort"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("missing %q:\n%s", want, got)
+			}
+		}
+		for _, bad := range []string{"goupnp", "runtime/pprof", "globalMapper", "helperState", "internalHelper", "touch()"} {
+			if strings.Contains(got, bad) {
+				t.Errorf("expected %q removed:\n%s", bad, got)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/realmtest\n\ngo 1.24\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		buildCheck := exec.CommandContext(t.Context(), "go", "build", ".")
+		buildCheck.Dir = dir
+		buildCheck.Env = append(os.Environ(), "GOWORK=off")
+		if out, err := buildCheck.CombinedOutput(); err != nil {
+			t.Fatalf("generated realm failed go build: %v\n%s\n%s", err, string(out), got)
+		}
+	})
+
+	t.Run("locale_drop_vars_and_custom", func(t *testing.T) {
+		dir := t.TempDir()
+		src := `package locale
+
+import "golang.org/x/text/language"
+
+var (
+	defaultLocale = &Locale{Locale: "en"}
+	localeMatcher = language.NewMatcher(nil)
+	localeNames   = []string{"en"}
+)
+
+type Locale struct {
+	Locale  string
+	Unknown string
+}
+
+func match(localeID string) (string, bool) {
+	_, _ = language.ParseAcceptLanguage(localeID)
+	return "en", true
+}
+
+func (l *Locale) Text() string { return l.Unknown }
+`
+		p := filepath.Join(dir, "locale.go")
+		if err := os.WriteFile(p, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runStub(t, "-drop-vars", "localeMatcher,localeNames", "-custom", `match=return "en", true`, p); err != nil {
+			t.Fatalf("stub failed: %v\n%s", err, out)
+		}
+		got := assertParses(t, p)
+		for _, want := range []string{"defaultLocale", "type Locale struct", "Unknown string", `return "en", true`, "func (l *Locale) Text() string"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("missing %q:\n%s", want, got)
+			}
+		}
+		for _, bad := range []string{"golang.org/x/text/language", "localeMatcher", "localeNames"} {
+			if strings.Contains(got, bad) {
+				t.Errorf("expected %q removed:\n%s", bad, got)
+			}
+		}
+	})
+
+	t.Run("preserves_build_tags", func(t *testing.T) {
+		dir := t.TempDir()
+		src := "//go:build linux\n// +build linux\n\npackage route\n\nimport \"net\"\n\nfunc newHelper() net.Conn { return nil }\n"
+		p := filepath.Join(dir, "neighbor.go")
+		if err := os.WriteFile(p, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := runStub(t, "-funcs", "newHelper", "-mode", "noop", p); err != nil {
+			t.Fatalf("stub failed: %v\n%s", err, out)
+		}
+		got := assertParses(t, p)
+		if !strings.HasPrefix(got, "//go:build linux\n") || !strings.Contains(got, "// +build linux") {
+			t.Errorf("build tags lost:\n%s", got)
+		}
+	})
+
+	t.Run("fails_loudly_without_corrupting", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, err := runStub(t, "-funcs", "Foo", filepath.Join(dir, "missing.go")); err == nil {
+			t.Error("expected error for missing file")
+		}
+		badPath := filepath.Join(dir, "bad.go")
+		badSrc := "package p\nfunc broken( {\n"
+		if err := os.WriteFile(badPath, []byte(badSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runStub(t, "-funcs", "broken", badPath); err == nil {
+			t.Error("expected error for invalid syntax")
+		}
+		if after, _ := os.ReadFile(badPath); string(after) != badSrc {
+			t.Errorf("corrupted invalid file: %q", string(after))
+		}
+		okPath := filepath.Join(dir, "ok.go")
+		okSrc := "package p\nfunc RealFunc() {}\n"
+		if err := os.WriteFile(okPath, []byte(okSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runStub(t, "-funcs", "DoesNotExist", okPath); err == nil {
+			t.Error("expected error for missing target function")
+		}
+		if after, _ := os.ReadFile(okPath); string(after) != okSrc {
+			t.Errorf("modified file on missing target error: %q", string(after))
+		}
+	})
 }

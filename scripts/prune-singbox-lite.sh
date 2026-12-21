@@ -27,6 +27,16 @@ if ! grep -Eq '^module[[:space:]]+github\.com/sagernet/sing-box([[:space:]]|$)' 
   exit 1
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AST_STUB_SRC="${SCRIPT_DIR}/go-ast-stub.go"
+if [ ! -f "${AST_STUB_SRC}" ]; then
+  echo "error: missing AST stubbing helper: ${AST_STUB_SRC}" >&2
+  exit 1
+fi
+AST_STUB_BIN="$(mktemp "${TMPDIR:-/tmp}/singbox-ast-stub.XXXXXX")"
+trap 'rm -f "${AST_STUB_BIN}"' EXIT
+GOWORK=off go build -o "${AST_STUB_BIN}" "${AST_STUB_SRC}"
+
 cd "${SRC_DIR}"
 
 echo "==> [1/12] Pruning cmd/sing-box to pure-stdlib minimal client CLI..."
@@ -692,7 +702,7 @@ rm -f common/settings/proxy_linux.go common/settings/wifi_linux*.go
 rm -f dns/transport/local/local_resolved_linux.go
 rm -f route/neighbor_resolver_linux.go route/neighbor_table_linux.go \
   route/neighbor_resolver_hostname.go route/neighbor_resolver_lease.go \
-  route/neighbor_resolver_parse.go route/neighbor_resolver_platform.go
+  route/neighbor_resolver_parse.go
 rm -f common/process/searcher_linux.go common/process/socket_diag_linux.go common/process/socket_diag_linux_test.go
 rm -f common/netns/manager_linux.go common/netns/manager_test.go
 
@@ -713,30 +723,16 @@ for p in [
     "dns/transport/local/local_resolved_stub.go",
     "common/process/searcher_stub.go",
     "common/netns/manager_stub.go",
+    "route/neighbor_resolver_stub.go",
 ]:
     set_linux_build_tag(p)
 PY
 
-cat > route/neighbor_resolver_stub.go <<'EOF'
-//go:build linux
-
-package route
-
-import (
-	"os"
-
-	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing/common/logger"
-)
-
-func newNeighborResolver(_ logger.ContextLogger, _ []string) (adapter.NeighborResolver, error) {
-	return nil, os.ErrInvalid
-}
-
-func newPlatformNeighborResolver(_ logger.ContextLogger, _ adapter.PlatformInterface) adapter.NeighborResolver {
-	return nil
-}
-EOF
+"${AST_STUB_BIN}" \
+  -keep-funcs newPlatformNeighborResolver \
+  -drop-types platformNeighborResolver \
+  -mode noop \
+  route/neighbor_resolver_platform.go
 
 echo "==> [5/12] Stubbing dns/transport/mdns..."
 find dns/transport/mdns -maxdepth 1 -name '*.go' -delete
@@ -844,29 +840,13 @@ func ContextWithKeepSession(ctx context.Context) context.Context {
 EOF
 
 if [ -f transport/v2ray/quic.go ]; then
-cat > transport/v2ray/quic.go <<'EOF'
-package v2ray
-
-import (
-	"context"
-
-	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/tls"
-	"github.com/sagernet/sing-box/option"
-	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/sagernet/sing/common/logger"
-	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
-)
-
-func NewQUICServer(_ context.Context, _ logger.ContextLogger, _ option.V2RayQUICOptions, _ tls.ServerConfig, _ adapter.V2RayServerTransportHandler) (adapter.V2RayServerTransport, error) {
-	return nil, E.New("v2ray QUIC transport is not included in sing-box-lite")
-}
-
-func NewQUICClient(_ context.Context, _ N.Dialer, _ M.Socksaddr, _ option.V2RayQUICOptions, _ tls.Config) (adapter.V2RayClientTransport, error) {
-	return nil, E.New("v2ray QUIC transport is not included in sing-box-lite")
-}
-EOF
+  "${AST_STUB_BIN}" \
+    -keep-funcs NewQUICServer,NewQUICClient,RegisterQUICConstructor \
+    -mode error \
+    -err "v2ray QUIC transport is not included in sing-box-lite" \
+    -custom "RegisterQUICConstructor=" \
+    -drop-all-vars \
+    transport/v2ray/quic.go
 fi
 
 python3 - <<'PY'
@@ -892,19 +872,11 @@ with open(p, "w", encoding="utf-8") as f:
 PY
 
 echo "==> [7/12] Stubbing pprof debug HTTP server & powerreport..."
-cat > debug_http.go <<'EOF'
-package box
-
-import (
-	"net/http"
-
-	"github.com/sagernet/sing-box/option"
-)
-
-func startDebugHTTPServer(options option.DebugOptions) (*http.Server, error) {
-	return nil, nil
-}
-EOF
+"${AST_STUB_BIN}" \
+  -keep-funcs startDebugHTTPServer \
+  -drop-blank-imports \
+  -mode noop \
+  debug_http.go
 
 python3 - <<'PY'
 p = "experimental/clashapi/api_meta.go"
@@ -916,42 +888,34 @@ with open(p, "w", encoding="utf-8") as f:
     f.write(s)
 PY
 
-rm -f service/powerreport/recorder.go service/powerreport/traffic.go service/powerreport/promote.go \
+rm -f service/powerreport/promote.go \
   service/powerreport/sysstats_*.go service/powerreport/device_*.go service/powerreport/device_*.h \
   service/powerreport/device_*.m service/powerreport/syscall_windows.go service/powerreport/zsyscall_windows.go
 
-cat > service/powerreport/manager.go <<'EOF'
-package powerreport
+"${AST_STUB_BIN}" \
+  -clear-struct-fields Manager \
+  -keep-exported \
+  -drop-unexported-types \
+  -drop-all-vars \
+  -mode noop \
+  -custom "NewManager=return &Manager{}" \
+  service/powerreport/manager.go
 
-type Options struct{}
-type Manager struct{}
+"${AST_STUB_BIN}" \
+  -clear-struct-fields Recorder \
+  -keep-exported \
+  -drop-unexported-types \
+  -drop-all-vars \
+  -mode noop \
+  service/powerreport/recorder.go
 
-func NewManager() *Manager             { return &Manager{} }
-func (m *Manager) Start(Options) error { return nil }
-func (m *Manager) Close() error        { return nil }
-func (m *Manager) Recorder() *Recorder { return nil }
-
-type TrafficKind string
-
-const (
-	TrafficOutbound     TrafficKind = "outbound"
-	TrafficEndpoint     TrafficKind = "endpoint"
-	TrafficDNSTransport TrafficKind = "dns"
-)
-
-type TrafficCounter struct{}
-
-func (c *TrafficCounter) CountDial()    {}
-func (c *TrafficCounter) CountIn(int64) {}
-func (c *TrafficCounter) CountOut(int64) {}
-
-type Recorder struct{}
-
-func (r *Recorder) CountConnectionOpened()                            {}
-func (r *Recorder) CountDNSQuery(string)                              {}
-func (r *Recorder) TrafficCounter(TrafficKind, string) *TrafficCounter { return nil }
-func (r *Recorder) Touch(Direction, int, *Attribution)                {}
-EOF
+"${AST_STUB_BIN}" \
+  -clear-struct-fields TrafficCounter \
+  -keep-exported \
+  -drop-unexported-types \
+  -drop-all-vars \
+  -mode noop \
+  service/powerreport/traffic.go
 
 echo "==> [8/12] Replacing go-chi/render with stdlib JSON shim & pruning clashapi external UI zip..."
 cat > experimental/clashapi/render_lite.go <<'EOF'
@@ -1017,157 +981,46 @@ for p in sorted(glob.glob("experimental/clashapi/*.go")):
             f.write(s)
 PY
 
-cat > experimental/clashapi/api_meta_upgrade.go <<'EOF'
-package clashapi
+"${AST_STUB_BIN}" \
+  -keep-funcs upgradeRouter \
+  -custom "upgradeRouter=return chi.NewRouter()" \
+  -ensure-import "github.com/go-chi/chi/v5" \
+  experimental/clashapi/api_meta_upgrade.go
 
-import (
-	"net/http"
-
-	"github.com/go-chi/chi/v5"
-)
-
-func upgradeRouter(server *Server) http.Handler {
-	return chi.NewRouter()
-}
-EOF
-
-cat > experimental/clashapi/server_resources.go <<'EOF'
-package clashapi
-
-func (s *Server) checkAndDownloadExternalUI() {}
-EOF
+"${AST_STUB_BIN}" \
+  -keep-funcs checkAndDownloadExternalUI \
+  -mode noop \
+  experimental/clashapi/server_resources.go
 
 echo "==> [9/12] Stubbing experimental/locale to minimal English-only..."
 rm -f experimental/locale/locale_*.go
-cat > experimental/locale/locale.go <<'EOF'
-package locale
-
-import "context"
-
-type Locale struct {
-	Locale                  string
-	DeprecatedMessage       string
-	DeprecatedMessageNoLink string
-	InsecureFeatureMessage  string
-	ExternalPathFeature     string
-	TailscaleInitializing   string
-	TailscaleInUse          string
-	TailscaleNeedsLogin     string
-	TailscaleNeedsApproval  string
-	TailscaleStopped        string
-	TailscaleStarting       string
-	TailscaleRunning        string
-	TaildropReceiving       string
-	TaildropReceived        string
-	TaildropSendCanceled    string
-	VPNConnecting           string
-	VPNAuthentication       string
-	VPNConnected            string
-	VPNError                string
-	Unknown                 string
-}
-
-var defaultLocale = &Locale{
-	Locale:                  "en",
-	DeprecatedMessage:       "%s is deprecated in sing-box %s and will be removed in sing-box %s. Please check the documentation for migration.",
-	DeprecatedMessageNoLink: "%s is deprecated in sing-box %s and will be removed in sing-box %s.",
-	InsecureFeatureMessage:  "%s is considered insecure in %s.",
-	ExternalPathFeature:     "Access to %s is considered insecure in %s.",
-	Unknown:                 "Unknown",
-}
-
-func Current() *Locale                                                        { return defaultLocale }
-func ContextWithLocale(ctx context.Context, _ string) (context.Context, bool) { return ctx, true }
-func FromContext(_ context.Context) *Locale                                   { return defaultLocale }
-func Set(_ string) bool                                                       { return true }
-EOF
+"${AST_STUB_BIN}" \
+  -drop-vars localeMatcher,localeNames \
+  -custom 'match=return "en", true' \
+  experimental/locale/locale.go
 
 echo "==> [10/12] Stubbing server-side TLS & kTLS..."
-cat > common/tls/ktls.go <<'EOF'
-package tls
+"${AST_STUB_BIN}" \
+  -funcs ClientHandshake,ServerHandshake \
+  -mode error \
+  -err "ktls is not included in sing-box-lite" \
+  common/tls/ktls.go
 
-import (
-	"context"
-	"net"
-
-	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/sagernet/sing/common/logger"
-	aTLS "github.com/sagernet/sing/common/tls"
-)
-
-type KTLSClientConfig struct {
-	Config
-	logger             logger.ContextLogger
-	kernelTx, kernelRx bool
-}
-
-func (w *KTLSClientConfig) ClientHandshake(ctx context.Context, conn net.Conn) (aTLS.Conn, error) {
-	return nil, E.New("ktls is not included in sing-box-lite")
-}
-
-func (w *KTLSClientConfig) Clone() Config {
-	return &KTLSClientConfig{w.Config.Clone(), w.logger, w.kernelTx, w.kernelRx}
-}
-
-type KTlSServerConfig struct {
-	ServerConfig
-	logger             logger.ContextLogger
-	kernelTx, kernelRx bool
-}
-
-func (w *KTlSServerConfig) ServerHandshake(ctx context.Context, conn net.Conn) (aTLS.Conn, error) {
-	return nil, E.New("ktls is not included in sing-box-lite")
-}
-
-func (w *KTlSServerConfig) Clone() Config {
-	return &KTlSServerConfig{w.ServerConfig.Clone().(ServerConfig), w.logger, w.kernelTx, w.kernelRx}
-}
-EOF
-
-rm -f common/tls/std_server.go common/tls/reality_server.go common/tls/mkcert.go \
+rm -f common/tls/reality_server.go common/tls/mkcert.go \
   common/tls/acme.go common/tls/acme_stub.go common/tls/acme_logger.go
 
-cat > common/tls/server.go <<'EOF'
-package tls
+"${AST_STUB_BIN}" \
+  -keep-types STDServerConfig,managedCertificateProvider \
+  -keep-funcs "" \
+  -drop-all-vars \
+  common/tls/std_server.go
 
-import (
-	"context"
-	"crypto/tls"
-	"net"
-	"sync"
-
-	"github.com/sagernet/sing-box/log"
-	"github.com/sagernet/sing-box/option"
-	E "github.com/sagernet/sing/common/exceptions"
-)
-
-type STDServerConfig struct {
-	access sync.Mutex
-	config *tls.Config
-}
-
-type ServerOptions struct {
-	Context        context.Context
-	Logger         log.ContextLogger
-	Options        option.InboundTLSOptions
-	KTLSCompatible bool
-}
-
-func NewServer(ctx context.Context, logger log.ContextLogger, options option.InboundTLSOptions) (ServerConfig, error) {
-	return NewServerWithOptions(ServerOptions{Context: ctx, Logger: logger, Options: options})
-}
-
-func NewServerWithOptions(options ServerOptions) (ServerConfig, error) {
-	if !options.Options.Enabled {
-		return nil, nil
-	}
-	return nil, E.New("inbound TLS server is not included in sing-box-lite")
-}
-
-func ServerHandshake(ctx context.Context, conn net.Conn, config ServerConfig) (Conn, error) {
-	return nil, E.New("inbound TLS server is not included in sing-box-lite")
-}
-EOF
+"${AST_STUB_BIN}" \
+  -funcs NewServerWithOptions,ServerHandshake \
+  -mode error \
+  -err "inbound TLS server is not included in sing-box-lite" \
+  -guard "NewServerWithOptions=!options.Options.Enabled" \
+  common/tls/server.go
 
 echo "==> [11/12] Creating local .vendor-lite overrides (sing-quic, utls, fswatch, sing-tun)..."
 vendor_copy_mod() {
@@ -1193,39 +1046,15 @@ vendor_copy_mod() {
 # 1) sing-quic: replace ONLY hysteria2/realm/portmap.go to eliminate UPnP/NAT-PMP/gopacket/xml.
 vendor_copy_mod "github.com/sagernet/sing-quic" ".vendor-lite/sing-quic"
 if [ -f ".vendor-lite/sing-quic/hysteria2/realm/portmap.go" ]; then
-cat > .vendor-lite/sing-quic/hysteria2/realm/portmap.go <<'EOF'
-package realm
-
-import (
-	"context"
-	"net/netip"
-	"time"
-
-	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/sagernet/sing/common/logger"
-)
-
-type PortMappingOptions struct {
-	LocalPort      uint16
-	ExternalPort   uint16
-	Lifetime       time.Duration
-	Logger         logger.Logger
-	InterfaceName  string
-	LocalAddress   netip.Addr
-	GatewayAddress netip.Addr
-}
-
-type PortMapper struct{}
-
-func NewPortMapper(_ context.Context, _ logger.Logger, _ uint16, _ PortMappingOptions) (*PortMapper, error) {
-	return nil, E.New("UPnP/NAT-PMP port mapping is omitted in sing-box-lite")
-}
-
-func (m *PortMapper) ExternalAddr() netip.AddrPort  { return netip.AddrPort{} }
-func (m *PortMapper) Renew(_ context.Context) error { return nil }
-func (m *PortMapper) KeepAlive(_ <-chan struct{})   {}
-func (m *PortMapper) Close() error                  { return nil }
-EOF
+  "${AST_STUB_BIN}" \
+    -clear-struct-fields PortMapper \
+    -keep-exported \
+    -drop-unexported-types \
+    -drop-all-vars \
+    -mode noop \
+    -error-funcs NewPortMapper \
+    -err "UPnP/NAT-PMP port mapping is omitted in sing-box-lite" \
+    .vendor-lite/sing-quic/hysteria2/realm/portmap.go
 fi
 
 # 2) utls: strip Zstd certificate decompression (klauspost/compress/zstd) while keeping Brotli & Zlib.
@@ -1269,37 +1098,17 @@ with open(p, "w", encoding="utf-8") as f:
     f.write(s)
 PY
 
-# 3) fswatch: wipe all platform watcher files (watcher_other.go/kqueue) and replace with zero-dependency no-op (drops fsnotify).
+# 3) fswatch: drop all platform watcher files (watcher_other.go/kqueue) and AST-stub watcher.go (drops fsnotify).
 vendor_copy_mod "github.com/sagernet/fswatch" ".vendor-lite/fswatch"
-find .vendor-lite/fswatch -maxdepth 1 -name '*.go' -delete
-cat > .vendor-lite/fswatch/watcher.go <<'EOF'
-package fswatch
-
-import (
-	"time"
-
-	"github.com/sagernet/sing/common/logger"
-)
-
-const DefaultWaitTimeout = 100 * time.Millisecond
-
-type Options struct {
-	Path        []string
-	Direct      bool
-	Callback    func(path string)
-	WaitTimeout time.Duration
-	Logger      logger.Logger
-}
-
-type Watcher struct{}
-
-func NewWatcher(_ Options) (*Watcher, error) {
-	return &Watcher{}, nil
-}
-
-func (w *Watcher) Start() error { return nil }
-func (w *Watcher) Close() error { return nil }
-EOF
+find .vendor-lite/fswatch -maxdepth 1 -name '*.go' ! -name 'watcher.go' -delete
+"${AST_STUB_BIN}" \
+  -clear-struct-fields Watcher \
+  -keep-exported \
+  -drop-unexported-types \
+  -drop-all-vars \
+  -mode noop \
+  -custom "NewWatcher=return &Watcher{}, nil" \
+  .vendor-lite/fswatch/watcher.go
 
 # 4) sing-tun: drop auto-redirect nftables/iptables & nfqueue while keeping UDPTun/InterfaceMonitor.
 vendor_copy_mod "github.com/sagernet/sing-tun" ".vendor-lite/sing-tun"
