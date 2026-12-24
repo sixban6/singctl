@@ -2,6 +2,7 @@
 package ssh_test
 
 import (
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -117,10 +118,87 @@ func TestSshdHarden_ScriptPrependIncludeAndPostVerifyGate(t *testing.T) {
 		"MaxAuthTries 3",
 		"X11Forwarding no",
 		"ClientAliveInterval 60",
+		"LoginGraceTime 30",
+		"MaxStartups 10:30:60",
+		"LogLevel VERBOSE",
+		"AuthenticationMethods publickey",
 		"PasswordAuthentication no",
 	} {
 		if !strings.Contains(confWrite, directive) {
 			t.Fatalf("hardened conf missing %q:\n%s", directive, confWrite)
+		}
+	}
+
+	// Dual-port transition MUST NOT include AuthenticationMethods publickey!
+	execDual := &recordingExecutor{
+		handler: func(cmd string) (string, error) {
+			if strings.Contains(cmd, "sshd") && strings.Contains(cmd, "-T") {
+				return "port 22\nport 2222\npubkeyauthentication yes\n", nil
+			}
+			return "", nil
+		},
+	}
+	testkit.AssertNoErr(t, ssh.NewSshdHarden(execDual).EnableDualPort(22, 2222))
+	for _, c := range execDual.cmds {
+		if strings.Contains(c, ssh.HardeningConfPath) && strings.Contains(c, "AuthenticationMethods") {
+			t.Fatalf("dual-port transition MUST NOT contain AuthenticationMethods:\n%s", c)
+		}
+	}
+
+	// FinalizeHardening with disablePassword=false must omit AuthenticationMethods publickey.
+	execKeepPw := &recordingExecutor{
+		handler: func(cmd string) (string, error) {
+			if strings.Contains(cmd, "sshd") && strings.Contains(cmd, "-T") {
+				return "port 2222\npubkeyauthentication yes\n", nil
+			}
+			return "", nil
+		},
+	}
+	testkit.AssertNoErr(t, ssh.NewSshdHarden(execKeepPw).FinalizeHardening(2222, false))
+	for _, c := range execKeepPw.cmds {
+		if strings.Contains(c, ssh.HardeningConfPath) && strings.Contains(c, "AuthenticationMethods") {
+			t.Fatalf("disablePassword=false must omit AuthenticationMethods:\n%s", c)
+		}
+	}
+
+	// Downstream fail2ban fallback snippet must include hardened directives & dbpurgeage.
+	dsScript := ssh.BuildDownstreamSyncScript(2222)
+	for _, want := range []string{"mode = aggressive", "findtime = 6h", "maxretry = 5", "bantime = 24h", "dbpurgeage = 35d", "99-singctl-db.local"} {
+		if !strings.Contains(dsScript, want) {
+			t.Fatalf("BuildDownstreamSyncScript fallback missing %q:\n%s", want, dsScript)
+		}
+	}
+
+	// Static check ssh_finalize.sh and deploy_common.sh baseline consistency.
+	finRaw, err := os.ReadFile(filepath.Join("..", "..", "fleet", "scripts", "ssh_finalize.sh"))
+	testkit.AssertNoErr(t, err)
+	for _, want := range []string{"AuthenticationMethods publickey", "LoginGraceTime 30", "MaxStartups 10:30:60", "LogLevel VERBOSE"} {
+		if !strings.Contains(string(finRaw), want) {
+			t.Fatalf("ssh_finalize.sh missing %q", want)
+		}
+	}
+	dcRaw, err := os.ReadFile(filepath.Join("..", "..", "deploy", "scripts", "deploy_common.sh"))
+	testkit.AssertNoErr(t, err)
+	dcStr := string(dcRaw)
+	if got := strings.Count(dcStr, "LoginGraceTime 30"); got != 6 {
+		t.Fatalf("deploy_common.sh LoginGraceTime 30 count = %d, want 6 (all 3 branches x debian/rhel)", got)
+	}
+	if got := strings.Count(dcStr, "MaxStartups 10:30:60"); got != 6 {
+		t.Fatalf("deploy_common.sh MaxStartups 10:30:60 count = %d, want 6", got)
+	}
+	if got := strings.Count(dcStr, "LogLevel VERBOSE"); got != 6 {
+		t.Fatalf("deploy_common.sh LogLevel VERBOSE count = %d, want 6", got)
+	}
+	// AuthenticationMethods publickey ONLY in the 4 final single-port branches, NEVER in the 2 dual-port branches.
+	if got := strings.Count(dcStr, "AuthenticationMethods publickey"); got != 4 {
+		t.Fatalf("deploy_common.sh AuthenticationMethods publickey count = %d, want 4 (final single-port branches only)", got)
+	}
+	for seg := range strings.SplitSeq(dcStr, "Adopting dual-port transition") {
+		if strings.Contains(seg, "Port 22\nPort ${SSH_PORT}") {
+			block, _, _ := strings.Cut(seg, "EOF")
+			if strings.Contains(block, "AuthenticationMethods") {
+				t.Fatalf("deploy_common.sh dual-port transition block MUST NOT contain AuthenticationMethods:\n%s", block)
+			}
 		}
 	}
 }

@@ -409,9 +409,9 @@ func (s *SshdHarden) FinalizeHardening(targetPort int, disablePassword bool) err
 		return fmt.Errorf("prepare sshd config environment failed: %w", err)
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Port %d\nPubkeyAuthentication yes\nPermitRootLogin prohibit-password\nMaxAuthTries 3\nX11Forwarding no\nClientAliveInterval 60\nClientAliveCountMax 3\n", targetPort)
+	fmt.Fprintf(&sb, "Port %d\nPubkeyAuthentication yes\nPermitRootLogin prohibit-password\nMaxAuthTries 3\nLoginGraceTime 30\nMaxStartups 10:30:60\nLogLevel VERBOSE\nX11Forwarding no\nClientAliveInterval 60\nClientAliveCountMax 3\n", targetPort)
 	if disablePassword {
-		sb.WriteString("PasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication no\n")
+		sb.WriteString("AuthenticationMethods publickey\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication no\n")
 	}
 	if err := s.writeConfAndReload(sb.String(), "hardened sshd", targetPort); err != nil {
 		return fmt.Errorf("sshd syntax check or reload failed during final hardening: %w", err)

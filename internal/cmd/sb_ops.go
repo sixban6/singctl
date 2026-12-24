@@ -39,18 +39,19 @@ func NewFirewallCmd() *cobra.Command {
 	statusCmd.Flags().BoolVar(&statusJSON, "json", false, "以 JSON 输出防火墙状态")
 
 	var onlyIfManaged, persistCallerIP bool
-	var whitelistAdd []string
-	reconcileCmd := newCmd("reconcile", []string{"sync"}, "调谐并重建安全防火墙 Template v2 与开机自启 / Reconcile sec_block.nft", nil, func(c *cobra.Command, _ []string) error {
+	var whitelistAdd, reconcilePeerIPs []string
+	reconcileCmd := newCmd("reconcile", []string{"sync"}, "调谐并重建安全防火墙 Template v3 与开机自启 / Reconcile sec_block.nft", nil, func(c *cobra.Command, _ []string) error {
 		resolvedCfg := resolveConfigFlag(c, firewall.DefaultConfigPath)
 		caller := ""
 		if fields := strings.Fields(strings.TrimSpace(os.Getenv("SSH_CONNECTION"))); len(fields) >= 1 {
 			caller = fields[0]
 		}
+		extra := append(append([]string(nil), whitelistAdd...), reconcilePeerIPs...)
 		res, err := firewall.Reconcile(c.Context(), firewall.ReconcileOptions{
 			OnlyIfManaged:    onlyIfManaged,
 			PersistWhitelist: persistCallerIP,
 			CallerIP:         caller,
-			ExtraWhitelist:   whitelistAdd,
+			ExtraWhitelist:   extra,
 			ConfigPath:       resolvedCfg,
 		})
 		if err != nil {
@@ -66,10 +67,12 @@ func NewFirewallCmd() *cobra.Command {
 	reconcileCmd.Flags().BoolVar(&onlyIfManaged, "if-managed", false, "仅在防火墙已纳管时执行调谐")
 	reconcileCmd.Flags().BoolVar(&persistCallerIP, "persist-caller-ip", false, "将当前 SSH 来源/主控 IP 持久化至防火墙白名单")
 	reconcileCmd.Flags().StringSliceVar(&whitelistAdd, "whitelist-add", nil, "额外持久化加入白名单的 IP 或 CIDR")
+	reconcileCmd.Flags().StringSliceVar(&reconcilePeerIPs, "peer-ip", nil, "舰队对端节点 IP（可重复传入，同步加入白名单防互锁）")
 
-	syncF2BCmd := newCmd("sync-f2b", []string{"f2b"}, "同步 fail2ban sshd 监狱端口与内核规则校验 / Sync fail2ban sshd jail", nil, func(c *cobra.Command, _ []string) error {
+	var syncF2BPeerIPs []string
+	syncF2BCmd := newCmd("sync-f2b", []string{"f2b"}, "同步 fail2ban sshd 监狱端口、加固策略与内核规则校验 / Sync fail2ban sshd jail", nil, func(c *cobra.Command, _ []string) error {
 		cfg := loadCfgOrEmpty(c, "")
-		res, err := firewall.SyncFail2banIfNeeded(c.Context(), cfg)
+		res, err := firewall.SyncFail2banWithPeers(c.Context(), cfg, syncF2BPeerIPs)
 		if err != nil {
 			return err
 		}
@@ -77,9 +80,13 @@ func NewFirewallCmd() *cobra.Command {
 			logger.Info("宿主机未安装 fail2ban 或为 OpenWrt 环境，已跳过")
 			return nil
 		}
-		logger.Success("Fail2ban sshd 监狱已同步 (backend=%s, ports=%v, updated=%v, canaryVerified=%v)", res.Backend, res.Ports, res.Updated, res.CanaryVerified)
+		for _, w := range res.Warnings {
+			logger.Warn("%s", w)
+		}
+		logger.Success("Fail2ban sshd 监狱已同步 (backend=%s, ports=%v, updated=%v, recidive=%v, canaryVerified=%v)", res.Backend, res.Ports, res.Updated, res.RecidiveEnabled, res.CanaryVerified)
 		return nil
 	})
+	syncF2BCmd.Flags().StringSliceVar(&syncF2BPeerIPs, "peer-ip", nil, "舰队对端节点 IP（可重复传入，同步写入 fail2ban ignoreip 防互锁）")
 
 	return parentCmd("firewall", []string{"fw"}, "规则  : 管理透明代理防火墙规则", "",
 		newCmd("enable", []string{"e"}, "启用透明代理防火墙规则 / Enable TProxy firewall rules", nil, func(c *cobra.Command, _ []string) error {

@@ -112,11 +112,11 @@ func checkServerFirewallItems(ctx context.Context, cfg *config.Config, deps Deps
 	}
 	if firewall.EvaluateDrift(st, cfg) {
 		return docItem("主机安全防火墙", "security", "warn",
-			fmt.Sprintf("安全防火墙模板存在漂移 (当前 v%d / 期望 v%d, legacy=%v, sshRate=%v)", st.TemplateVersion, st.ExpectedTemplateVersion, st.LegacyPathExists, st.SSHRateLimitActive),
-			"请运行 'singctl fw reconcile' 升级至 Template v2 并开启 SSH 速率封禁")
+			fmt.Sprintf("安全防火墙模板存在漂移 (当前 v%d / 期望 v%d, legacy=%v, sshRate=%v, sshDaily=%v)", st.TemplateVersion, st.ExpectedTemplateVersion, st.LegacyPathExists, st.SSHRateLimitActive, st.SSHDailyLimitActive),
+			"请运行 'singctl fw reconcile' 升级至 Template v3 并开启 SSH 小时/每日上限封禁")
 	}
 	return docItem("主机安全防火墙", "security", "ok",
-		fmt.Sprintf("安全防火墙 v%d 运行正常 (%s · SSH 速率封禁=%v)", max(st.TemplateVersion, 2), cmp.Or(st.Backend, "nftables"), st.SSHRateLimitActive), "")
+		fmt.Sprintf("安全防火墙 v%d 运行正常 (%s · SSH 小时限速=%v · 每日上限=%v)", max(st.TemplateVersion, firewall.CurrentTemplateVersion), cmp.Or(st.Backend, "nftables"), st.SSHRateLimitActive, st.SSHDailyLimitActive), "")
 }
 
 func checkServerSSHFail2banItems(ctx context.Context, cfg *config.Config, deps Deps) []DoctorItem {
@@ -126,15 +126,24 @@ func checkServerSSHFail2banItems(ctx context.Context, cfg *config.Config, deps D
 	ports := deps.DetectSSHPorts(ctx, cfg)
 	f2b := deps.InspectFail2ban(ctx)
 	if !f2b.Supported || !f2b.Installed {
-		return docItem("SSH Fail2ban 防护", "security", "ok", fmt.Sprintf("未安装 fail2ban（活跃 SSH 端口 %v 由 nftables 速率规则兜底）", ports), "")
+		return docItem("SSH Fail2ban 防护", "security", "ok", fmt.Sprintf("未安装 fail2ban（活跃 SSH 端口 %v 由 nftables 速率/每日上限规则兜底）", ports), "")
 	}
 	if !f2b.ServiceActive || !f2b.JailActive || !f2b.KernelVerified || f2b.Drifted {
 		return docItem("SSH Fail2ban 防护", "security", "fail",
 			fmt.Sprintf("Fail2ban sshd 监狱异常: %s (configured=%q, sshd=%v, kernel=%v)", cmp.Or(f2b.DriftReason, "未激活"), f2b.ConfiguredPort, f2b.EffectivePorts, f2b.KernelVerified),
 			"请运行 'singctl fw sync-f2b' 同步 sshd 端口并校验内核封禁链")
 	}
+	weak, issues := firewall.EvaluateFail2banPolicyStrength(f2b)
+	if f2b.WeakPolicy || weak {
+		reason := strings.Join(issues, "；")
+		return docItem("SSH Fail2ban 防护", "security", "warn",
+			fmt.Sprintf("Fail2ban 运行中但策略偏弱 (mode=%s, findtime=%s, maxretry=%d, bantime=%s, recidive=%v, dbpurgeage=%s): %s",
+				cmp.Or(f2b.Mode, "normal"), cmp.Or(f2b.FindTime, "默认"), f2b.MaxRetry, cmp.Or(f2b.BanTime, "默认"), f2b.RecidiveActive, cmp.Or(f2b.DBPurgeAge, "默认"), cmp.Or(reason, "未达加固基线")),
+			"请运行 'singctl fw sync-f2b' 升级至 aggressive + 6h/5/24h + recidive + dbpurgeage=35d 基线")
+	}
 	return docItem("SSH Fail2ban 防护", "security", "ok",
-		fmt.Sprintf("Fail2ban (%s) 已同步 SSH 端口 %v 且内核链校验通过", cmp.Or(f2b.Backend, "nftables"), f2b.EffectivePorts), "")
+		fmt.Sprintf("Fail2ban (%s) 已同步 SSH 端口 %v (mode=%s, findtime=%s, maxretry=%d, bantime=%s, recidive=%v, dbpurgeage=%s)",
+			cmp.Or(f2b.Backend, "nftables"), f2b.EffectivePorts, f2b.Mode, f2b.FindTime, f2b.MaxRetry, f2b.BanTime, f2b.RecidiveActive, f2b.DBPurgeAge), "")
 }
 func checkSystemItems(_ context.Context, _ *config.Config, deps Deps) []DoctorItem {
 	osName := deps.GOOS

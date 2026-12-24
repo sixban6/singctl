@@ -38,21 +38,30 @@ func TestTemplateMeta_HashAndDriftEvaluation(t *testing.T) {
 		t.Fatal("expected tampered template hash mismatch")
 	}
 
-	// EvaluateDrift checks: Host-A v1, Host-B missing file / failed unit, healthy v2.
+	// EvaluateDrift checks: Host-A v1, v2 outdated, Host-B missing file / failed unit, healthy v3.
 	cfg := &config.Config{Firewall: config.FirewallConfig{Mode: "standard"}}
 	hostADrift := firewall.EvaluateDrift(firewall.QuickStatus{
 		Supported: true, Enabled: true, KernelActive: true, AutostartEnabled: true,
 		Backend: firewall.BackendNFTables, RuleFileExists: true,
-		TemplateVersion: 1, ExpectedTemplateVersion: 2, SSHRateLimitActive: false,
+		TemplateVersion: 1, ExpectedTemplateVersion: 3, SSHRateLimitActive: false,
 	}, cfg)
 	if !hostADrift {
 		t.Fatal("Host-A v1 without SSH rate limit must be marked drifted")
 	}
 
+	v2Drift := firewall.EvaluateDrift(firewall.QuickStatus{
+		Supported: true, Enabled: true, KernelActive: true, AutostartEnabled: true,
+		Backend: firewall.BackendNFTables, RuleFileExists: true,
+		TemplateVersion: 2, ExpectedTemplateVersion: 3, SSHRateLimitActive: true,
+	}, cfg)
+	if !v2Drift {
+		t.Fatal("Template v2 must be marked drifted when CurrentTemplateVersion is 3")
+	}
+
 	hostBDrift := firewall.EvaluateDrift(firewall.QuickStatus{
 		Supported: true, Enabled: true, KernelActive: false, AutostartEnabled: true,
 		Backend: firewall.BackendNFTables, RuleFileExists: false, UnitFailed: true,
-		TemplateVersion: 0, ExpectedTemplateVersion: 2,
+		TemplateVersion: 0, ExpectedTemplateVersion: 3,
 	}, cfg)
 	if !hostBDrift {
 		t.Fatal("Host-B missing file + failed unit must be marked drifted")
@@ -61,10 +70,10 @@ func TestTemplateMeta_HashAndDriftEvaluation(t *testing.T) {
 	healthy := firewall.EvaluateDrift(firewall.QuickStatus{
 		Supported: true, Enabled: true, KernelActive: true, AutostartEnabled: true,
 		Backend: firewall.BackendNFTables, RuleFileExists: true, LegacyPathExists: false,
-		UnitFailed: false, TemplateVersion: 2, ExpectedTemplateVersion: 2, SSHRateLimitActive: true,
+		UnitFailed: false, TemplateVersion: 3, ExpectedTemplateVersion: 3, SSHRateLimitActive: true, SSHDailyLimitActive: true,
 	}, cfg)
 	if healthy {
-		t.Fatal("healthy v2 status should not report drifted")
+		t.Fatal("healthy v3 status should not report drifted")
 	}
 }
 

@@ -35,11 +35,13 @@ const (
 	logPrefixForeverV4, logPrefixForeverV6                = "[NFT] Ban Forever IPv4: ", "[NFT] Ban Forever IPv6: "
 	logPrefixBlockedV4List, logPrefixBlockedV6List        = "[NFT] Blocked IPv4 (listed): ", "[NFT] Blocked IPv6 (listed): "
 	logPrefixSSHRateV4, logPrefixSSHRateV6                = "[NFT] SSH RateLimit IPv4: ", "[NFT] SSH RateLimit IPv6: "
+	logPrefixSSHDailyV4, logPrefixSSHDailyV6              = "[NFT] SSH DailyLimit IPv4: ", "[NFT] SSH DailyLimit IPv6: "
 	logPrefixHoneypotTCPV4, logPrefixHoneypotUDPv4        = "[NFT] Blocked IPv4 TCP: ", "[NFT] Blocked IPv4 UDP: "
 	logPrefixHoneypotTCPV6, logPrefixHoneypotUDPv6        = "[NFT] Blocked IPv6 TCP: ", "[NFT] Blocked IPv6 UDP: "
 	commentForeverV4, commentForeverV6                    = "singctl-fw:forever_v4", "singctl-fw:forever_v6"
 	commentDynamicV4, commentDynamicV6                    = "singctl-fw:dynamic_v4", "singctl-fw:dynamic_v6"
 	commentSSHRateV4, commentSSHRateV6                    = "singctl-fw:ssh_rate_v4", "singctl-fw:ssh_rate_v6"
+	commentSSHDailyV4, commentSSHDailyV6                  = "singctl-fw:ssh_daily_v4", "singctl-fw:ssh_daily_v6"
 	commentHoneypotTCPV4, commentHoneypotUDPv4            = "singctl-fw:honeypot_tcp_v4", "singctl-fw:honeypot_udp_v4"
 	commentHoneypotTCPV6, commentHoneypotUDPv6            = "singctl-fw:honeypot_tcp_v6", "singctl-fw:honeypot_udp_v6"
 )
@@ -130,14 +132,23 @@ func prepareSecurityTemplateData(opts BuildOptions) nftSecurityTemplateData {
 	}
 	isMinimal := strings.EqualFold(strings.TrimSpace(opts.Mode), "minimal")
 	sshRateEnabled := len(sshPorts) > 0 && ((opts.SSHRateLimit != nil && *opts.SSHRateLimit) || (opts.SSHRateLimit == nil && !isMinimal))
+	sshDailyEnabled := len(sshPorts) > 0 && (opts.SSHDailyLimit > 0 || (opts.SSHDailyLimit == 0 && !isMinimal))
+	dailyLimit, dailyBurst := 0, 0
+	if sshDailyEnabled {
+		dailyLimit = clampDefaultInt(opts.SSHDailyLimit, DefaultSSHDailyLimit, MinSSHDailyLimit, MaxSSHDailyLimit)
+		dailyBurst = ComputeSSHDailyBurst(dailyLimit)
+	}
 	return nftSecurityTemplateData{
 		ForeverV4: foreverV4, ForeverV6: foreverV6, BanTimeoutDays: clampDefaultInt(opts.BanTimeoutDays, 7, 1, 30),
 		WhitelistV4: whitelistV4, WhitelistV6: whitelistV6, ProtectedPorts: protectedPorts, SSHPorts: sshPorts,
-		PingLimitPerSec:    clampDefaultInt(opts.PingLimitPerSec, 10, 1, 100),
-		SSHRatePerHour:     clampDefaultInt(opts.SSHRatePerHour, 20, 5, 600),
-		SSHRateBurst:       clampDefaultInt(opts.SSHRateBurst, 15, 3, 100),
-		EnableHoneypot:     !isMinimal && len(protectedPorts) > 0,
-		EnableSSHRateLimit: sshRateEnabled,
+		PingLimitPerSec:     clampDefaultInt(opts.PingLimitPerSec, 10, 1, 100),
+		SSHRatePerHour:      clampDefaultInt(opts.SSHRatePerHour, 20, 5, 600),
+		SSHRateBurst:        clampDefaultInt(opts.SSHRateBurst, 15, 3, 100),
+		SSHDailyLimit:       dailyLimit,
+		SSHDailyBurst:       dailyBurst,
+		EnableHoneypot:      !isMinimal && len(protectedPorts) > 0,
+		EnableSSHRateLimit:  sshRateEnabled,
+		EnableSSHDailyLimit: sshDailyEnabled,
 	}
 }
 func chunkProtectedPorts(ports []int, chunkSize int) []string {
@@ -190,8 +201,22 @@ func buildIPTablesChainRules(isV6 bool, data nftSecurityTemplateData) []iptRuleS
 		above := fmt.Sprintf("%d/hour", data.SSHRatePerHour)
 		burst := strconv.Itoa(data.SSHRateBurst)
 		for _, chunk := range chunkProtectedPorts(data.SSHPorts, iptablesMaxMultiportEntries) {
+			// 仅在 SET 规则消费一次 hashlimit 桶，避免旧版在 LOG 规则复用同名桶导致二次计桶。
 			add(true, "-p", "tcp", "--syn", "-m", "conntrack", "--ctstate", "NEW", "-m", "multiport", "--dports", chunk, "-m", "hashlimit", "--hashlimit-above", above, "--hashlimit-burst", burst, "--hashlimit-mode", "srcip", "--hashlimit-name", limitName, "--hashlimit-htable-expire", "7200000", "-j", "SET", "--add-set", setName, "src", "--exist")
-			add(true, "-p", "tcp", "--syn", "-m", "conntrack", "--ctstate", "NEW", "-m", "multiport", "--dports", chunk, "-m", "hashlimit", "--hashlimit-above", above, "--hashlimit-burst", burst, "--hashlimit-mode", "srcip", "--hashlimit-name", limitName, "--hashlimit-htable-expire", "7200000", "-j", "LOG", "--log-prefix", pfx)
+			add(true, "-p", "tcp", "--syn", "-m", "conntrack", "--ctstate", "NEW", "-m", "multiport", "--dports", chunk, "-m", "set", "--match-set", setName, "src", "-m", "limit", "--limit", "10/min", "-j", "LOG", "--log-prefix", pfx)
+			add(true, "-p", "tcp", "--syn", "-m", "conntrack", "--ctstate", "NEW", "-m", "multiport", "--dports", chunk, "-m", "set", "--match-set", setName, "src", "-m", "comment", "--comment", cmt, "-j", "DROP")
+		}
+	}
+	if data.EnableSSHDailyLimit && len(data.SSHPorts) > 0 && data.SSHDailyLimit > 0 {
+		setName := ternaryStr(isV6, "blocklist_ip6", "blocklist_ip4")
+		pfx := ternaryStr(isV6, logPrefixSSHDailyV6, logPrefixSSHDailyV4)
+		cmt := ternaryStr(isV6, commentSSHDailyV6, commentSSHDailyV4)
+		limitName := ternaryStr(isV6, "singctl_ssh_day_v6", "singctl_ssh_day_v4")
+		above := fmt.Sprintf("%d/day", data.SSHDailyLimit)
+		burst := strconv.Itoa(data.SSHDailyBurst)
+		for _, chunk := range chunkProtectedPorts(data.SSHPorts, iptablesMaxMultiportEntries) {
+			add(true, "-p", "tcp", "--syn", "-m", "conntrack", "--ctstate", "NEW", "-m", "multiport", "--dports", chunk, "-m", "hashlimit", "--hashlimit-above", above, "--hashlimit-burst", burst, "--hashlimit-mode", "srcip", "--hashlimit-name", limitName, "--hashlimit-htable-expire", "86400000", "-j", "SET", "--add-set", setName, "src", "--exist")
+			add(true, "-p", "tcp", "--syn", "-m", "conntrack", "--ctstate", "NEW", "-m", "multiport", "--dports", chunk, "-m", "set", "--match-set", setName, "src", "-m", "limit", "--limit", "10/min", "-j", "LOG", "--log-prefix", pfx)
 			add(true, "-p", "tcp", "--syn", "-m", "conntrack", "--ctstate", "NEW", "-m", "multiport", "--dports", chunk, "-m", "set", "--match-set", setName, "src", "-m", "comment", "--comment", cmt, "-j", "DROP")
 		}
 	}
@@ -505,6 +530,8 @@ func ParseIPTablesSecuritySnapshot(v4ChainOut, v6ChainOut string, ipsetLists map
 		{true, "", commentDynamicV6, "match-set blocklist_ip6 ", &snap.Stats.DynamicV6Blocked, false},
 		{false, "tcp", commentSSHRateV4, "singctl_ssh_v4", &snap.Stats.SSHRateLimitedV4, false},
 		{true, "tcp", commentSSHRateV6, "singctl_ssh_v6", &snap.Stats.SSHRateLimitedV6, false},
+		{false, "tcp", commentSSHDailyV4, "singctl_ssh_day_v4", &snap.Stats.SSHDailyLimitedV4, false},
+		{true, "tcp", commentSSHDailyV6, "singctl_ssh_day_v6", &snap.Stats.SSHDailyLimitedV6, false},
 		{false, "tcp", commentHoneypotTCPV4, "multiport", &snap.Stats.HoneypotTCPV4, true},
 		{false, "udp", commentHoneypotUDPv4, "multiport", &snap.Stats.HoneypotUDPv4, true},
 		{true, "tcp", commentHoneypotTCPV6, "multiport", &snap.Stats.HoneypotTCPV6, true},
@@ -544,12 +571,24 @@ func ParseIPTablesSecuritySnapshot(v4ChainOut, v6ChainOut string, ipsetLists map
 					portSet[p] = struct{}{}
 				}
 			}
+			matched := false
 			for _, m := range matchers {
-				if strings.Contains(trimmed, m.comment) || (isV6 == m.v6 && (m.proto == "" || fields[3] == m.proto) && strings.Contains(trimmed, m.needle)) {
+				if strings.Contains(trimmed, m.comment) {
 					m.dst.Packets += ctr.Packets
 					m.dst.Bytes += ctr.Bytes
 					hasHoneypot = hasHoneypot || m.honeypot
+					matched = true
 					break
+				}
+			}
+			if !matched {
+				for _, m := range matchers {
+					if isV6 == m.v6 && (m.proto == "" || fields[3] == m.proto) && strings.Contains(trimmed, m.needle) {
+						m.dst.Packets += ctr.Packets
+						m.dst.Bytes += ctr.Bytes
+						hasHoneypot = hasHoneypot || m.honeypot
+						break
+					}
 				}
 			}
 		}

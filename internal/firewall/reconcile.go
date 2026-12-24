@@ -21,7 +21,7 @@ import (
 	"singctl/internal/platform/servicemgr"
 )
 
-const CurrentTemplateVersion = 2
+const CurrentTemplateVersion = 3
 
 type DiskTemplateMeta struct {
 	Version int
@@ -73,6 +73,10 @@ func EvaluateDrift(st QuickStatus, cfg *config.Config) bool {
 		if expectSSHRate && !st.SSHRateLimitActive {
 			return true
 		}
+		expectSSHDaily := (cfg == nil && !strings.EqualFold(mode, "minimal")) || (cfg != nil && cfg.Firewall.IsSSHDailyLimitEnabled() && !strings.EqualFold(mode, "minimal"))
+		if expectSSHDaily && !st.SSHDailyLimitActive {
+			return true
+		}
 	}
 	return false
 }
@@ -86,6 +90,7 @@ type ReconcileOptions struct {
 	NFTPath          string
 	LegacyNFTPath    string
 	SystemdUnitPath  string
+	BansStatePath    string
 	ServiceMgr       servicemgr.Manager
 	BackendOverride  string
 	DetectSSHPortsFn func() []int
@@ -249,6 +254,15 @@ func Reconcile(ctx context.Context, opts ReconcileOptions) (ReconcileResult, err
 
 	if len(dynamicV4) > 0 || len(dynamicV6) > 0 {
 		restoreDynamicBanElements(dynamicV4, dynamicV6, opts.ExecBatchFn)
+	}
+	statePath := strings.TrimSpace(opts.BansStatePath)
+	if statePath == "" && opts.ApplyNFTFn == nil {
+		statePath = DefaultBansStatePath
+	}
+	if statePath != "" {
+		if err := SaveDynamicBansState(statePath, dynamicV4, dynamicV6); err != nil {
+			warnings = append(warnings, fmt.Sprintf("save ban state failed: %v", err))
+		}
 	}
 	legacyCleaned := false
 	if legacyExists {

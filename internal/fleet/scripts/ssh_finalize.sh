@@ -5,11 +5,15 @@ cat << 'EOF' > /etc/ssh/sshd_config.d/00-singctl-hardening.conf
 {{.FinalPortDirectives}}
 PermitRootLogin prohibit-password
 PubkeyAuthentication yes
+AuthenticationMethods publickey
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 ChallengeResponseAuthentication no
 X11Forwarding no
 MaxAuthTries 3
+LoginGraceTime 30
+MaxStartups 10:30:60
+LogLevel VERBOSE
 ClientAliveInterval 60
 ClientAliveCountMax 3
 EOF

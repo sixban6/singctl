@@ -43,6 +43,7 @@ type QuickStatus struct {
 	ExpectedTemplateVersion int    `json:"expectedTemplateVersion,omitempty"`
 	TemplateDrifted         bool   `json:"templateDrifted,omitempty"`
 	SSHRateLimitActive      bool   `json:"sshRateLimitActive"`
+	SSHDailyLimitActive     bool   `json:"sshDailyLimitActive"`
 }
 type CounterStat struct {
 	Packets int64 `json:"packets"`
@@ -57,6 +58,8 @@ type SecurityStats struct {
 	DynamicV6Blocked    CounterStat `json:"dynamicV6Blocked"`
 	SSHRateLimitedV4    CounterStat `json:"sshRateLimitedV4"`
 	SSHRateLimitedV6    CounterStat `json:"sshRateLimitedV6"`
+	SSHDailyLimitedV4   CounterStat `json:"sshDailyLimitedV4"`
+	SSHDailyLimitedV6   CounterStat `json:"sshDailyLimitedV6"`
 	HoneypotTCPV4       CounterStat `json:"honeypotTcpV4"`
 	HoneypotUDPv4       CounterStat `json:"honeypotUdpV4"`
 	HoneypotTCPV6       CounterStat `json:"honeypotTcpV6"`
@@ -68,6 +71,8 @@ type SecurityStats struct {
 	WhitelistCount      int         `json:"whitelistCount"`
 	SSHRateV4Count      int         `json:"sshRateV4Count"`
 	SSHRateV6Count      int         `json:"sshRateV6Count"`
+	SSHDailyV4Count     int         `json:"sshDailyV4Count"`
+	SSHDailyV6Count     int         `json:"sshDailyV6Count"`
 }
 type PreflightInfo struct {
 	CallerIP           string   `json:"callerIp,omitempty"`
@@ -135,7 +140,9 @@ type KernelSnapshot struct {
 	ForeverV4, ForeverV6, WhitelistV4, WhitelistV6 []string
 	ProtectedPorts, SSHPorts                       []int
 	SSHRateV4, SSHRateV6                           []string
+	SSHDailyV4, SSHDailyV6                         []string
 	SSHRateLimitActive                             bool
+	SSHDailyLimitActive                            bool
 }
 
 var (
@@ -217,6 +224,7 @@ func InspectQuickStatusWith(ctx context.Context, mgr servicemgr.Manager) QuickSt
 		if snap, err := readLiveSecurityTable(true); err == nil && snap != nil && snap.Active {
 			st.KernelActive, st.Mode = true, cmp.Or(snap.Mode, st.Mode)
 			st.SSHRateLimitActive = snap.SSHRateLimitActive || len(snap.SSHPorts) > 0
+			st.SSHDailyLimitActive = snap.SSHDailyLimitActive
 		}
 	}
 	st.Enabled = st.KernelActive || st.AutostartEnabled
@@ -370,6 +378,17 @@ func applyNFTSetEntry(snap *KernelSnapshot, raw json.RawMessage) bool {
 				}
 			}
 		}
+	case "ssh_daily_v4", "ssh_daily_v6":
+		snap.SSHDailyLimitActive = true
+		for _, re := range s.Elem {
+			if val, _ := parseNFTAddrElem(re); val != "" {
+				if s.Name == "ssh_daily_v6" {
+					snap.SSHDailyV6 = append(snap.SSHDailyV6, val)
+				} else {
+					snap.SSHDailyV4 = append(snap.SSHDailyV4, val)
+				}
+			}
+		}
 	case "ssh_ports":
 		snap.SSHRateLimitActive = true
 		for _, re := range s.Elem {
@@ -443,6 +462,7 @@ func applyNFTRuleEntry(snap *KernelSnapshot, raw json.RawMessage) {
 	}{
 		{"Ban Forever IPv4", &snap.Stats.ForeverBlocked}, {"Ban Forever IPv6", &snap.Stats.ForeverV6Blocked},
 		{"SSH RateLimit IPv4", &snap.Stats.SSHRateLimitedV4}, {"SSH RateLimit IPv6", &snap.Stats.SSHRateLimitedV6},
+		{"SSH DailyLimit IPv4", &snap.Stats.SSHDailyLimitedV4}, {"SSH DailyLimit IPv6", &snap.Stats.SSHDailyLimitedV6},
 		{"Blocked IPv4 (listed)", &snap.Stats.DynamicV4Blocked},
 		{"Blocked IPv6 (listed)", &snap.Stats.DynamicV6Blocked}, {"Blocked IPv4 TCP", &snap.Stats.HoneypotTCPV4},
 		{"Blocked IPv4 UDP", &snap.Stats.HoneypotUDPv4}, {"Blocked IPv6 TCP", &snap.Stats.HoneypotTCPV6}, {"Blocked IPv6 UDP", &snap.Stats.HoneypotUDPv6},
@@ -464,7 +484,8 @@ func finalizeKernelSnapshot(snap *KernelSnapshot, hasProtectedPortsSet bool) {
 	snap.Stats.ForeverCount = len(snap.ForeverV4) + len(snap.ForeverV6)
 	snap.Stats.ProtectedPortCount, snap.Stats.WhitelistCount = len(snap.ProtectedPorts), len(snap.WhitelistV4)+len(snap.WhitelistV6)
 	snap.Stats.SSHRateV4Count, snap.Stats.SSHRateV6Count = len(snap.SSHRateV4), len(snap.SSHRateV6)
-	for _, s := range []CounterStat{snap.Stats.ForeverBlocked, snap.Stats.ForeverV6Blocked, snap.Stats.DynamicV4Blocked, snap.Stats.DynamicV6Blocked, snap.Stats.SSHRateLimitedV4, snap.Stats.SSHRateLimitedV6, snap.Stats.HoneypotTCPV4, snap.Stats.HoneypotUDPv4, snap.Stats.HoneypotTCPV6, snap.Stats.HoneypotUDPv6} {
+	snap.Stats.SSHDailyV4Count, snap.Stats.SSHDailyV6Count = len(snap.SSHDailyV4), len(snap.SSHDailyV6)
+	for _, s := range []CounterStat{snap.Stats.ForeverBlocked, snap.Stats.ForeverV6Blocked, snap.Stats.DynamicV4Blocked, snap.Stats.DynamicV6Blocked, snap.Stats.SSHRateLimitedV4, snap.Stats.SSHRateLimitedV6, snap.Stats.SSHDailyLimitedV4, snap.Stats.SSHDailyLimitedV6, snap.Stats.HoneypotTCPV4, snap.Stats.HoneypotUDPv4, snap.Stats.HoneypotTCPV6, snap.Stats.HoneypotUDPv6} {
 		snap.Stats.TotalBlockedPackets += s.Packets
 		snap.Stats.TotalBlockedBytes += s.Bytes
 	}
@@ -703,10 +724,12 @@ func RemoveBanLive(target, scope string) error {
 				lastErr = err
 			}
 		}
-		// 同步清理 SSH 速率计数桶，防止刚解封的合法 IP 下次连接即刻重触发封禁。
+		// 同步清理 SSH 小时/每日速率计数桶，防止刚解封的合法 IP 下次连接即刻重触发封禁。
 		if !strings.Contains(trimmed, "/") && !strings.Contains(trimmed, "-") {
 			rateSet := ternaryStr(strings.Contains(trimmed, ":"), "ssh_rate_v6", "ssh_rate_v4")
+			dailySet := ternaryStr(strings.Contains(trimmed, ":"), "ssh_daily_v6", "ssh_daily_v4")
 			_ = execNFTBatch(fmt.Sprintf("delete element inet security %s { %s }\n", rateSet, trimmed))
+			_ = execNFTBatch(fmt.Sprintf("delete element inet security %s { %s }\n", dailySet, trimmed))
 		}
 		if removed {
 			return nil

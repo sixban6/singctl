@@ -24,39 +24,56 @@ import (
 )
 
 type Fail2banConfig struct {
-	Ports      []int
-	BanAction  string
-	UseSystemd bool
-	Whitelist  []string
-	CallerIPs  []string
+	Ports       []int
+	BanAction   string
+	BackendName string
+	UseSystemd  bool
+	Whitelist   []string
+	PeerIPs     []string
+	CallerIPs   []string
+	Policy      *Fail2banPolicy
+	RecidiveLog RecidiveLogSource
 }
 
 type Fail2banStatus struct {
-	Supported      bool     `json:"supported"`
-	Installed      bool     `json:"installed"`
-	ServiceActive  bool     `json:"serviceActive"`
-	JailActive     bool     `json:"jailActive"`
-	Backend        string   `json:"backend,omitempty"`
-	ConfiguredPort string   `json:"configuredPort,omitempty"`
-	EffectivePorts []int    `json:"effectivePorts,omitempty"`
-	KernelVerified bool     `json:"kernelVerified"`
-	Drifted        bool     `json:"drifted"`
-	DriftReason    string   `json:"driftReason,omitempty"`
-	Warnings       []string `json:"warnings,omitempty"`
+	Supported        bool     `json:"supported"`
+	Installed        bool     `json:"installed"`
+	ServiceActive    bool     `json:"serviceActive"`
+	JailActive       bool     `json:"jailActive"`
+	Backend          string   `json:"backend,omitempty"`
+	ConfiguredPort   string   `json:"configuredPort,omitempty"`
+	EffectivePorts   []int    `json:"effectivePorts,omitempty"`
+	KernelVerified   bool     `json:"kernelVerified"`
+	Drifted          bool     `json:"drifted"`
+	DriftReason      string   `json:"driftReason,omitempty"`
+	Mode             string   `json:"mode,omitempty"`
+	FindTime         string   `json:"findTime,omitempty"`
+	MaxRetry         int      `json:"maxRetry,omitempty"`
+	BanTime          string   `json:"banTime,omitempty"`
+	IncrementEnabled bool     `json:"incrementEnabled,omitempty"`
+	RecidiveActive   bool     `json:"recidiveActive,omitempty"`
+	DBPurgeAge       string   `json:"dbPurgeAge,omitempty"`
+	WeakPolicy       bool     `json:"weakPolicy,omitempty"`
+	PolicyIssues     []string `json:"policyIssues,omitempty"`
+	Warnings         []string `json:"warnings,omitempty"`
 }
 
 type Fail2banSyncOptions struct {
 	Whitelist []string
+	PeerIPs   []string
 	CallerIPs []string
+	Policy    *Fail2banPolicy
 }
 
 type Fail2banSyncResult struct {
-	Updated        bool     `json:"updated"`
-	Skipped        bool     `json:"skipped"`
-	CanaryVerified bool     `json:"canaryVerified"`
-	Backend        string   `json:"backend,omitempty"`
-	Ports          []int    `json:"ports,omitempty"`
-	Warnings       []string `json:"warnings,omitempty"`
+	Updated             bool     `json:"updated"`
+	Skipped             bool     `json:"skipped"`
+	CanaryVerified      bool     `json:"canaryVerified"`
+	Backend             string   `json:"backend,omitempty"`
+	Ports               []int    `json:"ports,omitempty"`
+	RecidiveEnabled     bool     `json:"recidiveEnabled,omitempty"`
+	IncrementDowngraded bool     `json:"incrementDowngraded,omitempty"`
+	Warnings            []string `json:"warnings,omitempty"`
 }
 
 type Fail2banFirewallBackend interface {
@@ -130,9 +147,11 @@ type Fail2banDeps struct {
 	DetectSSHPorts    func(context.Context) []int
 	IsOpenWrt         func() bool
 	JailDropinPath    string
+	DBDropinPath      string
 	SystemdDropinPath string
 	SocketPath        string
 	ActionNFTPath     string
+	Fail2banLogPath   string
 	Backend           Fail2banFirewallBackend
 	ReadyWaitTimeout  time.Duration
 	ReadyPollInterval time.Duration
@@ -166,14 +185,25 @@ func (d *Fail2banDeps) fillDefaults() {
 	if d.DetectSSHPorts == nil {
 		d.DetectSSHPorts = func(ctx context.Context) []int { return DetectEffectiveSSHPorts(ctx, nil) }
 	}
+	defaultJailDropin := cmp.Or(constant.Fail2banJailDropinPath, "/etc/fail2ban/jail.d/99-singctl-sshd.local")
 	if d.JailDropinPath == "" {
-		d.JailDropinPath = cmp.Or(constant.Fail2banJailDropinPath, "/etc/fail2ban/jail.d/99-singctl-sshd.local")
+		d.JailDropinPath = defaultJailDropin
+	}
+	if d.DBDropinPath == "" {
+		if d.JailDropinPath != defaultJailDropin {
+			d.DBDropinPath = filepath.Join(filepath.Dir(filepath.Dir(d.JailDropinPath)), "fail2ban.d", "99-singctl-db.local")
+		} else {
+			d.DBDropinPath = DefaultFail2banDBDropinPath
+		}
 	}
 	if d.SystemdDropinPath == "" {
 		d.SystemdDropinPath = cmp.Or(constant.Fail2banSystemdDropinPath, "/etc/systemd/system/fail2ban.service.d/10-singctl-ordering.conf")
 	}
 	if d.ActionNFTPath == "" {
 		d.ActionNFTPath = "/etc/fail2ban/action.d/nftables.conf"
+	}
+	if d.Fail2banLogPath == "" {
+		d.Fail2banLogPath = DefaultFail2banLogPath
 	}
 }
 func (d *Fail2banDeps) openWrt() bool {
@@ -229,8 +259,12 @@ func VerifyFail2banKernel(ctx context.Context, backendName string, ports []int, 
 }
 
 func RenderFail2banJailLocal(cfg Fail2banConfig) string {
+	policy := DefaultFail2banPolicy()
+	if cfg.Policy != nil {
+		policy = NormalizeFail2banPolicy(*cfg.Policy)
+	}
 	ignoreIPs := []string{"127.0.0.1/8", "::1", "100.64.0.0/10", constant.Fail2banCanaryIP}
-	for _, raw := range slices.Concat(cfg.Whitelist, cfg.CallerIPs) {
+	for _, raw := range slices.Concat(cfg.Whitelist, cfg.PeerIPs, cfg.CallerIPs) {
 		if norm, _, err := ValidateWhitelistTarget(raw); err == nil && !slices.Contains(ignoreIPs, norm) {
 			ignoreIPs = append(ignoreIPs, norm)
 		}
@@ -248,14 +282,48 @@ func RenderFail2banJailLocal(cfg Fail2banConfig) string {
 		portTokens = []string{"22"}
 	}
 	banAction := cmp.Or(strings.TrimSpace(cfg.BanAction), "iptables-multiport")
+	backendName := strings.TrimSpace(cfg.BackendName)
+	if backendName == "" {
+		if strings.Contains(banAction, "nftables") {
+			backendName = "nftables"
+		} else {
+			backendName = "iptables"
+		}
+	}
+	portList := strings.Join(portTokens, ",")
 	var sb strings.Builder
 	sb.WriteString("# Managed by SingCtl — DO NOT EDIT MANUALLY\n[DEFAULT]\n")
 	fmt.Fprintf(&sb, "ignoreip = %s\n\n", strings.Join(ignoreIPs, " "))
 	sb.WriteString("[sshd]\nenabled = true\n")
-	fmt.Fprintf(&sb, "port = %s\n", strings.Join(portTokens, ","))
+	fmt.Fprintf(&sb, "port = %s\n", portList)
+	fmt.Fprintf(&sb, "mode = %s\n", policy.Mode)
+	fmt.Fprintf(&sb, "findtime = %s\n", policy.FindTime)
+	fmt.Fprintf(&sb, "maxretry = %d\n", policy.MaxRetry)
+	fmt.Fprintf(&sb, "bantime = %s\n", policy.BanTime)
+	if policy.Increment {
+		sb.WriteString("bantime.increment = true\n")
+		sb.WriteString("bantime.factor = 1\n")
+		fmt.Fprintf(&sb, "bantime.maxtime = %s\n", policy.MaxTime)
+	}
 	fmt.Fprintf(&sb, "banaction = %s\n", banAction)
 	if cfg.UseSystemd {
 		sb.WriteString("backend = systemd\n")
+	}
+	if policy.Recidive && cfg.RecidiveLog.Available {
+		sb.WriteString("\n[recidive]\nenabled = true\nfilter = recidive\n")
+		if cfg.RecidiveLog.UseSystemd {
+			sb.WriteString("backend = systemd\n")
+			fmt.Fprintf(&sb, "journalmatch = %s\n", cmp.Or(cfg.RecidiveLog.JournalMatch, "_SYSTEMD_UNIT=fail2ban.service"))
+		} else {
+			fmt.Fprintf(&sb, "logpath = %s\n", cfg.RecidiveLog.LogPath)
+		}
+		if !policy.RecidiveAllPorts {
+			fmt.Fprintf(&sb, "port = %s\n", portList)
+		}
+		fmt.Fprintf(&sb, "banaction = %s\n", RecidiveBanAction(backendName, policy.RecidiveAllPorts))
+		fmt.Fprintf(&sb, "findtime = %s\n", policy.RecidiveFindTime)
+		fmt.Fprintf(&sb, "maxretry = %d\n", policy.RecidiveMaxRetry)
+		fmt.Fprintf(&sb, "bantime = %s\n", policy.RecidiveBanTime)
 	}
 	return sb.String()
 }
@@ -297,12 +365,25 @@ func InspectFail2ban(ctx context.Context, deps Fail2banDeps) Fail2banStatus {
 	st.JailActive = true
 	bannedCount := parseFail2banBannedCount(string(statusOut))
 	if dumpOut, dErr := deps.RunCmd(ctx, "fail2ban-client", "-d"); dErr == nil {
-		st.ConfiguredPort = parseFail2banDumpSSHDPorts(string(dumpOut))
-		if actualAction := parseFail2banDumpBanAction(string(dumpOut)); actualAction != "" && strings.Contains(actualAction, "nftables") {
+		dumpText := string(dumpOut)
+		st.ConfiguredPort = parseFail2banDumpSSHDPorts(dumpText)
+		if actualAction := parseFail2banDumpBanAction(dumpText); actualAction != "" && strings.Contains(actualAction, "nftables") {
 			backend = nftablesFail2banBackend{}
 			st.Backend = backend.Name()
 		}
+		populateFail2banPolicyFromDump(&st, dumpText)
 	}
+	if st.DBPurgeAge == "" {
+		if dbRaw, dbErr := deps.ReadFile(deps.DBDropinPath); dbErr == nil {
+			st.DBPurgeAge = parseDBPurgeAgeFromFile(dbRaw)
+		}
+	}
+	if !st.RecidiveActive {
+		if _, rErr := deps.RunCmd(ctx, "fail2ban-client", "status", "recidive"); rErr == nil {
+			st.RecidiveActive = true
+		}
+	}
+	st.WeakPolicy, st.PolicyIssues = EvaluateFail2banPolicyStrength(st)
 	if !fail2banPortsMatch(st.ConfiguredPort, st.EffectivePorts) {
 		st.Drifted = true
 		st.DriftReason = fmt.Sprintf("sshd jail port %q != active sshd ports %v", st.ConfiguredPort, st.EffectivePorts)
@@ -344,38 +425,108 @@ func SyncFail2ban(ctx context.Context, opts Fail2banSyncOptions, deps Fail2banDe
 		}
 	}
 
-	desiredDropin := RenderFail2banJailLocal(Fail2banConfig{
-		Ports:      ports,
-		BanAction:  backend.BanAction(),
-		UseSystemd: useSystemd,
-		Whitelist:  opts.Whitelist,
-		CallerIPs:  callerIPs,
-	})
+	policy := DefaultFail2banPolicy()
+	if opts.Policy != nil {
+		policy = NormalizeFail2banPolicy(*opts.Policy)
+	}
+	var warnings []string
+	var recidiveLog RecidiveLogSource
+	if policy.Recidive {
+		logTargetRaw := ""
+		if out, ltErr := deps.RunCmd(ctx, "fail2ban-client", "get", "logtarget"); ltErr == nil && len(out) > 0 {
+			logTargetRaw = string(out)
+		} else {
+			for _, confPath := range []string{"/etc/fail2ban/fail2ban.conf", "/etc/fail2ban/fail2ban.local"} {
+				if raw, rErr := deps.ReadFile(confPath); rErr == nil {
+					if v := extractLogTargetValue(string(raw)); v != "" {
+						logTargetRaw = v
+					}
+				}
+			}
+			if logTargetRaw == "" {
+				logTargetRaw = deps.Fail2banLogPath
+			}
+		}
+		recidiveLog = DetectRecidiveLogSource(logTargetRaw, deps.Stat, deps.LookPath)
+		if !recidiveLog.Available && recidiveLog.Warning != "" {
+			warnings = append(warnings, recidiveLog.Warning)
+		}
+	}
+
+	renderJail := func(pol Fail2banPolicy) string {
+		return RenderFail2banJailLocal(Fail2banConfig{
+			Ports:       ports,
+			BanAction:   backend.BanAction(),
+			BackendName: backend.Name(),
+			UseSystemd:  useSystemd,
+			Whitelist:   opts.Whitelist,
+			PeerIPs:     opts.PeerIPs,
+			CallerIPs:   callerIPs,
+			Policy:      &pol,
+			RecidiveLog: recidiveLog,
+		})
+	}
+	desiredDropin := renderJail(policy)
+	desiredDB := RenderFail2banDBLocal(policy.DBPurgeAge)
 	desiredOrdering := renderFail2banSystemdOrdering()
 
 	prevDropin, prevErr := deps.ReadFile(deps.JailDropinPath)
 	dropinExisted := prevErr == nil
+	prevDB, prevDBErr := deps.ReadFile(deps.DBDropinPath)
+	dbExisted := prevDBErr == nil
 	curOrdering, _ := deps.ReadFile(deps.SystemdDropinPath)
 
-	mutated := !dropinExisted || string(prevDropin) != desiredDropin || string(curOrdering) != desiredOrdering
+	mutated := !dropinExisted || string(prevDropin) != desiredDropin ||
+		!dbExisted || string(prevDB) != desiredDB ||
+		string(curOrdering) != desiredOrdering
 	restoreDropin := func() {
 		if dropinExisted {
 			_ = deps.WriteFile(deps.JailDropinPath, prevDropin, 0644)
 		} else {
 			_ = os.Remove(deps.JailDropinPath)
 		}
+		if dbExisted {
+			_ = deps.WriteFile(deps.DBDropinPath, prevDB, 0644)
+		} else {
+			_ = os.Remove(deps.DBDropinPath)
+		}
 	}
 
+	incrementDowngraded := false
 	if mutated {
 		if err := os.MkdirAll(filepath.Dir(deps.JailDropinPath), 0755); err != nil {
 			return Fail2banSyncResult{}, fmt.Errorf("create fail2ban jail.d dir: %w", err)
 		}
+		if err := os.MkdirAll(filepath.Dir(deps.DBDropinPath), 0755); err != nil {
+			return Fail2banSyncResult{}, fmt.Errorf("create fail2ban fail2ban.d dir: %w", err)
+		}
+		if err := deps.WriteFile(deps.DBDropinPath, []byte(desiredDB), 0644); err != nil {
+			return Fail2banSyncResult{}, fmt.Errorf("write %s: %w", deps.DBDropinPath, err)
+		}
 		if err := deps.WriteFile(deps.JailDropinPath, []byte(desiredDropin), 0644); err != nil {
+			restoreDropin()
 			return Fail2banSyncResult{}, fmt.Errorf("write %s: %w", deps.JailDropinPath, err)
 		}
 		if out, err := deps.RunCmd(ctx, "fail2ban-client", "-t"); err != nil {
-			restoreDropin()
-			return Fail2banSyncResult{}, fmt.Errorf("fail2ban-client -t failed: %w (%s)", err, strings.TrimSpace(string(out)))
+			if policy.Increment && isIncrementConfigError(string(out)) {
+				degraded := policy
+				degraded.Increment = false
+				desiredDropin = renderJail(degraded)
+				if wErr := deps.WriteFile(deps.JailDropinPath, []byte(desiredDropin), 0644); wErr != nil {
+					restoreDropin()
+					return Fail2banSyncResult{}, fmt.Errorf("write degraded %s: %w", deps.JailDropinPath, wErr)
+				}
+				if out2, err2 := deps.RunCmd(ctx, "fail2ban-client", "-t"); err2 != nil {
+					restoreDropin()
+					return Fail2banSyncResult{}, fmt.Errorf("fail2ban-client -t failed after increment degrade: %w (%s)", err2, strings.TrimSpace(string(out2)))
+				}
+				policy = degraded
+				incrementDowngraded = true
+				warnings = append(warnings, "检测到旧版 fail2ban (<0.11)，已自动降级关闭 bantime.increment 并保留 aggressive/6h/5/24h")
+			} else {
+				restoreDropin()
+				return Fail2banSyncResult{}, fmt.Errorf("fail2ban-client -t failed: %w (%s)", err, strings.TrimSpace(string(out)))
+			}
 		}
 		if string(curOrdering) != desiredOrdering {
 			if err := os.MkdirAll(filepath.Dir(deps.SystemdDropinPath), 0755); err == nil {
@@ -468,19 +619,27 @@ func SyncFail2ban(ctx context.Context, opts Fail2banSyncOptions, deps Fail2banDe
 	}
 
 	return Fail2banSyncResult{
-		Updated:        needRestart,
-		CanaryVerified: canaryVerified,
-		Backend:        backend.Name(),
-		Ports:          ports,
+		Updated:             needRestart,
+		CanaryVerified:      canaryVerified,
+		Backend:             backend.Name(),
+		Ports:               ports,
+		RecidiveEnabled:     policy.Recidive && recidiveLog.Available,
+		IncrementDowngraded: incrementDowngraded,
+		Warnings:            warnings,
 	}, nil
 }
 
 func SyncFail2banIfNeeded(ctx context.Context, cfg *config.Config, callerIPs ...string) (Fail2banSyncResult, error) {
+	return SyncFail2banWithPeers(ctx, cfg, nil, callerIPs...)
+}
+
+func SyncFail2banWithPeers(ctx context.Context, cfg *config.Config, peerIPs []string, callerIPs ...string) (Fail2banSyncResult, error) {
 	var wl []string
 	if cfg != nil {
 		wl = cfg.Firewall.Whitelist
 	}
-	return SyncFail2ban(ctx, Fail2banSyncOptions{Whitelist: wl, CallerIPs: callerIPs}, Fail2banDeps{
+	pol := Fail2banPolicyFromConfig(cfg)
+	return SyncFail2ban(ctx, Fail2banSyncOptions{Whitelist: wl, PeerIPs: peerIPs, CallerIPs: callerIPs, Policy: &pol}, Fail2banDeps{
 		DetectSSHPorts: func(c context.Context) []int { return DetectEffectiveSSHPorts(c, cfg) },
 	})
 }

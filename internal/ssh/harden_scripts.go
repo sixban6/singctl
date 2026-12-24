@@ -145,14 +145,32 @@ if command -v singctl >/dev/null 2>&1; then
     singctl fw reconcile --if-managed --persist-caller-ip 2>/dev/null || true
     singctl fw sync-f2b 2>/dev/null || true
 elif command -v fail2ban-client >/dev/null 2>&1; then
-    mkdir -p /etc/fail2ban/jail.d
-    cat << 'F2BEOF' > /etc/fail2ban/jail.d/99-singctl-sshd.local
+    mkdir -p /etc/fail2ban/jail.d /etc/fail2ban/fail2ban.d
+    cat << 'F2BDBEOF' > /etc/fail2ban/fail2ban.d/99-singctl-db.local
+[Definition]
+dbpurgeage = 35d
+F2BDBEOF
+    F2B_BANACTION="iptables-multiport"
+    if command -v nft >/dev/null 2>&1 && [ -f /etc/fail2ban/action.d/nftables.conf ]; then
+        F2B_BANACTION="nftables[type=multiport, blocktype=drop, actionstart_on_demand=false]"
+    fi
+    F2B_BACKEND_LINE=""
+    if [ ! -f /var/log/auth.log ] && command -v journalctl >/dev/null 2>&1; then
+        F2B_BACKEND_LINE="backend = systemd"
+    fi
+    cat << F2BEOF > /etc/fail2ban/jail.d/99-singctl-sshd.local
 [DEFAULT]
 ignoreip = 127.0.0.1/8 ::1 100.64.0.0/10 198.19.254.254
 
 [sshd]
 enabled = true
 port = %s
+mode = aggressive
+findtime = 6h
+maxretry = 5
+bantime = 24h
+banaction = ${F2B_BANACTION}
+${F2B_BACKEND_LINE}
 F2BEOF
     if fail2ban-client -t >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1; then
         systemctl restart fail2ban 2>/dev/null || true

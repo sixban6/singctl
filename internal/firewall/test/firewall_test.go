@@ -78,7 +78,7 @@ func TestBuildSecurityScripts_ModesClampingAndSyntax(t *testing.T) {
 	nft := firewall.BuildSecurityNFTWithOptions(opts)
 	for _, want := range []string{
 		"#!/usr/sbin/nft -f", "add table inet security", "flush table inet security", "table inet security",
-		"# singctl-fw-template-version: 2", "# singctl-fw-template-hash: ",
+		"# singctl-fw-template-version: 3", "# singctl-fw-template-hash: ",
 		"set blocklist_ip6_forever", "set ssh_ports", "set ssh_rate_v4", "set ssh_rate_v6",
 		"limit rate over 20/hour burst 15 packets",
 		"[NFT] SSH RateLimit IPv4: ", "[NFT] SSH RateLimit IPv6: ", "[NFT] Ban Forever IPv6: ",

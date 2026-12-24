@@ -158,9 +158,17 @@ watchdog:                                      # (可选) 看门狗守护进程�
 #   mode: "standard"                            # standard (高危端口诱捕+黑段封禁+SSH速率防护) | minimal (极简黑名单)
 #   ban_timeout_days: 7                         # 动态黑名单封禁天数 (1~30)
 #   ping_limit_per_sec: 10                      # ICMP Ping 每秒限速阈值 (1~100)
-#   ssh_rate_limit: true                        # 默认开启真实 SSH 端口新建连接速率封禁（模板 v2）
+#   ssh_rate_limit: true                        # 默认开启真实 SSH 端口新建连接速率封禁（模板 v3）
 #   ssh_rate_per_hour: 20                       # 单 IP 每小时新建 SSH 连接阈值 (5~600, 默认 20)
-#   ssh_rate_burst: 15                          # 单 IP 突发放行配额 (3~100, 默认 15)
+#   ssh_rate_burst: 15                          # 单 IP 每小时突发放行配额 (3~100, 默认 15)
+#   ssh_daily_limit: 64                         # 单 IP 每日累计新建 SSH 连接上限 (10~2000, 默认 64, 设为 -1 关闭)
+#   fail2ban_mode: "aggressive"                 # normal | aggressive (默认) | ddos | extra
+#   fail2ban_findtime: "6h"                     # 失败统计窗口 (默认 6h，拦截慢速扫号)
+#   fail2ban_maxretry: 5                        # 窗口内最大失败次数 (2~50, 默认 5)
+#   fail2ban_bantime: "24h"                     # 首次封禁时长 (默认 24h)
+#   fail2ban_increment: true                    # 开启累犯递增封禁 (factor=1, maxtime=30d; 旧版 <0.11 自动降级)
+#   fail2ban_recidive: true                     # 启用 recidive 累犯监狱 (7d 内 3 次封 30d)
+#   fail2ban_recidive_all_ports: false          # false=默认仅封 SSH 端口保留 443 救生口; true=封全端口
 #   whitelist:                                  # 自定义放行 IP/CIDR 白名单
 #     - "203.0.113.10"
 

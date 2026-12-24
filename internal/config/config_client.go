@@ -227,16 +227,61 @@ type AuditAIConfig struct {
 	APIKey   string `yaml:"api_key,omitempty" json:"api_key,omitempty"`
 	Model    string `yaml:"model,omitempty" json:"model,omitempty"`
 }
+const (
+	DefaultSSHDailyLimit        = 64
+	MinSSHDailyLimit            = 10
+	MaxSSHDailyLimit            = 2000
+	DefaultFail2banMode         = "aggressive"
+	DefaultFail2banFindTime     = "6h"
+	DefaultFail2banMaxRetry     = 5
+	MinFail2banMaxRetry         = 2
+	MaxFail2banMaxRetry         = 50
+	DefaultFail2banBanTime      = "24h"
+)
+
+var allowedFail2banModes = []string{"normal", "aggressive", "ddos", "extra"}
+
+func normalizeFail2banDuration(raw, def string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if len(s) < 2 {
+		return def
+	}
+	unit := s[len(s)-1]
+	if unit != 's' && unit != 'm' && unit != 'h' && unit != 'd' && unit != 'w' {
+		return def
+	}
+	num := s[:len(s)-1]
+	allDigits := len(num) > 0
+	for i := range len(num) {
+		if num[i] < '0' || num[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if !allDigits || strings.TrimLeft(num, "0") == "" {
+		return def
+	}
+	return s
+}
+
 type FirewallConfig struct {
-	Mode            string   `yaml:"mode,omitempty" json:"mode,omitempty"`
-	BanTimeoutDays  int      `yaml:"ban_timeout_days,omitempty" json:"banTimeoutDays,omitempty"`
-	PingLimitPerSec int      `yaml:"ping_limit_per_sec,omitempty" json:"pingLimitPerSec,omitempty"`
-	SSHRateLimit    *bool    `yaml:"ssh_rate_limit,omitempty" json:"sshRateLimit,omitempty"`
-	SSHRatePerHour  int      `yaml:"ssh_rate_per_hour,omitempty" json:"sshRatePerHour,omitempty"`
-	SSHRateBurst    int      `yaml:"ssh_rate_burst,omitempty" json:"sshRateBurst,omitempty"`
-	Whitelist       []string `yaml:"whitelist,omitempty" json:"whitelist,omitempty"`
-	ExtraForeverBan []string `yaml:"extra_forever_ban,omitempty" json:"extraForeverBan,omitempty"`
-	ProtectedPorts  []int    `yaml:"protected_ports,omitempty" json:"protectedPorts,omitempty"`
+	Mode                     string   `yaml:"mode,omitempty" json:"mode,omitempty"`
+	BanTimeoutDays           int      `yaml:"ban_timeout_days,omitempty" json:"banTimeoutDays,omitempty"`
+	PingLimitPerSec          int      `yaml:"ping_limit_per_sec,omitempty" json:"pingLimitPerSec,omitempty"`
+	SSHRateLimit             *bool    `yaml:"ssh_rate_limit,omitempty" json:"sshRateLimit,omitempty"`
+	SSHRatePerHour           int      `yaml:"ssh_rate_per_hour,omitempty" json:"sshRatePerHour,omitempty"`
+	SSHRateBurst             int      `yaml:"ssh_rate_burst,omitempty" json:"sshRateBurst,omitempty"`
+	SSHDailyLimit            int      `yaml:"ssh_daily_limit,omitempty" json:"sshDailyLimit,omitempty"`
+	Fail2banMode             string   `yaml:"fail2ban_mode,omitempty" json:"fail2banMode,omitempty"`
+	Fail2banFindTime         string   `yaml:"fail2ban_findtime,omitempty" json:"fail2banFindtime,omitempty"`
+	Fail2banMaxRetry         int      `yaml:"fail2ban_maxretry,omitempty" json:"fail2banMaxretry,omitempty"`
+	Fail2banBanTime          string   `yaml:"fail2ban_bantime,omitempty" json:"fail2banBantime,omitempty"`
+	Fail2banIncrement        *bool    `yaml:"fail2ban_increment,omitempty" json:"fail2banIncrement,omitempty"`
+	Fail2banRecidive         *bool    `yaml:"fail2ban_recidive,omitempty" json:"fail2banRecidive,omitempty"`
+	Fail2banRecidiveAllPorts bool     `yaml:"fail2ban_recidive_all_ports,omitempty" json:"fail2banRecidiveAllPorts,omitempty"`
+	Whitelist                []string `yaml:"whitelist,omitempty" json:"whitelist,omitempty"`
+	ExtraForeverBan          []string `yaml:"extra_forever_ban,omitempty" json:"extraForeverBan,omitempty"`
+	ProtectedPorts           []int    `yaml:"protected_ports,omitempty" json:"protectedPorts,omitempty"`
 }
 
 func clampPositiveInt(v, minV, maxV, defV int) int {
@@ -269,9 +314,38 @@ func (f FirewallConfig) EffectiveSSHRatePerHour() int {
 func (f FirewallConfig) EffectiveSSHRateBurst() int {
 	return clampPositiveInt(f.SSHRateBurst, 3, 100, 15)
 }
+func (f FirewallConfig) IsSSHDailyLimitEnabled() bool {
+	return f.SSHDailyLimit >= 0
+}
+func (f FirewallConfig) EffectiveSSHDailyLimit() int {
+	if f.SSHDailyLimit < 0 {
+		return 0
+	}
+	return clampPositiveInt(f.SSHDailyLimit, MinSSHDailyLimit, MaxSSHDailyLimit, DefaultSSHDailyLimit)
+}
+func (f FirewallConfig) EffectiveFail2banMode() string {
+	m := strings.ToLower(strings.TrimSpace(f.Fail2banMode))
+	if slices.Contains(allowedFail2banModes, m) {
+		return m
+	}
+	return DefaultFail2banMode
+}
+func (f FirewallConfig) EffectiveFail2banFindTime() string {
+	return normalizeFail2banDuration(f.Fail2banFindTime, DefaultFail2banFindTime)
+}
+func (f FirewallConfig) EffectiveFail2banMaxRetry() int {
+	return clampPositiveInt(f.Fail2banMaxRetry, MinFail2banMaxRetry, MaxFail2banMaxRetry, DefaultFail2banMaxRetry)
+}
+func (f FirewallConfig) EffectiveFail2banBanTime() string {
+	return normalizeFail2banDuration(f.Fail2banBanTime, DefaultFail2banBanTime)
+}
+func (f FirewallConfig) IsFail2banIncrementEnabled() bool { return boolPtrOrTrue(f.Fail2banIncrement) }
+func (f FirewallConfig) IsFail2banRecidiveEnabled() bool  { return boolPtrOrTrue(f.Fail2banRecidive) }
 func (f FirewallConfig) IsEmpty() bool {
 	return strings.TrimSpace(f.Mode) == "" && f.BanTimeoutDays == 0 && f.PingLimitPerSec == 0 &&
-		f.SSHRateLimit == nil && f.SSHRatePerHour == 0 && f.SSHRateBurst == 0 &&
+		f.SSHRateLimit == nil && f.SSHRatePerHour == 0 && f.SSHRateBurst == 0 && f.SSHDailyLimit == 0 &&
+		allBlankStrings(f.Fail2banMode, f.Fail2banFindTime, f.Fail2banBanTime) && f.Fail2banMaxRetry == 0 &&
+		f.Fail2banIncrement == nil && f.Fail2banRecidive == nil && !f.Fail2banRecidiveAllPorts &&
 		len(f.Whitelist) == 0 && len(f.ExtraForeverBan) == 0 && len(f.ProtectedPorts) == 0
 }
 

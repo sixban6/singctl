@@ -56,6 +56,7 @@ var (
 	nftLogCategories           = []struct{ substr, label string }{
 		{"Ban Forever IPv6", "IPv6 永久黑段拦截"}, {"Ban Forever", "永久黑段拦截"},
 		{"SSH RateLimit IPv4", "IPv4 SSH 速率封禁"}, {"SSH RateLimit IPv6", "IPv6 SSH 速率封禁"},
+		{"SSH DailyLimit IPv4", "IPv4 SSH 每日上限封禁"}, {"SSH DailyLimit IPv6", "IPv6 SSH 每日上限封禁"},
 		{"Blocked IPv4 (listed)", "IPv4 黑名单阻断"}, {"Blocked IPv6 (listed)", "IPv6 黑名单阻断"},
 		{"Blocked IPv4 TCP", "IPv4 高危 TCP 诱捕"}, {"Blocked IPv4 UDP", "IPv4 高危 UDP 诱捕"},
 		{"Blocked IPv6 TCP", "IPv6 高危 TCP 诱捕"}, {"Blocked IPv6 UDP", "IPv6 高危 UDP 诱捕"},
@@ -73,16 +74,22 @@ type BuildOptions struct {
 	BanTimeoutDays, PingLimitPerSec  int
 	SSHRateLimit                     *bool
 	SSHRatePerHour, SSHRateBurst     int
+	SSHDailyLimit                    int
 	CustomWhitelist, ExtraForeverBan []string
 	CustomProtectedPorts             []int
 }
 
 func OptionsFromConfig(cfg *config.Config, callerIP string) BuildOptions {
-	opts := BuildOptions{SSHConnection: os.Getenv("SSH_CONNECTION"), CallerIP: strings.TrimSpace(callerIP), ActiveSSHPorts: DetectEffectiveSSHPorts(context.Background(), cfg), Mode: "standard", BanTimeoutDays: 7, PingLimitPerSec: 10, SSHRatePerHour: 20, SSHRateBurst: 15}
+	opts := BuildOptions{SSHConnection: os.Getenv("SSH_CONNECTION"), CallerIP: strings.TrimSpace(callerIP), ActiveSSHPorts: DetectEffectiveSSHPorts(context.Background(), cfg), Mode: "standard", BanTimeoutDays: 7, PingLimitPerSec: 10, SSHRatePerHour: 20, SSHRateBurst: 15, SSHDailyLimit: DefaultSSHDailyLimit}
 	if cfg != nil {
 		opts.Mode, opts.BanTimeoutDays, opts.PingLimitPerSec = cfg.Firewall.EffectiveMode(), cfg.Firewall.EffectiveBanTimeoutDays(), cfg.Firewall.EffectivePingLimitPerSec()
 		opts.SSHRateLimit = cfg.Firewall.SSHRateLimit
 		opts.SSHRatePerHour, opts.SSHRateBurst = cfg.Firewall.EffectiveSSHRatePerHour(), cfg.Firewall.EffectiveSSHRateBurst()
+		if cfg.Firewall.SSHDailyLimit < 0 {
+			opts.SSHDailyLimit = -1
+		} else {
+			opts.SSHDailyLimit = cfg.Firewall.EffectiveSSHDailyLimit()
+		}
 		opts.CustomWhitelist, opts.ExtraForeverBan, opts.CustomProtectedPorts = slices.Clone(cfg.Firewall.Whitelist), slices.Clone(cfg.Firewall.ExtraForeverBan), slices.Clone(cfg.Firewall.ProtectedPorts)
 	}
 	return opts
@@ -189,9 +196,9 @@ func BuildSecurityNFT(sshConnection string, activeSSHPorts []int) string {
 }
 func BuildSecurityNFTWithOptions(opts BuildOptions) string {
 	data := prepareSecurityTemplateData(opts)
-	raw := renderTemplateString(securityNFTTemplate, data)
+	raw := renderTemplateString(securityNFTV3Template, data)
 	data.TemplateHash = ComputeTemplateHash(raw)
-	return renderTemplateString(securityNFTTemplate, data)
+	return renderTemplateString(securityNFTV3Template, data)
 }
 func ComputeTemplateHash(rendered string) string {
 	normalized := strings.ReplaceAll(rendered, "\r\n", "\n")
@@ -338,10 +345,11 @@ func EnableWithOptions(opts BuildOptions, preserveDynamic bool) error {
 	if err := fwtx.ApplyAtomicNFT(context.Background(), nil, atomicScript, true); err != nil {
 		return fmt.Errorf("failed to apply atomic nftables rules: %v", err)
 	}
-	// 先持久化并激活自启单元（防止启动 unit 时 flush table 冲掉动态黑名单），再恢复动态封禁集合。
+	// 先持久化并激活自启单元（防止启动 unit 时 flush table 冲掉动态黑名单），再恢复动态封禁集合与 >24h 状态文件。
 	persistAutostartService(scriptPath)
 	if preserveDynamic && (len(dynamicV4) > 0 || len(dynamicV6) > 0) {
 		restoreDynamicBanElements(dynamicV4, dynamicV6, execNFTBatch)
+		_ = SaveDynamicBansState(DefaultBansStatePath, dynamicV4, dynamicV6)
 	}
 	if legacy := strings.TrimSpace(constant.SingBoxNftablesFile); legacy != "" && legacy != scriptPath {
 		_ = os.Remove(legacy)
@@ -613,7 +621,9 @@ type nftSecurityTemplateData struct {
 	ProtectedPorts, SSHPorts                []int
 	BanTimeoutDays, PingLimitPerSec         int
 	SSHRatePerHour, SSHRateBurst            int
+	SSHDailyLimit, SSHDailyBurst            int
 	EnableHoneypot, EnableSSHRateLimit      bool
+	EnableSSHDailyLimit                     bool
 	MinimalBoot                             bool
 }
 
@@ -636,134 +646,6 @@ var (
 			return strings.Join(strs, ", ")
 		},
 	}
-	securityNFTTemplate = template.Must(template.New("security_nft").Funcs(nftTemplateFuncs).Parse(`{{if not .MinimalBoot}}#!/usr/sbin/nft -f
-{{end}}add table inet security
-flush table inet security
-# singctl-fw-template-version: 2
-# singctl-fw-template-hash: {{.TemplateHash}}
-table inet security {
-
-    set blocklist_ip4_forever {
-        type ipv4_addr
-        flags interval
-        auto-merge
-        size 65535{{if .ForeverV4}}
-        elements = {
-          {{joinForever .ForeverV4}}
-        }{{end}}
-    }
-
-    set blocklist_ip6_forever {
-        type ipv6_addr
-        flags interval
-        auto-merge
-        size 65535{{if .ForeverV6}}
-        elements = {
-          {{joinForever .ForeverV6}}
-        }{{end}}
-    }
-
-    set blocklist_ip4 {
-        type ipv4_addr
-        flags dynamic,timeout
-        size 65535
-        timeout {{.BanTimeoutDays}}d
-    }
-
-    set blocklist_ip6 {
-        type ipv6_addr
-        flags dynamic,timeout
-        size 65535
-        timeout {{.BanTimeoutDays}}d
-    }
-
-    set whitelist_ip {
-        type ipv4_addr
-        flags interval
-        auto-merge
-        elements = { {{joinStr .WhitelistV4 ", "}} }
-    }
-
-    set whitelist_ip6 {
-        type ipv6_addr
-        flags interval
-        auto-merge{{if .WhitelistV6}}
-        elements = { {{joinStr .WhitelistV6 ", "}} }{{end}}
-    }
-{{if and .EnableSSHRateLimit .SSHPorts}}
-    set ssh_ports {
-        type inet_service
-        elements = { {{joinPortsInline .SSHPorts}} }
-    }
-
-    set ssh_rate_v4 {
-        type ipv4_addr
-        flags dynamic,timeout
-        size 65535
-        timeout 2h
-    }
-
-    set ssh_rate_v6 {
-        type ipv6_addr
-        flags dynamic,timeout
-        size 65535
-        timeout 2h
-    }
-{{end}}{{if .EnableHoneypot}}
-    set protected_ports {
-        type inet_service
-        flags interval
-        elements = {
-            {{joinPorts .ProtectedPorts}}
-        }
-    }
-{{end}}
-    chain input {
-        type filter hook input priority 0; policy accept;
-
-        ct state established,related counter accept
-        iifname "lo" counter accept
-        iifname "tailscale0" counter accept
-        iifname "wg*" counter accept
-        iifname "tun*" counter accept{{if not .MinimalBoot}}
-        iifname "docker0" counter accept
-
-        ip protocol icmp icmp type echo-request limit rate {{.PingLimitPerSec}}/second counter accept
-        ip6 nexthdr icmpv6 icmpv6 type echo-request limit rate {{.PingLimitPerSec}}/second counter accept{{end}}
-
-        ip saddr @whitelist_ip counter accept
-        ip6 saddr @whitelist_ip6 counter accept
-
-        ip saddr @blocklist_ip4_forever log prefix "[NFT] Ban Forever IPv4 (listed): " counter drop
-        ip6 saddr @blocklist_ip6_forever log prefix "[NFT] Ban Forever IPv6: " counter drop
-        ip saddr @blocklist_ip4 log prefix "[NFT] Blocked IPv4 (listed): " counter drop
-        ip6 saddr @blocklist_ip6 log prefix "[NFT] Blocked IPv6 (listed): " counter drop{{if and .EnableSSHRateLimit .SSHPorts}}
-
-        meta nfproto ipv4 meta l4proto tcp ct state new tcp flags & (fin|syn|rst|ack) == syn tcp dport @ssh_ports update @ssh_rate_v4 { ip saddr limit rate over {{.SSHRatePerHour}}/hour burst {{.SSHRateBurst}} packets } log prefix "[NFT] SSH RateLimit IPv4: " add @blocklist_ip4 { ip saddr } counter drop
-        meta nfproto ipv6 meta l4proto tcp ct state new tcp flags & (fin|syn|rst|ack) == syn tcp dport @ssh_ports update @ssh_rate_v6 { ip6 saddr limit rate over {{.SSHRatePerHour}}/hour burst {{.SSHRateBurst}} packets } log prefix "[NFT] SSH RateLimit IPv6: " add @blocklist_ip6 { ip6 saddr } counter drop{{end}}{{if .EnableHoneypot}}
-
-        meta nfproto ipv4 meta l4proto tcp tcp dport @protected_ports log prefix "[NFT] Blocked IPv4 TCP: " add @blocklist_ip4 { ip saddr limit rate 5/minute } counter drop
-        meta nfproto ipv4 meta l4proto udp udp dport @protected_ports log prefix "[NFT] Blocked IPv4 UDP: " add @blocklist_ip4 { ip saddr limit rate 5/minute } counter drop
-        meta nfproto ipv6 meta l4proto tcp tcp dport @protected_ports log prefix "[NFT] Blocked IPv6 TCP: " add @blocklist_ip6 { ip6 saddr limit rate 5/minute } counter drop
-        meta nfproto ipv6 meta l4proto udp udp dport @protected_ports log prefix "[NFT] Blocked IPv6 UDP: " add @blocklist_ip6 { ip6 saddr limit rate 5/minute } counter drop{{end}}
-    }
-
-}
-`))
-	firewallSystemdUnitTemplate = template.Must(template.New("firewall_systemd_unit").Parse(`[Unit]
-Description=Singctl Security NFTables Rules
-After=network.target systemd-modules-load.service nftables.service firewalld.service ufw.service
-
-[Service]
-Type=oneshot
-ExecStartPre=-/bin/sh -c 'modprobe nf_tables 2>/dev/null || /sbin/modprobe nf_tables 2>/dev/null || true'
-ExecStart=/bin/sh -c 'i=0; while [ "$i" -lt 5 ]; do /usr/sbin/nft -f "{{.ScriptPath}}" && exit 0; modprobe nf_tables 2>/dev/null || /sbin/modprobe nf_tables 2>/dev/null || true; sleep 1; i=$((i + 1)); done; exec /usr/sbin/nft -f "{{.ScriptPath}}"'
-ExecStop=-/usr/sbin/nft delete table inet security
-RemainAfterExit=yes
-
-[Install]
-WantedBy=multi-user.target
-`))
 	firewallIPTablesSystemdUnitTemplate = template.Must(template.New("firewall_iptables_systemd_unit").Parse(`[Unit]
 Description=Singctl Security IPTables+IPSet Rules
 After=network.target
@@ -802,10 +684,10 @@ func renderTemplateString(tmpl *template.Template, data any) string {
 	return buf.String()
 }
 func BuildMinimalBlocklistNFT() string {
-	return renderTemplateString(securityNFTTemplate, nftSecurityTemplateData{WhitelistV4: defaultWhitelistV4, BanTimeoutDays: 7, PingLimitPerSec: 10, MinimalBoot: true})
+	return renderTemplateString(securityNFTV3Template, nftSecurityTemplateData{WhitelistV4: defaultWhitelistV4, BanTimeoutDays: 7, PingLimitPerSec: 10, MinimalBoot: true})
 }
 func BuildFirewallSystemdUnit(scriptPath string) string {
-	return renderTemplateString(firewallSystemdUnitTemplate, struct{ ScriptPath string }{scriptPath})
+	return BuildFirewallSystemdUnitV3(scriptPath, DefaultBansStatePath)
 }
 func BuildIPTablesFirewallSystemdUnit(scriptPath string) string {
 	return renderTemplateString(firewallIPTablesSystemdUnitTemplate, struct{ ScriptPath string }{scriptPath})

@@ -112,3 +112,158 @@ func TestFirewallConfig_SSHRateLimitDefaultsBoundsCloneAndYAML(t *testing.T) {
 		t.Fatalf("saved YAML missing ssh_rate fields:\n%s", string(savedOut))
 	}
 }
+
+func TestFirewallConfig_SSHDailyLimitAndFail2banPolicy(t *testing.T) {
+	t.Parallel()
+
+	var zero config.FirewallConfig
+	if !zero.IsSSHDailyLimitEnabled() {
+		t.Fatal("SSHDailyLimit should default to enabled")
+	}
+	if zero.EffectiveSSHDailyLimit() != 64 {
+		t.Fatalf("EffectiveSSHDailyLimit() = %d, want 64", zero.EffectiveSSHDailyLimit())
+	}
+	if zero.EffectiveFail2banMode() != "aggressive" {
+		t.Fatalf("EffectiveFail2banMode() = %q, want aggressive", zero.EffectiveFail2banMode())
+	}
+	if zero.EffectiveFail2banFindTime() != "6h" {
+		t.Fatalf("EffectiveFail2banFindTime() = %q, want 6h", zero.EffectiveFail2banFindTime())
+	}
+	if zero.EffectiveFail2banMaxRetry() != 5 {
+		t.Fatalf("EffectiveFail2banMaxRetry() = %d, want 5", zero.EffectiveFail2banMaxRetry())
+	}
+	if zero.EffectiveFail2banBanTime() != "24h" {
+		t.Fatalf("EffectiveFail2banBanTime() = %q, want 24h", zero.EffectiveFail2banBanTime())
+	}
+	if !zero.IsFail2banIncrementEnabled() || !zero.IsFail2banRecidiveEnabled() || zero.Fail2banRecidiveAllPorts {
+		t.Fatal("fail2ban policy defaults mismatch: want increment=true, recidive=true, allPorts=false")
+	}
+
+	disabledDaily := config.FirewallConfig{SSHDailyLimit: -1}
+	if disabledDaily.IsSSHDailyLimitEnabled() || disabledDaily.EffectiveSSHDailyLimit() != 0 || disabledDaily.IsEmpty() {
+		t.Fatalf("SSHDailyLimit=-1 should disable daily limit and not be empty: %+v", disabledDaily)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		daily    int
+		maxRetry int
+		mode     string
+		findTime string
+		banTime  string
+		wantDay  int
+		wantMax  int
+		wantMode string
+		wantFT   string
+		wantBT   string
+	}{
+		{"zero_defaults", 0, 0, "", "", "", 64, 5, "aggressive", "6h", "24h"},
+		{"below_min", 3, 1, "ddos", "12h", "48h", 10, 2, "ddos", "12h", "48h"},
+		{"above_max", 9999, 999, "extra", "1d", "7d", 2000, 50, "extra", "1d", "7d"},
+		{"valid_custom", 120, 4, "NORMAL", "2h", "12h", 120, 4, "normal", "2h", "12h"},
+		{"injection_fallback", 64, 5, "evil;rm", "6h;id", "24h\n[bad]", 64, 5, "aggressive", "6h", "24h"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := config.FirewallConfig{
+				SSHDailyLimit:    tc.daily,
+				Fail2banMode:     tc.mode,
+				Fail2banFindTime: tc.findTime,
+				Fail2banMaxRetry: tc.maxRetry,
+				Fail2banBanTime:  tc.banTime,
+			}
+			if got := fc.EffectiveSSHDailyLimit(); got != tc.wantDay {
+				t.Fatalf("daily = %d, want %d", got, tc.wantDay)
+			}
+			if got := fc.EffectiveFail2banMaxRetry(); got != tc.wantMax {
+				t.Fatalf("maxretry = %d, want %d", got, tc.wantMax)
+			}
+			if got := fc.EffectiveFail2banMode(); got != tc.wantMode {
+				t.Fatalf("mode = %q, want %q", got, tc.wantMode)
+			}
+			if got := fc.EffectiveFail2banFindTime(); got != tc.wantFT {
+				t.Fatalf("findtime = %q, want %q", got, tc.wantFT)
+			}
+			if got := fc.EffectiveFail2banBanTime(); got != tc.wantBT {
+				t.Fatalf("bantime = %q, want %q", got, tc.wantBT)
+			}
+		})
+	}
+
+	orig := config.Config{
+		Firewall: config.FirewallConfig{
+			Mode:                     "standard",
+			SSHDailyLimit:            80,
+			Fail2banMode:             "ddos",
+			Fail2banFindTime:         "12h",
+			Fail2banMaxRetry:         3,
+			Fail2banBanTime:          "48h",
+			Fail2banIncrement:        new(false),
+			Fail2banRecidive:         new(false),
+			Fail2banRecidiveAllPorts: true,
+		},
+	}
+	if orig.Firewall.IsFail2banIncrementEnabled() || orig.Firewall.IsFail2banRecidiveEnabled() {
+		t.Fatal("explicit false pointers must disable increment and recidive")
+	}
+	cloned := orig.Clone()
+	*cloned.Firewall.Fail2banIncrement = true
+	*cloned.Firewall.Fail2banRecidive = true
+	if *orig.Firewall.Fail2banIncrement || *orig.Firewall.Fail2banRecidive {
+		t.Fatal("Clone() did not isolate Fail2banIncrement or Fail2banRecidive")
+	}
+
+	compactPath := filepath.Join(t.TempDir(), "compact_v3.yaml")
+	compactYAML := "subs:\n  - name: s1\n    url: https://example.com/sub\nfirewall:\n  ssh_daily_limit:80\n  fail2ban_mode:ddos\n  fail2ban_findtime:12h\n  fail2ban_maxretry:3\n  fail2ban_bantime:48h\n  fail2ban_increment:false\n  fail2ban_recidive:false\n  fail2ban_recidive_all_ports:true\n"
+	if err := os.WriteFile(compactPath, []byte(compactYAML), 0600); err != nil {
+		t.Fatalf("write compact yaml: %v", err)
+	}
+	parsed, err := config.Load(compactPath)
+	if err != nil {
+		t.Fatalf("config.Load compact v3 firewall YAML failed: %v", err)
+	}
+	if parsed.Firewall.SSHDailyLimit != 80 ||
+		parsed.Firewall.Fail2banMode != "ddos" ||
+		parsed.Firewall.Fail2banFindTime != "12h" ||
+		parsed.Firewall.Fail2banMaxRetry != 3 ||
+		parsed.Firewall.Fail2banBanTime != "48h" ||
+		parsed.Firewall.Fail2banIncrement == nil || *parsed.Firewall.Fail2banIncrement ||
+		parsed.Firewall.Fail2banRecidive == nil || *parsed.Firewall.Fail2banRecidive ||
+		!parsed.Firewall.Fail2banRecidiveAllPorts {
+		t.Fatalf("parsed compact v3 firewall mismatch: %+v", parsed.Firewall)
+	}
+
+	seedYAML := "firewall:\n  mode: standard\n  ssh_daily_limit: 80\n  fail2ban_mode: ddos\n  fail2ban_findtime: 12h\n  fail2ban_maxretry: 3\n  fail2ban_bantime: 48h\n  fail2ban_increment: false\n  fail2ban_recidive: false\n  fail2ban_recidive_all_ports: true\n"
+	clearedOut, err := config.SaveConfigBytesAST([]byte(seedYAML), &config.Config{
+		Firewall: config.FirewallConfig{Mode: "standard"},
+	})
+	if err != nil {
+		t.Fatalf("SaveConfigBytesAST clear failed: %v", err)
+	}
+	for _, staleKey := range []string{
+		"ssh_daily_limit", "fail2ban_mode", "fail2ban_findtime", "fail2ban_maxretry",
+		"fail2ban_bantime", "fail2ban_increment", "fail2ban_recidive", "fail2ban_recidive_all_ports",
+	} {
+		if strings.Contains(string(clearedOut), staleKey) {
+			t.Fatalf("stale key %q should be cleaned up:\n%s", staleKey, string(clearedOut))
+		}
+	}
+
+	savedOut, err := config.SaveConfigBytesAST([]byte("subs: []\n"), &orig)
+	if err != nil {
+		t.Fatalf("SaveConfigBytesAST save failed: %v", err)
+	}
+	for _, want := range []string{
+		"ssh_daily_limit: 80",
+		"fail2ban_mode: ddos",
+		"fail2ban_findtime: 12h",
+		"fail2ban_maxretry: 3",
+		"fail2ban_bantime: 48h",
+		"fail2ban_increment: false",
+		"fail2ban_recidive: false",
+		"fail2ban_recidive_all_ports: true",
+	} {
+		if !strings.Contains(string(savedOut), want) {
+			t.Fatalf("saved YAML missing %q:\n%s", want, string(savedOut))
+		}
+	}
+}

@@ -22,9 +22,17 @@ singctl fw enable
 - 自动识别 OpenSSH（`sshd_config`）与 OpenWrt Dropbear（`/etc/config/dropbear`）监听中的 SSH 端口并自动豁免，防止远程管理锁死
 - 默认信任 RFC1918 局域网段、`100.64.0.0/10`（Tailscale）、回环及隧道接口（`lo`、`tailscale0`、`wg*`、`tun*`）与当前操作源 IP
 - 在 `standard` 模式下启用常见高危端口诱捕（含 IPv4 + IPv6 双栈），触发探测即自动关押进 `blocklist_ip4` / `blocklist_ip6` 动态黑名单（默认 7 天）
-- **模板 v2（标准规范路径 `/etc/singctl/sec_block.nft`，自动迁移清理旧路径 `/etc/sing-box/sec_block.nft`）**：自动识别真实 SSH 端口并在 `inet security` 表启用新建连接速率防护（`ssh_rate_v4` / `ssh_rate_v6`，默认每小时 20 次、突发 15，超限自动关押 2 小时，白名单与已建立连接豁免）
+- **模板 v3（标准规范路径 `/etc/singctl/sec_block.nft`，自动迁移清理旧路径 `/etc/sing-box/sec_block.nft`）**：自动识别真实 SSH 端口并在 `inet security` 表启用双层新建连接防护：
+  - **小时级速率桶**（`ssh_rate_v4` / `ssh_rate_v6`，桶记录空闲 `2h` 过期）：默认每小时 `20` 次、突发 `15`；一旦超限即关押进动态黑名单 `blocklist_ip4` / `blocklist_ip6`（按 `ban_timeout_days` 封禁，默认 `7` 天），白名单与已建立连接豁免。
+  - **每日累计上限**（`ssh_daily_v4` / `ssh_daily_v6`，桶记录 `24h` 过期）：默认单 IP 每日 `64` 次、突发 `24`（公式 `clamp(limit*3/8, min(limit, 8), 32)`），拦截每小时仅数次的慢速字典扫描；超限同样关押进 `blocklist_ip4` / `blocklist_ip6`（默认 `7` 天），设为 `-1` 可显式关闭。
+  - **动态封禁重启持久化**：将剩余有效期 `> 24h` 的动态封禁条目按**真实剩余 TTL**（而非重置满 7 天）原子持久化至 `/etc/singctl/sec_bans_state.nft`（权限 `0600`），`singctl-firewall.service` 通过 `ExecStartPost=-` 容错加载（不阻塞主表启动）。
+- **iptables 兜底同步加固**：补齐独立桶名 `singctl_ssh_day_v4` / `singctl_ssh_day_v6` 每日上限规则，并修复小时规则复用同名 hashlimit 导致的二次计桶问题。
 - 拦截内置高危恶意威胁网段（`blocklist_ip4_forever` / `blocklist_ip6_forever`）
-- 与 `fail2ban` 自动联动：`singctl` 服务端部署时自动安装并托管 `fail2ban`（Debian/Ubuntu 无 `auth.log` 时自动装配 `python3-systemd` + systemd backend），自动将 `sshd` 监狱端口与真实 SSH 端口对齐并验证内核跳转链生效
+- 与 `fail2ban` 加固联动：`singctl` 服务端部署时自动安装并托管 `fail2ban`（Debian/Ubuntu 无 `auth.log` 时自动装配 `python3-systemd` + systemd backend），生成以下基线并验证内核跳转链生效：
+  - `[sshd]` 默认 `mode = aggressive`、`findtime = 6h`、`maxretry = 5`、`bantime = 24h`、`bantime.increment = true`、`bantime.factor = 1`（避免与公式 `1<<ban.Count` 二次乘算）、`bantime.maxtime = 30d`；遇到旧版 fail2ban（`< 0.11`）时自动降级关闭 `bantime.increment` 并保留其余策略。
+  - 同步写入 `/etc/fail2ban/fail2ban.d/99-singctl-db.local`（`dbpurgeage = 35d`），防止上游默认 `1d` 提前清库令累犯递增失效。
+  - `[recidive]` 自适应日志源：文件存在则走 `/var/log/fail2ban.log`，`SYSLOG`/`SYSTEMD-JOURNAL` 则走 `backend = systemd` + `journalmatch = _SYSTEMD_UNIT=fail2ban.service`，均不可用时优雅跳过并告警（不引发启动崩溃）；默认仅封 SSH 端口保留 `443` 救生口，可按需开启 `fail2ban_recidive_all_ports: true`。
+  - 可通过 `fw reconcile --peer-ip <IP>` / `fw sync-f2b --peer-ip <IP>` 重复传入舰队对端节点 IP，同步写入防火墙白名单与 `fail2ban` `ignoreip` 防互锁。
 
 ---
 
@@ -75,9 +83,17 @@ firewall:
   mode: standard          # standard（高危端口诱捕 + 黑名单 + SSH 速率封禁）| minimal（仅黑名单）
   ban_timeout_days: 7     # 动态黑名单封禁天数 (1~30)
   ping_limit_per_sec: 10  # ICMP Echo 限速 (1~100 / 秒)
-  ssh_rate_limit: true    # 是否在真实 SSH 端口启用速率封禁（默认 true）
-  ssh_rate_per_hour: 20   # 单 IP 每小时允许新建 SSH 连接阈值 (5~600)
-  ssh_rate_burst: 15      # 单 IP SSH 突发配额 (3~100)
+  ssh_rate_limit: true                # 是否在真实 SSH 端口启用速率封禁（默认 true）
+  ssh_rate_per_hour: 20               # 单 IP 每小时允许新建 SSH 连接阈值 (5~600)
+  ssh_rate_burst: 15                  # 单 IP 每小时 SSH 突发配额 (3~100)
+  ssh_daily_limit: 64                 # 单 IP 每日累计新建 SSH 连接上限 (10~2000, 默认 64, 设为 -1 关闭)
+  fail2ban_mode: "aggressive"         # normal | aggressive | ddos | extra
+  fail2ban_findtime: "6h"             # 失败统计窗口
+  fail2ban_maxretry: 5                # 窗口内最大失败次数 (2~50)
+  fail2ban_bantime: "24h"             # 首次封禁时长
+  fail2ban_increment: true            # 累犯递增 (factor=1, maxtime=30d; 旧版自动降级)
+  fail2ban_recidive: true             # 启用 recidive 累犯监狱 (7d 内 3 次封 30d)
+  fail2ban_recidive_all_ports: false  # false=仅封 SSH 端口保留 443 救生口
   # protected_ports: [20, 21, 22, 23, 25, 110, 465, 587, 993, 995, 1433, 1434, 1521, 3306, 3389, 6379]
   whitelist:
     - "203.0.113.10"

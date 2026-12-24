@@ -466,10 +466,14 @@ Port 22
 PermitRootLogin prohibit-password
 PasswordAuthentication no
 PubkeyAuthentication yes
+AuthenticationMethods publickey
 KbdInteractiveAuthentication no
 ChallengeResponseAuthentication no
 X11Forwarding no
 MaxAuthTries 3
+LoginGraceTime 30
+MaxStartups 10:30:60
+LogLevel VERBOSE
 ClientAliveInterval 60
 ClientAliveCountMax 3
 EOF
@@ -480,10 +484,14 @@ Port ${SSH_PORT}
 PermitRootLogin prohibit-password
 PasswordAuthentication no
 PubkeyAuthentication yes
+AuthenticationMethods publickey
 KbdInteractiveAuthentication no
 ChallengeResponseAuthentication no
 X11Forwarding no
 MaxAuthTries 3
+LoginGraceTime 30
+MaxStartups 10:30:60
+LogLevel VERBOSE
 ClientAliveInterval 60
 ClientAliveCountMax 3
 EOF
@@ -499,6 +507,9 @@ KbdInteractiveAuthentication no
 ChallengeResponseAuthentication no
 X11Forwarding no
 MaxAuthTries 3
+LoginGraceTime 30
+MaxStartups 10:30:60
+LogLevel VERBOSE
 ClientAliveInterval 60
 ClientAliveCountMax 3
 EOF
@@ -542,10 +553,14 @@ Port 22
 PermitRootLogin prohibit-password
 PasswordAuthentication no
 PubkeyAuthentication yes
+AuthenticationMethods publickey
 KbdInteractiveAuthentication no
 ChallengeResponseAuthentication no
 X11Forwarding no
 MaxAuthTries 3
+LoginGraceTime 30
+MaxStartups 10:30:60
+LogLevel VERBOSE
 ClientAliveInterval 60
 ClientAliveCountMax 3
 EOF
@@ -556,10 +571,14 @@ Port ${SSH_PORT}
 PermitRootLogin prohibit-password
 PasswordAuthentication no
 PubkeyAuthentication yes
+AuthenticationMethods publickey
 KbdInteractiveAuthentication no
 ChallengeResponseAuthentication no
 X11Forwarding no
 MaxAuthTries 3
+LoginGraceTime 30
+MaxStartups 10:30:60
+LogLevel VERBOSE
 ClientAliveInterval 60
 ClientAliveCountMax 3
 EOF
@@ -575,6 +594,9 @@ KbdInteractiveAuthentication no
 ChallengeResponseAuthentication no
 X11Forwarding no
 MaxAuthTries 3
+LoginGraceTime 30
+MaxStartups 10:30:60
+LogLevel VERBOSE
 ClientAliveInterval 60
 ClientAliveCountMax 3
 EOF
