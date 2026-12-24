@@ -649,8 +649,7 @@ func (s *Server) handleWhitelistMutation(r *http.Request, body deploy.ConnWhitel
 			return nil
 		}
 		_, _ = firewall.SyncWhitelistElementLive(norm, isV6, add)
-		_ = firewall.SyncDiskRuleset(r.Context(), updated, s.getClientIPAndSeedGeo(r))
-		_, _ = firewall.SyncFail2banIfNeeded(r.Context(), updated)
+		s.syncLocalFirewallAndF2BWithPeers(r.Context(), updated, s.getClientIPAndSeedGeo(r))
 		return nil
 	}
 

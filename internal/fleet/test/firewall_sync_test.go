@@ -40,9 +40,9 @@ func TestFleetFirewallSync_CanaryPassAndCircuitBreakerAbort(t *testing.T) {
 			mu.Unlock()
 			switch {
 			case strings.Contains(script, "fw status --json"):
-				return `{"supported":true,"enabled":true,"kernelActive":true,"ruleFileExists":true,"unitFailed":false,"templateVersion":2,"expectedTemplateVersion":2,"templateDrifted":false,"sshRateLimitActive":true}`, 15, nil
+				return `{"supported":true,"enabled":true,"kernelActive":true,"ruleFileExists":true,"unitFailed":false,"templateVersion":3,"expectedTemplateVersion":3,"templateDrifted":false,"sshRateLimitActive":true,"sshDailyLimitActive":true}`, 15, nil
 			case strings.Contains(script, "SINGCTL_FW_STATUS"):
-				return "SINGCTL_VER=v1.15.0\nSINGCTL_LOAD=0.1 0.1 0.1\nSINGCTL_MEM=20.0\nSINGCTL_CC=bbr\nSINGCTL_FW_STATUS=healthy\nSINGCTL_FW_VER=2\nSINGCTL_FW_DRIFT=false\n", 12, nil
+				return "SINGCTL_VER=v1.15.0\nSINGCTL_LOAD=0.1 0.1 0.1\nSINGCTL_MEM=20.0\nSINGCTL_CC=bbr\nSINGCTL_FW_STATUS=healthy\nSINGCTL_FW_VER=3\nSINGCTL_FW_DRIFT=false\n", 12, nil
 			default:
 				return "ok", 10, nil
 			}
@@ -65,7 +65,7 @@ func TestFleetFirewallSync_CanaryPassAndCircuitBreakerAbort(t *testing.T) {
 		t.Fatalf("SyncNode failed: %+v", syncRes)
 	}
 	gotNode, ok, _ := s.Get("us1")
-	if !ok || gotNode.FirewallStatus != "healthy" || gotNode.FirewallTemplateVersion != 2 || gotNode.FirewallDrifted {
+	if !ok || gotNode.FirewallStatus != "healthy" || gotNode.FirewallTemplateVersion != 3 || gotNode.FirewallDrifted {
 		t.Fatalf("Node firewall fields mismatch: %+v", gotNode)
 	}
 

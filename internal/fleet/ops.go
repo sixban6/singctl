@@ -410,8 +410,15 @@ func (m *Manager) resetNodeObj(ctx context.Context, node Node) NodeActionResult 
 			return fmt.Sprintf("凭证已轮换并自动回传 %d 个新节点至主订阅", r.SyncedNodes)
 		})
 }
+func buildRemoteUpdateScript(peerIPs []string) string {
+	pf := formatPeerIPFlags(peerIPs)
+	return fmt.Sprintf("set -e\nsingctl update self >/dev/null 2>&1\n%s >/dev/null 2>&1\n%s >/dev/null 2>&1\nsystemctl list-unit-files singctl-sub.service >/dev/null 2>&1 && systemctl restart singctl-sub >/dev/null 2>&1 || true\nsingctl sr ui restart >/dev/null 2>&1 || true\n",
+		appendPeerFlags("singctl fw reconcile --if-managed --persist-caller-ip", pf),
+		appendPeerFlags("singctl fw sync-f2b", pf),
+	)
+}
 func (m *Manager) updateNodeObj(ctx context.Context, node Node) NodeActionResult {
-	const script = "set -e\nsingctl update self >/dev/null 2>&1\nsingctl fw reconcile --if-managed --persist-caller-ip >/dev/null 2>&1\nsingctl fw sync-f2b >/dev/null 2>&1\nsystemctl list-unit-files singctl-sub.service >/dev/null 2>&1 && systemctl restart singctl-sub >/dev/null 2>&1 || true\nsingctl sr ui restart >/dev/null 2>&1 || true\n"
+	script := buildRemoteUpdateScript(m.PeerIPs(node.ID))
 	return m.runCommandAndSync(ctx, node, 90*time.Second, script, "远端升级失败: ",
 		func(r NodeActionResult) string {
 			return fmt.Sprintf("已升级至 %s 并同步状态", cmp.Or(r.SingctlVersion, "最新版"))

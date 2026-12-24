@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,8 +19,73 @@ type FleetFirewallSyncReport struct {
 	Results            []NodeActionResult `json:"results"`
 }
 
-const remoteFirewallSyncScript = `set -e
-MASTER_IP=$(printf '%s' "${SSH_CLIENT:-}" | awk '{print $1}')
+func validatePeerIP(raw string) (string, bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil || addr.Zone() != "" {
+		return "", false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() || addr.IsLinkLocalUnicast() {
+		return "", false
+	}
+	return addr.String(), true
+}
+
+// PeerIPs 收集所有启用舰队节点的严格校验公网/单播 IP（可排除指定 nodeID），去重排序后返回。
+func (m *Manager) PeerIPs(excludeID string) []string {
+	if m == nil || m.Store == nil {
+		return nil
+	}
+	nodes, err := m.Store.List()
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(nodes))
+	out := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if !n.Enabled || (excludeID != "" && n.ID == excludeID) {
+			continue
+		}
+		norm, ok := validatePeerIP(n.Host)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[norm]; !dup {
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func formatPeerIPFlags(peerIPs []string) string {
+	var parts []string
+	seen := make(map[string]struct{}, len(peerIPs))
+	for _, raw := range peerIPs {
+		norm, ok := validatePeerIP(raw)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[norm]; !dup {
+			seen[norm] = struct{}{}
+			parts = append(parts, "--peer-ip "+norm)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func appendPeerFlags(cmd, peerFlags string) string {
+	if peerFlags == "" {
+		return cmd
+	}
+	return cmd + " " + peerFlags
+}
+
+func buildRemoteFirewallSyncScript(peerIPs []string) string {
+	pf := formatPeerIPFlags(peerIPs)
+	return fmt.Sprintf(`set -e
+MASTER_IP=$(printf '%%s' "${SSH_CLIENT:-}" | awk '{print $1}')
 BAK_DIR=$(mktemp -d /tmp/singctl-fw-bak.XXXXXX)
 chmod 700 "$BAK_DIR"
 [ -f /etc/singctl/sec_block.nft ] && cp -a /etc/singctl/sec_block.nft "$BAK_DIR/sec_block.nft" || true
@@ -27,17 +94,22 @@ OK_MARK="/tmp/singctl-fw-ok.$$"
 rm -f "$OK_MARK"
 nohup sh -c "sleep 30; if [ ! -f '$OK_MARK' ]; then if [ -f '$BAK_DIR/sec_block.nft' ]; then cp -a '$BAK_DIR/sec_block.nft' /etc/singctl/sec_block.nft && nft -f /etc/singctl/sec_block.nft 2>/dev/null || true; elif [ -f '$BAK_DIR/legacy.nft' ]; then cp -a '$BAK_DIR/legacy.nft' /etc/sing-box/sec_block.nft && nft -f /etc/sing-box/sec_block.nft 2>/dev/null || true; else nft delete table inet security 2>/dev/null || true; fi; fi; rm -rf '$BAK_DIR' '$OK_MARK'" </dev/null >/dev/null 2>&1 &
 if [ -n "$MASTER_IP" ]; then
-  singctl fw reconcile --persist-caller-ip --whitelist-add "$MASTER_IP" >/dev/null 2>&1
+  %s >/dev/null 2>&1
 else
-  singctl fw reconcile --persist-caller-ip >/dev/null 2>&1
+  %s >/dev/null 2>&1
 fi
-singctl fw sync-f2b >/dev/null 2>&1 || true
-printf 'SINGCTL_FW_OK_MARK=%s\nSINGCTL_FW_BAK=%s\n' "$OK_MARK" "$BAK_DIR"
-`
+%s >/dev/null 2>&1 || true
+printf 'SINGCTL_FW_OK_MARK=%%s\nSINGCTL_FW_BAK=%%s\n' "$OK_MARK" "$BAK_DIR"
+`,
+		appendPeerFlags(`singctl fw reconcile --persist-caller-ip --whitelist-add "$MASTER_IP"`, pf),
+		appendPeerFlags(`singctl fw reconcile --persist-caller-ip`, pf),
+		appendPeerFlags(`singctl fw sync-f2b`, pf),
+	)
+}
 
 func (m *Manager) syncFirewallNode(ctx context.Context, node Node) NodeActionResult {
 	applyCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	out, rtt, err := m.runner()(applyCtx, node, remoteFirewallSyncScript)
+	out, rtt, err := m.runner()(applyCtx, node, buildRemoteFirewallSyncScript(m.PeerIPs(node.ID)))
 	cancel()
 	if err != nil {
 		return NodeActionResult{ID: node.ID, Name: node.Name, LatencyMs: rtt, Message: "防火墙同步脚本执行失败: " + err.Error()}

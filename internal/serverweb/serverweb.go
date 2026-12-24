@@ -144,6 +144,7 @@ func New(opts Options) *Server {
 	if opts.ConfigPath != "" {
 		fleetMgr.ConfigPath = opts.ConfigPath
 	}
+	fleetMgr.Pool = fleet.NewSSHPool()
 
 	limiter := NewIPLimiter(3, 10*time.Minute, 15*time.Minute, banFile)
 	geo := NewIPGeoResolver(resolveStateFilePath("", opts.ConfigPath, ".serverweb_geo_cache.json"))
@@ -177,6 +178,7 @@ func New(opts Options) *Server {
 	s.warp = newWarpRuntime(s)
 	s.connCluster = fleet.NewConnClusterCoordinator(fleetMgr)
 	s.connCaches = newConnCaches(s)
+	s.wireSlowScanEngine(initialCfg)
 	if initialCfg != nil {
 		s.updateConfigCache(initialCfg)
 	}
@@ -257,7 +259,9 @@ func wireSniffRemoteProvider(tracker *SniffTracker, fleetMgr *fleet.Manager) {
 				return "", 0, fmt.Errorf("fleet node %q not found", target.ID)
 			}
 			runner := fleetMgr.Runner
-			if runner == nil {
+			if runner == nil && fleetMgr.Pool != nil {
+				runner = fleetMgr.Pool.Run
+			} else if runner == nil {
 				runner = fleet.DefaultSSHRunner
 			}
 			return runner(ctx, node, script)
@@ -460,6 +464,7 @@ func (s *Server) ListenAndServe() error { return s.ServeContext(context.Backgrou
 
 func (s *Server) buildLifecycle(patrolCtx context.Context, cancelPatrol context.CancelFunc) *lifecycle.Group {
 	g := lifecycle.NewGroup()
+	var slowScanDone <-chan struct{}
 	g.Add(
 		lifecycle.FuncService{
 			ServiceName: "persistence",
@@ -480,6 +485,12 @@ func (s *Server) buildLifecycle(patrolCtx context.Context, cancelPatrol context.
 			},
 		},
 		lifecycle.FuncService{
+			ServiceName: "ssh-pool",
+			OnClose: func() error {
+				return s.fleet.Close()
+			},
+		},
+		lifecycle.FuncService{
 			ServiceName: "fleet-patrol",
 			OnStart: func(context.Context) error {
 				s.fleet.StartBackgroundPatrol(patrolCtx, fleet.DefaultPatrolInterval)
@@ -488,6 +499,25 @@ func (s *Server) buildLifecycle(patrolCtx context.Context, cancelPatrol context.
 			OnClose: func() error {
 				if cancelPatrol != nil {
 					cancelPatrol()
+				}
+				return nil
+			},
+		},
+		lifecycle.FuncService{
+			ServiceName: "ssh-slowscan-patrol",
+			OnStart: func(context.Context) error {
+				slowScanDone = s.startSlowScanPatrol(patrolCtx, slowScanPatrolInterval)
+				return nil
+			},
+			OnClose: func() error {
+				if cancelPatrol != nil {
+					cancelPatrol()
+				}
+				if slowScanDone != nil {
+					select {
+					case <-slowScanDone:
+					case <-time.After(2 * time.Second):
+					}
 				}
 				return nil
 			},
