@@ -22,7 +22,7 @@ const (
 	sniffEntryTTL        = 24 * time.Hour
 	trustedClientTTL     = 2 * time.Hour
 	systemHarvestMinDT   = 15 * time.Second
-	fleetHarvestMinDT    = 30 * time.Second
+	fleetHarvestMinDT    = 5 * time.Minute
 	sniffSaveMinDT       = 60 * time.Second
 	TimeLayout           = "2006-01-02 15:04:05"
 	BanSourceManualSniff = "manual_sniff"
@@ -45,20 +45,24 @@ type NodeSummary struct {
 	Error         string `json:"error,omitempty"`
 }
 type IPStat struct {
-	IP          string    `json:"ip"`
-	Subnet      string    `json:"subnet"`
-	Hits        int       `json:"hits"`
-	Vector      string    `json:"vector"`
-	Status      string    `json:"status"`
-	Country     string    `json:"country,omitempty"`
-	CountryCode string    `json:"countryCode,omitempty"`
-	Flag        string    `json:"flag,omitempty"`
-	Geo         string    `json:"geo,omitempty"`
-	ISP         string    `json:"isp,omitempty"`
-	ScannerTag  string    `json:"scannerTag,omitempty"`
-	FirstSeen   string    `json:"firstSeen"`
-	LastSeen    string    `json:"lastSeen"`
-	Nodes       []NodeRef `json:"nodes,omitempty"`
+	IP                   string    `json:"ip"`
+	Subnet               string    `json:"subnet"`
+	Hits                 int       `json:"hits"`
+	Vector               string    `json:"vector"`
+	Status               string    `json:"status"`
+	Country              string    `json:"country,omitempty"`
+	CountryCode          string    `json:"countryCode,omitempty"`
+	Flag                 string    `json:"flag,omitempty"`
+	Geo                  string    `json:"geo,omitempty"`
+	ISP                  string    `json:"isp,omitempty"`
+	ScannerTag           string    `json:"scannerTag,omitempty"`
+	ThreatType           string    `json:"threatType,omitempty"`
+	ThreatTypes          []string  `json:"threatTypes,omitempty"`
+	DistinctInvalidUsers int       `json:"distinctInvalidUsers,omitempty"`
+	SSHEvents24h         int       `json:"sshEvents24h,omitempty"`
+	FirstSeen            string    `json:"firstSeen"`
+	LastSeen             string    `json:"lastSeen"`
+	Nodes                []NodeRef `json:"nodes,omitempty"`
 }
 type SubnetStat struct {
 	CIDR        string    `json:"cidr"`
@@ -86,16 +90,19 @@ type CountryStat struct {
 	RatioPercent  float64 `json:"ratioPercent"`
 }
 type Summary struct {
-	UpdatedAt      string        `json:"updatedAt"`
-	SelectedNode   string        `json:"selectedNode"`
-	Nodes          []NodeSummary `json:"nodes,omitempty"`
-	TotalSniffIPs  int           `json:"totalSniffIPs"`
-	TotalSubnets   int           `json:"totalSubnets"`
-	TotalCountries int           `json:"totalCountries"`
-	TotalBannedIPs int           `json:"totalBannedIPs"`
-	TopIPs         []IPStat      `json:"topIPs"`
-	TopSubnets     []SubnetStat  `json:"topSubnets"`
-	TopCountries   []CountryStat `json:"topCountries"`
+	UpdatedAt      string         `json:"updatedAt"`
+	SelectedNode   string         `json:"selectedNode"`
+	Nodes          []NodeSummary  `json:"nodes,omitempty"`
+	TotalSniffIPs  int            `json:"totalSniffIPs"`
+	TotalSubnets   int            `json:"totalSubnets"`
+	TotalCountries int            `json:"totalCountries"`
+	TotalBannedIPs int            `json:"totalBannedIPs"`
+	SlowScanMode   string         `json:"slowScanMode,omitempty"`
+	DailySSHCap    int            `json:"dailySshCap,omitempty"`
+	Threats        []ThreatSignal `json:"threats,omitempty"`
+	TopIPs         []IPStat       `json:"topIPs"`
+	TopSubnets     []SubnetStat   `json:"topSubnets"`
+	TopCountries   []CountryStat  `json:"topCountries"`
 }
 type RemoteTarget struct {
 	ID, Name, Host  string
@@ -147,10 +154,10 @@ type nodeHarvestMeta struct {
 	lastError   string
 }
 type snapshotCacheEntry struct {
-	dataRev, geoRev, limiterRev, remoteRev uint64
-	nodeCount                              int
-	builtAt                                time.Time
-	summary                                Summary
+	dataRev, geoRev, limiterRev, remoteRev, slowScanRev uint64
+	nodeCount                                           int
+	builtAt                                             time.Time
+	summary                                             Summary
 }
 type Tracker struct {
 	mu                               sync.RWMutex
@@ -167,6 +174,7 @@ type Tracker struct {
 	geo                              *ipgeo.Resolver
 	limiter                          BanLimiter
 	remote                           *RemoteProvider
+	slowScan                         *SlowScanEngine
 	remoteBgRunning, systemBgRunning atomic.Bool
 	writer                           *fsx.AsyncSnapshotWriter
 	snapshotRebuilds                 atomic.Int64
@@ -184,9 +192,31 @@ func NewTracker(geo *ipgeo.Resolver, limiter BanLimiter, filePath ...string) *Tr
 		filePath: fp, geo: geo, limiter: limiter, EnableSystemProbe: true, writer: fsx.NewAsyncSnapshotWriter(fp, fsx.WriteAtomic0600),
 	}
 	t.loadLocked()
+	var slowPath string
+	if fp != "" {
+		slowPath = fp + ".slowscan"
+	}
+	t.slowScan = NewSlowScanEngine(SlowScanOptions{
+		FilePath:     slowPath,
+		Mode:         ModeObserve,
+		DailySSHCap:  DefaultDailySSHCap,
+		ProtectedIPs: t.listProtectedIPsForSlowScan,
+		HarvestFunc:  t.harvestRemoteForSlowScan,
+	})
 	return t
 }
 func (t *Tracker) SetRemoteProvider(p *RemoteProvider) { t.mu.Lock(); t.remote = p; t.mu.Unlock() }
+func (t *Tracker) SlowScanEngine() *SlowScanEngine {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.slowScan
+}
+func (t *Tracker) SetSlowScanEngine(e *SlowScanEngine) {
+	t.mu.Lock()
+	t.slowScan = e
+	t.bumpDataRevLocked()
+	t.mu.Unlock()
+}
 func (t *Tracker) SnapshotRebuilds() int64 {
 	if t == nil {
 		return 0
@@ -440,7 +470,13 @@ func (t *Tracker) persistSnapshot(raw []byte, seq uint64, fastWait time.Duration
 	}
 }
 func (t *Tracker) Flush() {
-	if t == nil || t.filePath == "" || t.writer == nil {
+	if t == nil {
+		return
+	}
+	if eng := t.SlowScanEngine(); eng != nil {
+		eng.Flush()
+	}
+	if t.filePath == "" || t.writer == nil {
 		return
 	}
 	t.mu.Lock()
@@ -475,7 +511,7 @@ func (t *Tracker) SnapshotForNode(ctx context.Context, nodeScope string, forceRe
 	}
 	return t.buildSnapshot(ctx, nodeScope, true, false)
 }
-func (t *Tracker) currentDepsRevisions() (geoRev, limiterRev, remoteRev uint64) {
+func (t *Tracker) currentDepsRevisions() (geoRev, limiterRev, remoteRev, slowScanRev uint64) {
 	if t.geo != nil {
 		geoRev = t.geo.Revision()
 	}
@@ -483,34 +519,37 @@ func (t *Tracker) currentDepsRevisions() (geoRev, limiterRev, remoteRev uint64) 
 		limiterRev = t.limiter.Revision()
 	}
 	t.mu.RLock()
-	rp := t.remote
+	rp, ss := t.remote, t.slowScan
 	t.mu.RUnlock()
 	if rp != nil && rp.Revision != nil {
 		remoteRev = rp.Revision()
+	}
+	if ss != nil {
+		slowScanRev = ss.Revision()
 	}
 	return
 }
 func cloneSummary(src Summary) Summary {
 	cp := src
-	cp.Nodes, cp.TopIPs, cp.TopSubnets, cp.TopCountries = slices.Clone(src.Nodes), slices.Clone(src.TopIPs), slices.Clone(src.TopSubnets), slices.Clone(src.TopCountries)
+	cp.Nodes, cp.TopIPs, cp.TopSubnets, cp.TopCountries, cp.Threats = slices.Clone(src.Nodes), slices.Clone(src.TopIPs), slices.Clone(src.TopSubnets), slices.Clone(src.TopCountries), slices.Clone(src.Threats)
 	return cp
 }
 func (t *Tracker) buildSnapshot(ctx context.Context, nodeScope string, forceRefresh, nonBlocking bool) Summary {
 	ctx, nodeScope = cmp.Or(ctx, context.Background()), cmp.Or(strings.TrimSpace(nodeScope), "all")
 	remoteNodes, enableProbe := t.loadClusterRemoteTargets()
 	if nonBlocking && !forceRefresh {
-		geoRev, limiterRev, remoteRev := t.currentDepsRevisions()
+		geoRev, limiterRev, remoteRev, slowScanRev := t.currentDepsRevisions()
 		t.mu.RLock()
 		entry, hit := t.snapCache[nodeScope]
 		curDataRev := t.dataRev
 		t.mu.RUnlock()
 		if hit && entry.dataRev == curDataRev && entry.geoRev == geoRev && entry.limiterRev == limiterRev &&
-			entry.remoteRev == remoteRev && entry.nodeCount == len(remoteNodes) && time.Since(entry.builtAt) < 5*time.Second {
+			entry.remoteRev == remoteRev && entry.slowScanRev == slowScanRev && entry.nodeCount == len(remoteNodes) && time.Since(entry.builtAt) < 5*time.Second {
 			return cloneSummary(entry.summary)
 		}
 	}
 	t.snapshotRebuilds.Add(1)
-	startGeoRev, startLimiterRev, startRemoteRev := t.currentDepsRevisions()
+	startGeoRev, startLimiterRev, startRemoteRev, startSlowScanRev := t.currentDepsRevisions()
 	if t.limiter != nil {
 		if attempts := t.limiter.ListAllAttempts(); len(attempts) > 0 {
 			t.mu.Lock()
@@ -555,11 +594,14 @@ func (t *Tracker) buildSnapshot(ctx context.Context, nodeScope string, forceRefr
 		TotalSniffIPs: len(enriched), TotalSubnets: len(subnets), TotalCountries: len(countries),
 		TotalBannedIPs: totalBanned, TopIPs: topIPs, TopSubnets: subnets, TopCountries: countries,
 	}
+	if eng := t.SlowScanEngine(); eng != nil {
+		eng.ApplyToSummary(&summary)
+	}
 	t.mu.Lock()
 	if t.snapCache == nil || len(t.snapCache) >= 32 {
 		t.snapCache = make(map[string]snapshotCacheEntry)
 	}
-	t.snapCache[nodeScope] = snapshotCacheEntry{builtDataRev, startGeoRev, startLimiterRev, startRemoteRev, len(remoteNodes), time.Now(), cloneSummary(summary)}
+	t.snapCache[nodeScope] = snapshotCacheEntry{builtDataRev, startGeoRev, startLimiterRev, startRemoteRev, startSlowScanRev, len(remoteNodes), time.Now(), cloneSummary(summary)}
 	t.mu.Unlock()
 	return summary
 }

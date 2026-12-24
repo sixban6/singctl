@@ -13,6 +13,28 @@ const NodeChips: React.FC<{ nodes?: NodeRef[] }> = ({ nodes }) => (
   </div>
 );
 
+const THREAT_BADGE_MAP: Record<string, { label: string; cls: string }> = {
+  slow_scan: { label: '慢速扫描 slow_scan', cls: 'bg-orange-500/20 text-orange-300 border-orange-500/30' },
+  cross_node_slow_scan: { label: '跨节点慢扫 cross_node_slow_scan', cls: 'bg-rose-500/25 text-rose-200 border-rose-500/40' },
+  daily_ssh_cap: { label: '单日上限 daily_ssh_cap', cls: 'bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-500/35' },
+};
+
+const ThreatBadges: React.FC<{ primary?: string; types?: string[]; distinctInvalidUsers?: number }> = ({ primary, types, distinctInvalidUsers }) => {
+  const uniq = Array.from(new Set([...(types || []), ...(primary ? [primary] : [])])).filter(Boolean);
+  if (!uniq.length && !distinctInvalidUsers) return null;
+  return (
+    <>
+      {uniq.map((t) => {
+        const meta = THREAT_BADGE_MAP[t] || { label: t, cls: 'bg-rose-500/15 text-rose-300 border-rose-500/30' };
+        return <span key={t} className={`px-2 py-0.5 rounded border text-[10px] font-semibold whitespace-nowrap ${meta.cls}`}>{meta.label}</span>;
+      })}
+      {Boolean(distinctInvalidUsers && distinctInvalidUsers > 0) && (
+        <span className="px-1.5 py-0.5 rounded bg-slate-800/90 text-amber-200 border border-amber-500/30 text-[10px] font-mono whitespace-nowrap">不同账号 {distinctInvalidUsers} 个</span>
+      )}
+    </>
+  );
+};
+
 const Pager: React.FC<{ total: number; unit: string; page: number; totalPages: number; pageSize: number; onPage: (p: number) => void }> = ({ total, unit, page, totalPages, pageSize, onPage }) => (
   <div className="mt-3 pt-3 border-t border-slate-800/80 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-400">
     <div>共筛选出 <span className="text-white font-mono font-semibold">{total}</span> {unit}{pageSize > 0 && `（当前第 ${page} / ${totalPages} 页）`}</div>
@@ -56,7 +78,8 @@ export const SniffingDefenseCard: React.FC<{
     if (sniffStatusFilter !== 'all' && item.status !== sniffStatusFilter) return false;
     if (!q) return true;
     const nodeNames = (item.nodes || []).map((n) => `${n.name} ${n.id} ${n.host || ''}`).join(' ');
-    return `${item.ip} ${item.subnet} ${item.vector} ${item.scannerTag || ''} ${item.country || ''} ${item.geo || ''} ${item.isp || ''} ${nodeNames}`.toLowerCase().includes(q);
+    const threatText = `${item.threatType || ''} ${(item.threatTypes || []).join(' ')}`;
+    return `${item.ip} ${item.subnet} ${item.vector} ${item.scannerTag || ''} ${threatText} ${item.country || ''} ${item.geo || ''} ${item.isp || ''} ${nodeNames}`.toLowerCase().includes(q);
   }), sniffSortBy, (a, b) => b.hits - a.hits), [sniffSummary?.topIPs, q, sniffStatusFilter, sniffSortBy]);
 
   const filteredSniffSubnets = useMemo(() => sortByTimeAndCount((sniffSummary?.topSubnets || []).filter((sub) => {
@@ -77,7 +100,7 @@ export const SniffingDefenseCard: React.FC<{
     { key: 'ip', header: '活跃嗅探源 IP', render: (i) => <div className="flex items-center gap-2 flex-wrap text-white font-semibold"><span>{i.ip}</span>{(i.flag || i.geo || i.isp) && <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800/90 border border-slate-700/60 text-[10px] text-slate-300 font-sans font-normal">{i.flag && <span>{i.flag}</span>}{i.geo && <span>{i.geo}</span>}{i.isp && <span className="text-slate-400">· {i.isp}</span>}</span>}</div> },
     { key: 'nodes', header: '受探主机', render: (i) => <NodeChips nodes={i.nodes} /> },
     { key: 'subnet', header: '所属 /24 网段', className: 'text-amber-300 whitespace-nowrap', render: (i) => i.subnet },
-    { key: 'vector', header: '探测特征与指纹', render: (i) => <div className="flex items-center gap-1.5 flex-wrap font-sans">{i.scannerTag && <span className="px-2 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/30 text-[10px] font-semibold">{i.scannerTag}</span>}<span className="text-slate-300">{i.vector}</span></div> },
+    { key: 'vector', header: '探测特征与指纹', render: (i) => <div className="flex items-center gap-1.5 flex-wrap font-sans">{i.scannerTag && <span className="px-2 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/30 text-[10px] font-semibold">{i.scannerTag}</span>}<ThreatBadges primary={i.threatType} types={i.threatTypes} distinctInvalidUsers={i.distinctInvalidUsers} /><span className="text-slate-300">{i.vector}</span></div> },
     { key: 'hits', header: '命中数', className: 'text-slate-200 whitespace-nowrap', render: (i) => `${i.hits} 次` },
     { key: 'firstSeen', header: '开始时间 (首次)', className: 'text-slate-400 whitespace-nowrap', render: (i) => i.firstSeen || i.lastSeen || '--' },
     { key: 'lastSeen', header: '最近时间 (最后)', className: 'text-emerald-300 whitespace-nowrap', render: (i) => i.lastSeen || '--' },
@@ -108,7 +131,7 @@ export const SniffingDefenseCard: React.FC<{
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-4 border-b border-slate-800">
         <div>
           <div className="flex items-center gap-2 text-amber-400 text-xs font-semibold uppercase tracking-wider mb-1"><ShieldAlert className="w-3.5 h-3.5" /><span>集群主动探测与嗅探态势感知</span></div>
-          <h3 className="text-lg sm:text-xl font-bold text-white tracking-tight flex flex-wrap items-center gap-2"><span>集群活跃嗅探追踪与网段防御</span><span className="px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 text-xs font-semibold font-mono">{sniffSummary?.totalSniffIPs || 0} 嗅探 IP · {sniffSummary?.totalSubnets || 0} 个 /24 段 · {sniffSummary?.totalCountries || 0} 个国家</span></h3>
+          <h3 className="text-lg sm:text-xl font-bold text-white tracking-tight flex flex-wrap items-center gap-2"><span>集群活跃嗅探追踪与网段防御</span><span className="px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 text-xs font-semibold font-mono">{sniffSummary?.totalSniffIPs || 0} 嗅探 IP · {sniffSummary?.totalSubnets || 0} 个 /24 段 · {sniffSummary?.totalCountries || 0} 个国家</span>{sniffSummary?.dailySshCap ? <span className="px-2 py-0.5 rounded-full bg-slate-800/90 text-slate-300 border border-slate-700 text-[11px] font-mono font-normal">SSH 慢扫: {sniffSummary.slowScanMode === 'auto_ban' ? '自动封禁' : '仅告警'} · 上限 {sniffSummary.dailySshCap}/天</span> : null}</h3>
           <p className="text-xs text-slate-400 mt-0.5">支持按全集群或单台主机分视角查看全部嗅探源、首次开始时间与最近活跃时间；自动剔除合法代理客户端，支持一键拉黑单点 IP 或整个 <code className="text-amber-300 font-mono">/24</code> 扫描段。</p>
         </div>
         <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
@@ -120,6 +143,27 @@ export const SniffingDefenseCard: React.FC<{
           <button type="button" onClick={onRefreshSniffers} disabled={loadingSniff} className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 disabled:opacity-50"><RefreshCw className={`w-3.5 h-3.5 ${loadingSniff ? 'animate-spin' : ''}`} /><span>刷新态势</span></button>
         </div>
       </div>
+
+      {sniffSummary?.threats && sniffSummary.threats.length > 0 && (
+        <div className="mt-4 p-3 rounded-xl bg-rose-950/25 border border-rose-500/30 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-xs font-semibold text-rose-200">
+            <span className="flex items-center gap-1.5"><ShieldAlert className="w-3.5 h-3.5 text-rose-400" />SSH 慢速扫描与单日上限告警（{sniffSummary.threats.length} 个源 IP）</span>
+            <span className="text-[11px] font-mono text-rose-300/80">{sniffSummary.slowScanMode === 'auto_ban' ? '自动封禁模式' : 'observe 仅告警模式'}</span>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            {sniffSummary.threats.slice(0, 8).map((th) => (
+              <div key={th.ip} className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/70 border border-slate-800/80 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-mono font-semibold text-white">{th.ip}</span>
+                  <ThreatBadges primary={th.threatType} types={th.threatTypes} distinctInvalidUsers={th.distinctInvalidUsers} />
+                  <span className="text-[11px] text-slate-400 font-mono">{th.events24h} 次/24h · {th.nodeCount} 节点</span>
+                </div>
+                <button type="button" onClick={() => onBlockSniffer(th.ip)} disabled={blockingTarget === th.ip} className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/30 text-rose-200 text-[11px] font-medium disabled:opacity-50">{blockingTarget === th.ip ? '封禁中...' : `拉黑 (${th.recommendedBanTtl || '7d'})`}</button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="mt-4 flex flex-wrap items-center gap-2 bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/80">
         <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-400 px-2 shrink-0"><Server className="w-3.5 h-3.5 text-emerald-400" /><span>查看主机视角:</span></div>

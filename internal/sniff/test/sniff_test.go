@@ -269,5 +269,141 @@ func FuzzSniffParsers(f *testing.F) {
 		_ = sniff.ParseFail2banBannedIPs(raw)
 		_ = sniff.ParseSSExternalProbes(raw)
 		_ = sniff.ParseLogLineTimestamp(raw, refNow)
+		_ = sniff.ParseSSHAuthEvents(raw, refNow)
 	})
+}
+
+func TestHarvestScriptAndSSHAuthDailyLimitParsers(t *testing.T) {
+	t.Parallel()
+
+	rawScript, err := os.ReadFile(filepath.Join("..", "scripts", "harvest.sh"))
+	testkit.AssertNoErr(t, err)
+	script := string(rawScript)
+	for _, want := range []string{
+		"===SINGCTL_SSH_AUTH===",
+		`journalctl -u ssh -u sshd --since "-1 hour" -n 500 -o short-iso --no-pager`,
+		"/var/log/auth.log",
+		"/var/log/secure",
+		"blocklist_ip6",
+		"journalctl -u fail2ban",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("harvest.sh missing %q", want)
+		}
+	}
+
+	refNow := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	authLog := strings.Join([]string{
+		"2026-12-24T11:10:00+00:00 node1 sshd[101]: Invalid user oracle from 198.51.100.12 port 54321",
+		"2026-12-24T11:11:00+00:00 node1 sshd[102]: Failed password for invalid user deploy from 198.51.100.12 port 54322 ssh2",
+		"2026-12-24T11:12:00+00:00 node1 sshd[103]: Connection closed by invalid user git 198.51.100.12 port 54323 [preauth]",
+		"2026-12-24T11:13:00+00:00 node1 sshd[104]: Connection closed by authenticating user root 203.0.113.45 port 40001 [preauth]",
+		"2026-12-24T11:14:00+00:00 node1 sshd[105]: Did not receive identification string from 2001:db8::99 port 40002",
+		"2026-12-24T11:15:00+00:00 node1 sshd[106]: kex_exchange_identification: banner line contains invalid characters connection from ::ffff:192.0.2.80 port 40003",
+		"2026-12-24T11:16:00+00:00 node1 sshd[107]: Unable to negotiate with 192.0.2.81 port 40004: no matching key exchange",
+		"2026-12-24T11:17:00+00:00 node1 sshd[108]: Invalid user test from 100.64.0.10 port 40005",
+		"2026-12-24T11:18:00+00:00 node1 sshd[109]: Accepted publickey for root from 198.51.100.200 port 40006 ssh2",
+	}, "\n")
+	evs := sniff.ParseSSHAuthEvents(authLog, refNow)
+	if len(evs) != 7 {
+		t.Fatalf("ParseSSHAuthEvents len=%d want 7: %+v", len(evs), evs)
+	}
+	if evs[0].IP != "198.51.100.12" || evs[0].Username != "oracle" || evs[0].EventType != "invalid_user" {
+		t.Fatalf("evs[0]=%+v", evs[0])
+	}
+	if evs[1].Username != "deploy" || evs[1].EventType != "invalid_user" {
+		t.Fatalf("evs[1]=%+v", evs[1])
+	}
+	if evs[2].Username != "git" || evs[2].EventType != "invalid_user" {
+		t.Fatalf("evs[2]=%+v", evs[2])
+	}
+	if evs[3].IP != "203.0.113.45" || evs[3].Username != "root" || evs[3].EventType != "preauth_disconnect" {
+		t.Fatalf("evs[3]=%+v", evs[3])
+	}
+	if evs[4].IP != "2001:db8::99" || evs[4].EventType != "kex_probe" {
+		t.Fatalf("evs[4]=%+v", evs[4])
+	}
+	if evs[5].IP != "192.0.2.80" || evs[5].EventType != "kex_probe" {
+		t.Fatalf("evs[5]=%+v", evs[5])
+	}
+
+	// Multi-set NFT output (blocklist_ip4 + blocklist_ip6)
+	multiNFT := "table inet security {\n set blocklist_ip4 {\n  elements = { 198.51.100.20 timeout 7d expires 6d23h }\n }\n}\ntable inet security {\n set blocklist_ip6 {\n  elements = { 2001:db8::42 timeout 7d expires 6d23h }\n }\n}\n"
+	nftEntries := sniff.ParseNFTSetEntries(multiNFT, refNow)
+	if len(nftEntries) != 2 || nftEntries[0].IP != "198.51.100.20" || nftEntries[1].IP != "2001:db8::42" {
+		t.Fatalf("multiNFT entries=%+v", nftEntries)
+	}
+
+	// journalctl -u fail2ban -o short-iso timestamp
+	f2bISO := "2026-12-24T11:30:00+00:00 node1 fail2ban.actions[99]: NOTICE [sshd] Ban 203.0.113.77\n"
+	f2bMap := sniff.ParseFail2banLogTimestamps(f2bISO, refNow)
+	if f2bMap["203.0.113.77"].Hits != 1 {
+		t.Fatalf("journalctl fail2ban timestamp parse failed: %+v", f2bMap)
+	}
+
+	// Remote ingest with SSH DailyLimit IPv4/IPv6 + ===SINGCTL_SSH_AUTH=== feeding SlowScanEngine
+	tr := sniff.NewTracker(nil, nil, filepath.Join(t.TempDir(), "sniff.json"))
+	t.Cleanup(tr.Flush)
+	tr.EnableSystemProbe = false
+	remoteOut := strings.Join([]string{
+		"===SINGCTL_KERN===",
+		"2026-12-24T11:50:00Z node1 kernel: [NFT] SSH DailyLimit IPv4: IN=eth0 SRC=198.51.100.64 DST=192.0.2.1 PROTO=TCP DPT=2222",
+		"2026-12-24T11:51:00Z node1 kernel: [NFT] SSH DailyLimit IPv6: IN=eth0 SRC=2001:db8::64 DST=2001:db8::1 PROTO=TCP DPT=2222",
+		"===SINGCTL_SSH_AUTH===",
+		"2026-12-24T11:50:00Z node1 sshd[1]: Invalid user u1 from 203.0.113.88 port 51001",
+		"2026-12-24T11:51:00Z node1 sshd[2]: Invalid user u2 from 203.0.113.88 port 51002",
+		"2026-12-24T11:52:00Z node1 sshd[3]: Invalid user u3 from 203.0.113.88 port 51003",
+	}, "\n")
+	tr.IngestRemoteSniffOutput("sg1", "SG1", remoteOut)
+	snap := tr.SnapshotForNode(t.Context(), "all", false)
+	var sawDailyV4, sawDailyV6 bool
+	for _, it := range snap.TopIPs {
+		if it.IP == "198.51.100.64" && strings.Contains(it.Vector, "DailyLimit") || (it.IP == "198.51.100.64" && strings.Contains(it.Vector, "单日")) {
+			sawDailyV4 = true
+		}
+		if it.IP == "2001:db8::64" && (strings.Contains(it.Vector, "DailyLimit") || strings.Contains(it.Vector, "单日")) {
+			sawDailyV6 = true
+		}
+	}
+	if !sawDailyV4 || !sawDailyV6 {
+		t.Fatalf("expected SSH DailyLimit IPv4/IPv6 vectors in TopIPs: %+v", snap.TopIPs)
+	}
+	if len(snap.Threats) != 1 || snap.Threats[0].IP != "203.0.113.88" || snap.Threats[0].DistinctInvalidUsers != 3 {
+		t.Fatalf("expected slow-scan threat surfaced in Summary: %+v", snap.Threats)
+	}
+}
+
+func TestHarvestTimeoutAndMinInterval(t *testing.T) {
+	var calls atomic.Int32
+	tr := sniff.NewTracker(nil, nil, filepath.Join(t.TempDir(), "sniff_timing.json"))
+	t.Cleanup(tr.Flush)
+	tr.EnableSystemProbe = true
+	tr.SetRemoteProvider(&sniff.RemoteProvider{
+		ListTargets: func() ([]sniff.RemoteTarget, error) {
+			return []sniff.RemoteTarget{{ID: "slow-1", Name: "Slow", Host: "198.51.100.250", Enabled: true, Online: true}}, nil
+		},
+		Revision: func() uint64 { return 1 },
+		Exec: func(ctx context.Context, _ sniff.RemoteTarget, _ string) (string, int, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				select {
+				case <-time.After(3800 * time.Millisecond):
+					return "===SINGCTL_KERN===\n2026-12-24T11:50:00Z slow kernel: [NFT] SSH DailyLimit IPv4: IN=eth0 SRC=198.51.100.65 DST=192.0.2.1 PROTO=TCP DPT=2222\n", 3800, nil
+				case <-ctx.Done():
+					return "", 0, ctx.Err()
+				}
+			}
+			return "", 1, nil
+		},
+	})
+	snap1 := tr.SnapshotForNode(t.Context(), "slow-1", true)
+	if len(snap1.TopIPs) != 1 || snap1.TopIPs[0].IP != "198.51.100.65" {
+		t.Fatalf("expected 3.8s remote harvest to succeed with 10s timeout, got %+v", snap1)
+	}
+	// Trigger background non-force refresh immediately; fleetHarvestMinDT=5m must suppress duplicate harvest
+	_ = tr.SnapshotForNode(t.Context(), "slow-1", false)
+	time.Sleep(150 * time.Millisecond)
+	if calls.Load() != 1 {
+		t.Fatalf("expected 5m harvest cooldown to suppress 2nd call, got %d calls", calls.Load())
+	}
 }

@@ -11,10 +11,28 @@ export interface SniffNodeSummary {
   id: string; name: string; host?: string; online: boolean; totalSniffIPs: number;
   totalSubnets: number; totalBanned: number; lastHarvestAt?: string; error?: string;
 }
+export interface SniffThreatSignal {
+  ip: string;
+  threatType: 'slow_scan' | 'cross_node_slow_scan' | 'daily_ssh_cap' | string;
+  threatTypes?: string[];
+  severity: 'medium' | 'high' | 'critical' | string;
+  reason: string;
+  events24h: number;
+  distinctInvalidUsers: number;
+  invalidUsersSample?: string[];
+  nodeIds?: string[];
+  nodeCount: number;
+  firstSeen: string;
+  lastSeen: string;
+  offenseCount: number;
+  recommendedBanTtl?: string;
+  actionTaken?: string;
+}
 export interface SniffIPStat {
   ip: string; subnet: string; hits: number; vector: string; status: 'banned' | 'masqueraded' | 'observing' | string;
   country?: string; countryCode?: string; flag?: string; geo?: string; isp?: string;
-  scannerTag?: string; firstSeen: string; lastSeen: string; nodes?: SniffNodeRef[];
+  scannerTag?: string; threatType?: string; threatTypes?: string[]; distinctInvalidUsers?: number; sshEvents24h?: number;
+  firstSeen: string; lastSeen: string; nodes?: SniffNodeRef[];
 }
 export interface SniffSubnetStat {
   cidr: string; uniqueIPs: number; totalHits: number; bannedCount: number; status: 'banned' | 'partial' | 'active' | string;
@@ -24,7 +42,8 @@ export interface SniffSubnetStat {
 export interface SniffCountryStat { countryCode: string; country: string; flag?: string; uniqueIPs: number; uniqueSubnets: number; totalHits: number; ratioPercent: number; }
 export interface SniffSummary {
   updatedAt: string; selectedNode?: string; nodes?: SniffNodeSummary[]; totalSniffIPs: number; totalSubnets: number;
-  totalCountries: number; totalBannedIPs: number; topIPs: SniffIPStat[]; topSubnets: SniffSubnetStat[]; topCountries: SniffCountryStat[];
+  totalCountries: number; totalBannedIPs: number; slowScanMode?: 'observe' | 'auto_ban' | string; dailySshCap?: number;
+  threats?: SniffThreatSignal[]; topIPs: SniffIPStat[]; topSubnets: SniffSubnetStat[]; topCountries: SniffCountryStat[];
 }
 export interface TelemetrySnapshot {
   enabled: boolean; reachable: boolean; controllerAddr?: string; timestamp: string;

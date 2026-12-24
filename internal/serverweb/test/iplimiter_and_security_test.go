@@ -2,6 +2,7 @@
 package serverweb_test
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -10,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"singctl/internal/netdiag"
 	"singctl/internal/serverweb"
+	"singctl/internal/sniff"
 	"singctl/internal/subhub"
 	"singctl/internal/testkit"
 )
@@ -153,4 +156,54 @@ func TestServerWeb_FullChainUnbanAndSubscriptionAudit(t *testing.T) {
 			t.Fatalf("ClassifyAuditCategory(%q)=%q", tc[0], got)
 		}
 	}
+}
+
+func TestSecurityBlockUnifiedConnCtl_AndSniffThreats(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	srv, tmpDir := testkit.NewTestServerWeb(t, func(o *serverweb.Options) {
+		o.SingBoxConfigPath = filepath.Join(filepath.Dir(o.ConfigPath), "config.json")
+	})
+	testkit.WriteFile0600(t, filepath.Join(tmpDir, "singctl.yaml"), []byte("server:\n  node_domain: \"node.example.com\"\n  server_ip: \"192.0.2.1\"\n  web_admin:\n    username: \"opsadmin\"\n    password: \"Password123\"\nfirewall:\n  whitelist:\n    - \"192.0.2.50\"\n"))
+
+	var mu sync.Mutex
+	var order []string
+	var banCalls []string
+	srv.SetDeps(serverweb.Deps{
+		ConnDeps: &serverweb.ConnDeps{
+			DisableDefaultSystemSync: true,
+			BanApplyFn: func(_ context.Context, target, ttl string, permanent bool) error {
+				mu.Lock()
+				order = append(order, "ban")
+				banCalls = append(banCalls, fmt.Sprintf("%s:%s:%v", target, ttl, permanent))
+				mu.Unlock()
+				return nil
+			},
+			Terminator: &recordingTerminator{order: &order},
+		},
+	})
+
+	// Legacy {ip, node} payload with optional ttl/scope/killActive
+	rec := testkit.DoServerReq(t, srv, http.MethodPost, "/api/server/security/block", `{"ip":"198.51.100.55","node":"local","ttl":"30d","killActive":true}`)
+	testkit.CheckResp(t, rec, http.StatusOK, `"target":"198.51.100.55"`, `"ttl":"30d"`, `"killedSockets":1`)
+	mu.Lock()
+	if strings.Join(order, ",") != "ban,ss-K:peer" || len(banCalls) != 1 || banCalls[0] != "198.51.100.55:30d:false" {
+		t.Fatalf("expected Ban-FIRST->ss-K ordering and 30d ban, got order=%v calls=%v", order, banCalls)
+	}
+	mu.Unlock()
+
+	// AntiLockoutCheck must reject whitelisted IP, invalid TTL, and dynamic CIDR
+	testkit.AssertStatus(t, testkit.DoServerReq(t, srv, http.MethodPost, "/api/server/security/block", `{"ip":"192.0.2.50","node":"local"}`), http.StatusBadRequest)
+	testkit.AssertStatus(t, testkit.DoServerReq(t, srv, http.MethodPost, "/api/server/security/block", `{"target":"198.51.100.56","node":"local","ttl":"999d"}`), http.StatusBadRequest)
+	testkit.AssertStatus(t, testkit.DoServerReq(t, srv, http.MethodPost, "/api/server/security/block", `{"target":"203.0.113.0/24","node":"local","ttl":"7d"}`), http.StatusBadRequest)
+
+	// Slow-scan threats exposed in /api/server/security/sniffers
+	now := time.Now()
+	srv.SniffTracker().SlowScanEngine().IngestEvents("node-a", []sniff.SSHAuthEvent{
+		{Timestamp: now.Add(-3 * time.Minute), IP: "203.0.113.88", Username: "oracle", EventType: "invalid_user"},
+		{Timestamp: now.Add(-2 * time.Minute), IP: "203.0.113.88", Username: "postgres", EventType: "invalid_user"},
+		{Timestamp: now.Add(-1 * time.Minute), IP: "203.0.113.88", Username: "deploy", EventType: "invalid_user"},
+	})
+	resp := testkit.DoServerReq(t, srv, http.MethodGet, "/api/server/security/sniffers?node=all", nil)
+	testkit.CheckResp(t, resp, http.StatusOK, `"threatType":"slow_scan"`, `"distinctInvalidUsers":3`, `"dailySshCap":64`, `"slowScanMode":"observe"`)
+	_ = netdiag.KillSocketSpec{}
 }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -20,10 +21,12 @@ import (
 	"singctl/internal/config"
 	"singctl/internal/deploy"
 	"singctl/internal/doctor"
+	"singctl/internal/firewall"
 	"singctl/internal/fleet"
 	"singctl/internal/gfw"
 	"singctl/internal/logger"
 	"singctl/internal/netdiag"
+	"singctl/internal/sniff"
 
 	"gopkg.in/yaml.v3"
 )
@@ -300,7 +303,7 @@ func (s *Server) handleGetSniffers(r *http.Request) (any, error) {
 	nodeScope := cmp.Or(strings.TrimSpace(r.URL.Query().Get("node")), "all")
 	forceRefresh := r.URL.Query().Get("refresh") == "1" || r.URL.Query().Get("refresh") == "true"
 	if s.sniff == nil {
-		return SniffSummary{SelectedNode: nodeScope, TopIPs: []SniffIPStat{}, TopSubnets: []SniffSubnetStat{}, TopCountries: []SniffCountryStat{}}, nil
+		return SniffSummary{SelectedNode: nodeScope, Threats: []sniff.ThreatSignal{}, TopIPs: []SniffIPStat{}, TopSubnets: []SniffSubnetStat{}, TopCountries: []SniffCountryStat{}}, nil
 	}
 	protected := s.collectProtectedIPs(r.Context())
 	if clientIP := s.getClientIPAndSeedGeo(r); clientIP != "" && clientIP != "loopback-direct" {
@@ -317,37 +320,116 @@ func (s *Server) handleGetSniffers(r *http.Request) (any, error) {
 }
 
 func (s *Server) handleBlockSniffer(r *http.Request, body struct {
-	Target   string `json:"target"`
-	Node     string `json:"node"`
-	ViewNode string `json:"viewNode"`
+	Target     string `json:"target"`
+	IP         string `json:"ip"`
+	Node       string `json:"node"`
+	ViewNode   string `json:"viewNode"`
+	TTL        string `json:"ttl"`
+	Scope      string `json:"scope"`
+	KillActive bool   `json:"killActive"`
+	Reason     string `json:"reason"`
 }) (any, error) {
-	if strings.TrimSpace(body.Target) == "" {
+	rawTarget := cmp.Or(strings.TrimSpace(body.Target), strings.TrimSpace(body.IP))
+	if rawTarget == "" {
 		return nil, httpx.BadRequest("请提供要封禁的 IP 地址或 /24 网段")
 	}
 	if s.sniff == nil {
 		return nil, httpx.Internal("嗅探追踪器未初始化")
 	}
 	nodeScope := cmp.Or(strings.TrimSpace(body.Node), "all")
+	scope := strings.TrimSpace(body.Scope)
+	isCluster := scope == "cluster" || nodeScope == "all"
 	viewScope := cmp.Or(strings.TrimSpace(body.ViewNode), nodeScope)
-	blockedTarget, appliedNodes, err := s.sniff.BlockTargetForNode(r.Context(), body.Target, nodeScope, s.getClientIPAndSeedGeo(r), s.collectProtectedIPs(r.Context())...)
+	ttl := strings.TrimSpace(body.TTL)
+	if ttl == "" {
+		if strings.Contains(rawTarget, "/") {
+			ttl = "forever"
+		} else {
+			ttl = "7d"
+		}
+	}
+	ttlSec, perm, err := firewall.ParseBanTTL(ttl)
 	if err != nil {
 		return nil, httpx.BadRequest(err.Error())
 	}
+	guard := s.buildAntiLockoutCtx(r, s.readConfigOrNil())
+	if err := firewall.AntiLockoutCheck(rawTarget, perm, guard); err != nil {
+		return nil, httpx.BadRequest(err.Error())
+	}
+	normTarget, _, vErr := firewall.ValidateBanTarget(rawTarget, cmp.Or(strings.TrimSpace(ttl), "forever"), guard.AdminIP, guard.Config)
+	if vErr != nil {
+		return nil, httpx.BadRequest(vErr.Error())
+	}
+	isCIDR := strings.Contains(normTarget, "/")
+	reason := cmp.Or(strings.TrimSpace(body.Reason), "嗅探雷达手动拉黑")
+
+	var (
+		appliedNodes int
+		killed       int
+		results      []fleet.ConnClusterOpItem
+		remoteOKIDs  []string
+	)
+	if isCluster || nodeScope == "local" {
+		if err := s.applyLocalBanWithConfig(r.Context(), normTarget, ttl, guard); err != nil {
+			return nil, httpx.BadRequest(err.Error())
+		}
+		appliedNodes++
+		if !isCIDR && !perm && s.limiter != nil {
+			s.limiter.BanManual(normTarget, time.Duration(ttlSec)*time.Second, reason)
+		}
+		if body.KillActive && !isCIDR {
+			if addr, aErr := netip.ParseAddr(normTarget); aErr == nil {
+				killed, _ = s.resolveTerminator().KillPeer(r.Context(), addr.Unmap().String())
+			}
+		}
+		if isCluster && s.connCluster != nil {
+			results = s.connCluster.BroadcastAction(r.Context(), "ban", deploy.ConnBanReq{
+				Target: normTarget, TTL: ttl, Scope: "local", KillActive: body.KillActive, Reason: reason,
+			})
+			for _, it := range results {
+				if it.Success {
+					appliedNodes++
+					remoteOKIDs = append(remoteOKIDs, it.ID)
+				}
+			}
+		}
+		s.sniff.RecordManualBlockState(normTarget, nodeScope, remoteOKIDs, isCIDR)
+	} else {
+		if s.connCluster == nil {
+			return nil, httpx.Internal("舰队调度器不可用")
+		}
+		if _, err := s.connCluster.ExecNodeAction(r.Context(), nodeScope, "ban", deploy.ConnBanReq{
+			Target: normTarget, TTL: ttl, KillActive: body.KillActive, Reason: reason,
+		}); err != nil {
+			return nil, httpx.BadRequest("子节点封禁失败: " + err.Error())
+		}
+		appliedNodes = 1
+		s.sniff.RecordManualBlockState(normTarget, nodeScope, []string{nodeScope}, isCIDR)
+	}
+
+	s.invalidateConnectionCaches(nodeScope)
 	scopeDesc := "节点 " + nodeScope
-	switch nodeScope {
-	case "all":
+	switch {
+	case isCluster:
 		scopeDesc = "全集群"
-	case "local":
+	case nodeScope == "local":
 		scopeDesc = "本机网关"
 	}
 	applied := max(1, appliedNodes)
-	s.recordAudit(r, fmt.Sprintf("手动拉黑外部嗅探源 [%s] (范围: %s, 生效主机: %d 台)", blockedTarget, scopeDesc, applied))
-	return map[string]any{
-		"message":      fmt.Sprintf("已成功封禁嗅探目标 [%s]（生效范围: %s，共 %d 台主机已同步防火墙黑名单）", blockedTarget, scopeDesc, applied),
-		"target":       blockedTarget,
-		"appliedNodes": applied,
-		"summary":      s.sniff.SnapshotForNode(r.Context(), viewScope, false),
-	}, nil
+	s.recordAudit(r, fmt.Sprintf("手动拉黑外部嗅探源 [%s] (范围: %s, TTL: %s, 强杀连接: %d, 生效主机: %d 台)", normTarget, scopeDesc, ttl, killed, applied))
+	resp := map[string]any{
+		"message":       fmt.Sprintf("已成功封禁嗅探目标 [%s]（生效范围: %s，TTL: %s，共 %d 台主机已同步防火墙黑名单）", normTarget, scopeDesc, ttl, applied),
+		"target":        normTarget,
+		"ttl":           ttl,
+		"scope":         cmp.Or(scope, nodeScope),
+		"killedSockets": killed,
+		"appliedNodes":  applied,
+		"summary":       s.sniff.SnapshotForNode(r.Context(), viewScope, false),
+	}
+	if len(results) > 0 {
+		resp["results"] = results
+	}
+	return resp, nil
 }
 
 // BuildBackupPayload 收集主控配置、舰队清单与密钥、SubHub 聚合源及 mTLS 保险库构建待加密快照。

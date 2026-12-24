@@ -12,6 +12,7 @@ echo ""
 echo "===SINGCTL_NFT==="
 if command -v nft >/dev/null 2>&1; then
   nft list set inet security blocklist_ip4 2>/dev/null || true
+  nft list set inet security blocklist_ip6 2>/dev/null || true
 fi
 echo "===SINGCTL_F2B==="
 if command -v fail2ban-client >/dev/null 2>&1; then
@@ -20,6 +21,8 @@ if command -v fail2ban-client >/dev/null 2>&1; then
 fi
 if [ -r /var/log/fail2ban.log ]; then
   tail -c 32768 /var/log/fail2ban.log 2>/dev/null | grep -E "Found |Ban " || true
+elif command -v journalctl >/dev/null 2>&1; then
+  journalctl -u fail2ban --since "-1 hour" -n 500 -o short-iso --no-pager 2>/dev/null | grep -E "Found |Ban " || true
 fi
 echo "===SINGCTL_KERN==="
 for f in /var/log/kern.log /var/log/syslog /var/log/messages; do
@@ -28,6 +31,22 @@ for f in /var/log/kern.log /var/log/syslog /var/log/messages; do
     break
   fi
 done
+echo "===SINGCTL_SSH_AUTH==="
+_got_journal=0
+if command -v journalctl >/dev/null 2>&1; then
+  if _jout=$(journalctl -u ssh -u sshd --since "-1 hour" -n 500 -o short-iso --no-pager 2>/dev/null); then
+    _got_journal=1
+    printf '%s\n' "$_jout" | grep -Ei "Invalid user|Failed |preauth|Connection reset by|Did not receive identification|kex_exchange_identification|Unable to negotiate|Bad protocol version identification|maximum authentication attempts" | tail -n 500 || true
+  fi
+fi
+if [ "$_got_journal" -eq 0 ]; then
+  for _af in /var/log/auth.log /var/log/secure; do
+    if [ -r "$_af" ]; then
+      tail -c 262144 "$_af" 2>/dev/null | grep -Ei "Invalid user|Failed |preauth|Connection reset by|Did not receive identification|kex_exchange_identification|Unable to negotiate|Bad protocol version identification|maximum authentication attempts" | tail -n 500 || true
+      break
+    fi
+  done
+fi
 echo "===SINGCTL_SS==="
 if command -v ss >/dev/null 2>&1; then
   ss -tan 2>/dev/null || true

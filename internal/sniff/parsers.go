@@ -30,10 +30,20 @@ var (
 	parsedScannerCIDRs    []knownScannerCIDR
 	reNFTLogLine          = regexp.MustCompile(`SRC=([0-9a-fA-F:\.]+).*?DPT=([0-9]+)`)
 	reIPv4Token           = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	reNFTAddrToken        = regexp.MustCompile(`(?:[0-9a-fA-F]{0,4}:){2,}[0-9a-fA-F:.]*|(?:\d{1,3}\.){3}\d{1,3}`)
 	reNFTTimeout          = regexp.MustCompile(`timeout\s+([0-9a-zA-Z]+)`)
 	reNFTExpires          = regexp.MustCompile(`expires\s+([0-9a-zA-Z]+)`)
 	reFail2banLogIP       = regexp.MustCompile(`\b(?:Found|Ban)\s+([0-9a-fA-F:\.]+)`)
 	reSingBoxSourceIP     = regexp.MustCompile(`"sourceIP"\s*:\s*"([^"]+)"`)
+	reSSHInvalidUser      = regexp.MustCompile(`(?i)\bInvalid user\s+(\S*)\s+from\s+([0-9a-fA-F:\.]+)`)
+	reSSHFailedInvalid    = regexp.MustCompile(`(?i)\bFailed\s+(?:password|publickey|keyboard-interactive/pam)\s+for\s+invalid user\s+(\S+)\s+from\s+([0-9a-fA-F:\.]+)`)
+	reSSHFailedUser       = regexp.MustCompile(`(?i)\bFailed\s+(?:password|publickey|keyboard-interactive/pam)\s+for\s+(\S+)\s+from\s+([0-9a-fA-F:\.]+)`)
+	reSSHMaxAuthInvalid   = regexp.MustCompile(`(?i)maximum authentication attempts exceeded for invalid user\s+(\S+)\s+from\s+([0-9a-fA-F:\.]+)`)
+	reSSHMaxAuthUser      = regexp.MustCompile(`(?i)maximum authentication attempts exceeded for\s+(\S+)\s+from\s+([0-9a-fA-F:\.]+)`)
+	reSSHInvalidPreauth   = regexp.MustCompile(`(?i)(?:Connection closed by|Connection reset by|Disconnected from)\s+invalid user\s+(\S+)\s+([0-9a-fA-F:\.]+)`)
+	reSSHAuthPreauth      = regexp.MustCompile(`(?i)(?:Connection closed by|Connection reset by|Disconnected from)\s+authenticating user\s+(\S+)\s+([0-9a-fA-F:\.]+)`)
+	reSSHPreauthAnon      = regexp.MustCompile(`(?i)(?:Connection closed by|Connection reset by|Received disconnect from)\s+([0-9a-fA-F:\.]+)\s+port\s+\d+.*\[preauth\]`)
+	reSSHKexProbe         = regexp.MustCompile(`(?i)(?:Did not receive identification string from|kex_exchange_identification:.*?(?:connection from|with)|Unable to negotiate with|Bad protocol version identification.*?from)\s+([0-9a-fA-F:\.]+)`)
 	ispTagRules           = []struct{ substr, tag string }{
 		{"censys", "Censys 测绘"}, {"shodan", "Shodan 扫描"}, {"shadowserver", "Shadowserver"},
 		{"expanse", "PaloAlto Expanse"}, {"palo alto", "PaloAlto Expanse"},
@@ -49,7 +59,8 @@ var (
 	}
 	sectionAliases = map[string]string{
 		"===SINGCTL_TRUSTED===": "trusted", "===SINGCTL_NFT===": "nft", "===NFT_V4===": "nft",
-		"===SINGCTL_F2B===": "f2b", "===F2B===": "f2b", "===SINGCTL_KERN===": "kern", "===SINGCTL_SS===": "ss", "===SS===": "ss",
+		"===SINGCTL_F2B===": "f2b", "===F2B===": "f2b", "===SINGCTL_KERN===": "kern",
+		"===SINGCTL_SSH_AUTH===": "ssh_auth", "===SINGCTL_SS===": "ss", "===SS===": "ss",
 	}
 )
 
@@ -170,9 +181,85 @@ type NFTSetEntry struct {
 	IP         string
 	ObservedAt time.Time
 }
+type SSHAuthEvent struct {
+	Timestamp time.Time
+	IP        string
+	Username  string
+	EventType string
+}
 type Fail2banTimeInfo struct {
 	First, Last time.Time
 	Hits        int
+}
+
+func ParseSSHAuthEvents(raw string, refNow time.Time) []SSHAuthEvent {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	if refNow.IsZero() {
+		refNow = time.Now()
+	}
+	var out []SSHAuthEvent
+	appendEvent := func(line, rawIP, user, evType string) {
+		ip := NormalizeIPString(rawIP)
+		if ip == "" || IsIgnoredInternalIP(ip) {
+			return
+		}
+		ts := ParseLogLineTimestamp(line, refNow)
+		if ts.IsZero() {
+			ts = refNow
+		}
+		out = append(out, SSHAuthEvent{
+			Timestamp: ts,
+			IP:        ip,
+			Username:  sanitizeSSHUsername(user),
+			EventType: evType,
+		})
+	}
+	for line := range strings.SplitSeq(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.Contains(trimmed, "Accepted ") {
+			continue
+		}
+		switch {
+		case reSSHFailedInvalid.MatchString(trimmed):
+			m := reSSHFailedInvalid.FindStringSubmatch(trimmed)
+			appendEvent(trimmed, m[2], m[1], "invalid_user")
+		case reSSHMaxAuthInvalid.MatchString(trimmed):
+			m := reSSHMaxAuthInvalid.FindStringSubmatch(trimmed)
+			appendEvent(trimmed, m[2], m[1], "invalid_user")
+		case reSSHInvalidPreauth.MatchString(trimmed):
+			m := reSSHInvalidPreauth.FindStringSubmatch(trimmed)
+			appendEvent(trimmed, m[2], m[1], "invalid_user")
+		case reSSHInvalidUser.MatchString(trimmed):
+			m := reSSHInvalidUser.FindStringSubmatch(trimmed)
+			appendEvent(trimmed, m[2], m[1], "invalid_user")
+		case reSSHFailedUser.MatchString(trimmed):
+			m := reSSHFailedUser.FindStringSubmatch(trimmed)
+			appendEvent(trimmed, m[2], m[1], "failed_auth")
+		case reSSHMaxAuthUser.MatchString(trimmed):
+			m := reSSHMaxAuthUser.FindStringSubmatch(trimmed)
+			appendEvent(trimmed, m[2], m[1], "failed_auth")
+		case reSSHAuthPreauth.MatchString(trimmed):
+			m := reSSHAuthPreauth.FindStringSubmatch(trimmed)
+			appendEvent(trimmed, m[2], m[1], "preauth_disconnect")
+		case reSSHPreauthAnon.MatchString(trimmed):
+			m := reSSHPreauthAnon.FindStringSubmatch(trimmed)
+			appendEvent(trimmed, m[1], "", "preauth_disconnect")
+		case reSSHKexProbe.MatchString(trimmed):
+			m := reSSHKexProbe.FindStringSubmatch(trimmed)
+			appendEvent(trimmed, m[1], "", "kex_probe")
+		}
+	}
+	return out
+}
+
+func sanitizeSSHUsername(raw string) string {
+	u := strings.TrimSpace(raw)
+	if len(u) > 64 {
+		u = u[:64]
+	}
+	return u
 }
 
 func (t *Tracker) triggerBackgroundSystemHarvestIfNeeded() {
@@ -199,7 +286,7 @@ func (t *Tracker) triggerBackgroundRemoteHarvestIfNeeded() {
 	go func() {
 		defer t.remoteBgRunning.Store(false)
 		if nodes, err := rp.ListTargets(); err == nil && len(nodes) > 0 {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			t.maybeHarvestRemoteTargets(ctx, nodes, "all", false)
 		}
@@ -308,13 +395,15 @@ func (t *Tracker) maybeHarvestRemoteTargets(ctx context.Context, remoteNodes []R
 		return
 	}
 	script := fmt.Sprintf("TELEMETRY_ADDR=%q\n%s", cmp.Or(strings.TrimSpace(rp.TelemetryAddr), telemetry.DefaultControllerAddr), remoteHarvestScriptBody)
+	batchCtx, batchCancel := context.WithTimeout(cmp.Or(ctx, context.Background()), 15*time.Second)
+	defer batchCancel()
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 6)
 	for _, fn := range targets {
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			rCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+			rCtx, cancel := context.WithTimeout(batchCtx, 10*time.Second)
 			defer cancel()
 			out, _, err := rp.Exec(rCtx, fn, script)
 			t.mu.Lock()
@@ -336,7 +425,7 @@ func (t *Tracker) maybeHarvestRemoteTargets(ctx context.Context, remoteNodes []R
 	wg.Wait()
 }
 func (t *Tracker) IngestRemoteSniffOutput(nodeID, nodeName, raw string) {
-	secs := map[string]*strings.Builder{"trusted": {}, "nft": {}, "f2b": {}, "kern": {}, "ss": {}}
+	secs := map[string]*strings.Builder{"trusted": {}, "nft": {}, "f2b": {}, "kern": {}, "ssh_auth": {}, "ss": {}}
 	cur := ""
 	for line := range strings.SplitSeq(raw, "\n") {
 		if next, ok := sectionAliases[strings.TrimSpace(line)]; ok {
@@ -370,6 +459,16 @@ func (t *Tracker) IngestRemoteSniffOutput(nodeID, nodeName, raw string) {
 	if kernStr := secs["kern"].String(); kernStr != "" {
 		ingestNFTKernelLogContent(t, nodeID, nodeName, kernStr, now)
 	}
+	if sshAuthStr := secs["ssh_auth"].String(); sshAuthStr != "" {
+		if evs := ParseSSHAuthEvents(sshAuthStr, now); len(evs) > 0 {
+			if eng := t.SlowScanEngine(); eng != nil {
+				eng.IngestEvents(nodeID, evs)
+				t.mu.Lock()
+				t.bumpDataRevLocked()
+				t.mu.Unlock()
+			}
+		}
+	}
 }
 func ParseNFTDuration(s string) time.Duration {
 	if s = strings.TrimSpace(s); s == "" || strings.HasPrefix(s, "-") {
@@ -393,40 +492,51 @@ func ParseNFTDuration(s string) time.Duration {
 	return max(0, total)
 }
 func ParseNFTSetEntries(raw string, refNow time.Time) []NFTSetEntry {
-	_, rest, ok := strings.Cut(raw, "elements = {")
-	if !ok {
-		return nil
-	}
-	sub, _, _ := strings.Cut(rest, "}")
 	seen, out := make(map[string]struct{}), make([]NFTSetEntry, 0, 32)
-	for part := range strings.SplitSeq(sub, ",") {
-		part = strings.TrimSpace(part)
-		tok := reIPv4Token.FindString(part)
-		ip := NormalizeIPString(tok)
-		if part == "" || tok == "" || strings.Contains(part, tok+"/") || ip == "" {
-			continue
+	remaining := raw
+	for {
+		_, rest, ok := strings.Cut(remaining, "elements = {")
+		if !ok {
+			break
 		}
-		if _, exists := seen[ip]; exists {
-			continue
+		sub, after, hasClose := strings.Cut(rest, "}")
+		if hasClose {
+			remaining = after
+		} else {
+			remaining = ""
 		}
-		seen[ip] = struct{}{}
-		var observedAt time.Time
-		timeoutDur := 7 * 24 * time.Hour
-		if tm := reNFTTimeout.FindStringSubmatch(part); len(tm) == 2 {
-			if d := ParseNFTDuration(tm[1]); d > 0 {
-				timeoutDur = d
+		for part := range strings.SplitSeq(sub, ",") {
+			part = strings.TrimSpace(part)
+			tok := reNFTAddrToken.FindString(part)
+			if tok == "" {
+				tok = reIPv4Token.FindString(part)
 			}
-		}
-		if em := reNFTExpires.FindStringSubmatch(part); len(em) == 2 {
-			if expDur := ParseNFTDuration(em[1]); expDur > 0 && timeoutDur >= expDur {
-				if age := timeoutDur - expDur; age <= sniffEntryTTL {
-					observedAt = refNow.Add(-age)
-				} else {
-					continue
+			ip := NormalizeIPString(tok)
+			if part == "" || tok == "" || strings.Contains(part, tok+"/") || ip == "" {
+				continue
+			}
+			if _, exists := seen[ip]; exists {
+				continue
+			}
+			seen[ip] = struct{}{}
+			var observedAt time.Time
+			timeoutDur := 7 * 24 * time.Hour
+			if tm := reNFTTimeout.FindStringSubmatch(part); len(tm) == 2 {
+				if d := ParseNFTDuration(tm[1]); d > 0 {
+					timeoutDur = d
 				}
 			}
+			if em := reNFTExpires.FindStringSubmatch(part); len(em) == 2 {
+				if expDur := ParseNFTDuration(em[1]); expDur > 0 && timeoutDur >= expDur {
+					if age := timeoutDur - expDur; age <= sniffEntryTTL {
+						observedAt = refNow.Add(-age)
+					} else {
+						continue
+					}
+				}
+			}
+			out = append(out, NFTSetEntry{IP: ip, ObservedAt: observedAt})
 		}
-		out = append(out, NFTSetEntry{IP: ip, ObservedAt: observedAt})
 	}
 	return out
 }
@@ -453,9 +563,15 @@ func ParseFail2banLogTimestamps(raw string, refNow time.Time) map[string]Fail2ba
 			continue
 		}
 		ip := NormalizeIPString(m[1])
-		ts, err := time.ParseInLocation(TimeLayout, trimmed[:19], refNow.Location())
-		if ip == "" || IsIgnoredInternalIP(ip) || err != nil {
+		if ip == "" || IsIgnoredInternalIP(ip) {
 			continue
+		}
+		ts, err := time.ParseInLocation(TimeLayout, trimmed[:19], refNow.Location())
+		if err != nil {
+			ts = ParseLogLineTimestamp(trimmed, refNow)
+			if ts.IsZero() {
+				continue
+			}
 		}
 		info := out[ip]
 		info.Hits++
@@ -511,10 +627,28 @@ func harvestNFTKernelLogs(ctx context.Context, t *Tracker) {
 		ingestNFTKernelLogContent(t, "local", "本机网关", content, time.Now())
 	}
 }
+func classifyNFTLogVector(line, port string) (vector string, prio int) {
+	switch {
+	case strings.Contains(line, "SSH DailyLimit IPv4"):
+		return "SSH 单日连接超限 (IPv4)", 4
+	case strings.Contains(line, "SSH DailyLimit IPv6"):
+		return "SSH 单日连接超限 (IPv6)", 4
+	case strings.Contains(line, "SSH RateLimit IPv4"):
+		return "SSH 速率超限 (IPv4)", 3
+	case strings.Contains(line, "SSH RateLimit IPv6"):
+		return "SSH 速率超限 (IPv6)", 3
+	case port != "":
+		return fmt.Sprintf("高危端口扫描 (:%s)", port), 1
+	default:
+		return "高危端口扫描", 0
+	}
+}
+
 func ingestNFTKernelLogContent(t *Tracker, nodeID, nodeName, content string, refNow time.Time) {
 	type nftHitAgg struct {
 		hits                int
-		port                string
+		port, vector        string
+		vectorPrio          int
 		firstTime, lastTime time.Time
 	}
 	aggByIP := make(map[string]*nftHitAgg)
@@ -531,10 +665,13 @@ func ingestNFTKernelLogContent(t *Tracker, nodeID, nodeName, content string, ref
 			continue
 		}
 		ts := ParseLogLineTimestamp(line, refNow)
+		vec, prio := classifyNFTLogVector(line, m[2])
 		agg, exists := aggByIP[ip]
 		if !exists {
-			agg = &nftHitAgg{port: m[2]}
+			agg = &nftHitAgg{port: m[2], vector: vec, vectorPrio: prio}
 			aggByIP[ip] = agg
+		} else if prio >= agg.vectorPrio {
+			agg.vector, agg.vectorPrio = vec, prio
 		}
 		agg.hits++
 		agg.port = cmp.Or(m[2], agg.port)
@@ -546,11 +683,7 @@ func ingestNFTKernelLogContent(t *Tracker, nodeID, nodeName, content string, ref
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for ip, agg := range aggByIP {
-		vec := "高危端口扫描"
-		if agg.port != "" {
-			vec = fmt.Sprintf("高危端口扫描 (:%s)", agg.port)
-		}
-		t.observeNodeAtLocked(nodeID, nodeName, ip, vec, "banned", agg.hits, true, agg.firstTime, agg.lastTime)
+		t.observeNodeAtLocked(nodeID, nodeName, ip, cmp.Or(agg.vector, "高危端口扫描"), "banned", agg.hits, true, agg.firstTime, agg.lastTime)
 	}
 }
 func ReadTailBytes(path string, maxBytes int64) ([]byte, error) {
