@@ -234,3 +234,100 @@ func TestReconcile_MissingFileRecoveryAndRollback(t *testing.T) {
 		t.Fatalf("expected backup restored on apply failure, got:\n%s", afterFail)
 	}
 }
+
+func TestReconcile_PersistWhitelistSkipsLoopbackAndUnspecifiedOnServerDoc(t *testing.T) {
+	t.Setenv("SSH_CONNECTION", "127.0.0.1 54321 127.0.0.1 2222")
+
+	tmpDir := t.TempDir()
+
+	cases := []struct {
+		name     string
+		seedYAML string
+		callerIP string
+		extra    []string
+		wantWL   []string
+	}{
+		{
+			name:     "filters_loopback_unspecified_builtin_and_malformed",
+			seedYAML: "server:\n  node_tag: \"sg\"\n  node_domain: \"node.example.com\"\n",
+			callerIP: "::1",
+			extra: []string{
+				"127.0.0.1",
+				"127.0.0.0/8",
+				"127.0.1.1/32",
+				"::ffff:127.0.0.1",
+				"::1",
+				"::1/128",
+				"0.0.0.0",
+				"0.0.0.0/32",
+				"::",
+				"::/128",
+				"10.0.0.0/8",
+				"bad;ip",
+				"198.51.100.20",
+				"2001:db8::20",
+			},
+			wantWL: []string{"198.51.100.20", "2001:db8::20"},
+		},
+		{
+			name:     "existing_firewall_section_still_filters_loopback_and_unspecified",
+			seedYAML: "server:\n  node_tag: \"sg\"\n  node_domain: \"node.example.com\"\nfirewall:\n  mode: standard\n",
+			callerIP: "127.0.0.1",
+			extra:    []string{"127.0.0.0/8", "::1/128", "0.0.0.0", "::", "192.0.2.30"},
+			wantWL:   []string{"192.0.2.30"},
+		},
+		{
+			name:     "caller_loopback_only_does_not_create_firewall_section",
+			seedYAML: "server:\n  node_tag: \"sg\"\n  node_domain: \"node.example.com\"\n",
+			callerIP: "127.0.0.1",
+			extra:    []string{"0.0.0.0", "::1"},
+			wantWL:   nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			subDir := filepath.Join(tmpDir, tc.name)
+			subCfg := filepath.Join(subDir, "singctl.yaml")
+			subNFT := filepath.Join(subDir, "sec_block.nft")
+			subUnit := filepath.Join(subDir, "fw.service")
+			testkit.WriteFile0600(t, subCfg, []byte(tc.seedYAML))
+
+			res, err := firewall.Reconcile(t.Context(), firewall.ReconcileOptions{
+				PersistWhitelist: true,
+				CallerIP:         tc.callerIP,
+				ExtraWhitelist:   tc.extra,
+				ConfigPath:       subCfg,
+				NFTPath:          subNFT,
+				LegacyNFTPath:    filepath.Join(subDir, "legacy.nft"),
+				SystemdUnitPath:  subUnit,
+				ServiceMgr:       servicemgr.NewMock(),
+				BackendOverride:  firewall.BackendNFTables,
+				DetectSSHPortsFn: func() []int { return []int{2222} },
+				ReadSnapshotFn:   func(bool) (*firewall.KernelSnapshot, error) { return &firewall.KernelSnapshot{Active: true}, nil },
+				ApplyNFTFn:       func(context.Context, string) error { return nil },
+			})
+			testkit.AssertNoErr(t, err)
+			if !res.Applied {
+				t.Fatalf("expected Applied=true, got %+v", res)
+			}
+			loaded, err := config.Load(subCfg)
+			testkit.AssertNoErr(t, err)
+			if !slices.Equal(loaded.Firewall.Whitelist, tc.wantWL) {
+				t.Fatalf("persisted whitelist = %v, want %v", loaded.Firewall.Whitelist, tc.wantWL)
+			}
+			raw, err := os.ReadFile(subCfg)
+			testkit.AssertNoErr(t, err)
+			info, err := os.Stat(subCfg)
+			testkit.AssertNoErr(t, err)
+			if info.Mode().Perm() != 0600 {
+				t.Fatalf("config perm = %o, want 0600", info.Mode().Perm())
+			}
+			hasFW := strings.Contains(string(raw), "firewall:")
+			wantHasFW := len(tc.wantWL) > 0 || strings.Contains(tc.seedYAML, "firewall:")
+			if wantHasFW != hasFW {
+				t.Fatalf("has firewall: = %v, want %v\nYAML:\n%s", hasFW, wantHasFW, string(raw))
+			}
+		})
+	}
+}

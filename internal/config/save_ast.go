@@ -133,10 +133,10 @@ func Save(path string, cfg *Config) error {
 }
 func isSectionEmptyForAST(cfg *Config, key string) bool {
 	if cfg == nil {
-		return slices.Contains([]string{"audit", "custom_rules", "traffic_routing", "gateway", "low_memory", "notify", "safe_commit", "ntp", "sqm", "lan_https"}, key)
+		return slices.Contains([]string{"audit", "custom_rules", "firewall", "traffic_routing", "gateway", "low_memory", "notify", "safe_commit", "ntp", "sqm", "lan_https"}, key)
 	}
 	m := map[string]func() bool{
-		"audit": cfg.Audit.IsEmpty, "custom_rules": cfg.CustomRules.IsEmpty, "traffic_routing": cfg.TrafficRouting.IsEmpty,
+		"audit": cfg.Audit.IsEmpty, "custom_rules": cfg.CustomRules.IsEmpty, "firewall": cfg.Firewall.IsEmpty, "traffic_routing": cfg.TrafficRouting.IsEmpty,
 		"gateway": cfg.Gateway.IsEmpty, "low_memory": func() bool { return strings.TrimSpace(string(cfg.LowMemory)) == "" },
 		"notify": cfg.Notify.IsEmpty, "safe_commit": cfg.SafeCommit.IsEmpty, "ntp": cfg.NTP.IsEmpty,
 		"sqm": cfg.SQM.IsEmpty, "lan_https": cfg.LANHTTPS.IsEmpty,
@@ -160,7 +160,7 @@ func filterRoleNodesBeforeMergeWithRules(dstRoot, srcRoot *yaml.Node, cfg *Confi
 		k, v := srcDoc.Content[i], srcDoc.Content[i+1]
 		key := k.Value
 		if isSectionEmptyForAST(cfg, key) || (isClientDoc && key == "server") ||
-			(isServerDoc && !hasYAMLKey(dstDoc, key) && key != "server" && !((key == "custom_rules" || key == "notify" || key == "safe_commit") && !isSectionEmptyForAST(cfg, key))) {
+			(isServerDoc && !hasYAMLKey(dstDoc, key) && key != "server" && !((key == "custom_rules" || key == "firewall" || key == "notify" || key == "safe_commit") && !isSectionEmptyForAST(cfg, key))) {
 			continue
 		}
 		filtered = append(filtered, k, v)

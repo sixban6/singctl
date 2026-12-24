@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -298,10 +299,10 @@ func persistCallerWhitelist(cfgPath string, cfg *config.Config, callerIP string,
 	changed := false
 	for _, raw := range candidates {
 		norm, _, err := ValidateWhitelistTarget(raw)
-		if err != nil || IsBuiltinWhitelist(norm) {
+		if err != nil || IsBuiltinWhitelist(norm) || isLoopbackOrUnspecifiedPrefix(norm) {
 			continue
 		}
-		// 仅持久化公网地址或显式传入白名单，避免把临时回环地址写入持久配置。
+		// 仅持久化公网地址或显式传入白名单，避免把临时回环/未指定地址写入持久配置。
 		if !slices.Contains(cfg.Firewall.Whitelist, norm) {
 			cfg.Firewall.Whitelist = append(cfg.Firewall.Whitelist, norm)
 			changed = true
@@ -312,6 +313,17 @@ func persistCallerWhitelist(cfgPath string, cfg *config.Config, callerIP string,
 			logger.Warn("persist firewall whitelist to %s failed: %v", cfgPath, err)
 		}
 	}
+}
+
+var loopbackV4Prefix = netip.MustParsePrefix("127.0.0.0/8")
+
+func isLoopbackOrUnspecifiedPrefix(raw string) bool {
+	p, err := parseNormalizedPrefix(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	addr := p.Addr().Unmap()
+	return addr.IsLoopback() || addr.IsUnspecified() || (addr.Is4() && loopbackV4Prefix.Contains(addr))
 }
 
 // SyncDiskRuleset 在线修改白名单或永久黑名单后同步重渲染磁盘规则，防止重启丢失与误报模板漂移。

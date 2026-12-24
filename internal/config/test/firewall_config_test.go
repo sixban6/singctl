@@ -267,3 +267,108 @@ func TestFirewallConfig_SSHDailyLimitAndFail2banPolicy(t *testing.T) {
 		}
 	}
 }
+
+func TestFirewallConfig_ServerDocSaveAndEmptyGuard(t *testing.T) {
+	t.Parallel()
+
+	serverSeed := "server: # server config\n  node_tag: \"sg\"\n  node_domain: \"node.example.com\"\n"
+
+	tests := []struct {
+		name      string
+		cfg       *config.Config
+		wantHasFW bool
+		wantSubs  []string
+		wantNoSub []string
+	}{
+		{
+			name:      "nil_cfg_omits_firewall",
+			cfg:       nil,
+			wantHasFW: false,
+		},
+		{
+			name: "empty_firewall_omits_firewall",
+			cfg: &config.Config{
+				Server: config.ServerConfig{NodeTag: "sg", NodeDomain: "node.example.com"},
+			},
+			wantHasFW: false,
+		},
+		{
+			name: "whitelist_persists_on_server_doc_without_prior_key",
+			cfg: &config.Config{
+				Server:   config.ServerConfig{NodeTag: "sg", NodeDomain: "node.example.com"},
+				Firewall: config.FirewallConfig{Whitelist: []string{"192.0.2.10", "198.51.100.20"}},
+			},
+			wantHasFW: true,
+			wantSubs:  []string{"firewall:", "whitelist:", "192.0.2.10", "198.51.100.20"},
+		},
+		{
+			name: "extra_forever_ban_persists_on_server_doc_without_prior_key",
+			cfg: &config.Config{
+				Server:   config.ServerConfig{NodeTag: "sg", NodeDomain: "node.example.com"},
+				Firewall: config.FirewallConfig{ExtraForeverBan: []string{"203.0.113.99"}},
+			},
+			wantHasFW: true,
+			wantSubs:  []string{"firewall:", "extra_forever_ban:", "203.0.113.99"},
+		},
+		{
+			name: "ssh_daily_limit_positive_persists",
+			cfg: &config.Config{
+				Server:   config.ServerConfig{NodeTag: "sg", NodeDomain: "node.example.com"},
+				Firewall: config.FirewallConfig{SSHDailyLimit: 80},
+			},
+			wantHasFW: true,
+			wantSubs:  []string{"firewall:", "ssh_daily_limit: 80"},
+		},
+		{
+			name: "ssh_daily_limit_disabled_persists",
+			cfg: &config.Config{
+				Server:   config.ServerConfig{NodeTag: "sg", NodeDomain: "node.example.com"},
+				Firewall: config.FirewallConfig{SSHDailyLimit: -1},
+			},
+			wantHasFW: true,
+			wantSubs:  []string{"firewall:", "ssh_daily_limit: -1"},
+		},
+		{
+			name: "fail2ban_mode_persists",
+			cfg: &config.Config{
+				Server:   config.ServerConfig{NodeTag: "sg", NodeDomain: "node.example.com"},
+				Firewall: config.FirewallConfig{Fail2banMode: "ddos"},
+			},
+			wantHasFW: true,
+			wantSubs:  []string{"firewall:", "fail2ban_mode: ddos"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := config.SaveConfigBytesAST([]byte(serverSeed), tc.cfg)
+			if err != nil {
+				t.Fatalf("SaveConfigBytesAST failed: %v", err)
+			}
+			got := string(out)
+			hasFW := strings.Contains(got, "\nfirewall:") || strings.HasPrefix(got, "firewall:")
+			if hasFW != tc.wantHasFW {
+				t.Fatalf("has firewall section = %v, want %v\nYAML:\n%s", hasFW, tc.wantHasFW, got)
+			}
+			for _, sub := range tc.wantSubs {
+				if !strings.Contains(got, sub) {
+					t.Fatalf("YAML missing %q:\n%s", sub, got)
+				}
+			}
+			for _, noSub := range tc.wantNoSub {
+				if strings.Contains(got, noSub) {
+					t.Fatalf("YAML unexpectedly contains %q:\n%s", noSub, got)
+				}
+			}
+			// Idempotent second save
+			out2, err := config.SaveConfigBytesAST(out, tc.cfg)
+			if err != nil {
+				t.Fatalf("second SaveConfigBytesAST failed: %v", err)
+			}
+			hasFW2 := strings.Contains(string(out2), "\nfirewall:") || strings.HasPrefix(string(out2), "firewall:")
+			if hasFW2 != tc.wantHasFW {
+				t.Fatalf("idempotent save has firewall = %v, want %v\nYAML:\n%s", hasFW2, tc.wantHasFW, string(out2))
+			}
+		})
+	}
+}
