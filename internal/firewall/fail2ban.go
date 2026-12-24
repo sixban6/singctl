@@ -378,6 +378,11 @@ func InspectFail2ban(ctx context.Context, deps Fail2banDeps) Fail2banStatus {
 			st.DBPurgeAge = parseDBPurgeAgeFromFile(dbRaw)
 		}
 	}
+	if st.Mode == "" {
+		if jailRaw, jErr := deps.ReadFile(deps.JailDropinPath); jErr == nil {
+			st.Mode = parseSSHDModeFromDropin(jailRaw)
+		}
+	}
 	if !st.RecidiveActive {
 		if _, rErr := deps.RunCmd(ctx, "fail2ban-client", "status", "recidive"); rErr == nil {
 			st.RecidiveActive = true
@@ -508,7 +513,8 @@ func SyncFail2ban(ctx context.Context, opts Fail2banSyncOptions, deps Fail2banDe
 			return Fail2banSyncResult{}, fmt.Errorf("write %s: %w", deps.JailDropinPath, err)
 		}
 		if out, err := deps.RunCmd(ctx, "fail2ban-client", "-t"); err != nil {
-			if policy.Increment && isIncrementConfigError(string(out)) {
+			lastOut, lastErr := string(out), err
+			if policy.Increment && isIncrementConfigError(lastOut) {
 				degraded := policy
 				degraded.Increment = false
 				desiredDropin = renderJail(degraded)
@@ -516,16 +522,31 @@ func SyncFail2ban(ctx context.Context, opts Fail2banSyncOptions, deps Fail2banDe
 					restoreDropin()
 					return Fail2banSyncResult{}, fmt.Errorf("write degraded %s: %w", deps.JailDropinPath, wErr)
 				}
-				if out2, err2 := deps.RunCmd(ctx, "fail2ban-client", "-t"); err2 != nil {
-					restoreDropin()
-					return Fail2banSyncResult{}, fmt.Errorf("fail2ban-client -t failed after increment degrade: %w (%s)", err2, strings.TrimSpace(string(out2)))
-				}
 				policy = degraded
 				incrementDowngraded = true
 				warnings = append(warnings, "检测到旧版 fail2ban (<0.11)，已自动降级关闭 bantime.increment 并保留 aggressive/6h/5/24h")
-			} else {
+				out2, err2 := deps.RunCmd(ctx, "fail2ban-client", "-t")
+				lastOut, lastErr = string(out2), err2
+			}
+			if lastErr != nil && policy.Recidive && recidiveLog.Available && isRecidiveOrSystemdConfigError(lastOut) {
+				degraded := policy
+				degraded.Recidive = false
+				prevLog := recidiveLog
+				recidiveLog = RecidiveLogSource{}
+				desiredDropin = renderJail(degraded)
+				if wErr := deps.WriteFile(deps.JailDropinPath, []byte(desiredDropin), 0644); wErr != nil {
+					recidiveLog = prevLog
+					restoreDropin()
+					return Fail2banSyncResult{}, fmt.Errorf("write recidive-degraded %s: %w", deps.JailDropinPath, wErr)
+				}
+				policy = degraded
+				warnings = append(warnings, "已自动降级跳过 [recidive]（fail2ban-client -t 校验 recidive/systemd 失败），已保留 [sshd] 加固基线")
+				out3, err3 := deps.RunCmd(ctx, "fail2ban-client", "-t")
+				lastOut, lastErr = string(out3), err3
+			}
+			if lastErr != nil {
 				restoreDropin()
-				return Fail2banSyncResult{}, fmt.Errorf("fail2ban-client -t failed: %w (%s)", err, strings.TrimSpace(string(out)))
+				return Fail2banSyncResult{}, fmt.Errorf("fail2ban-client -t failed: %w (%s)", lastErr, strings.TrimSpace(lastOut))
 			}
 		}
 		if string(curOrdering) != desiredOrdering {

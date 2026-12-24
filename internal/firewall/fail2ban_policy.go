@@ -140,7 +140,16 @@ func extractLogTargetValue(raw string) string {
 			val = strings.TrimSpace(v)
 			continue
 		}
-		if val == "" && !strings.HasPrefix(trimmed, "[") {
+		if strings.HasPrefix(trimmed, "[") || strings.HasSuffix(trimmed, ":") {
+			continue
+		}
+		for _, pfx := range []string{"`-", "|-", "- "} {
+			if after, ok := strings.CutPrefix(trimmed, pfx); ok {
+				trimmed = strings.TrimSpace(after)
+				break
+			}
+		}
+		if val == "" && trimmed != "" {
 			val = trimmed
 		}
 	}
@@ -210,6 +219,13 @@ func isIncrementConfigError(output string) bool {
 	return strings.Contains(low, "bantime.increment") ||
 		strings.Contains(low, "bantime.factor") ||
 		strings.Contains(low, "bantime.maxtime")
+}
+
+func isRecidiveOrSystemdConfigError(output string) bool {
+	low := strings.ToLower(output)
+	return strings.Contains(low, "recidive") ||
+		strings.Contains(low, "python3-systemd") ||
+		(strings.Contains(low, "systemd") && (strings.Contains(low, "backend") || strings.Contains(low, "module") || strings.Contains(low, "journal") || strings.Contains(low, "unavailable")))
 }
 
 func ParseFail2banDurationSeconds(raw string) (int64, bool) {
@@ -290,6 +306,26 @@ func parseDBPurgeAgeFromFile(data []byte) string {
 		}
 		if k, v, ok := strings.Cut(trimmed, "="); ok && strings.EqualFold(strings.TrimSpace(k), "dbpurgeage") {
 			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func parseSSHDModeFromDropin(data []byte) string {
+	section := ""
+	for line := range strings.SplitSeq(string(data), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			section = strings.ToLower(strings.TrimSpace(trimmed[1 : len(trimmed)-1]))
+			continue
+		}
+		if section == "sshd" {
+			if k, v, ok := strings.Cut(trimmed, "="); ok && strings.EqualFold(strings.TrimSpace(k), "mode") {
+				return strings.ToLower(strings.TrimSpace(v))
+			}
 		}
 	}
 	return ""

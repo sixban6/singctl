@@ -24,9 +24,10 @@ import (
 const (
 	DefaultSSHPoolIdleTTL     = 3 * time.Minute
 	DefaultSSHPoolMaxSessions = 4
-	DefaultSSHPoolKeepAlive   = 30 * time.Second
-	defaultSSHMaxConnsPerKey  = 2
-	maxSSHControlPathLen      = 100
+	DefaultSSHPoolKeepAlive        = 30 * time.Second
+	DefaultSSHPoolKeepAliveTimeout = 8 * time.Second
+	defaultSSHMaxConnsPerKey       = 2
+	maxSSHControlPathLen           = 100
 )
 
 // ErrSSHPoolClosed 表示 SSH 连接池已关闭，不再接受复用请求。
@@ -69,6 +70,14 @@ func WithKeepAliveInterval(d time.Duration) SSHPoolOption {
 	return func(p *SSHPool) {
 		if d > 0 {
 			p.keepAliveInterval = d
+		}
+	}
+}
+
+func WithKeepAliveTimeout(d time.Duration) SSHPoolOption {
+	return func(p *SSHPool) {
+		if d > 0 {
+			p.keepAliveTimeout = d
 		}
 	}
 }
@@ -119,6 +128,7 @@ type SSHPool struct {
 	maxSessions       int
 	maxConnsPerKey    int
 	keepAliveInterval time.Duration
+	keepAliveTimeout  time.Duration
 	controlDir        string
 	aliasExec         SSHAliasExecFunc
 
@@ -142,6 +152,7 @@ func NewSSHPool(opts ...SSHPoolOption) *SSHPool {
 		maxSessions:       DefaultSSHPoolMaxSessions,
 		maxConnsPerKey:    defaultSSHMaxConnsPerKey,
 		keepAliveInterval: DefaultSSHPoolKeepAlive,
+		keepAliveTimeout:  DefaultSSHPoolKeepAliveTimeout,
 		ctx:               ctx,
 		cancel:            cancel,
 		notifyCh:          make(chan struct{}),
@@ -294,9 +305,31 @@ func dialNativeSSHClient(ctx context.Context, dialFn SSHDialFunc, node Node, aut
 }
 
 func runSessionOnClient(ctx context.Context, client *ssh.Client, user, script string) (string, error, bool) {
-	sess, err := client.NewSession()
-	if err != nil {
-		return "", fmt.Errorf("创建 SSH 会话失败: %w", err), true
+	type sessResult struct {
+		sess *ssh.Session
+		err  error
+	}
+	resCh := make(chan sessResult, 1)
+	go func() {
+		s, err := client.NewSession()
+		resCh <- sessResult{sess: s, err: err}
+	}()
+	var sess *ssh.Session
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			return "", fmt.Errorf("创建 SSH 会话失败: %w", res.err), true
+		}
+		sess = res.sess
+	case <-ctx.Done():
+		// 疑似半开连接：立即关闭底层 client 解除 NewSession 阻塞并摘除坏连接。
+		_ = client.Close()
+		go func() {
+			if res := <-resCh; res.sess != nil {
+				_ = res.sess.Close()
+			}
+		}()
+		return "", fmt.Errorf("创建 SSH 会话超时或已取消: %w", ctx.Err()), true
 	}
 	defer sess.Close()
 	stopCancel := context.AfterFunc(ctx, func() {
@@ -378,16 +411,33 @@ func (p *SSHPool) reapAndKeepAlive() {
 	for _, c := range toClose {
 		_ = c.Close()
 	}
+	kaTimeout := p.keepAliveTimeout
+	if kaTimeout <= 0 {
+		kaTimeout = DefaultSSHPoolKeepAliveTimeout
+	}
 	for _, kt := range kaTargets {
 		p.wg.Go(func() {
-			_, _, err := kt.pc.client.SendRequest("keepalive@openssh.com", true, nil)
-			if err != nil {
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := kt.pc.client.SendRequest("keepalive@openssh.com", true, nil)
+				done <- err
+			}()
+			timer := time.NewTimer(kaTimeout)
+			defer timer.Stop()
+			select {
+			case err := <-done:
+				if err != nil {
+					p.markDead(kt.key, kt.pc)
+					return
+				}
+				p.mu.Lock()
+				kt.pc.kaInflight = false
+				p.mu.Unlock()
+			case <-timer.C:
 				p.markDead(kt.key, kt.pc)
-				return
+			case <-p.ctx.Done():
+				p.markDead(kt.key, kt.pc)
 			}
-			p.mu.Lock()
-			kt.pc.kaInflight = false
-			p.mu.Unlock()
 		})
 	}
 }
@@ -571,6 +621,8 @@ func (p *SSHPool) runAlias(ctx context.Context, node Node, script string) (strin
 	args := []string{
 		"-o", "BatchMode=yes",
 		"-o", "ConnectTimeout=10",
+		"-o", "ServerAliveInterval=30",
+		"-o", "ServerAliveCountMax=2",
 		"-o", "ControlMaster=auto",
 		"-o", "ControlPersist=120s",
 		"-o", "ControlPath=" + ctrlPath,

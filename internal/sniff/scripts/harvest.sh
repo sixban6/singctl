@@ -35,8 +35,14 @@ echo "===SINGCTL_SSH_AUTH==="
 _got_journal=0
 if command -v journalctl >/dev/null 2>&1; then
   if _jout=$(journalctl -u ssh -u sshd --since "-1 hour" -n 500 -o short-iso --no-pager 2>/dev/null); then
-    _got_journal=1
-    printf '%s\n' "$_jout" | grep -Ei "Invalid user|Failed |preauth|Connection reset by|Did not receive identification|kex_exchange_identification|Unable to negotiate|Bad protocol version identification|maximum authentication attempts" | tail -n 500 || true
+    case "$_jout" in
+      ""|*"-- No entries --"*)
+        ;;
+      *)
+        _got_journal=1
+        printf '%s\n' "$_jout" | grep -Ei "Invalid user|Failed |preauth|Connection reset by|Did not receive identification|kex_exchange_identification|Unable to negotiate|Bad protocol version identification|maximum authentication attempts" | tail -n 500 || true
+        ;;
+    esac
   fi
 fi
 if [ "$_got_journal" -eq 0 ]; then

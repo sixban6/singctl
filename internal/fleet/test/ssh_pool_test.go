@@ -4,7 +4,9 @@ package fleet_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/pem"
 	"errors"
@@ -513,5 +515,145 @@ func TestSecurityProbes_UseFreshRunner(t *testing.T) {
 	mu.Unlock()
 	if !healFreshOK || healPooledDoctor {
 		t.Fatalf("expected post-reboot doctor probe to use FreshRunner only (fresh=%v pooledDoctor=%v)", healFreshOK, healPooledDoctor)
+	}
+}
+
+func startHangingSSHServer(t *testing.T, hangSession, hangKeepAlive bool) (addr string, closeFn func()) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	testkit.AssertNoErr(t, err)
+	signer, err := ssh.NewSignerFromKey(priv)
+	testkit.AssertNoErr(t, err)
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(_ ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if string(pass) == "pw" {
+				return nil, nil
+			}
+			return nil, errors.New("bad password")
+		},
+	}
+	srvCfg.AddHostKey(signer)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	testkit.AssertNoErr(t, err)
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			conn, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			wg.Go(func() {
+				defer conn.Close()
+				_, chans, reqs, hErr := ssh.NewServerConn(conn, srvCfg)
+				if hErr != nil {
+					return
+				}
+				wg.Go(func() {
+					for req := range reqs {
+						if hangKeepAlive && req.Type == "keepalive@openssh.com" {
+							<-stopCh
+							return
+						}
+						if req.WantReply {
+							_ = req.Reply(true, nil)
+						}
+					}
+				})
+				for ch := range chans {
+					if hangSession && ch.ChannelType() == "session" {
+						<-stopCh
+						return
+					}
+					c, _, err := ch.Accept()
+					if err == nil {
+						_ = c.Close()
+					}
+				}
+			})
+		}
+	})
+	return ln.Addr().String(), func() {
+		close(stopCh)
+		_ = ln.Close()
+		wg.Wait()
+	}
+}
+
+func TestSSHPool_KeepAliveTimeout_NewSessionCancel_AndAliasAliveArgs(t *testing.T) {
+	t.Parallel()
+
+	// M1a: Hung keepalive must time out and evict dead connection instead of wedging kaInflight forever.
+	kaAddr, kaStop := startHangingSSHServer(t, false, true)
+	defer kaStop()
+	_, kaPortStr, _ := net.SplitHostPort(kaAddr)
+	kaPort := 0
+	for _, b := range []byte(kaPortStr) {
+		kaPort = kaPort*10 + int(b-'0')
+	}
+	kaPool := fleet.NewSSHPool(
+		fleet.WithKeepAliveInterval(30*time.Millisecond),
+		fleet.WithKeepAliveTimeout(80*time.Millisecond),
+	)
+	defer kaPool.Close()
+	kaNode := fleet.Node{ID: "ka1", Host: "127.0.0.1", Port: kaPort, User: "root", AuthType: fleet.AuthPassword, Password: "pw"}
+	// First call creates pooled conn (accept closes channel cleanly after session start error/EOF).
+	_, _, _ = kaPool.Run(t.Context(), kaNode, "true")
+	time.Sleep(350 * time.Millisecond)
+	// After keepalive timeout eviction, Close should complete cleanly and quickly (no leaked blocked goroutine).
+	doneClose := make(chan error, 1)
+	go func() { doneClose <- kaPool.Close() }()
+	select {
+	case err := <-doneClose:
+		testkit.AssertNoErr(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("SSHPool.Close blocked after hung keepalive")
+	}
+
+	// M1b: Hung NewSession must respect ctx.Done() and evict suspected half-open connection.
+	hsAddr, hsStop := startHangingSSHServer(t, true, false)
+	defer hsStop()
+	_, hsPortStr, _ := net.SplitHostPort(hsAddr)
+	hsPort := 0
+	for _, b := range []byte(hsPortStr) {
+		hsPort = hsPort*10 + int(b-'0')
+	}
+	hsPool := fleet.NewSSHPool()
+	defer hsPool.Close()
+	hsNode := fleet.Node{ID: "hs1", Host: "127.0.0.1", Port: hsPort, User: "root", AuthType: fleet.AuthPassword, Password: "pw"}
+	reqCtx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, _, runErr := hsPool.Run(reqCtx, hsNode, "echo hi")
+	if !errors.Is(runErr, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on hung NewSession, got %v", runErr)
+	}
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("hung NewSession ignored ctx timeout (elapsed=%v)", elapsed)
+	}
+}
+
+func TestAliasAlive(t *testing.T) {
+	t.Parallel()
+	// m2: AuthSSHAlias pooled args must include ServerAliveInterval=30 and ServerAliveCountMax=2.
+	var aliasArgs []string
+	aliasPool := fleet.NewSSHPool(
+		fleet.WithControlDir(t.TempDir()),
+		fleet.WithAliasExec(func(_ context.Context, args []string, _ string) (string, string, error) {
+			if slices.Contains(args, "-O") {
+				return "", "", nil
+			}
+			aliasArgs = append([]string(nil), args...)
+			return "ok", "", nil
+		}),
+	)
+	defer aliasPool.Close()
+	_, _, err := aliasPool.Run(t.Context(), fleet.Node{ID: "a1", AuthType: fleet.AuthSSHAlias, SSHAlias: "vps-edge", User: "root"}, "echo ok")
+	testkit.AssertNoErr(t, err)
+	joined := strings.Join(aliasArgs, " ")
+	for _, want := range []string{"ServerAliveInterval=30", "ServerAliveCountMax=2"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("alias args missing %q: %q", want, joined)
+		}
 	}
 }

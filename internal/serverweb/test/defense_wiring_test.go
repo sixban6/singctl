@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,4 +135,90 @@ func TestServerWeb_DefenseWiring_SSHPoolAndSlowScan(t *testing.T) {
 			testkit.AssertPerm0600(t, filepath.Join(cfgDir, ".serverweb_ssh_slowscan.json"))
 		})
 	}
+}
+
+func TestServerWeb_SlowScan_LocalAuthReaderAndSyncHarvest(t *testing.T) {
+	t.Parallel()
+
+	// B1a: ReadLocalSSHAuthLogs falls back to auth files when journalctl fails, is empty, or emits "-- No entries --".
+	authLog := filepath.Join(t.TempDir(), "auth.log")
+	sampleLine := "2026-12-24T11:55:00Z host sshd[1]: Invalid user bob from 203.0.113.88 port 50001\n"
+	testkit.AssertNoErr(t, os.WriteFile(authLog, []byte(sampleLine), 0600))
+	for _, tc := range []struct {
+		name string
+		out  string
+		err  error
+		want string
+	}{
+		{name: "journal_ok", out: "2026-12-24T11:59:00Z host sshd[2]: Invalid user eve from 198.51.100.77 port 50002\n", want: "198.51.100.77"},
+		{name: "journal_empty", out: "   \n", want: "203.0.113.88"},
+		{name: "journal_no_entries", out: "-- No entries --\n", want: "203.0.113.88"},
+		{name: "journal_err", err: errors.New("not installed"), want: "203.0.113.88"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := serverweb.ReadLocalSSHAuthLogs(t.Context(), func(context.Context) ([]byte, error) {
+				return []byte(tc.out), tc.err
+			}, []string{authLog})
+			testkit.AssertNoErr(t, err)
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("ReadLocalSSHAuthLogs(%s) = %q, want %q", tc.name, got, tc.want)
+			}
+		})
+	}
+
+	// B1b: Wire LocalAuthReader (gated by EnableSystemProbe) + synchronous HarvestFunc yields cross_node_slow_scan on the SAME patrol round.
+	srv, _ := testkit.NewTestServerWeb(t, nil)
+	fm := srv.FleetManager()
+	_, err := fm.Store.Upsert(fleet.UpsertInput{ID: "us1", Name: "US-1", Host: "192.0.2.10", Port: 2222, User: "root", AuthType: fleet.AuthPassword, Password: "pw1"})
+	testkit.AssertNoErr(t, err)
+	now := time.Now().UTC()
+	ts := now.Add(-2 * time.Minute).Format(time.RFC3339)
+	fm.Runner = func(_ context.Context, _ fleet.Node, script string) (string, int, error) {
+		if strings.Contains(script, "SINGCTL_SSH_AUTH") {
+			return "===SINGCTL_SSH_AUTH===\n" +
+				ts + " us1 sshd[1]: Failed password for invalid user root from 203.0.113.66 port 50001 ssh2\n" +
+				ts + " us1 sshd[2]: Failed password for invalid user admin from 203.0.113.66 port 50002 ssh2\n" +
+				ts + " us1 sshd[3]: Failed password for invalid user test from 203.0.113.66 port 50003 ssh2\n" +
+				"===SINGCTL_SS===\n", 10, nil
+		}
+		return "", 10, nil
+	}
+	var localCalls atomic.Int32
+	srv.SetDeps(serverweb.Deps{
+		LocalAuthReader: func(context.Context) (string, error) {
+			localCalls.Add(1)
+			return ts + " master sshd[1]: Failed password for invalid user oracle from 203.0.113.66 port 50011 ssh2\n" +
+				ts + " master sshd[2]: Failed password for invalid user ubuntu from 203.0.113.66 port 50012 ssh2\n", nil
+		},
+	})
+	srv.SniffTracker().EnableSystemProbe = false
+	_, err = srv.SniffTracker().SlowScanEngine().RunPatrolOnce(t.Context())
+	testkit.AssertNoErr(t, err)
+	if localCalls.Load() != 0 {
+		t.Fatalf("LocalAuthReader must not run when EnableSystemProbe is false (calls=%d)", localCalls.Load())
+	}
+
+	srv.SniffTracker().EnableSystemProbe = true
+	signals, err := srv.SniffTracker().SlowScanEngine().RunPatrolOnce(t.Context())
+	testkit.AssertNoErr(t, err)
+	if localCalls.Load() != 1 {
+		t.Fatalf("expected LocalAuthReader called once, got %d", localCalls.Load())
+	}
+	var gotCross bool
+	for _, sig := range signals {
+		if sig.IP == "203.0.113.66" && slices.Contains(sig.ThreatTypes, sniff.ThreatCrossNodeSlowScan) && sig.NodeCount >= 2 {
+			gotCross = true
+		}
+	}
+	if !gotCross {
+		t.Fatalf("expected synchronous harvest + local auth reader to produce cross_node_slow_scan on same patrol round, got %+v", signals)
+	}
+}
+
+func TestServerWeb_BlockSniffer_DynamicCIDRRejected(t *testing.T) {
+	t.Parallel()
+	srv, _ := testkit.NewTestServerWeb(t, nil)
+	srv.SetDeps(serverweb.Deps{ConnDeps: &serverweb.ConnDeps{DisableDefaultSystemSync: true}})
+	resp := testkit.DoServerReq(t, srv, http.MethodPost, "/api/server/security/block", `{"target":"203.0.113.0/24","ttl":"7d"}`)
+	testkit.AssertStatus(t, resp, http.StatusBadRequest)
 }

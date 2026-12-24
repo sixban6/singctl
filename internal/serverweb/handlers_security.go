@@ -356,7 +356,11 @@ func (s *Server) handleBlockSniffer(r *http.Request, body struct {
 	if err := firewall.AntiLockoutCheck(rawTarget, perm, guard); err != nil {
 		return nil, httpx.BadRequest(err.Error())
 	}
-	normTarget, _, vErr := firewall.ValidateBanTarget(rawTarget, cmp.Or(strings.TrimSpace(ttl), "forever"), guard.AdminIP, guard.Config)
+	valScope := "dynamic"
+	if perm {
+		valScope = "forever"
+	}
+	normTarget, _, vErr := firewall.ValidateBanTarget(rawTarget, valScope, guard.AdminIP, guard.Config)
 	if vErr != nil {
 		return nil, httpx.BadRequest(vErr.Error())
 	}

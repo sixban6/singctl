@@ -753,6 +753,21 @@ func (t *Tracker) listProtectedIPsForSlowScan() []string {
 	return out
 }
 
+func (t *Tracker) IsSystemProbeEnabled() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.RLock()
+	enabled := t.EnableSystemProbe
+	t.mu.RUnlock()
+	return enabled
+}
+
+// HarvestRemoteForSlowScan 同步执行一轮远端 SSH 认证采集（遵守 ctx 取消与 fleetHarvestMinDT 节流）。
+func (t *Tracker) HarvestRemoteForSlowScan(ctx context.Context) error {
+	return t.harvestRemoteForSlowScan(ctx)
+}
+
 func (t *Tracker) harvestRemoteForSlowScan(ctx context.Context) error {
 	t.mu.RLock()
 	rp, enable := t.remote, t.EnableSystemProbe

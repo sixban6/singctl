@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -418,6 +420,45 @@ func TestSlowScan_Persistence7d_AntiLockout_ObserveAndAutoBanEscalation(t *testi
 		tr.SetSlowScanEngine(custom)
 		if tr.SlowScanEngine() != custom || tr.SnapshotForNode(t.Context(), "node-b", false).DailySSHCap != 20 {
 			t.Fatal("SetSlowScanEngine did not wire custom engine")
+		}
+	})
+
+	t.Run("harvest_script_empty_or_no_entries_fallback", func(t *testing.T) {
+		raw, err := os.ReadFile(filepath.Join("..", "scripts", "harvest.sh"))
+		if err != nil {
+			t.Fatalf("read harvest.sh: %v", err)
+		}
+		script := string(raw)
+		if !contains(script, "-- No entries --") {
+			t.Fatalf("harvest.sh must treat '-- No entries --' / empty journalctl output as fallback trigger:\n%s", script)
+		}
+		// Execute the extracted journalctl fallback branch using POSIX sh with temp stubs.
+		binDir := t.TempDir()
+		stubJournal := filepath.Join(binDir, "journalctl")
+		if err := os.WriteFile(stubJournal, []byte("#!/bin/sh\necho '-- No entries --'\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		fakeAuth := filepath.Join(t.TempDir(), "auth.log")
+		if err := os.WriteFile(fakeAuth, []byte("2026-12-24T11:55:00Z host sshd[1]: Invalid user alpha from 203.0.113.77 port 50001\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Run the SSH auth section with /var/log/auth.log substituted to fakeAuth.
+		idx := indexOf(script, "echo \"===SINGCTL_SSH_AUTH===\"")
+		endIdx := indexOf(script, "echo \"===SINGCTL_SS===\"")
+		if idx < 0 || endIdx <= idx {
+			t.Fatal("harvest.sh missing SINGCTL_SSH_AUTH section markers")
+		}
+		sec := script[idx:endIdx]
+		sec = strings.ReplaceAll(sec, "/var/log/auth.log", fakeAuth)
+		sec = strings.ReplaceAll(sec, "/var/log/secure", filepath.Join(t.TempDir(), "missing"))
+		cmd := exec.CommandContext(t.Context(), "sh", "-c", sec)
+		cmd.Env = []string{"PATH=" + binDir + ":/usr/bin:/bin"}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("harvest fallback sh failed: %v (%s)", err, out)
+		}
+		if !contains(string(out), "203.0.113.77") {
+			t.Fatalf("expected fallback to fakeAuth when journalctl outputs '-- No entries --', got:\n%s", out)
 		}
 	})
 }

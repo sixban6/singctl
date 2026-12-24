@@ -316,3 +316,158 @@ func TestSyncFail2ban_DBDropinLegacyDegradeAndRecidiveSkip(t *testing.T) {
 		t.Fatalf("Fail2banPolicyFromConfig mismatch: %+v", cp)
 	}
 }
+
+func TestFail2ban_LogTargetTree_DropinModeFallback_RecidiveDegrade(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// B2.1: Multi-line fail2ban-client get logtarget output with tree prefix must detect SYSLOG/SYSTEMD-JOURNAL.
+	for _, tc := range []struct {
+		name       string
+		raw        string
+		wantSystem bool
+		wantPath   string
+	}{
+		{
+			name:       "tree_syslog",
+			raw:        "Current logging target is:\n`- SYSLOG\n",
+			wantSystem: true,
+		},
+		{
+			name:       "tree_journal",
+			raw:        "Current logging target is:\n|- SYSTEMD-JOURNAL\n",
+			wantSystem: true,
+		},
+		{
+			name:     "tree_file",
+			raw:      "Current logging target is:\n`- /var/log/fail2ban.log\n",
+			wantPath: "/var/log/fail2ban.log",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f2bLog := filepath.Join(t.TempDir(), "fail2ban.log")
+			if tc.wantPath != "" {
+				tc.raw = "Current logging target is:\n`- " + f2bLog + "\n"
+				tc.wantPath = f2bLog
+				testkit.AssertNoErr(t, os.WriteFile(f2bLog, []byte(""), 0600))
+			}
+			src := firewall.DetectRecidiveLogSource(
+				tc.raw,
+				os.Stat,
+				func(bin string) (string, error) {
+					if bin == "journalctl" {
+						return "/usr/bin/journalctl", nil
+					}
+					return "", os.ErrNotExist
+				},
+			)
+			if !src.Available || src.UseSystemd != tc.wantSystem || src.LogPath != tc.wantPath {
+				t.Fatalf("DetectRecidiveLogSource(%q) = %+v, want avail=true systemd=%v path=%q", tc.raw, src, tc.wantSystem, tc.wantPath)
+			}
+		})
+	}
+
+	// B2.2: InspectFail2ban falls back to [sshd] mode in JailDropinPath when fail2ban-client -d omits mode.
+	tmpDir := t.TempDir()
+	jailPath := filepath.Join(tmpDir, "jail.d", "99-singctl-sshd.local")
+	dbPath := filepath.Join(tmpDir, "fail2ban.d", "99-singctl-db.local")
+	sockPath := filepath.Join(tmpDir, "fail2ban.sock")
+	testkit.AssertNoErr(t, os.MkdirAll(filepath.Dir(jailPath), 0755))
+	testkit.AssertNoErr(t, os.MkdirAll(filepath.Dir(dbPath), 0755))
+	testkit.AssertNoErr(t, os.WriteFile(sockPath, []byte(""), 0600))
+	testkit.AssertNoErr(t, os.WriteFile(jailPath, []byte("[DEFAULT]\nmode = normal\n[sshd]\nenabled = true\nmode = aggressive\n[recidive]\nmode = ddos\n"), 0644))
+	testkit.AssertNoErr(t, os.WriteFile(dbPath, []byte("[Definition]\ndbpurgeage = 35d\n"), 0644))
+	mgr := servicemgr.NewMock()
+	depsInspect := firewall.Fail2banDeps{
+		IsOpenWrt:      func() bool { return false },
+		LookPath:       func(bin string) (string, error) {
+			if slices.Contains([]string{"fail2ban-client", "nft", "journalctl"}, bin) {
+				return "/usr/bin/" + bin, nil
+			}
+			return "", errors.New("not found")
+		},
+		Stat:           os.Stat,
+		ReadFile:       os.ReadFile,
+		WriteFile:      os.WriteFile,
+		ServiceMgr:     mgr,
+		SocketPath:     sockPath,
+		JailDropinPath: jailPath,
+		DBDropinPath:   dbPath,
+		DetectSSHPorts: func(context.Context) []int { return []int{2222} },
+		RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			joined := name + " " + strings.Join(args, " ")
+			switch joined {
+			case "fail2ban-client status sshd":
+				return []byte("Status for the jail: sshd\n   |- Currently banned:\t0\n"), nil
+			case "fail2ban-client -d":
+				return []byte("['set', 'sshd', 'addport', '2222']\n['set', 'sshd', 'findtime', '6h']\n['set', 'sshd', 'maxretry', 5]\n['set', 'sshd', 'bantime', '24h']\n['set', 'recidive', 'add']\n"), nil
+			default:
+				return nil, fmt.Errorf("unexpected cmd: %s", joined)
+			}
+		},
+	}
+	st := firewall.InspectFail2ban(ctx, depsInspect)
+	if st.Mode != "aggressive" || st.WeakPolicy {
+		t.Fatalf("expected InspectFail2ban to fall back to drop-in [sshd] mode=aggressive and not be weak, got %+v", st)
+	}
+
+	// M3: When fail2ban-client -t fails due to [recidive]/systemd backend error, degrade skipping [recidive] while preserving [sshd] hardening.
+	degDir := filepath.Join(tmpDir, "deg")
+	degJail := filepath.Join(degDir, "jail.d", "99-singctl-sshd.local")
+	degDB := filepath.Join(degDir, "fail2ban.d", "99-singctl-db.local")
+	degOrd := filepath.Join(degDir, "systemd", "override.conf")
+	tCalls := 0
+	degDeps := firewall.Fail2banDeps{
+		IsOpenWrt:         func() bool { return false },
+		LookPath:          func(bin string) (string, error) {
+			if slices.Contains([]string{"fail2ban-client", "nft", "journalctl"}, bin) {
+				return "/usr/bin/" + bin, nil
+			}
+			return "", errors.New("not found")
+		},
+		Stat:              os.Stat,
+		ReadFile:          os.ReadFile,
+		WriteFile:         os.WriteFile,
+		ServiceMgr:        mgr,
+		SocketPath:        sockPath,
+		JailDropinPath:    degJail,
+		DBDropinPath:      degDB,
+		SystemdDropinPath: degOrd,
+		ReadyWaitTimeout:  50 * time.Millisecond,
+		ReadyPollInterval: 5 * time.Millisecond,
+		DetectSSHPorts:    func(context.Context) []int { return []int{2222} },
+		RunCmd: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			joined := name + " " + strings.Join(args, " ")
+			switch joined {
+			case "fail2ban-client get logtarget":
+				return []byte("Current logging target is:\n`- SYSLOG\n"), nil
+			case "fail2ban-client -t":
+				tCalls++
+				if tCalls == 1 {
+					return []byte("ERROR  Failed to initialize jail 'recidive': No module named 'systemd'"), errors.New("exit 255")
+				}
+				return []byte("OK"), nil
+			case "fail2ban-client status sshd":
+				return []byte("Status for the jail: sshd\n   |- Currently banned:\t0\n"), nil
+			case "fail2ban-client -d":
+				return []byte("['set', 'sshd', 'addport', '2222']\n['set', 'sshd', 'addaction', 'nftables']\n"), nil
+			case "fail2ban-client set sshd banip " + constant.Fail2banCanaryIP,
+				"fail2ban-client unban " + constant.Fail2banCanaryIP:
+				return []byte("1"), nil
+			case "nft list table inet f2b-table":
+				return []byte("table inet f2b-table {\n\tset addr-set-sshd { type ipv4_addr; elements = { " + constant.Fail2banCanaryIP + " } }\n\tchain f2b-chain {\n\t\ttcp dport { 2222 } ip saddr @addr-set-sshd drop\n\t}\n}"), nil
+			default:
+				return nil, fmt.Errorf("unexpected cmd: %s", joined)
+			}
+		},
+	}
+	res, err := firewall.SyncFail2ban(ctx, firewall.Fail2banSyncOptions{}, degDeps)
+	testkit.AssertNoErr(t, err)
+	if res.RecidiveEnabled || tCalls != 2 || len(res.Warnings) == 0 {
+		t.Fatalf("expected recidive degrade retry on systemd/recidive -t failure, got res=%+v tCalls=%d", res, tCalls)
+	}
+	rawJail, _ := os.ReadFile(degJail)
+	if strings.Contains(string(rawJail), "[recidive]") || !strings.Contains(string(rawJail), "mode = aggressive") {
+		t.Fatalf("degraded jail.local must drop [recidive] while keeping [sshd] aggressive:\n%s", rawJail)
+	}
+}

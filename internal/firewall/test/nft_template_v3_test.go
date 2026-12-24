@@ -213,3 +213,30 @@ func TestIPTablesBackend_DailyLimitAndNoDoubleBucket(t *testing.T) {
 		t.Fatalf("iptables daily snapshot mismatch: %+v", snap.Stats)
 	}
 }
+
+func TestMinimalMode_DisablesSSHDailyLimitByDefault(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{Firewall: config.FirewallConfig{Mode: "minimal"}}
+	opts := firewall.OptionsFromConfig(cfg, "")
+	opts.ActiveSSHPorts = []int{2222}
+	if opts.SSHDailyLimit != 0 {
+		t.Fatalf("OptionsFromConfig should preserve SSHDailyLimit=0 for minimal mode decision, got %d", opts.SSHDailyLimit)
+	}
+	nft := firewall.BuildSecurityNFTWithOptions(opts)
+	if strings.Contains(nft, "ssh_daily_v4") || strings.Contains(nft, "ssh_daily_v6") {
+		t.Fatalf("minimal mode with default SSHDailyLimit=0 must not render ssh_daily sets:\n%s", nft)
+	}
+	ipt := (&firewall.IPTablesBackend{}).RenderScript(opts)
+	if strings.Contains(ipt, "singctl_ssh_day_v4") || strings.Contains(ipt, "singctl_ssh_day_v6") {
+		t.Fatalf("minimal mode iptables with default SSHDailyLimit=0 must not render daily hashlimit:\n%s", ipt)
+	}
+	if firewall.EvaluateDrift(firewall.QuickStatus{
+		Supported: true, Enabled: true, KernelActive: true, RuleFileExists: true,
+		Backend: firewall.BackendNFTables, Mode: "minimal",
+		TemplateVersion: firewall.CurrentTemplateVersion, ExpectedTemplateVersion: firewall.CurrentTemplateVersion,
+		SSHRateLimitActive: false, SSHDailyLimitActive: false,
+	}, cfg) {
+		t.Fatal("minimal mode without daily limit must not report drift")
+	}
+}

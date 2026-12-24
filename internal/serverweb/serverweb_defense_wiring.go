@@ -4,6 +4,8 @@ package serverweb
 import (
 	"context"
 	"fmt"
+	"os/exec"
+	"strings"
 	"time"
 
 	"singctl/internal/config"
@@ -12,7 +14,48 @@ import (
 	"singctl/internal/sniff"
 )
 
-const slowScanPatrolInterval = 10 * time.Minute
+const (
+	slowScanPatrolInterval = 10 * time.Minute
+	localSSHAuthTimeout    = 5 * time.Second
+	localSSHAuthMaxBytes   = 262144
+)
+
+var defaultLocalSSHAuthFiles = []string{"/var/log/auth.log", "/var/log/secure"}
+
+func defaultRunLocalSSHJournal(ctx context.Context) ([]byte, error) {
+	bin, err := exec.LookPath("journalctl")
+	if err != nil {
+		return nil, err
+	}
+	return exec.CommandContext(ctx, bin, "-u", "ssh", "-u", "sshd", "--since", "-1 hour", "-n", "500", "-o", "short-iso", "--no-pager").Output()
+}
+
+// ReadLocalSSHAuthLogs 优先读取本机 ssh/sshd journalctl（5s 超时），为空或 "-- No entries --" 或失败时回退 auth.log/secure。
+func ReadLocalSSHAuthLogs(ctx context.Context, runJournal func(context.Context) ([]byte, error), authFiles []string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rCtx, cancel := context.WithTimeout(ctx, localSSHAuthTimeout)
+	defer cancel()
+	if runJournal == nil {
+		runJournal = defaultRunLocalSSHJournal
+	}
+	if out, err := runJournal(rCtx); err == nil {
+		text := strings.TrimSpace(string(out))
+		if text != "" && !strings.Contains(text, "-- No entries --") {
+			return text, nil
+		}
+	}
+	if len(authFiles) == 0 {
+		authFiles = defaultLocalSSHAuthFiles
+	}
+	for _, path := range authFiles {
+		if raw, err := sniff.ReadTailBytes(path, localSSHAuthMaxBytes); err == nil && len(raw) > 0 {
+			return string(raw), nil
+		}
+	}
+	return "", nil
+}
 
 func (s *Server) collectFleetPeerIPs() []string {
 	if s == nil || s.fleet == nil {
@@ -47,12 +90,20 @@ func (s *Server) wireSlowScanEngine(initialCfg *config.Config) {
 				s.audit.Record(sig.IP, msg)
 			}
 		},
+		LocalAuthReader: func(ctx context.Context) (string, error) {
+			if s.sniff == nil || !s.sniff.IsSystemProbeEnabled() {
+				return "", nil
+			}
+			if custom := s.snapshotDeps().LocalAuthReader; custom != nil {
+				return custom(ctx)
+			}
+			return ReadLocalSSHAuthLogs(ctx, nil, nil)
+		},
 		HarvestFunc: func(ctx context.Context) error {
 			if s.sniff == nil {
 				return nil
 			}
-			s.sniff.SnapshotForNode(ctx, "all", false)
-			return nil
+			return s.sniff.HarvestRemoteForSlowScan(ctx)
 		},
 	}))
 }

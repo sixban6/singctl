@@ -80,16 +80,12 @@ type BuildOptions struct {
 }
 
 func OptionsFromConfig(cfg *config.Config, callerIP string) BuildOptions {
-	opts := BuildOptions{SSHConnection: os.Getenv("SSH_CONNECTION"), CallerIP: strings.TrimSpace(callerIP), ActiveSSHPorts: DetectEffectiveSSHPorts(context.Background(), cfg), Mode: "standard", BanTimeoutDays: 7, PingLimitPerSec: 10, SSHRatePerHour: 20, SSHRateBurst: 15, SSHDailyLimit: DefaultSSHDailyLimit}
+	opts := BuildOptions{SSHConnection: os.Getenv("SSH_CONNECTION"), CallerIP: strings.TrimSpace(callerIP), ActiveSSHPorts: DetectEffectiveSSHPorts(context.Background(), cfg), Mode: "standard", BanTimeoutDays: 7, PingLimitPerSec: 10, SSHRatePerHour: 20, SSHRateBurst: 15, SSHDailyLimit: 0}
 	if cfg != nil {
 		opts.Mode, opts.BanTimeoutDays, opts.PingLimitPerSec = cfg.Firewall.EffectiveMode(), cfg.Firewall.EffectiveBanTimeoutDays(), cfg.Firewall.EffectivePingLimitPerSec()
 		opts.SSHRateLimit = cfg.Firewall.SSHRateLimit
 		opts.SSHRatePerHour, opts.SSHRateBurst = cfg.Firewall.EffectiveSSHRatePerHour(), cfg.Firewall.EffectiveSSHRateBurst()
-		if cfg.Firewall.SSHDailyLimit < 0 {
-			opts.SSHDailyLimit = -1
-		} else {
-			opts.SSHDailyLimit = cfg.Firewall.EffectiveSSHDailyLimit()
-		}
+		opts.SSHDailyLimit = cfg.Firewall.SSHDailyLimit
 		opts.CustomWhitelist, opts.ExtraForeverBan, opts.CustomProtectedPorts = slices.Clone(cfg.Firewall.Whitelist), slices.Clone(cfg.Firewall.ExtraForeverBan), slices.Clone(cfg.Firewall.ProtectedPorts)
 	}
 	return opts

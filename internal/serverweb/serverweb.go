@@ -72,6 +72,7 @@ type Deps struct {
 	CaddyAsyncRestartDelayForTest *time.Duration
 	DerpDeps                      *deploy.DerpDeps
 	ConnDeps                      *ConnDeps
+	LocalAuthReader               func(context.Context) (string, error)
 }
 
 // SessionRecord 记录管理员会话创建时间与最后活跃时间。
@@ -311,6 +312,9 @@ func (s *Server) SetDeps(d Deps) {
 		if s.connCaches != nil && s.connCaches.localSnap != nil {
 			s.connCaches.localSnap.Invalidate()
 		}
+	}
+	if d.LocalAuthReader != nil {
+		s.deps.LocalAuthReader = d.LocalAuthReader
 	}
 	s.mu.Unlock()
 	if s.warp != nil {
