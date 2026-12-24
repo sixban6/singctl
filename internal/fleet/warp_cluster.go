@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"singctl/internal/common/fsx"
 	"singctl/internal/config"
 	"singctl/internal/deploy"
@@ -18,7 +19,12 @@ import (
 	"time"
 )
 
-const warpNodeCacheTTL = 30 * time.Second
+const (
+	warpNodeCacheTTL         = 30 * time.Second
+	warpConnsCacheTTL        = 10 * time.Second
+	warpConnsErrCacheTTL     = 15 * time.Second
+	warpConnsMaxCacheEntries = 256
+)
 
 type WarpClusterOpItem struct {
 	ID      string `json:"id"`
@@ -33,15 +39,52 @@ type warpNodeCacheEntry struct {
 	errMsg    string
 	fetchedAt time.Time
 }
+type warpConnsCacheKey struct {
+	nodeID   string
+	outbound string
+}
+type warpConnsCacheEntry struct {
+	payload   map[string]any
+	fetchedAt time.Time
+	expiresAt time.Time
+}
+type warpConnsFlight struct {
+	done    chan struct{}
+	payload map[string]any
+}
 type WarpClusterCoordinator struct {
-	mgr        *Manager
-	mu         sync.Mutex
-	nodeCache  map[string]warpNodeCacheEntry
-	refreshing atomic.Bool
+	mgr           *Manager
+	Now           func() time.Time
+	mu            sync.Mutex
+	nodeCache     map[string]warpNodeCacheEntry
+	connsCache    map[warpConnsCacheKey]warpConnsCacheEntry
+	connsInflight map[warpConnsCacheKey]*warpConnsFlight
+	refreshing    atomic.Bool
+}
+
+func (c *WarpClusterCoordinator) now() time.Time {
+	if c != nil && c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
+func (c *WarpClusterCoordinator) ConnectionsCacheLen() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.connsCache)
 }
 
 func NewWarpClusterCoordinator(mgr *Manager) *WarpClusterCoordinator {
-	return &WarpClusterCoordinator{mgr: mgr, nodeCache: make(map[string]warpNodeCacheEntry)}
+	return &WarpClusterCoordinator{
+		mgr:           mgr,
+		nodeCache:     make(map[string]warpNodeCacheEntry),
+		connsCache:    make(map[warpConnsCacheKey]warpConnsCacheEntry),
+		connsInflight: make(map[warpConnsCacheKey]*warpConnsFlight),
+	}
 }
 func BuildRemoteWarpCtlScript(subcommand string, payload any) (string, error) {
 	switch subcommand {
@@ -92,8 +135,8 @@ func (c *WarpClusterCoordinator) FindEnabledNode(id string) (Node, bool) {
 	return Node{}, false
 }
 func (c *WarpClusterCoordinator) runner() RunnerFunc {
-	if c != nil && c.mgr != nil && c.mgr.Runner != nil {
-		return c.mgr.Runner
+	if c != nil && c.mgr != nil {
+		return c.mgr.runner()
 	}
 	return DefaultSSHRunner
 }
@@ -240,12 +283,92 @@ func (c *WarpClusterCoordinator) ApplyRemoteNode(ctx context.Context, node Node,
 func (c *WarpClusterCoordinator) QuickSwitchRemoteNode(ctx context.Context, node Node, target, outbound string) (deploy.WarpCLIApplyResult, error) {
 	return c.applyAndCache(ctx, node, "quick-switch", deploy.WarpCLIQuickSwitchArgs{Target: target, Outbound: outbound})
 }
+func (c *WarpClusterCoordinator) storeConnsCacheLocked(key warpConnsCacheKey, payload map[string]any, ttl time.Duration) {
+	if c.connsCache == nil {
+		c.connsCache = make(map[warpConnsCacheKey]warpConnsCacheEntry)
+	}
+	now := c.now()
+	if _, exists := c.connsCache[key]; !exists && len(c.connsCache) >= warpConnsMaxCacheEntries {
+		for k, v := range c.connsCache {
+			if !now.Before(v.expiresAt) {
+				delete(c.connsCache, k)
+			}
+		}
+		if len(c.connsCache) >= warpConnsMaxCacheEntries {
+			var oldestKey warpConnsCacheKey
+			var oldestAt time.Time
+			first := true
+			for k, v := range c.connsCache {
+				if first || v.fetchedAt.Before(oldestAt) {
+					oldestKey, oldestAt, first = k, v.fetchedAt, false
+				}
+			}
+			if !first {
+				delete(c.connsCache, oldestKey)
+			}
+		}
+	}
+	c.connsCache[key] = warpConnsCacheEntry{
+		payload:   maps.Clone(payload),
+		fetchedAt: now,
+		expiresAt: now.Add(ttl),
+	}
+}
 func (c *WarpClusterCoordinator) FetchRemoteConnections(ctx context.Context, node Node, query, outbound string) map[string]any {
-	payload, err := runRemoteWarpCtl[map[string]any](ctx, c, node, "connections", deploy.WarpCLIConnectionsArgs{Query: query, Outbound: outbound}, 10*time.Second)
-	if err != nil {
+	ctx = cmp.Or(ctx, context.Background())
+	errPayload := func(err error) map[string]any {
 		return map[string]any{"enabled": false, "destinations": []telemetry.ActiveDestinationGroup{}, "total": 0, "message": fmt.Sprintf("连接子节点 [%s] 获取活跃流失败: %v", cmp.Or(node.Name, node.ID), err)}
 	}
-	return payload
+	if strings.TrimSpace(query) != "" {
+		payload, err := runRemoteWarpCtl[map[string]any](ctx, c, node, "connections", deploy.WarpCLIConnectionsArgs{Query: query, Outbound: outbound}, 10*time.Second)
+		if err != nil {
+			return errPayload(err)
+		}
+		return payload
+	}
+	key := warpConnsCacheKey{nodeID: node.ID, outbound: strings.ToUpper(strings.TrimSpace(outbound))}
+	now := c.now()
+	c.mu.Lock()
+	if ent, ok := c.connsCache[key]; ok && now.Before(ent.expiresAt) {
+		cloned := maps.Clone(ent.payload)
+		c.mu.Unlock()
+		return cloned
+	}
+	if c.connsInflight == nil {
+		c.connsInflight = make(map[warpConnsCacheKey]*warpConnsFlight)
+	}
+	if fl, ok := c.connsInflight[key]; ok {
+		c.mu.Unlock()
+		select {
+		case <-fl.done:
+			return maps.Clone(fl.payload)
+		case <-ctx.Done():
+			return errPayload(ctx.Err())
+		}
+	}
+	fl := &warpConnsFlight{done: make(chan struct{})}
+	c.connsInflight[key] = fl
+	c.mu.Unlock()
+
+	payload, err := runRemoteWarpCtl[map[string]any](ctx, c, node, "connections", deploy.WarpCLIConnectionsArgs{Query: "", Outbound: outbound}, 10*time.Second)
+	cacheTTL := warpConnsCacheTTL
+	shouldCache := true
+	if err != nil {
+		payload = errPayload(err)
+		cacheTTL = warpConnsErrCacheTTL
+		if errors.Is(err, context.Canceled) {
+			shouldCache = false
+		}
+	}
+	c.mu.Lock()
+	delete(c.connsInflight, key)
+	if shouldCache {
+		c.storeConnsCacheLocked(key, payload, cacheTTL)
+	}
+	fl.payload = maps.Clone(payload)
+	close(fl.done)
+	c.mu.Unlock()
+	return maps.Clone(payload)
 }
 func (c *WarpClusterCoordinator) RunRemoteAction(ctx context.Context, node Node, action string) (map[string]any, error) {
 	timeout := 35 * time.Second

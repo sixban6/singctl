@@ -168,7 +168,7 @@ func (m *Manager) waitForNodeHealthyAfterReboot(ctx context.Context, node Node, 
 	case <-time.After(min(2*pollInterval, 8*time.Second)):
 	}
 	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); {
-		if docRes := m.doctorNodeObj(ctx, node); docRes.Success && (docRes.DoctorScore >= 80 || docRes.DoctorScore == 0) {
+		if docRes := m.doctorNodeObjWithRunner(ctx, node, m.freshRunner()); docRes.Success && (docRes.DoctorScore >= 80 || docRes.DoctorScore == 0) {
 			return cmp.Or(docRes.DoctorScore, 100), true
 		}
 		select {

@@ -40,6 +40,9 @@ export const ConnectionsTab: React.FC<{ active?: boolean }> = ({ active = true }
   const [udpNotice, setUdpNotice] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
   const [streamLive, setStreamLive] = useState(false);
+  const [docVisible, setDocVisible] = useState(
+    () => typeof document === 'undefined' || document.visibilityState === 'visible',
+  );
   const [hoveringRow, setHoveringRow] = useState(false);
   const [selectionCount, setSelectionCount] = useState(0);
   const [inspected, setInspected] = useState<InspectedConnection>(null);
@@ -69,46 +72,82 @@ export const ConnectionsTab: React.FC<{ active?: boolean }> = ({ active = true }
   }, [applySnapshot, snapshot]);
 
   useEffect(() => {
-    if (!active) return;
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => setDocVisible(document.visibilityState === 'visible');
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
+  useEffect(() => {
+    if (!active || !docVisible) return;
     void loadSnapshot(selectedNode, false);
   }, [active, selectedNode]);
 
   useEffect(() => {
-    if (!active || paused || autoFrozen) {
+    if (!active || !docVisible || paused || autoFrozen) {
       setStreamLive(false);
       return;
     }
+    const MAX_RECONNECT_ATTEMPTS = 5;
+    const RECONNECT_BASE_MS = 5000;
+    const RECONNECT_MAX_MS = 60000;
     let cancelled = false;
     let es: EventSource | null = null;
-    try {
-      es = new EventSource(`${getBasePath()}/api/server/connections/stream?node=${encodeURIComponent(selectedNode)}`, { withCredentials: true });
-      es.onopen = () => { if (!cancelled) setStreamLive(true); };
-      es.onmessage = (ev) => {
-        if (cancelled || freezeRef.current) return;
-        try {
-          applySnapshot(selectedNode, JSON.parse(ev.data) as NodeConnectionsSnapshot);
-          setStreamLive(true);
-        } catch { /* ignore */ }
-      };
-      es.onerror = () => {
-        if (!cancelled) {
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempts = 0;
+
+    const openStream = () => {
+      if (cancelled) return;
+      try {
+        es = new EventSource(`${getBasePath()}/api/server/connections/stream?node=${encodeURIComponent(selectedNode)}`, { withCredentials: true });
+        es.onopen = () => {
+          if (!cancelled) {
+            attempts = 0;
+            setStreamLive(true);
+          }
+        };
+        es.onmessage = (ev) => {
+          if (cancelled || freezeRef.current) return;
+          try {
+            applySnapshot(selectedNode, JSON.parse(ev.data) as NodeConnectionsSnapshot);
+            attempts = 0;
+            setStreamLive(true);
+          } catch { /* ignore */ }
+        };
+        es.onerror = () => {
+          if (cancelled) return;
           setStreamLive(false);
           es?.close();
           es = null;
-        }
-      };
-    } catch {
-      setStreamLive(false);
-    }
+          if (attempts < MAX_RECONNECT_ATTEMPTS) {
+            const delay = Math.min(RECONNECT_BASE_MS * Math.pow(2, attempts), RECONNECT_MAX_MS);
+            attempts += 1;
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null;
+              openStream();
+            }, delay);
+          }
+        };
+      } catch {
+        setStreamLive(false);
+      }
+    };
+
+    openStream();
     return () => {
       cancelled = true;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       es?.close();
+      es = null;
     };
-  }, [active, selectedNode, paused, autoFrozen, applySnapshot]);
+  }, [active, docVisible, selectedNode, paused, autoFrozen, applySnapshot]);
 
   useVisibilityInterval(
     () => { if (!freezeRef.current) void loadSnapshot(selectedNode, false); },
-    active && !paused && !autoFrozen && !streamLive ? 3000 : null,
+    active && docVisible && !paused && !autoFrozen && !streamLive ? 12000 : null,
     { refreshOnVisible: true },
   );
 

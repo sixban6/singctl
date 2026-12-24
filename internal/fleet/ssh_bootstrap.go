@@ -117,6 +117,12 @@ func (m *Manager) runSSHTimed(ctx context.Context, node Node, timeout time.Durat
 	out, _, err := m.runner()(c, node, script)
 	return out, err
 }
+func (m *Manager) runSSHFreshTimed(ctx context.Context, node Node, timeout time.Duration, script string) (string, error) {
+	c, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	out, _, err := m.RunFresh(c, node, script)
+	return out, err
+}
 func (m *Manager) hardenBootstrapSSH(ctx context.Context, initialNode Node, targetPort int, extraKeys string) (Node, error) {
 	targetPort, currentPort := validPortOr(targetPort, DefaultTargetSSHPort), validPortOr(initialNode.Port, 22)
 	masterKeyPath, masterPubLine, err := m.Store.EnsureMasterKeypair()
@@ -145,14 +151,14 @@ func (m *Manager) hardenBootstrapSSH(ctx context.Context, initialNode Node, targ
 				return Node{}, ctx.Err()
 			}
 		}
-		if verifyOut, verifyErr = m.runSSHTimed(ctx, hardenedNode, 12*time.Second, "echo SINGCTL_FLEET_SSH_VERIFIED"); verifyErr == nil && strings.Contains(verifyOut, "SINGCTL_FLEET_SSH_VERIFIED") {
+		if verifyOut, verifyErr = m.runSSHFreshTimed(ctx, hardenedNode, 12*time.Second, "echo SINGCTL_FLEET_SSH_VERIFIED"); verifyErr == nil && strings.Contains(verifyOut, "SINGCTL_FLEET_SSH_VERIFIED") {
 			break
 		}
 	}
 	if (verifyErr != nil || !strings.Contains(verifyOut, "SINGCTL_FLEET_SSH_VERIFIED")) && currentPort != 22 && targetPort != currentPort {
 		fallbackNode := hardenedNode
 		fallbackNode.Port = currentPort
-		if fOut, fErr := m.runSSHTimed(ctx, fallbackNode, 12*time.Second, "echo SINGCTL_FLEET_SSH_VERIFIED"); fErr == nil && strings.Contains(fOut, "SINGCTL_FLEET_SSH_VERIFIED") {
+		if fOut, fErr := m.runSSHFreshTimed(ctx, fallbackNode, 12*time.Second, "echo SINGCTL_FLEET_SSH_VERIFIED"); fErr == nil && strings.Contains(fOut, "SINGCTL_FLEET_SSH_VERIFIED") {
 			hardenedNode, targetPort, verifyOut, verifyErr = fallbackNode, currentPort, fOut, nil
 		}
 	}

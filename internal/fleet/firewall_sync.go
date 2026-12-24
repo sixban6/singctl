@@ -54,9 +54,9 @@ func (m *Manager) syncFirewallNode(ctx context.Context, node Node) NodeActionRes
 		}
 	}
 
-	// 以全新 SSH 会话探测远端可达性及 Template v2 内核生效态。
+	// 以全新 SSH 会话探测远端可达性及 Template v2 内核生效态（防 ct state established,related 假阳性锁死）。
 	verifyCtx, vCancel := context.WithTimeout(ctx, 20*time.Second)
-	statusOut, vRtt, vErr := m.runner()(verifyCtx, node, "singctl fw status --json")
+	statusOut, vRtt, vErr := m.RunFresh(verifyCtx, node, "singctl fw status --json")
 	vCancel()
 	if vErr != nil {
 		return NodeActionResult{ID: node.ID, Name: node.Name, LatencyMs: rtt, Message: "防火墙重载后新建 SSH 校验失败 (已触发自动回滚): " + vErr.Error()}

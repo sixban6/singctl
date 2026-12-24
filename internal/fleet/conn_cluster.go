@@ -1,4 +1,4 @@
-// 文件职责：负责 Fleet 多节点连接快照 5s 单飞缓存、conn-ctl Base64 安全管道调用与全集群封禁/解封/白名单广播。
+// 文件职责：负责 Fleet 多节点连接快照 10s 单飞缓存、15s 失败负缓存、conn-ctl Base64 安全管道调用与全集群封禁/解封/白名单广播。
 package fleet
 
 import (
@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -14,11 +15,16 @@ import (
 	"singctl/internal/deploy"
 )
 
-const connNodeCacheTTL = 5 * time.Second
+const (
+	connNodeCacheTTL    = 10 * time.Second
+	connNodeErrCacheTTL = 15 * time.Second
+)
 
 type connNodeCacheEntry struct {
 	snap      deploy.NodeConnectionsSnapshot
+	err       error
 	fetchedAt time.Time
+	errUntil  time.Time
 }
 
 type ConnClusterOpItem struct {
@@ -30,6 +36,7 @@ type ConnClusterOpItem struct {
 
 type ConnClusterCoordinator struct {
 	mgr       *Manager
+	Now       func() time.Time
 	mu        sync.Mutex
 	nodeCache map[string]connNodeCacheEntry
 	inflight  map[string]*connFlight
@@ -67,10 +74,17 @@ func BuildRemoteConnCtlScript(subcommand string, payload any) (string, error) {
 }
 
 func (c *ConnClusterCoordinator) runner() RunnerFunc {
-	if c != nil && c.mgr != nil && c.mgr.Runner != nil {
-		return c.mgr.Runner
+	if c != nil && c.mgr != nil {
+		return c.mgr.runner()
 	}
 	return DefaultSSHRunner
+}
+
+func (c *ConnClusterCoordinator) now() time.Time {
+	if c != nil && c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
 }
 
 func (c *ConnClusterCoordinator) ListEnabledNodes() []Node {
@@ -110,16 +124,31 @@ func (c *ConnClusterCoordinator) GetNodeSnapshot(ctx context.Context, nodeID str
 	if c == nil {
 		return deploy.NodeConnectionsSnapshot{}, fmt.Errorf("conn coordinator unavailable")
 	}
+	ctx = cmp.Or(ctx, context.Background())
 	if !forceRefresh {
+		now := c.now()
 		c.mu.Lock()
-		if ent, ok := c.nodeCache[nodeID]; ok && time.Since(ent.fetchedAt) < connNodeCacheTTL {
-			c.mu.Unlock()
-			return ent.snap, nil
+		if ent, ok := c.nodeCache[nodeID]; ok {
+			if ent.err != nil {
+				if now.Before(ent.errUntil) {
+					err := ent.err
+					c.mu.Unlock()
+					return deploy.NodeConnectionsSnapshot{}, err
+				}
+			} else if !ent.fetchedAt.IsZero() && now.Sub(ent.fetchedAt) < connNodeCacheTTL {
+				snap := ent.snap
+				c.mu.Unlock()
+				return snap, nil
+			}
 		}
 		if fl, ok := c.inflight[nodeID]; ok {
 			c.mu.Unlock()
-			<-fl.done
-			return fl.snap, fl.err
+			select {
+			case <-fl.done:
+				return fl.snap, fl.err
+			case <-ctx.Done():
+				return deploy.NodeConnectionsSnapshot{}, ctx.Err()
+			}
 		}
 		fl := &connFlight{done: make(chan struct{})}
 		c.inflight[nodeID] = fl
@@ -128,21 +157,29 @@ func (c *ConnClusterCoordinator) GetNodeSnapshot(ctx context.Context, nodeID str
 		snap, err := c.fetchNodeSnapshotLive(ctx, nodeID)
 		c.mu.Lock()
 		delete(c.inflight, nodeID)
-		if err == nil {
-			c.nodeCache[nodeID] = connNodeCacheEntry{snap: snap, fetchedAt: time.Now()}
-		}
+		c.storeCacheLocked(nodeID, snap, err)
 		fl.snap, fl.err = snap, err
 		close(fl.done)
 		c.mu.Unlock()
 		return snap, err
 	}
 	snap, err := c.fetchNodeSnapshotLive(ctx, nodeID)
-	if err == nil {
-		c.mu.Lock()
-		c.nodeCache[nodeID] = connNodeCacheEntry{snap: snap, fetchedAt: time.Now()}
-		c.mu.Unlock()
-	}
+	c.mu.Lock()
+	c.storeCacheLocked(nodeID, snap, err)
+	c.mu.Unlock()
 	return snap, err
+}
+
+func (c *ConnClusterCoordinator) storeCacheLocked(nodeID string, snap deploy.NodeConnectionsSnapshot, err error) {
+	now := c.now()
+	if err == nil {
+		c.nodeCache[nodeID] = connNodeCacheEntry{snap: snap, fetchedAt: now}
+		return
+	}
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	c.nodeCache[nodeID] = connNodeCacheEntry{err: err, errUntil: now.Add(connNodeErrCacheTTL)}
 }
 
 func (c *ConnClusterCoordinator) fetchNodeSnapshotLive(ctx context.Context, nodeID string) (deploy.NodeConnectionsSnapshot, error) {

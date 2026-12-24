@@ -49,7 +49,8 @@ export const WarpTab: React.FC<{ active?: boolean; onRefreshParent?: () => void 
   }, [loadConnections, loadRouting, selectedNode]);
 
   useEffect(() => { if (active) { void loadRouting(false, selectedNode); void loadConnections(selectedNode); } }, [active, selectedNode, loadRouting, loadConnections]);
-  useVisibilityInterval(() => { void loadConnections(selectedNode); }, active && autoRefreshConn && selectedNode !== 'all' ? 5000 : null);
+  const connPollMs = selectedNode === 'local' ? 5000 : 12000;
+  useVisibilityInterval(() => { void loadConnections(selectedNode); }, active && autoRefreshConn && selectedNode !== 'all' ? connPollMs : null);
   useEffect(() => () => { if (debounceRef.current) clearTimeout(debounceRef.current); }, []);
 
   const applyRoutingRes = useCallback((res: Awaited<ReturnType<typeof api.updateWarpRouting>>, fallbackNodes?: WarpRoutingStatusResponse['nodes']) => {

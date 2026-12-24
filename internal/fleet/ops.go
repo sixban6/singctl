@@ -7,13 +7,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"golang.org/x/crypto/ssh"
 	"net"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"singctl/internal/config"
@@ -47,7 +44,9 @@ type Manager struct {
 	CFClient      *CloudflareDNSClient
 	GeoProber     GeoProberFunc
 	HTTPProber    HTTPSProberFunc
+	Pool          *SSHPool
 	Runner        RunnerFunc
+	FreshRunner   RunnerFunc
 	patrolStarted atomic.Bool
 	probeMu       sync.Mutex
 }
@@ -59,7 +58,7 @@ func NewManager(fleetStore *Store, subStore *subhub.Store) *Manager {
 			cfgPath = cand
 		}
 	}
-	return &Manager{Store: fleetStore, SubStore: subStore, ConfigPath: cfgPath, CFClient: NewCloudflareDNSClient(), GeoProber: DefaultGeoProber, HTTPProber: DefaultHTTPSProber, Runner: DefaultSSHRunner}
+	return &Manager{Store: fleetStore, SubStore: subStore, ConfigPath: cfgPath, CFClient: NewCloudflareDNSClient(), GeoProber: DefaultGeoProber, HTTPProber: DefaultHTTPSProber}
 }
 func (m *Manager) loadMasterConfig() *config.Config {
 	p := strings.TrimSpace(m.ConfigPath)
@@ -125,88 +124,7 @@ func sshExecErr(action, stdout string, errBuf *bytes.Buffer, rtt int, err error)
 	return stdout, rtt, fmt.Errorf("%s: %w", action, err)
 }
 func DefaultSSHRunner(ctx context.Context, node Node, script string) (string, int, error) {
-	start := time.Now()
-	if node.AuthType == AuthSSHAlias {
-		alias := cmp.Or(strings.TrimSpace(node.SSHAlias), strings.TrimSpace(node.Host))
-		if err := ValidateHostTarget(alias); err != nil {
-			return "", 0, err
-		}
-		target, effUser := alias, strings.TrimSpace(node.User)
-		if before, _, hasAt := strings.Cut(alias, "@"); hasAt {
-			effUser = before
-		} else if effUser != "" {
-			target = effUser + "@" + alias
-		}
-		cmd := exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", target, remoteShellCmd(effUser))
-		var outBuf, errBuf bytes.Buffer
-		cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(script), &outBuf, &errBuf
-		err := cmd.Run()
-		rtt := int(time.Since(start).Milliseconds())
-		if err != nil {
-			return sshExecErr("SSH 执行失败", outBuf.String(), &errBuf, rtt, err)
-		}
-		return outBuf.String(), rtt, nil
-	}
-	if err := ValidateHostTarget(node.Host); err != nil {
-		return "", 0, err
-	}
-	var authMethods []ssh.AuthMethod
-	switch node.AuthType {
-	case AuthKeyFile, AuthInlineKey:
-		keyBytes, err := os.ReadFile(expandHomePath(node.KeyPath))
-		if err != nil {
-			return "", 0, fmt.Errorf("读取 SSH 私钥失败: %w", err)
-		}
-		signer, err := ssh.ParsePrivateKey(keyBytes)
-		if err != nil {
-			return "", 0, fmt.Errorf("解析 SSH 私钥失败: %w", err)
-		}
-		authMethods = append(authMethods, ssh.PublicKeys(signer))
-	case AuthPassword:
-		if node.Password == "" {
-			return "", 0, errors.New("未配置 SSH 密码")
-		}
-		pw := node.Password
-		authMethods = append(authMethods, ssh.Password(pw), ssh.KeyboardInteractive(func(_, _ string, q []string, _ []bool) ([]string, error) {
-			ans := make([]string, len(q))
-			for i := range q {
-				ans[i] = pw
-			}
-			return ans, nil
-		}))
-	default:
-		return "", 0, fmt.Errorf("未知认证类型: %s", node.AuthType)
-	}
-	addr := net.JoinHostPort(strings.TrimSpace(node.Host), strconv.Itoa(validPortOr(node.Port, 22)))
-	rawConn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return "", 0, fmt.Errorf("TCP 连接 %s 失败: %w", addr, err)
-	}
-	rtt := int(time.Since(start).Milliseconds())
-	dl := time.Now().Add(90 * time.Second)
-	if ctxDL, ok := ctx.Deadline(); ok {
-		dl = ctxDL
-	}
-	_ = rawConn.SetDeadline(dl)
-	sshCfg := &ssh.ClientConfig{User: cmp.Or(node.User, "root"), Auth: authMethods, HostKeyCallback: ssh.InsecureIgnoreHostKey(), Timeout: 10 * time.Second}
-	sshConn, chans, reqs, err := ssh.NewClientConn(rawConn, addr, sshCfg)
-	if err != nil {
-		_ = rawConn.Close()
-		return "", rtt, fmt.Errorf("SSH 握手失败: %w", err)
-	}
-	client := ssh.NewClient(sshConn, chans, reqs)
-	defer client.Close()
-	sess, err := client.NewSession()
-	if err != nil {
-		return "", rtt, fmt.Errorf("创建 SSH 会话失败: %w", err)
-	}
-	defer sess.Close()
-	var outBuf, errBuf bytes.Buffer
-	sess.Stdout, sess.Stderr, sess.Stdin = &outBuf, &errBuf, strings.NewReader(script)
-	if err := sess.Run(remoteShellCmd(sshCfg.User)); err != nil {
-		return sshExecErr("远程命令执行失败", outBuf.String(), &errBuf, rtt, err)
-	}
-	return outBuf.String(), rtt, nil
+	return runSSHDirect(ctx, node, script, false, nil)
 }
 
 const remoteProbeScript = `
@@ -409,15 +327,42 @@ func (m *Manager) RunAcross(ctx context.Context, action string, targetIDs []stri
 	}), nil
 }
 func (m *Manager) runner() RunnerFunc {
-	if m.Runner != nil {
+	if m != nil && m.Runner != nil {
 		return m.Runner
+	}
+	if m != nil && m.Pool != nil {
+		return m.Pool.Run
 	}
 	return DefaultSSHRunner
 }
+func (m *Manager) freshRunner() RunnerFunc {
+	if m != nil && m.FreshRunner != nil {
+		return m.FreshRunner
+	}
+	if m != nil && m.Runner != nil {
+		return m.Runner
+	}
+	if m != nil && m.Pool != nil {
+		return m.Pool.RunFresh
+	}
+	return RunScriptFresh
+}
+func (m *Manager) RunFresh(ctx context.Context, node Node, script string) (string, int, error) {
+	return m.freshRunner()(ctx, node, script)
+}
+func (m *Manager) Close() error {
+	if m != nil && m.Pool != nil {
+		return m.Pool.Close()
+	}
+	return nil
+}
 func (m *Manager) doctorNodeObj(ctx context.Context, node Node) NodeActionResult {
+	return m.doctorNodeObjWithRunner(ctx, node, m.runner())
+}
+func (m *Manager) doctorNodeObjWithRunner(ctx context.Context, node Node, run RunnerFunc) NodeActionResult {
 	callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	out, rtt, err := m.runner()(callCtx, node, "printf 'SINGCTL_VER=%s\\n' \"$(singctl version 2>&1 | tr '\\n' ' ' || true)\"; singctl sr doctor 2>&1")
+	out, rtt, err := run(callCtx, node, "printf 'SINGCTL_VER=%s\\n' \"$(singctl version 2>&1 | tr '\\n' ' ' || true)\"; singctl sr doctor 2>&1")
 	var verStr string
 	var filtered []string
 	for line := range strings.SplitSeq(out, "\n") {

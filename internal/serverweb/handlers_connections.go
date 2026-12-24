@@ -1,4 +1,4 @@
-// 文件职责：提供服务端连接全景透视（代理隧道+宿主机Socket+统一封禁与白名单）、SSE实时推送及Ban-FIRST->ss-K管控API。
+// 文件职责：提供服务端连接全景透视（代理隧道+宿主机Socket+统一封禁与白名单）与Ban-FIRST->ss-K管控API。
 package serverweb
 
 import (
@@ -12,12 +12,8 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
-	"time"
 
 	"singctl/internal/common/httpx"
-	"singctl/internal/common/swrcache"
 	"singctl/internal/config"
 	"singctl/internal/deploy"
 	"singctl/internal/firewall"
@@ -37,29 +33,6 @@ type ConnDeps struct {
 	WhitelistApplyFn         func(ctx context.Context, target string, add bool) error
 	Fail2banSocketPath       string
 	DisableDefaultSystemSync bool
-}
-
-const (
-	connSnapshotTTL        = 2 * time.Second
-	connSnapshotMaxWait    = 180 * time.Millisecond
-	connSSEMinInterval     = 1500 * time.Millisecond
-	maxActiveConnSSEClient = 8
-)
-
-type connCaches struct {
-	localSnap *swrcache.Bounded[deploy.NodeConnectionsSnapshot]
-	sseCount  atomic.Int32
-	sseMu     sync.Mutex
-	sseFrame  []byte
-	sseAt     time.Time
-}
-
-func newConnCaches(s *Server) *connCaches {
-	return &connCaches{
-		localSnap: swrcache.NewBounded(connSnapshotTTL, connSnapshotMaxWait, func(ctx context.Context) (deploy.NodeConnectionsSnapshot, error) {
-			return s.collectLocalConnectionsSnapshot(ctx, "all"), nil
-		}),
-	}
 }
 
 func (s *Server) registerConnectionRoutes() {
@@ -277,91 +250,6 @@ func (s *Server) handleGetConnectionsSnapshot(r *http.Request) (any, error) {
 	return payload, nil
 }
 
-func (s *Server) handleConnectionsSSE(w http.ResponseWriter, r *http.Request) {
-	if s.connCaches != nil && s.connCaches.sseCount.Add(1) > maxActiveConnSSEClient {
-		s.connCaches.sseCount.Add(-1)
-		writeJSONError(w, http.StatusTooManyRequests, "实时连接流并发已达上限，请稍后再试")
-		return
-	}
-	if s.connCaches != nil {
-		defer s.connCaches.sseCount.Add(-1)
-	}
-	flusher, ok := startServerSSE(w, true)
-	if !ok {
-		return
-	}
-	node := cmp.Or(strings.TrimSpace(r.URL.Query().Get("node")), "local")
-	sendFrame := func() bool {
-		s.markRequestClientTrusted(r)
-		if node == "local" && s.connCaches != nil {
-			s.connCaches.sseMu.Lock()
-			raw := s.connCaches.sseFrame
-			fresh := len(raw) > 0 && time.Since(s.connCaches.sseAt) < connSSEMinInterval
-			if !fresh {
-				if payload, err := s.buildEnrichedConnectionPayload(r.Context(), "local", "all", false); err == nil {
-					if b, mErr := json.Marshal(payload); mErr == nil {
-						raw = b
-						s.connCaches.sseFrame, s.connCaches.sseAt = b, time.Now()
-					}
-				}
-			}
-			s.connCaches.sseMu.Unlock()
-			if len(raw) == 0 {
-				return false
-			}
-			if _, err := fmt.Fprintf(w, "data: %s\n\n", raw); err != nil {
-				return false
-			}
-			flusher.Flush()
-			return true
-		}
-		payload, err := s.buildEnrichedConnectionPayload(r.Context(), node, "all", false)
-		if err != nil {
-			return false
-		}
-		b, err := json.Marshal(payload)
-		if err != nil {
-			return false
-		}
-		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
-			return false
-		}
-		flusher.Flush()
-		return true
-	}
-	if !sendFrame() {
-		return
-	}
-	ticker := time.NewTicker(2500 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-ticker.C:
-			if !sendFrame() {
-				return
-			}
-		}
-	}
-}
-
-func (s *Server) invalidateConnectionCaches(node string) {
-	if s.connCaches != nil {
-		if s.connCaches.localSnap != nil {
-			s.connCaches.localSnap.Invalidate()
-		}
-		s.connCaches.sseMu.Lock()
-		s.connCaches.sseFrame = nil
-		s.connCaches.sseAt = time.Time{}
-		s.connCaches.sseMu.Unlock()
-	}
-	if s.connCluster != nil {
-		s.connCluster.InvalidateNode(node)
-	}
-	s.invalidateStatusCaches()
-}
-
 func (s *Server) handleCloseProxyConnections(r *http.Request, body struct {
 	Node   string                 `json:"node"`
 	ID     string                 `json:"id"`
@@ -499,7 +387,11 @@ func (s *Server) applyLocalBanWithConfig(ctx context.Context, rawTarget, ttl str
 	if err := firewall.AntiLockoutCheck(rawTarget, perm, guard); err != nil {
 		return err
 	}
-	norm, _, vErr := firewall.ValidateBanTarget(rawTarget, cmp.Or(strings.TrimSpace(ttl), "forever"), guard.AdminIP, guard.Config)
+	scope := "dynamic"
+	if perm {
+		scope = "forever"
+	}
+	norm, _, vErr := firewall.ValidateBanTarget(rawTarget, scope, guard.AdminIP, guard.Config)
 	if vErr != nil {
 		return vErr
 	}
