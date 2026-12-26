@@ -421,3 +421,44 @@ func TestChecker_ClockSkew(t *testing.T) {
 		}
 	}
 }
+
+func TestChecker_SandboxOpenWrtVersionMatrix(t *testing.T) {
+	t.Parallel()
+	const validSB = `{"dns":{"disable_cache":true,"optimistic":false}}`
+	for _, tc := range []struct {
+		name      string
+		isOpenWrt bool
+		major     int
+		inUjail   bool
+		want      doctor.Status
+		wantSub   string
+	}{
+		{"openwrt21_in_ujail_warns_fs3943", true, 21, true, doctor.StatusWarn, "FS#3943"},
+		{"openwrt19_in_ujail_warns_fs3943", true, 19, true, doctor.StatusWarn, "FS#3943"},
+		{"openwrt21_plain_passes_exempted", true, 21, false, doctor.StatusPass, "FS#3943"},
+		{"openwrt23_plain_warns", true, 23, false, doctor.StatusWarn, "ujail"},
+		{"openwrt23_in_ujail_passes", true, 23, true, doctor.StatusPass, "ujail 最小权限沙盒"},
+		{"openwrt_unknown_plain_warns", true, 0, false, doctor.StatusWarn, "ujail"},
+		{"openwrt_unknown_in_ujail_passes", true, 0, true, doctor.StatusPass, "ujail 最小权限沙盒"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr := t.TempDir()
+			if tc.inUjail {
+				makeProc(t, pr, "600", "ujail", "/sbin/ujail\x00-n\x00sing-box\x00--\x00/usr/bin/sing-box\x00run\x00", "0\n")
+			}
+			makeProc(t, pr, "601", "sing-box", "/usr/bin/sing-box\x00run\x00", "0\n")
+			res := runCheck(t, "sandbox_and_config", &doctor.Env{
+				ProcRoot:            pr,
+				SingBoxConfigPath:   "/etc/sing-box/config.json",
+				IsOpenWrt:           func() bool { return tc.isOpenWrt },
+				OpenWrtMajorVersion: func() int { return tc.major },
+				ReadFile:            func(string) ([]byte, error) { return []byte(validSB), nil },
+				LookPath:            func(string) (string, error) { return "/usr/bin/sing-box", nil },
+				RunCmd:              func(context.Context, string, ...string) ([]byte, error) { return []byte("OK\n"), nil },
+			})
+			if res.Status != tc.want || !strings.Contains(res.Detail+res.Advice+res.Summary, tc.wantSub) {
+				t.Fatalf("%s: got %+v, want status=%s sub=%q", tc.name, res, tc.want, tc.wantSub)
+			}
+		})
+	}
+}

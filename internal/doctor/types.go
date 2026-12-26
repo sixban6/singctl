@@ -68,6 +68,7 @@ type Env struct {
 	Statfs                                                                     func(path string) (sysinfo.DiskSpace, error)
 	ReadMemInfo                                                                func() (sysinfo.MemInfo, error)
 	IsOpenWrt                                                                  func() bool
+	OpenWrtMajorVersion                                                        func() int
 	ServiceManager                                                             servicemgr.Manager
 	ClockProbe                                                                 func(ctx context.Context) (ntp.ClockProbeResult, error)
 	QuickFixHandlers                                                           map[string]func(ctx context.Context) (string, error)
@@ -118,6 +119,9 @@ func (e *Env) withDefaults() *Env {
 	}
 	if out.IsOpenWrt == nil {
 		out.IsOpenWrt = sysinfo.IsOpenWrt
+	}
+	if out.OpenWrtMajorVersion == nil {
+		out.OpenWrtMajorVersion = sysinfo.OpenWrtMajorVersion
 	}
 	return &out
 }

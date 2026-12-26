@@ -6,7 +6,7 @@ init_env() {
     # 停止已有 sing-box（含 procd 与沙盒实例）
     stop_singbox_proc
 
-    # 清理残留防火墙规则与策略路由，确保后续网络探测与 procd-ujail 自动安装直通外网
+    # 清理残留防火墙规则与策略路由，确保后续网络探测直通外网
     if [ "${SINGCTL_GO_DATAPLANE:-0}" != "1" ]; then
         fw_cleanup_pre
         cleanup_route
@@ -38,7 +38,6 @@ init_env() {
 
 main() {
     init_env
-    ensure_openwrt_ujail || true
     if [ "${SINGCTL_GO_DATAPLANE:-0}" != "1" ]; then
         fw_apply
         setup_route

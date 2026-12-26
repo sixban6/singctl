@@ -8,8 +8,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
+
+	"singctl/internal/common/sysinfo"
 )
 
 //go:embed openwrt_common.sh
@@ -144,40 +145,7 @@ func hasNFTBinary() bool {
 }
 
 func parseOpenWrtMajorVersion(osRelease, openwrtRelease string) int {
-	for _, probe := range []struct{ raw, key string }{
-		{osRelease, "VERSION"},
-		{osRelease, "VERSION_ID"},
-		{openwrtRelease, "DISTRIB_RELEASE"},
-	} {
-		if v := parseKeyMajorVersion(probe.raw, probe.key); v > 0 {
-			return v
-		}
-	}
-	return 0
-}
-
-func parseKeyMajorVersion(raw, key string) int {
-	prefix := key + "="
-	for line := range strings.SplitSeq(raw, "\n") {
-		val, ok := strings.CutPrefix(strings.TrimSpace(line), prefix)
-		if !ok {
-			continue
-		}
-		val = strings.Trim(strings.TrimSpace(val), `"'`)
-		if len(val) >= 2 && (val[0] == 'R' || val[0] == 'r' || val[0] == 'v' || val[0] == 'V') && val[1] >= '0' && val[1] <= '9' {
-			val = val[1:]
-		}
-		end := 0
-		for end < len(val) && val[end] >= '0' && val[end] <= '9' {
-			end++
-		}
-		if end > 0 {
-			if major, err := strconv.Atoi(val[:end]); err == nil && major > 0 {
-				return major
-			}
-		}
-	}
-	return 0
+	return sysinfo.ParseOpenWrtMajorVersion(osRelease, openwrtRelease)
 }
 
 func joinShellSections(header string, sections ...string) string {

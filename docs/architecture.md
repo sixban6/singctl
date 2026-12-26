@@ -43,7 +43,7 @@
 
 - **宿主服务唯一出口（[`internal/platform/servicemgr`](../internal/platform/servicemgr)）**：统一封装 `SystemdManager`（systemd VPS）与 `ProcdManager`（OpenWrt BusyBox `procd`），全仓严禁绕过 `servicemgr` 直接拼装裸 `"systemctl"` 命令。
 - **零新依赖内核路由与单事务防火墙底座（[`internal/platform/rtnl`](../internal/platform/rtnl) + [`internal/platform/fwtx`](../internal/platform/fwtx)）**：`rtnl` 直接通过 `golang.org/x/sys/unix` 封装 `AF_NETLINK / NETLINK_ROUTE`（Rule/Route/Addr/Neigh 强类型零子进程读写与表 `100/101` 幂等对账）；`fwtx` 统一收口 `AtomicNFT`（同流 `add table + flush table` 无空窗单批事务）与 `iptables-restore --noflush` 隔离链批量提交。
-- **双内核防火墙策略隔离（OCP：`nftables` + `iptables/ip6tables/ipset`）**：OpenWrt TProxy 启停脚本拆分为共享主干（`openwrt_common.sh`，含 `ensure_openwrt_ujail` 自动按 `/overlay` 引导 `procd-ujail`）与严格隔离的 `openwrt_fw_{nftables,iptables}.sh`（独立 `SING_BOX`/`SING_BOX_OUTPUT` 隔离链，零宿主链清空）；Tailscale P2P 防线（`p2p_nft.go` / `p2p_iptables.go`）、行为审计限速（`throttler_nft.go` / `throttler_iptables.go`，含双栈分离 DNS 与 30 分钟公网 IP 韧性缓存）及主机安全防火墙加固（`firewall.go` / `firewall_iptables*.go`）均按自动探测无缝支持 `nftables` 与纯 `iptables+ipset` 固件。
+- **双内核防火墙策略隔离（OCP：`nftables` + `iptables/ip6tables/ipset`）**：OpenWrt TProxy 启停脚本拆分为共享主干（`openwrt_common.sh`，含 OpenWrt `<= 21` FS#3943 `ujail` 安全门控、限时沙盒探针与普通模式自动回退，严禁自动安装 `procd-ujail`）与严格隔离的 `openwrt_fw_{nftables,iptables}.sh`（独立 `SING_BOX`/`SING_BOX_OUTPUT` 隔离链，零宿主链清空）；Tailscale P2P 防线（`p2p_nft.go` / `p2p_iptables.go`）、行为审计限速（`throttler_nft.go` / `throttler_iptables.go`，含双栈分离 DNS 与 30 分钟公网 IP 韧性缓存）及主机安全防火墙加固（`firewall.go` / `firewall_iptables*.go`）均按自动探测无缝支持 `nftables` 与纯 `iptables+ipset` 固件。
 - **声明式组件与算子注册表（`component` / `localdns` / `audit` / `doctor` / `subhub` / `heal`）**：新增受管服务、双引擎防劫持 DNS（`smartdns` / `adguard`，`force-AAAA-SOA` 单一真相源绑定 `gateway.ipv6_mode`）、非线性审计算子、体检项、代理协议编解码器或自愈步骤时，遵循「新增独立文件 + 向声明式切片/注册表挂载一行」横向扩展。
 - **确定性三阶段生命周期（[`internal/lifecycle`](../internal/lifecycle)）**：`StageInit`（纯资源准备，零后台协程）→ `StageStart`（拉起监听与受控循环）→ `StagePostStart`（非阻塞首轮预热），停机或初始化失败时按注册**严格逆序**有界回收。
 
@@ -69,7 +69,7 @@
    - `updater` 在低内存或低 `/tmp` 空间时自动走 `ExtractBinaryStream` 零 `/tmp` 归档落盘流式 SHA256 直写升级。
 2. **`sing-box` 低内存规则裁剪与自适应 `GOMEMLIMIT`（`config.LowMemory` + `singbox` + `servicemgr`）**：
    - `low_memory: "auto" | "on" | "off"` 默认 `auto` 自动在编译流水线 `prune_low_memory_rulesets` 阶段剥离巨无霸 `geosite-ad2`（节省 ~25–30 MB 堆内存）并清除悬空引用，完整保留高频轻量 `geosite-ad1` 与内置防 PCDN 集；
-   - `servicemgr.UnitSpec.Env` 与启动脚本向 `sing-box`（含 OpenWrt `ujail -e`）注入 `GOMEMLIMIT=40MiB/44MiB` 与 `GOGC=50`；`adguard.Install` 与 WebUI 在超低可用内存下主动拦截防 OOM 并引导使用内置零额外内存 `sing-box 纯 IP DoH + geosite-ad1`。
+   - `servicemgr.UnitSpec.Env` 与启动脚本向 `sing-box`（在 OpenWrt `>= 22` 且固件自带 `ujail` 时经 `ujail -e` 透传；OpenWrt `<= 21` 因 FS#3943 缺陷自动跳过 `ujail` 改走普通模式）注入 `GOMEMLIMIT=40MiB/44MiB` 与 `GOGC=50`；`adguard.Install` 与 WebUI 在超低可用内存下主动拦截防 OOM 并引导使用内置零额外内存 `sing-box 纯 IP DoH + geosite-ad1`。
 3. **零环单进程合体运行时与冷态回收（`cmd` → `{daemon, webui}` + `audit`）**：
    - 通过 `DaemonOptions.EmbeddedService` 依赖反转钩子，在 `cmd/daemon.go` 自动将共享同一 `*config.Store` 与 `*audit.Collector` 的 `webui.Server` 内嵌进 `singctl dm` 单进程运行（立省一整套独立 Go Runtime ~16–18 MB），`singctl web status/start/restart` 无缝幂等兼容；
    - WebUI `IdleScavenger` 在连续 `3 分钟` 无请求后单次执行 `GC + FreeOSMemory` 归还物理内存且持续静默零重复唤醒；`audit.Collector` 收紧至 `256` 条风险感知有界流环（高危/可疑 PCDN 流永不误淘汰）并放宽邻居表刷新周期。

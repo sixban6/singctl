@@ -116,11 +116,16 @@ func (sandboxAndConfigChecker) Run(ctx context.Context, env *Env) CheckResult {
 	}
 	acc := newCheckAcc("sandbox_and_config", "host", "沙盒隔离与 sing-box 配置合规")
 	sbRunning, ujailActive := inspectSingBoxProcess(ctx, env)
+	legacyUjail := env.IsOpenWrt() && sysinfo.IsLegacyOpenWrtUjailMajor(env.OpenWrtMajorVersion())
 	switch {
+	case sbRunning && ujailActive && legacyUjail:
+		acc.issue(StatusWarn, "进程模式: ujail 沙盒（OpenWrt <= 21 存在 FS#3943 24.855 天溢出缺陷）", "旧版 libubox/ujail 在运行满 24.855 天后会导致进程挂死，建议升级固件至 OpenWrt 22.03+ 或卸载 procd-ujail")
 	case sbRunning && ujailActive:
 		acc.note("进程模式: ujail 最小权限沙盒")
+	case sbRunning && legacyUjail:
+		acc.note("进程模式: 普通模式（OpenWrt <= 21 因 FS#3943 缺陷自动豁免 ujail 沙盒）")
 	case sbRunning && env.IsOpenWrt():
-		acc.issue(StatusWarn, "进程模式: 普通模式（未进入 ujail 沙盒）", "建议安装 procd-ujail 并重启 sing-box 启用沙盒隔离")
+		acc.issue(StatusWarn, "进程模式: 普通模式（未进入 ujail 沙盒）", "建议在 OpenWrt 22.03+ 固件预置 procd-ujail 后重启 sing-box 启用沙盒隔离")
 	case sbRunning:
 		acc.note("进程模式: 常规运行")
 	default:

@@ -211,6 +211,7 @@ start_service() {
 		CapsFilePath:      capsPath,
 		UjailBin:          ujBin,
 		EnvBin:            envBin,
+		OpenWrtUjailSafe:  func() bool { return true },
 		CapabilitiesProbe: func(context.Context, string) bool { return true },
 		EnvPassProbe:      func(context.Context, string) bool { return false },
 		ServiceRunner: func(_ context.Context, _, action string) error {
@@ -312,5 +313,116 @@ start_service() {
 	got2512, _ := os.ReadFile(init2512)
 	if strings.Contains(string(got2512), "procd_set_param command "+envBin) {
 		t.Fatalf("OpenWrt 25.12 must not wrap command with envBin:\n%s", got2512)
+	}
+}
+
+func TestApplyUjailSandbox_OpenWrtLegacyGuardAndCleanup(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	origInit := `#!/bin/sh /etc/rc.common
+USE_PROCD=1
+start_service() {
+    procd_open_instance
+    procd_set_param command /usr/sbin/tailscaled
+    procd_close_instance
+}
+`
+	markedV1 := strings.Replace(origInit, "    procd_close_instance", "    "+tailscale.DefaultUjailMarker+"\n    procd_close_instance", 1)
+	markedV2 := strings.Replace(origInit, "    procd_close_instance", "    "+tailscale.DefaultUjailMarkerV2+"\n    procd_close_instance", 1)
+
+	cleanPath := filepath.Join(dir, "clean")
+	v1Path := filepath.Join(dir, "v1")
+	v2Path := filepath.Join(dir, "v2")
+	missingPath := filepath.Join(dir, "missing")
+	_ = os.WriteFile(cleanPath, []byte(origInit), 0755)
+	_ = os.WriteFile(v1Path, []byte(markedV1), 0755)
+	_ = os.WriteFile(v2Path, []byte(markedV2), 0755)
+
+	for _, tc := range []struct {
+		name string
+		path string
+		want bool
+	}{
+		{"missing_file", missingPath, false},
+		{"clean_script", cleanPath, false},
+		{"v1_marker", v1Path, true},
+		{"v2_marker", v2Path, true},
+	} {
+		if got := tailscale.HasUjailSandboxMarker(tc.path); got != tc.want {
+			t.Fatalf("HasUjailSandboxMarker(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// Legacy OpenWrt <= 21 refuses enable=true without modifying init script or creating caps/backup.
+	initPath := filepath.Join(dir, "tailscale")
+	bakPath := filepath.Join(dir, "tailscale.bak")
+	capsPath := filepath.Join(dir, "caps.json")
+	_ = os.WriteFile(initPath, []byte(origInit), 0755)
+	var serviceActions []string
+	legacyOpts := tailscale.UjailOptions{
+		InitScriptPath:   initPath,
+		BackupPath:       bakPath,
+		CapsFilePath:     capsPath,
+		UjailBin:         filepath.Join(dir, "nonexistent-ujail"),
+		OpenWrtUjailSafe: func() bool { return false },
+		ServiceRunner: func(_ context.Context, _, action string) error {
+			serviceActions = append(serviceActions, action)
+			return nil
+		},
+	}
+	ch, err := tailscale.ApplyUjailSandbox(t.Context(), true, legacyOpts)
+	if err == nil || ch || !strings.Contains(err.Error(), "FS#3943") {
+		t.Fatalf("expected FS#3943 refusal on legacy OpenWrt, got (%v, %v)", ch, err)
+	}
+	if after, _ := os.ReadFile(initPath); string(after) != origInit {
+		t.Fatalf("legacy refusal modified init script:\n%s", after)
+	}
+	if _, statErr := os.Stat(bakPath); !os.IsNotExist(statErr) {
+		t.Fatalf("legacy refusal must not create backup file")
+	}
+	if _, statErr := os.Stat(capsPath); !os.IsNotExist(statErr) {
+		t.Fatalf("legacy refusal must not create caps file")
+	}
+	if len(serviceActions) != 0 {
+		t.Fatalf("legacy refusal must not call service runner, got %v", serviceActions)
+	}
+
+	// Legacy OpenWrt <= 21 + missing ujail binary still refuses enable=true when init script is missing.
+	missingOpts := legacyOpts
+	missingOpts.InitScriptPath = missingPath
+	if ch, err := tailscale.ApplyUjailSandbox(t.Context(), true, missingOpts); err == nil || ch || !strings.Contains(err.Error(), "FS#3943") {
+		t.Fatalf("expected FS#3943 refusal with missing init script, got (%v, %v)", ch, err)
+	}
+
+	// disable=false succeeds cleanly even when UjailBin does not exist AND OpenWrtUjailSafe == false.
+	_ = os.WriteFile(initPath, []byte(markedV2), 0755)
+	_ = os.WriteFile(bakPath, []byte(origInit), 0755)
+	_ = os.WriteFile(capsPath, []byte("{}\n"), 0644)
+	ch, err = tailscale.ApplyUjailSandbox(t.Context(), false, legacyOpts)
+	if err != nil || !ch {
+		t.Fatalf("disable without ujail binary on legacy OpenWrt = (%v, %v), want (true, nil)", ch, err)
+	}
+	if restored, _ := os.ReadFile(initPath); string(restored) != origInit {
+		t.Fatalf("disable did not restore clean init script:\n%s", restored)
+	}
+	if _, statErr := os.Stat(capsPath); !os.IsNotExist(statErr) {
+		t.Fatalf("disable did not remove stale caps file")
+	}
+	if len(serviceActions) != 1 || serviceActions[0] != "restart" {
+		t.Fatalf("expected single restart after disable, got %v", serviceActions)
+	}
+
+	// Idempotent second disable removes nothing and does not restart again.
+	_ = os.WriteFile(capsPath, []byte("{}\n"), 0644)
+	ch2, err2 := tailscale.ApplyUjailSandbox(t.Context(), false, legacyOpts)
+	if err2 != nil || ch2 {
+		t.Fatalf("second disable = (%v, %v), want (false, nil)", ch2, err2)
+	}
+	if _, statErr := os.Stat(capsPath); !os.IsNotExist(statErr) {
+		t.Fatalf("second disable did not remove stale caps file")
+	}
+	if len(serviceActions) != 1 {
+		t.Fatalf("second disable must not restart tailscaled, got %v", serviceActions)
 	}
 }

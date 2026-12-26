@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	releasepkg "singctl/internal/common/release"
 	"singctl/internal/common/sysinfo"
@@ -83,12 +84,21 @@ func TestOpenWrtFirewallBackendAndScripts_OCPIsolationAndParity(t *testing.T) {
 		"-o tailscale+ -j RETURN", "iptables -t mangle -A SING_BOX -p udp --sport 41641 -j RETURN", "iptables -t mangle -A SING_BOX -p udp --dport 41641 -j RETURN",
 		"ip6tables -t mangle -A SING_BOX -p udp --sport 41641 -j RETURN", "ip6tables -t mangle -A SING_BOX -p udp --dport 41641 -j RETURN",
 		"BYPASS_DNS_V4_IPS", "BYPASS_DNS_V6_IPS", "LAN_IPV6_PFXS", "fd7a:115c:a1e0::/48", "icmpv6", "fc00::/7", "fe80::/10", "ff00::/8",
-		"ensure_openwrt_ujail", "procd-ujail", "collect_bypass_dns_ips", "collect_lan_ipv6_prefixes", "stop_singbox_proc", "cleanup_sandbox_work", "sync_dnsmasq_ipv4_only",
+		"detect_openwrt_major_version", "is_openwrt_ujail_safe", "FS#3943", "collect_bypass_dns_ips", "collect_lan_ipv6_prefixes", "stop_singbox_proc", "cleanup_sandbox_work", "sync_dnsmasq_ipv4_only",
 		"iptables -t mangle -A SING_BOX -p udp --dport 123 -j RETURN", "iptables -t mangle -A SING_BOX_OUTPUT -p udp --dport 123 -j RETURN",
 		"ip6tables -t mangle -A SING_BOX -p udp --dport 123 -j RETURN", "ip6tables -t mangle -A SING_BOX_OUTPUT -p udp --dport 123 -j RETURN",
-		`ujail -n test-basic -w /tmp -- /bin/echo "test"`, `ujail -n test-env -w /tmp -e PATH -- /bin/echo "ok"`, `ujail -n test-proc -w /tmp -r /proc -- /bin/echo "ok"`, `ujail -n test-proc -w /tmp -p -- /bin/echo "ok"`, `/tmp/sing-box-work/config.json`)
+		`run_with_timeout "${UJAIL_PROBE_TIMEOUT:-5}" ujail -n test-basic -w /tmp -- /bin/echo "test"`,
+		`run_with_timeout "${UJAIL_PROBE_TIMEOUT:-5}" ujail -n test-env -w /tmp -e PATH -- /bin/echo "ok"`,
+		`run_with_timeout "${UJAIL_PROBE_TIMEOUT:-5}" ujail -n test-envwrap -w /tmp -r /usr/bin/env -r /bin/echo`,
+		`run_with_timeout "${UJAIL_PROBE_TIMEOUT:-5}" ujail -n test-proc -w /tmp -r /proc -- /bin/echo "ok"`,
+		`run_with_timeout "${UJAIL_PROBE_TIMEOUT:-5}" ujail -n test-proc -w /tmp -p -- /bin/echo "ok"`,
+		`/tmp/sing-box-work/config.json`)
+	noSub(t, iptStart, "opkg install procd-ujail", "ensure_openwrt_ujail", "opkg update")
+	noSub(t, iptStop, "opkg install procd-ujail", "ensure_openwrt_ujail", "opkg update")
 	chk(t, strings.Index(iptStart, "--dport 53 -j TPROXY") < strings.Index(iptStart, "-d 192.168.0.0/16 -j RETURN"), "DNS 53 TPROXY order")
-	hasAll(t, nftStart, "fw_check_deps", "fw_cleanup_pre", "fw_apply", "table inet sing-box", "LOCAL_IPV4_SET", "LOCAL_IPV6_SET", "fib daddr type local", "ct status dnat accept", "/etc/singctl/smartdns.conf", "/etc/AdGuardHome/AdGuardHome.yaml", "ensure_openwrt_ujail", "sync_dnsmasq_ipv4_only", "udp dport 123 accept")
+	hasAll(t, nftStart, "fw_check_deps", "fw_cleanup_pre", "fw_apply", "table inet sing-box", "LOCAL_IPV4_SET", "LOCAL_IPV6_SET", "fib daddr type local", "ct status dnat accept", "/etc/singctl/smartdns.conf", "/etc/AdGuardHome/AdGuardHome.yaml", "detect_openwrt_major_version", "is_openwrt_ujail_safe", "FS#3943", "sync_dnsmasq_ipv4_only", "udp dport 123 accept")
+	noSub(t, nftStart, "opkg install procd-ujail", "ensure_openwrt_ujail", "opkg update")
+	noSub(t, nftStop, "opkg install procd-ujail", "ensure_openwrt_ujail", "opkg update")
 	chk(t, strings.Count(nftStart, "udp dport 123 accept") >= 2, "openwrt nftables must bypass udp dport 123 in both prerouting and output")
 	hasAll(t, nftStop, "fw_stop_cleanup", "nft delete table inet sing-box")
 }
@@ -115,29 +125,136 @@ func TestOpenWrtCommon_RuntimeShAndMockIPTablesExecution(t *testing.T) {
 	vOut, err := cmdV.CombinedOutput()
 	chk(t, err == nil && strings.TrimSpace(string(vOut)) == "CIDRS=192.168.20.0/24 10.10.20.0/24", "vlan=%q err=%v", vOut, err)
 	for _, sc := range []struct {
-		name, dfOut, opkgBody, relBody, extraEnv, wantSub, shTail string
-		wantErr, forbidOpkg                                       bool
+		name, osRel, owRel string
+		wantMajor          string
+		wantSafe           bool
 	}{
-		{"low_space", "overlayfs:/overlay 8192 7900 292 96% /overlay", `echo "$@" >> "$OPKG_LOG"`, "DISTRIB_ID='ImmortalWrt'\n", "", "512 KB", "", true, true},
-		{"cached_list", "overlayfs:/overlay 16384 4096 12288 25% /overlay", "echo \"$@\" >> \"$OPKG_LOG\"\n[ \"$1\" = \"list\" ] && { echo \"procd-ujail - 1\"; exit 0; }\n[ \"$1\" = \"install\" ] && { touch \"$BIN_DIR/ujail\"; chmod +x \"$BIN_DIR/ujail\"; exit 0; }\nexit 1", "DISTRIB_ID='ImmortalWrt'\n", "", "", "", false, false},
-		{"update_timeout", "overlayfs:/overlay 16384 4096 12288 25% /overlay", `[ "$1" = "list" ] && exit 0; [ "$1" = "update" ] && sleep 10; exit 1`, "DISTRIB_ID='ImmortalWrt'\n", "UJAIL_OPKG_TIMEOUT=1", "超时", ` || echo "GRACEFUL_FALLBACK"`, false, false},
-		{"non_openwrt", "", `echo "$@" >> "$OPKG_LOG"`, "", "", "NON_OPENWRT", ` || echo "NON_OPENWRT"`, false, true},
+		{"ow_21_02", "NAME=\"OpenWrt\"\nVERSION=\"21.02.7\"\nID=\"openwrt\"\n", "", "21", false},
+		{"ow_21_02_snapshot", "NAME=\"ImmortalWrt\"\nVERSION=\"21.02-SNAPSHOT\"\nID=\"immortalwrt\"\n", "DISTRIB_RELEASE='21.02-SNAPSHOT'\n", "21", false},
+		{"ow_19_07", "NAME=\"OpenWrt\"\nVERSION=\"19.07.10\"\nID=\"openwrt\"\n", "", "19", false},
+		{"ow_r21_02", "", "DISTRIB_RELEASE='R21.02.1'\n", "21", false},
+		{"ow_os_snapshot_ow_21", "VERSION=\"SNAPSHOT\"\n", "DISTRIB_RELEASE='21.02.7'\n", "21", false},
+		{"ow_version_id_21", "ID=openwrt\nVERSION_ID=\"21.02.3\"\n", "", "21", false},
+		{"ow_22_03", "NAME=\"OpenWrt\"\nVERSION=\"22.03.5\"\nID=\"openwrt\"\n", "", "22", true},
+		{"ow_23_05", "NAME=\"OpenWrt\"\nVERSION=\"23.05.4\"\nID=\"openwrt\"\n", "", "23", true},
+		{"ow_24_10", "NAME=\"OpenWrt\"\nVERSION=\"24.10.0\"\nID=\"openwrt\"\n", "", "24", true},
+		{"ow_25_12", "NAME=\"OpenWrt\"\nVERSION=\"25.12\"\nID=\"openwrt\"\n", "", "25", true},
+		{"ow_snapshot", "NAME=\"OpenWrt\"\nVERSION=\"SNAPSHOT\"\n", "DISTRIB_RELEASE='SNAPSHOT'\n", "0", true},
+		{"ow_missing", "", "", "0", true},
+		{"ow_malformed", "VERSION=\"$(touch " + filepath.Join(dir, "pwn") + ")\"\nVERSION_ID=\";bad\"\n", "", "0", true},
 	} {
-		bDir, oDir := filepath.Join(dir, "bin_"+sc.name), filepath.Join(dir, "ov_"+sc.name)
-		ok(t, os.MkdirAll(oDir, 0755))
-		relFile, opkgLog := filepath.Join(dir, "rel_"+sc.name), filepath.Join(dir, "opkg_"+sc.name+".log")
-		if sc.relBody != "" {
-			wFile(t, relFile, sc.relBody, 0600)
+		osRelF := filepath.Join(dir, "os_rel_"+sc.name)
+		owRelF := filepath.Join(dir, "ow_rel_"+sc.name)
+		if sc.osRel != "" {
+			wFile(t, osRelF, sc.osRel, 0600)
 		}
-		if sc.dfOut != "" {
-			writeMockExec(t, bDir, "df", fmt.Sprintf("echo Fs; echo %q", sc.dfOut))
+		if sc.owRel != "" {
+			wFile(t, owRelF, sc.owRel, 0600)
 		}
-		writeMockExec(t, bDir, "opkg", sc.opkgBody)
-		c := exec.CommandContext(t.Context(), "/bin/sh", "-c", `. "$1"; ensure_openwrt_ujail`+sc.shTail, "_", libPath)
-		c.Env = slices.DeleteFunc([]string{"PATH=" + bDir + ":/usr/bin:/bin", "OPENWRT_RELEASE_FILE=" + relFile, "OVERLAY_DIR=" + oDir, "OPKG_LOG=" + opkgLog, "BIN_DIR=" + bDir, sc.extraEnv}, func(s string) bool { return s == "" })
+		c := exec.CommandContext(t.Context(), "/bin/sh", "-c", `. "$1"; m=$(detect_openwrt_major_version); if is_openwrt_ujail_safe; then s=safe; else s=legacy; fi; printf 'MAJOR=%s SAFE=%s\n' "$m" "$s"`, "_", libPath)
+		c.Env = []string{"PATH=/usr/bin:/bin", "OS_RELEASE_FILE=" + osRelF, "OPENWRT_RELEASE_FILE=" + owRelF}
 		cOut, cErr := c.CombinedOutput()
-		_, sErr := os.Stat(opkgLog)
-		chk(t, sc.wantErr == (cErr != nil) && (sc.wantSub == "" || strings.Contains(string(cOut), sc.wantSub)) && (!sc.forbidOpkg || os.IsNotExist(sErr)), "%s: err=%v out=%s", sc.name, cErr, cOut)
+		wantSafeStr := "legacy"
+		if sc.wantSafe {
+			wantSafeStr = "safe"
+		}
+		_, pwnErr := os.Stat(filepath.Join(dir, "pwn"))
+		chk(t, cErr == nil && strings.TrimSpace(string(cOut)) == "MAJOR="+sc.wantMajor+" SAFE="+wantSafeStr && os.IsNotExist(pwnErr), "%s: err=%v out=%q", sc.name, cErr, string(cOut))
+	}
+	for _, sc := range []struct {
+		name, osRel, ujailBody, extraEnv, wantOut, wantMode string
+		withUjail, forbidUjail, expectTimeout               bool
+	}{
+		{
+			name:        "legacy_21_02_skips_existing_ujail",
+			osRel:       "NAME=\"ImmortalWrt\"\nVERSION=\"21.02-SNAPSHOT\"\nID=\"immortalwrt\"\n",
+			ujailBody:   `echo "$@" >> "$UJAIL_LOG"; exit 0`,
+			withUjail:   true,
+			forbidUjail: true,
+			wantOut:     "FS#3943",
+			wantMode:    "PLAIN",
+		},
+		{
+			name:        "modern_23_05_no_ujail_falls_back_plain",
+			osRel:       "NAME=\"OpenWrt\"\nVERSION=\"23.05.4\"\nID=\"openwrt\"\n",
+			withUjail:   false,
+			forbidUjail: true,
+			wantMode:    "PLAIN",
+		},
+		{
+			name:          "modern_23_05_hung_ujail_times_out_to_plain",
+			osRel:         "NAME=\"OpenWrt\"\nVERSION=\"23.05.4\"\nID=\"openwrt\"\n",
+			ujailBody:     `echo "$@" >> "$UJAIL_LOG"; exec sleep 10`,
+			extraEnv:      "UJAIL_PROBE_TIMEOUT=1",
+			withUjail:     true,
+			expectTimeout: true,
+			wantOut:       "ujail 基础功能异常",
+			wantMode:      "PLAIN",
+		},
+		{
+			name:      "modern_23_05_working_ujail_starts_sandbox",
+			osRel:     "NAME=\"OpenWrt\"\nVERSION=\"23.05.4\"\nID=\"openwrt\"\n",
+			ujailBody: `echo "$@" >> "$UJAIL_LOG"; exit 0`,
+			withUjail: true,
+			wantOut:   "基础沙盒",
+			wantMode:  "UJAIL",
+		},
+	} {
+		bDir := filepath.Join(dir, "sb_bin_"+sc.name)
+		wDir := filepath.Join(dir, "sb_work_"+sc.name)
+		ok(t, os.MkdirAll(bDir, 0755))
+		ok(t, os.MkdirAll(wDir, 0755))
+		osRelF := filepath.Join(dir, "sb_os_"+sc.name)
+		owRelF := filepath.Join(dir, "sb_ow_"+sc.name)
+		cfgF := filepath.Join(dir, "sb_cfg_"+sc.name+".json")
+		opkgLog := filepath.Join(dir, "sb_opkg_"+sc.name+".log")
+		ujailLog := filepath.Join(dir, "sb_ujail_"+sc.name+".log")
+		sbLog := filepath.Join(dir, "sb_exec_"+sc.name+".log")
+		wFile(t, osRelF, sc.osRel, 0600)
+		wFile(t, cfgF, `{"inbounds":[{"type":"tproxy","listen_port":7895}]}`, 0600)
+		writeMockExec(t, bDir, "opkg", fmt.Sprintf(`echo "$@" >> %q; exit 1`, opkgLog))
+		writeMockExec(t, bDir, "sing-box", fmt.Sprintf(`echo "$@" >> %q; exit 0`, sbLog))
+		writeMockExec(t, bDir, "pgrep", `exit 0`)
+		writeMockExec(t, bDir, "pkill", `exit 0`)
+		writeMockExec(t, bDir, "netstat", `echo "tcp 0 0 0.0.0.0:7895 0.0.0.0:* LISTEN"`)
+		if sc.wantMode == "UJAIL" {
+			writeMockExec(t, bDir, "ps", `echo "12345 root 0:00 ujail -n sing-box -w /tmp -- /usr/bin/sing-box run -c /tmp/sing-box-work/config.json"`)
+		} else {
+			writeMockExec(t, bDir, "ps", `echo "12345 root 0:00 /usr/bin/sing-box run -c /etc/sing-box/config.json"`)
+		}
+		if sc.withUjail {
+			writeMockExec(t, bDir, "ujail", sc.ujailBody)
+		}
+		c := exec.CommandContext(t.Context(), "/bin/sh", "-c", `. "$1"; start_singbox`, "_", libPath)
+		c.Env = slices.DeleteFunc([]string{
+			"PATH=" + bDir + ":/usr/bin:/bin",
+			"OS_RELEASE_FILE=" + osRelF,
+			"OPENWRT_RELEASE_FILE=" + owRelF,
+			"CONFIG_FILE=" + cfgF,
+			"UJAIL_LOG=" + ujailLog,
+			"SINGBOX_WORK_DIR=" + wDir,
+			"SINGBOX_WORK_CONFIG=" + filepath.Join(wDir, "config.json"),
+			"SINGBOX_UJAIL_TEST_LOG=" + filepath.Join(wDir, "ujail-test.log"),
+			"SINGBOX_BASIC_LOG=" + filepath.Join(wDir, "basic.log"),
+			"SINGBOX_SIMPLE_LOG=" + filepath.Join(wDir, "simple.log"),
+			sc.extraEnv,
+		}, func(s string) bool { return s == "" })
+		start := time.Now()
+		cOut, cErr := c.CombinedOutput()
+		elapsed := time.Since(start)
+		_, opkgErr := os.Stat(opkgLog)
+		ujailBytes, ujailErr := os.ReadFile(ujailLog)
+		sbBytes, _ := os.ReadFile(sbLog)
+		chk(t, cErr == nil, "%s: err=%v out=%s", sc.name, cErr, cOut)
+		chk(t, os.IsNotExist(opkgErr), "%s: opkg must never run", sc.name)
+		chk(t, sc.wantOut == "" || strings.Contains(string(cOut), sc.wantOut), "%s: missing %q in out=%s", sc.name, sc.wantOut, cOut)
+		chk(t, !sc.forbidUjail || os.IsNotExist(ujailErr), "%s: ujail must not run, got=%q", sc.name, string(ujailBytes))
+		chk(t, !sc.expectTimeout || elapsed < 7*time.Second, "%s: hung ujail probe did not time out promptly (%v)", sc.name, elapsed)
+		if sc.wantMode == "PLAIN" {
+			chk(t, strings.Contains(string(cOut), "普通模式") && strings.Contains(string(sbBytes), "run -c "+cfgF), "%s: expected plain mode, out=%s sb=%s", sc.name, cOut, sbBytes)
+		} else {
+			chk(t, ujailErr == nil && strings.Contains(string(ujailBytes), "test-basic") && strings.Contains(string(ujailBytes), "-n sing-box"), "%s: expected ujail sandbox, log=%q", sc.name, string(ujailBytes))
+		}
 	}
 	logFile := filepath.Join(dir, "sing-box-basic.log")
 	ok(t, os.WriteFile(logFile, append(bytes.Repeat([]byte("A123456789012345678901234567890\n"), 10000), []byte("TAIL_MARKER\n")...), 0644))

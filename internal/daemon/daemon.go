@@ -102,6 +102,7 @@ type DaemonOptions struct {
 	TailscaleRunningForTest                                                 func() bool
 	TailscaleLiveExitNodeForTest                                            func(ctx context.Context) bool
 	TailscaleUjailAvailForTest                                              func() bool
+	TailscaleUjailMarkerForTest                                             func() bool
 	IsOpenWrtForTest                                                        func() bool
 }
 
@@ -156,6 +157,7 @@ type Daemon struct {
 	tsRunningFn                                                                                              func() bool
 	tsLiveExitNodeFn                                                                                         func(ctx context.Context) bool
 	tsUjailAvailFn                                                                                           func() bool
+	tsUjailMarkerFn                                                                                          func() bool
 	isOpenWrtFn                                                                                              func() bool
 }
 
@@ -274,7 +276,7 @@ func NewDaemonWithOptions(cfg *config.Config, opts DaemonOptions) *Daemon {
 		oomProcRoot: strings.TrimSpace(opts.OOMProcRoot), protectOOMFn: opts.ProtectOOMFunc,
 		webuiGuardDeps: opts.WebUIGuardDeps, webuiLimiter: newWebUIHourlyLimiter(cfg.Watchdog.MaxRestarts),
 		syncSubnetSNAT: opts.SyncSubnetSNAT, syncExitNodeNAT66: opts.SyncExitNodeNAT66, syncDropbearSSH: opts.SyncDropbearSSH, syncTailscaleUjail: opts.SyncTailscaleUjail,
-		tsActiveFn: opts.TailscaleActiveForTest, tsRunningFn: opts.TailscaleRunningForTest, tsLiveExitNodeFn: opts.TailscaleLiveExitNodeForTest, tsUjailAvailFn: opts.TailscaleUjailAvailForTest, isOpenWrtFn: opts.IsOpenWrtForTest,
+		tsActiveFn: opts.TailscaleActiveForTest, tsRunningFn: opts.TailscaleRunningForTest, tsLiveExitNodeFn: opts.TailscaleLiveExitNodeForTest, tsUjailAvailFn: opts.TailscaleUjailAvailForTest, tsUjailMarkerFn: opts.TailscaleUjailMarkerForTest, isOpenWrtFn: opts.IsOpenWrtForTest,
 	}
 	failover.OnNotify = d.emitNotify
 	d.autoUpdater = opts.AutoUpdater

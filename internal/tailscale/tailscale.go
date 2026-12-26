@@ -265,10 +265,18 @@ func (t *Tailscale) StartWithOptions(opts StartOptions) error {
 	return nil
 }
 func (t *Tailscale) syncUjailSandboxBestEffort(isOpenWrt bool) {
-	if !isOpenWrt || !IsUjailAvailable() {
+	if !isOpenWrt {
 		return
 	}
-	wantUjail := t.config == nil || t.config.P2PAssist.EffectiveSandboxUjail()
+	var wantUjail bool
+	if !IsUjailAvailable() {
+		if !HasUjailSandboxMarker("") {
+			return
+		}
+		wantUjail = false
+	} else {
+		wantUjail = t.config == nil || t.config.P2PAssist.EffectiveSandboxUjail()
+	}
 	uCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if changed, err := ApplyUjailSandbox(uCtx, wantUjail, UjailOptions{}); err != nil {

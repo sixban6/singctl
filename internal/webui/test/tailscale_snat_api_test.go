@@ -382,3 +382,99 @@ func TestTailscaleMeshAPI_ExitNodeNAT66_And_Rollback(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestTailscaleUjailCleanupWhenUnavailable(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		method     string
+		path       string
+		body       string
+		hasMarker  bool
+		wantCalls  []bool
+	}{
+		{
+			name:      "mesh_put_disables_with_stale_marker",
+			method:    http.MethodPut,
+			path:      "/api/tailscale/mesh",
+			body:      `{"mode":"router","subnets":["192.168.1.0/24"],"peers":[],"sandbox_ujail":false}`,
+			hasMarker: true,
+			wantCalls: []bool{false},
+		},
+		{
+			name:      "mesh_put_skips_disable_without_marker",
+			method:    http.MethodPut,
+			path:      "/api/tailscale/mesh",
+			body:      `{"mode":"router","subnets":["192.168.1.0/24"],"peers":[],"sandbox_ujail":false}`,
+			hasMarker: false,
+		},
+		{
+			name:      "mesh_put_never_enables_when_unavailable",
+			method:    http.MethodPut,
+			path:      "/api/tailscale/mesh",
+			body:      `{"mode":"router","subnets":["192.168.1.0/24"],"peers":[],"sandbox_ujail":true}`,
+			hasMarker: true,
+		},
+		{
+			name:      "p2p_put_disables_with_stale_marker",
+			method:    http.MethodPut,
+			path:      "/api/tailscale/p2p",
+			body:      `{"enabled":true,"jit_window_sec":5,"cooldown_sec":300,"sandbox_ujail":false,"peers":[]}`,
+			hasMarker: true,
+			wantCalls: []bool{false},
+		},
+		{
+			name:      "p2p_put_skips_disable_without_marker",
+			method:    http.MethodPut,
+			path:      "/api/tailscale/p2p",
+			body:      `{"enabled":true,"jit_window_sec":5,"cooldown_sec":300,"sandbox_ujail":false,"peers":[]}`,
+			hasMarker: false,
+		},
+		{
+			name:      "p2p_put_never_enables_when_unavailable",
+			method:    http.MethodPut,
+			path:      "/api/tailscale/p2p",
+			body:      `{"enabled":true,"jit_window_sec":5,"cooldown_sec":300,"sandbox_ujail":true,"peers":[]}`,
+			hasMarker: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var calls []bool
+			cfgPath := testkit.NewTempConfigYAML(t, "subs:\n  - name: main\n    url: https://example.com/sub\ngateway:\n  mode: main\ntailscale:\n  subnets: 192.168.1.0/24\n")
+			now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+			ctrl := newTestP2PCtrl(t, &stubTSLocalAPI{
+				statusFn: func(int) (*tailscale.StatusSnapshot, error) {
+					return &tailscale.StatusSnapshot{
+						BackendState: "Running",
+						Self:         tailscale.PeerStatus{ID: "nSelf", HostName: "router", ShortName: "router", TailscaleIPs: []string{"100.64.0.10"}},
+					}, nil
+				},
+				netMap: &tailscale.NetMapSnapshot{SelfEndpoints: []string{"203.0.113.1:41641"}, PeerEndpoints: map[string][]string{}},
+			}, newTestMeshFW4(t, nil, nil), now)
+			srv := newUI(t, func(o *webui.Options) {
+				o.ConfigPath, o.Version = cfgPath, "v1.14.248-test"
+				o.TailscaleP2PForTest = &webui.TailscaleP2PTestHooks{
+					Controller: ctrl, FW4Available: true, UjailAvailable: false,
+					UjailHasMarker: func() bool { return tc.hasMarker },
+					Now:            func() time.Time { return now },
+					DefaultLANCIDR: "192.168.1.0/24",
+					MeshSyncFull:   func(context.Context, tailscale.SyncLiveMeshOptions, string) error { return nil },
+					SNATSync:       func(context.Context, bool, string) error { return nil },
+					UjailApply: func(_ context.Context, enable bool) (bool, error) {
+						mu.Lock()
+						calls = append(calls, enable)
+						mu.Unlock()
+						return true, nil
+					},
+				}
+			})
+			mustCode(t, srv, tc.method, tc.path, tc.body, http.StatusOK)
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(calls, tc.wantCalls) {
+				t.Fatalf("UjailApply calls = %v, want %v", calls, tc.wantCalls)
+			}
+		})
+	}
+}

@@ -1,6 +1,6 @@
-# 模块职责：OpenWrt 透明代理共享主干（基础常量、日志、动态加密 DNS 采集、IPv6 前缀发现、策略路由表 100/101、低内存护栏、procd-ujail 自动安装与沙盒降级启停、dnsmasq 双向同步）。
+# 模块职责：OpenWrt 透明代理共享主干（基础常量、日志、动态加密 DNS 采集、IPv6 前缀发现、策略路由表 100/101、低内存护栏、OpenWrt <= 21 FS#3943 ujail 安全门控与沙盒降级启停、dnsmasq 双向同步）。
 
-# 确保能找到 sing-box、ip、opkg、ujail 等系统命令（保留调用方 PATH 优先级，补齐标准系统路径）
+# 确保能找到 sing-box、ip、ujail 等系统命令（保留调用方 PATH 优先级，补齐标准系统路径）
 export PATH="$PATH:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 TPROXY_PORT=7895  # sing-box tproxy 端口，和配置文件（规则模板）里的端口一致！
 PROXY_FWMARK=1
@@ -510,64 +510,77 @@ cleanup_sandbox_work() {
     rm -f /tmp/ujail-test.log /tmp/sing-box-basic.log /tmp/sing-box-simple.log 2>/dev/null && echo_succ "已清理沙盒调试日志" || true
 }
 
-# 自动检测并按需安装 OpenWrt procd-ujail 沙盒组件（离线/超时/闪存不足均自动跳过并回退普通模式，绝不阻断启动）
-ensure_openwrt_ujail() {
-    UJAIL_ENSURE_DONE=1
+# 从单个 release 文件提取指定键的主版本号（兼容 BusyBox ash/awk，防注入且严格匹配前导数字）
+extract_release_major_version() {
+    local file="$1"
+    local key="$2"
+    [ -r "$file" ] || { echo 0; return 0; }
+    awk -v key="$key" '
+        {
+            gsub(/\r/, "")
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            prefix = key "="
+            if (index(line, prefix) != 1) next
+            val = substr(line, length(prefix) + 1)
+            sub(/^[[:space:]]+/, "", val)
+            sub(/[[:space:]]+$/, "", val)
+            while (length(val) > 0 && (substr(val, 1, 1) == "\"" || substr(val, 1, 1) == "\047")) {
+                val = substr(val, 2)
+            }
+            while (length(val) > 0 && (substr(val, length(val), 1) == "\"" || substr(val, length(val), 1) == "\047")) {
+                val = substr(val, 1, length(val) - 1)
+            }
+            if (val ~ /^[RrVv][0-9]/) {
+                val = substr(val, 2)
+            }
+            if (match(val, /^[0-9]+/) && RLENGTH <= 9) {
+                major = substr(val, RSTART, RLENGTH) + 0
+                if (major > 0) {
+                    print major
+                    found = 1
+                    exit 0
+                }
+            }
+        }
+        END { if (!found) print 0 }
+    ' "$file" 2>/dev/null || echo 0
+}
 
-    if command -v ujail >/dev/null 2>&1; then
+# 探测 OpenWrt/ImmortalWrt 主版本号（依次检查 VERSION、VERSION_ID、DISTRIB_RELEASE；未知返回 0）
+detect_openwrt_major_version() {
+    local os_rel="${OS_RELEASE_FILE:-/etc/os-release}"
+    local ow_rel="${OPENWRT_RELEASE_FILE:-/etc/openwrt_release}"
+    local v
+    v=$(extract_release_major_version "$os_rel" "VERSION")
+    case "$v" in ''|*[!0-9]*) v=0 ;; esac
+    if [ "$v" -gt 0 ]; then
+        echo "$v"
         return 0
     fi
-
-    local release_file="${OPENWRT_RELEASE_FILE:-/etc/openwrt_release}"
-    if [ ! -f "$release_file" ] || ! command -v opkg >/dev/null 2>&1; then
-        return 1
-    fi
-
-    local overlay_dir="${OVERLAY_DIR:-/overlay}"
-    local avail_kb=0
-    if [ -d "$overlay_dir" ]; then
-        local df_out
-        df_out=$(df -Pk "$overlay_dir" 2>/dev/null || df -k "$overlay_dir" 2>/dev/null || true)
-        avail_kb=$(printf '%s\n' "$df_out" | awk 'NR > 1 { if (NF >= 4) a = $(NF-2) } END { print a + 0 }')
-    fi
-    case "$avail_kb" in
-        ''|*[!0-9]*) avail_kb=0 ;;
-    esac
-    if [ "$avail_kb" -lt 512 ]; then
-        echo_warn "检测到 ${overlay_dir} 剩余空间不足 (${avail_kb} KB < 512 KB)，跳过自动安装 procd-ujail，回退普通模式"
-        return 1
-    fi
-
-    echo_succ "未检测到 ujail，尝试自动安装 procd-ujail 沙盒组件 (剩余空间 ${avail_kb} KB)..."
-    local opkg_timeout="${UJAIL_OPKG_TIMEOUT:-20}"
-    local installed=0
-
-    # 优先检查本地 opkg list 缓存，避免无谓拉取软件源索引
-    if opkg list 2>/dev/null | grep -Eq '^procd-ujail([[:space:]]|$)'; then
-        echo_succ "本地 opkg 缓存已包含 procd-ujail，直接安装..."
-        if run_with_timeout "$opkg_timeout" opkg install procd-ujail >/dev/null 2>&1 && command -v ujail >/dev/null 2>&1; then
-            installed=1
-        fi
-    fi
-
-    # 缓存未命中或旧缓存安装失败时，限时刷新索引再试一次
-    if [ "$installed" = "0" ]; then
-        echo_succ "刷新本地 opkg 软件源并尝试安装 procd-ujail (超时 ${opkg_timeout}s)..."
-        if run_with_timeout "$opkg_timeout" opkg update >/dev/null 2>&1; then
-            run_with_timeout "$opkg_timeout" opkg install procd-ujail >/dev/null 2>&1 || true
-        else
-            echo_warn "opkg update 超时或离线失败，跳过 procd-ujail 安装，自动回退普通模式"
-            return 1
-        fi
-    fi
-
-    if command -v ujail >/dev/null 2>&1; then
-        echo_succ "procd-ujail 自动安装成功，已启用沙盒隔离"
+    v=$(extract_release_major_version "$os_rel" "VERSION_ID")
+    case "$v" in ''|*[!0-9]*) v=0 ;; esac
+    if [ "$v" -gt 0 ]; then
+        echo "$v"
         return 0
     fi
+    v=$(extract_release_major_version "$ow_rel" "DISTRIB_RELEASE")
+    case "$v" in ''|*[!0-9]*) v=0 ;; esac
+    echo "$v"
+}
 
-    echo_warn "procd-ujail 自动安装未成功，将自动回退普通模式启动 sing-box"
-    return 1
+# 判断当前 OpenWrt 版本是否安全支持 ujail 沙盒：
+# OpenWrt/ImmortalWrt <= 21 存在未修复的 libubox uloop.c:tv_diff() 32 位毫秒溢出缺陷（FS#3943 / GH#9103），
+# 运行满 24.855 天后 ujail 及受托管进程会挂死；仅在主版本号 >= 22 或无法判定（如 SNAPSHOT）时返回 0。
+is_openwrt_ujail_safe() {
+    local major
+    major=$(detect_openwrt_major_version)
+    case "$major" in ''|*[!0-9]*) major=0 ;; esac
+    if [ "$major" -gt 0 ] && [ "$major" -lt 22 ]; then
+        return 1
+    fi
+    return 0
 }
 
 start_singbox_plain() {
@@ -587,12 +600,16 @@ start_singbox() {
         echo_succ "已启用低内存自适应护栏: GOMEMLIMIT=${GOMEMLIMIT} GOGC=${GOGC:-100}"
     fi
 
-    # 若尚未执行过 procd-ujail 自动补装探测，进入 ujail 检测前尝试一次
-    if [ "${UJAIL_ENSURE_DONE:-0}" != "1" ]; then
-        ensure_openwrt_ujail || true
+    # 检查 OpenWrt 版本是否安全支持 ujail（OpenWrt <= 21 存在 FS#3943 24.855 天溢出挂死缺陷）
+    if ! is_openwrt_ujail_safe; then
+        local ow_major
+        ow_major=$(detect_openwrt_major_version)
+        echo_warn "检测到 OpenWrt/ImmortalWrt ${ow_major} (<= 21)，存在旧版 libubox/ujail 24.855 天溢出挂死缺陷 (FS#3943 / GH#9103)，跳过 ujail 沙盒并以普通模式启动"
+        start_singbox_plain
+        return
     fi
 
-    # 检查 ujail 是否可用
+    # 检查 ujail 是否可用（仅复用固件已安装的 ujail，禁止自动安装 procd-ujail）
     if ! command -v ujail >/dev/null 2>&1; then
         start_singbox_plain
         return
@@ -640,31 +657,31 @@ start_singbox() {
 
     echo_succ "发现 sing-box 路径: $SINGBOX_EXEC"
 
-    # 1. 探测最基本的 ujail 功能（兼容 OpenWrt 21.02 老版 ujail 2021-03-08 与新版 ujail）
+    # 1. 探测最基本的 ujail 功能（限时执行，防止异常 ujail 挂死阻塞启动）
     echo_succ "测试 ujail 基础功能..."
-    if ! ujail -n test-basic -w /tmp -- /bin/echo "test" >"$ujail_test_log" 2>&1; then
+    if ! run_with_timeout "${UJAIL_PROBE_TIMEOUT:-5}" ujail -n test-basic -w /tmp -- /bin/echo "test" >"$ujail_test_log" 2>&1; then
         echo_warn "ujail 基础功能异常，查看 $ujail_test_log"
         echo_warn "跳过沙盒模式，使用普通模式启动..."
         start_singbox_plain
         return
     fi
 
-    # 2. 探测 -e 环境变量透传支持；OpenWrt 21.02 老版 ujail 不支持 -e 时自动回退 /usr/bin/env 包装透传，确保 GOMEMLIMIT/GOGC 永不丢失
+    # 2. 探测 -e 环境变量透传支持；不支持 -e 时自动回退 /usr/bin/env 包装透传，确保 GOMEMLIMIT/GOGC 永不丢失
     UJAIL_HAS_ENV=0
     UJAIL_USE_ENV_WRAPPER=0
     if [ -n "${GOMEMLIMIT:-}" ] || [ -n "${GOGC:-}" ]; then
-        if ujail -n test-env -w /tmp -e PATH -- /bin/echo "ok" >/dev/null 2>&1; then
+        if run_with_timeout "${UJAIL_PROBE_TIMEOUT:-5}" ujail -n test-env -w /tmp -e PATH -- /bin/echo "ok" >/dev/null 2>&1; then
             UJAIL_HAS_ENV=1
-        elif [ -x /usr/bin/env ] && ujail -n test-envwrap -w /tmp -r /usr/bin/env -r /bin/echo -- /usr/bin/env "GOMEMLIMIT=${GOMEMLIMIT:-}" /bin/echo "ok" >/dev/null 2>&1; then
+        elif [ -x /usr/bin/env ] && run_with_timeout "${UJAIL_PROBE_TIMEOUT:-5}" ujail -n test-envwrap -w /tmp -r /usr/bin/env -r /bin/echo -- /usr/bin/env "GOMEMLIMIT=${GOMEMLIMIT:-}" /bin/echo "ok" >/dev/null 2>&1; then
             UJAIL_USE_ENV_WRAPPER=1
         fi
     fi
 
-    # 3. 探测 /proc 挂载兼容模式（优先 -r /proc；若老版 ujail 报挂载错则退回 -p 或完全省略）
+    # 3. 探测 /proc 挂载兼容模式（优先 -r /proc；若报挂载错则退回 -p 或完全省略）
     UJAIL_PROC_MODE="none"
-    if [ -e /proc ] && ujail -n test-proc -w /tmp -r /proc -- /bin/echo "ok" >/dev/null 2>&1; then
+    if [ -e /proc ] && run_with_timeout "${UJAIL_PROBE_TIMEOUT:-5}" ujail -n test-proc -w /tmp -r /proc -- /bin/echo "ok" >/dev/null 2>&1; then
         UJAIL_PROC_MODE="ro"
-    elif ujail -n test-proc -w /tmp -p -- /bin/echo "ok" >/dev/null 2>&1; then
+    elif run_with_timeout "${UJAIL_PROBE_TIMEOUT:-5}" ujail -n test-proc -w /tmp -p -- /bin/echo "ok" >/dev/null 2>&1; then
         UJAIL_PROC_MODE="flag"
     fi
 

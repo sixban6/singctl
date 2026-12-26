@@ -345,14 +345,18 @@ func TestHarvestScriptAndSSHAuthDailyLimitParsers(t *testing.T) {
 	tr := sniff.NewTracker(nil, nil, filepath.Join(t.TempDir(), "sniff.json"))
 	t.Cleanup(tr.Flush)
 	tr.EnableSystemProbe = false
+	now := time.Now().UTC()
+	ts1 := now.Add(-3 * time.Minute).Format(time.RFC3339)
+	ts2 := now.Add(-2 * time.Minute).Format(time.RFC3339)
+	ts3 := now.Add(-1 * time.Minute).Format(time.RFC3339)
 	remoteOut := strings.Join([]string{
 		"===SINGCTL_KERN===",
-		"2026-12-24T11:50:00Z node1 kernel: [NFT] SSH DailyLimit IPv4: IN=eth0 SRC=198.51.100.64 DST=192.0.2.1 PROTO=TCP DPT=2222",
-		"2026-12-24T11:51:00Z node1 kernel: [NFT] SSH DailyLimit IPv6: IN=eth0 SRC=2001:db8::64 DST=2001:db8::1 PROTO=TCP DPT=2222",
+		ts1 + " node1 kernel: [NFT] SSH DailyLimit IPv4: IN=eth0 SRC=198.51.100.64 DST=192.0.2.1 PROTO=TCP DPT=2222",
+		ts2 + " node1 kernel: [NFT] SSH DailyLimit IPv6: IN=eth0 SRC=2001:db8::64 DST=2001:db8::1 PROTO=TCP DPT=2222",
 		"===SINGCTL_SSH_AUTH===",
-		"2026-12-24T11:50:00Z node1 sshd[1]: Invalid user u1 from 203.0.113.88 port 51001",
-		"2026-12-24T11:51:00Z node1 sshd[2]: Invalid user u2 from 203.0.113.88 port 51002",
-		"2026-12-24T11:52:00Z node1 sshd[3]: Invalid user u3 from 203.0.113.88 port 51003",
+		ts1 + " node1 sshd[1]: Invalid user u1 from 203.0.113.88 port 51001",
+		ts2 + " node1 sshd[2]: Invalid user u2 from 203.0.113.88 port 51002",
+		ts3 + " node1 sshd[3]: Invalid user u3 from 203.0.113.88 port 51003",
 	}, "\n")
 	tr.IngestRemoteSniffOutput("sg1", "SG1", remoteOut)
 	snap := tr.SnapshotForNode(t.Context(), "all", false)
@@ -388,7 +392,8 @@ func TestHarvestTimeoutAndMinInterval(t *testing.T) {
 			if n == 1 {
 				select {
 				case <-time.After(3800 * time.Millisecond):
-					return "===SINGCTL_KERN===\n2026-12-24T11:50:00Z slow kernel: [NFT] SSH DailyLimit IPv4: IN=eth0 SRC=198.51.100.65 DST=192.0.2.1 PROTO=TCP DPT=2222\n", 3800, nil
+					ts := time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+					return "===SINGCTL_KERN===\n" + ts + " slow kernel: [NFT] SSH DailyLimit IPv4: IN=eth0 SRC=198.51.100.65 DST=192.0.2.1 PROTO=TCP DPT=2222\n", 3800, nil
 				case <-ctx.Done():
 					return "", 0, ctx.Err()
 				}

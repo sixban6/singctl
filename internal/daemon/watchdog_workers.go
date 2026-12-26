@@ -362,11 +362,20 @@ func (d *Daemon) ReconcileTailscaleUjailOnce(ctx context.Context) {
 	if d.tsUjailAvailFn != nil {
 		ujailAvail = d.tsUjailAvailFn
 	}
+	var wantEnable bool
 	if !ujailAvail() {
-		return
+		hasMarker := func() bool { return tailscale.HasUjailSandboxMarker("") }
+		if d.tsUjailMarkerFn != nil {
+			hasMarker = d.tsUjailMarkerFn
+		}
+		if !hasMarker() {
+			return
+		}
+		wantEnable = false
+	} else {
+		cfg := d.currentConfig()
+		wantEnable = cfg == nil || cfg.Tailscale.P2PAssist.EffectiveSandboxUjail()
 	}
-	cfg := d.currentConfig()
-	wantEnable := cfg == nil || cfg.Tailscale.P2PAssist.EffectiveSandboxUjail()
 	syncFn := func(c context.Context, enable bool) (bool, error) {
 		return tailscale.ApplyUjailSandbox(c, enable, tailscale.UjailOptions{})
 	}

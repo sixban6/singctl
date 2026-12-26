@@ -102,6 +102,7 @@ func TestDaemon_ReconcileTailscaleUjailOnce(t *testing.T) {
 		isOpenWrt  bool
 		tsRunning  bool
 		ujailAvail bool
+		hasMarker  bool
 		cfgVal     *bool
 		wantCalled bool
 		wantEnable bool
@@ -110,8 +111,12 @@ func TestDaemon_ReconcileTailscaleUjailOnce(t *testing.T) {
 		{name: "explicit_true_enables_ujail", isOpenWrt: true, tsRunning: true, ujailAvail: true, cfgVal: &trueVal, wantCalled: true, wantEnable: true},
 		{name: "explicit_false_disables_ujail", isOpenWrt: true, tsRunning: true, ujailAvail: true, cfgVal: &falseVal, wantCalled: true, wantEnable: false},
 		{name: "stopped_tailscaled_skips_never_starts", isOpenWrt: true, tsRunning: false, ujailAvail: true, cfgVal: nil, wantCalled: false},
-		{name: "no_ujail_binary_skips", isOpenWrt: true, tsRunning: true, ujailAvail: false, cfgVal: nil, wantCalled: false},
+		{name: "no_ujail_binary_skips", isOpenWrt: true, tsRunning: true, ujailAvail: false, hasMarker: false, cfgVal: nil, wantCalled: false},
+		{name: "no_ujail_binary_with_stale_marker_disables", isOpenWrt: true, tsRunning: true, ujailAvail: false, hasMarker: true, cfgVal: nil, wantCalled: true, wantEnable: false},
+		{name: "no_ujail_binary_with_stale_marker_and_true_cfg_disables", isOpenWrt: true, tsRunning: true, ujailAvail: false, hasMarker: true, cfgVal: &trueVal, wantCalled: true, wantEnable: false},
+		{name: "stopped_tailscaled_with_stale_marker_skips", isOpenWrt: true, tsRunning: false, ujailAvail: false, hasMarker: true, cfgVal: nil, wantCalled: false},
 		{name: "non_openwrt_skips", isOpenWrt: false, tsRunning: true, ujailAvail: true, cfgVal: nil, wantCalled: false},
+		{name: "non_openwrt_with_stale_marker_skips", isOpenWrt: false, tsRunning: true, ujailAvail: false, hasMarker: true, cfgVal: nil, wantCalled: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -122,6 +127,7 @@ func TestDaemon_ReconcileTailscaleUjailOnce(t *testing.T) {
 				o.IsOpenWrtForTest = func() bool { return tc.isOpenWrt }
 				o.TailscaleRunningForTest = func() bool { return tc.tsRunning }
 				o.TailscaleUjailAvailForTest = func() bool { return tc.ujailAvail }
+				o.TailscaleUjailMarkerForTest = func() bool { return tc.hasMarker }
 				o.SyncTailscaleUjail = func(_ context.Context, enable bool) (bool, error) {
 					mu.Lock()
 					calls = append(calls, enable)

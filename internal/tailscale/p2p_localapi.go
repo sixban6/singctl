@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"singctl/internal/common/sysinfo"
 	"singctl/internal/config"
 	"singctl/internal/constant"
 )
@@ -318,6 +319,7 @@ func MatchConfiguredPeer(rule config.TailscaleP2PPeerConfig, peers []PeerStatus,
 
 type UjailOptions struct {
 	InitScriptPath, BackupPath, CapsFilePath, UjailBin, EnvBin, SocketPath string
+	OpenWrtUjailSafe                                                       func() bool
 	LookPath                                                               func(file string) (string, error)
 	CapabilitiesProbe                                                      func(ctx context.Context, ujailBin string) bool
 	EnvPassProbe                                                           func(ctx context.Context, ujailBin string) bool
@@ -485,12 +487,33 @@ func applyLegacyUjailEnvWrapper(script, envBin string, envPairs []string) string
 	}
 	return res
 }
+// HasUjailSandboxMarker 检查 tailscale init 脚本是否包含 singctl 注入的 ujail 沙盒标记（V1 或 V2）。
+func HasUjailSandboxMarker(initPath string) bool {
+	p := cmp.Or(strings.TrimSpace(initPath), constant.TailscaleInitdScript)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(raw), DefaultUjailMarker)
+}
 func IsUjailAvailable() bool {
+	if !sysinfo.IsOpenWrtUjailSafe() {
+		return false
+	}
 	_, binErr := ResolveUjailBin("", exec.LookPath)
 	_, initErr := os.Stat(constant.TailscaleInitdScript)
 	return binErr == nil && initErr == nil
 }
 func ApplyUjailSandbox(ctx context.Context, enable bool, opts UjailOptions) (bool, error) {
+	if enable {
+		ujailSafe := sysinfo.IsOpenWrtUjailSafe
+		if opts.OpenWrtUjailSafe != nil {
+			ujailSafe = opts.OpenWrtUjailSafe
+		}
+		if !ujailSafe() {
+			return false, fmt.Errorf("OpenWrt <= 21 存在旧版 libubox/ujail 24.855 天溢出缺陷 (FS#3943)，已禁用 Tailscale ujail 沙盒")
+		}
+	}
 	initPath := cmp.Or(strings.TrimSpace(opts.InitScriptPath), constant.TailscaleInitdScript)
 	backupPath := cmp.Or(strings.TrimSpace(opts.BackupPath), constant.TailscaleInitdScript+".singctl.bak")
 	capsPath := cmp.Or(strings.TrimSpace(opts.CapsFilePath), DefaultUjailCapsPath)

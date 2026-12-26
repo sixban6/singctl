@@ -22,6 +22,7 @@ type TailscaleP2PTestHooks struct {
 	Controller        *tailscale.P2PAssistController
 	FW4Available      bool
 	UjailAvailable    bool
+	UjailHasMarker    func() bool
 	UjailApply        func(ctx context.Context, enable bool) (bool, error)
 	Now               func() time.Time
 	DefaultLANCIDR    string
@@ -100,6 +101,23 @@ func (s *Server) ujailAvailable() bool {
 		return s.opts.TailscaleP2PForTest.UjailAvailable
 	}
 	return runtime.GOOS == "linux" && tailscale.IsUjailAvailable()
+}
+
+func (s *Server) ujailHasMarker() bool {
+	if s.opts.TailscaleP2PForTest != nil {
+		if s.opts.TailscaleP2PForTest.UjailHasMarker != nil {
+			return s.opts.TailscaleP2PForTest.UjailHasMarker()
+		}
+		return false
+	}
+	return runtime.GOOS == "linux" && tailscale.HasUjailSandboxMarker("")
+}
+
+func (s *Server) shouldSyncTailscaleUjail(prevUjail, nextUjail bool) bool {
+	if s.ujailAvailable() {
+		return prevUjail != nextUjail || nextUjail
+	}
+	return !nextUjail && s.ujailHasMarker()
 }
 
 func (s *Server) isDaemonRunning() bool {
@@ -265,7 +283,7 @@ func (s *Server) handleTailscaleMeshPut(r *http.Request, body struct {
 				return httpx.Internal("同步 OpenWrt 出口节点 IPv6 NAT66 规则失败（已自动回滚）: " + err.Error())
 			}
 			prevUjail, nextUjail := prevP2P.EffectiveSandboxUjail(), normalizedP2P.EffectiveSandboxUjail()
-			if s.ujailAvailable() && (prevUjail != nextUjail || nextUjail) {
+			if s.shouldSyncTailscaleUjail(prevUjail, nextUjail) {
 				if uErr := s.applyTailscaleUjailSandbox(ctx, nextUjail); uErr != nil {
 					_ = s.applyMeshExitNodeNAT66(ctx, prevExitActive)
 					_ = s.applyMeshSubnetSNAT(ctx, prevSNATActive, prevLiveSubnets)
@@ -603,20 +621,25 @@ func (s *Server) handleTailscaleP2PPut(r *http.Request, req config.TailscaleP2PA
 	var applyMode string
 	cfg, txErr := s.updateConfigTx(configTxOptions{
 		LiveApply: func(*config.Config) error {
-			if (runtime.GOOS != "linux" || !s.fw4Available()) && s.opts.TailscaleP2PForTest == nil {
+			shouldApplyFW := (runtime.GOOS == "linux" && s.fw4Available()) || s.opts.TailscaleP2PForTest != nil
+			if !shouldApplyFW && !(runtime.GOOS == "linux" && !normalized.EffectiveSandboxUjail() && s.ujailHasMarker()) {
 				return nil
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 			defer cancel()
-			snap, applyErr := s.tailscaleP2PController().Reconcile(ctx, normalized)
-			if applyErr != nil {
-				return httpx.Internal("应用防火墙防线规则失败（已自动回滚配置）: " + applyErr.Error())
+			if shouldApplyFW {
+				snap, applyErr := s.tailscaleP2PController().Reconcile(ctx, normalized)
+				if applyErr != nil {
+					return httpx.Internal("应用防火墙防线规则失败（已自动回滚配置）: " + applyErr.Error())
+				}
+				appliedLive, applyMode = true, snap.ApplyMode
 			}
-			appliedLive, applyMode = true, snap.ApplyMode
 			prevUjail, nextUjail := prevP2P.EffectiveSandboxUjail(), normalized.EffectiveSandboxUjail()
-			if s.ujailAvailable() && (prevUjail != nextUjail || nextUjail) {
+			if s.shouldSyncTailscaleUjail(prevUjail, nextUjail) {
 				if uErr := s.applyTailscaleUjailSandbox(ctx, nextUjail); uErr != nil {
-					_, _ = s.tailscaleP2PController().Reconcile(ctx, prevP2P)
+					if shouldApplyFW {
+						_, _ = s.tailscaleP2PController().Reconcile(ctx, prevP2P)
+					}
 					return httpx.Internal("切换 ujail 沙盒失败（已自动回滚）: " + uErr.Error())
 				}
 			}
