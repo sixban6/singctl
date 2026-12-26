@@ -168,7 +168,7 @@ func TestOpenWrtCommon_RuntimeShAndMockIPTablesExecution(t *testing.T) {
 		{
 			name:        "legacy_21_02_skips_existing_ujail",
 			osRel:       "NAME=\"ImmortalWrt\"\nVERSION=\"21.02-SNAPSHOT\"\nID=\"immortalwrt\"\n",
-			ujailBody:   `echo "$@" >> "$UJAIL_LOG"; exit 0`,
+			ujailBody:   `printf '%s\n' "$*" >> "$UJAIL_LOG"; exit 0`,
 			withUjail:   true,
 			forbidUjail: true,
 			wantOut:     "FS#3943",
@@ -184,7 +184,7 @@ func TestOpenWrtCommon_RuntimeShAndMockIPTablesExecution(t *testing.T) {
 		{
 			name:          "modern_23_05_hung_ujail_times_out_to_plain",
 			osRel:         "NAME=\"OpenWrt\"\nVERSION=\"23.05.4\"\nID=\"openwrt\"\n",
-			ujailBody:     `echo "$@" >> "$UJAIL_LOG"; exec sleep 10`,
+			ujailBody:     `printf '%s\n' "$*" >> "$UJAIL_LOG"; exec sleep 10`,
 			extraEnv:      "UJAIL_PROBE_TIMEOUT=1",
 			withUjail:     true,
 			expectTimeout: true,
@@ -194,7 +194,7 @@ func TestOpenWrtCommon_RuntimeShAndMockIPTablesExecution(t *testing.T) {
 		{
 			name:      "modern_23_05_working_ujail_starts_sandbox",
 			osRel:     "NAME=\"OpenWrt\"\nVERSION=\"23.05.4\"\nID=\"openwrt\"\n",
-			ujailBody: `echo "$@" >> "$UJAIL_LOG"; exit 0`,
+			ujailBody: `printf '%s\n' "$*" >> "$UJAIL_LOG"; exit 0`,
 			withUjail: true,
 			wantOut:   "基础沙盒",
 			wantMode:  "UJAIL",
@@ -212,8 +212,8 @@ func TestOpenWrtCommon_RuntimeShAndMockIPTablesExecution(t *testing.T) {
 		sbLog := filepath.Join(dir, "sb_exec_"+sc.name+".log")
 		wFile(t, osRelF, sc.osRel, 0600)
 		wFile(t, cfgF, `{"inbounds":[{"type":"tproxy","listen_port":7895}]}`, 0600)
-		writeMockExec(t, bDir, "opkg", fmt.Sprintf(`echo "$@" >> %q; exit 1`, opkgLog))
-		writeMockExec(t, bDir, "sing-box", fmt.Sprintf(`echo "$@" >> %q; exit 0`, sbLog))
+		writeMockExec(t, bDir, "opkg", fmt.Sprintf(`printf '%%s\n' "$*" >> %q; exit 1`, opkgLog))
+		writeMockExec(t, bDir, "sing-box", fmt.Sprintf(`printf '%%s\n' "$*" >> %q; exit 0`, sbLog))
 		writeMockExec(t, bDir, "pgrep", `exit 0`)
 		writeMockExec(t, bDir, "pkill", `exit 0`)
 		writeMockExec(t, bDir, "netstat", `echo "tcp 0 0 0.0.0.0:7895 0.0.0.0:* LISTEN"`)
