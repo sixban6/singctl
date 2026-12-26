@@ -202,7 +202,7 @@ func (h *Handler) serveDebugDERPRegion(w http.ResponseWriter, r *http.Request) {
 }
 EOF
 
-echo "==> [4/4] Trimming combined tailscale CLI to gateway subcommands & minimal debug (prefs/netmap)..."
+echo "==> [4/4] Trimming combined tailscale CLI to gateway subcommands, tailnet lock & minimal debug (prefs/netmap)..."
 python3 - <<'PY'
 p = "cmd/tailscale/cli/cli.go"
 with open(p, "r", encoding="utf-8") as f:
@@ -228,6 +228,7 @@ new_sub = (
     "\t\t\tstatusCmd,\n"
     "\t\t\tpingCmd,\n"
     "\t\t\tversionCmd,\n"
+    "\t\t\tnilOrCall(maybeTailnetLockCmd),\n"
     "\t\t\texitNodeCmd(),\n"
     "\t\t\tdebugCmd(),\n"
     "\t\t),\n"

@@ -238,6 +238,7 @@ func TestTailscaleLitePruneScriptAndWorkflowGuards(t *testing.T) {
 		"probeTCPGRO",
 		"util/linuxfw/netfilter_stub.go",
 		"type NetfilterRunner = *FakeNetfilterRunner",
+		"nilOrCall(maybeTailnetLockCmd)",
 		"cmd/tailscale/cli/debug_lite.go",
 		"current-netmap",
 	} {
@@ -245,6 +246,81 @@ func TestTailscaleLitePruneScriptAndWorkflowGuards(t *testing.T) {
 			t.Errorf("scripts/prune-tailscale-lite.sh missing required token %q", tok)
 		}
 	}
+
+	t.Run("ts_prune_preserves_tailnetlock_subcommand", func(t *testing.T) {
+		mockDir := t.TempDir()
+		mockFiles := map[string]string{
+			"go.mod": "module tailscale.com\n\ngo 1.24\n",
+			"cmd/tailscaled/tailscaled.go": "package main\n",
+			"cmd/tailscale/cli/cli.go": "package cli\n\nfunc newRoot() {\n\t_ = struct {\n\t\tSubcommands []any\n\t\tFlagSet     any\n\t}{\n\t\tSubcommands: nonNilCmds(\n\t\t\tupCmd,\n\t\t\tnilOrCall(maybeTailnetLockCmd),\n\t\t\tlicensesCmd,\n\t\t),\n\t\tFlagSet: rootfs,\n\t}\n}\n",
+			"cmd/tailscale/cli/tailnet-lock.go": "//go:build !ts_omit_tailnetlock\n\npackage cli\n",
+			"cmd/tailscale/cli/debug.go":        "package cli\n",
+			"net/tstun/wrap_linux.go":           "package tstun\n",
+			"wgengine/netstack/gro/gro.go":      "package gro\n",
+			"util/linuxfw/nftables.go":          "package linuxfw\n",
+			"ipn/localapi/pprof.go":             "package localapi\n",
+			"ipn/ipnlocal/c2n_pprof.go":         "package ipnlocal\n",
+		}
+		for rel, content := range mockFiles {
+			full := filepath.Join(mockDir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		for i := range 2 {
+			cmd := exec.CommandContext(t.Context(), scriptPath, mockDir)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("prune-tailscale-lite.sh run %d failed: %v\n%s", i+1, err, string(out))
+			}
+		}
+
+		cliRaw, err := os.ReadFile(filepath.Join(mockDir, "cmd/tailscale/cli/cli.go"))
+		if err != nil {
+			t.Fatalf("read pruned cli.go: %v", err)
+		}
+		cliText := string(cliRaw)
+		for _, want := range []string{"nilOrCall(maybeTailnetLockCmd)", "upCmd", "statusCmd", "exitNodeCmd()", "debugCmd()"} {
+			if !strings.Contains(cliText, want) {
+				t.Errorf("pruned cli.go missing %q:\n%s", want, cliText)
+			}
+		}
+		if strings.Contains(cliText, "licensesCmd") {
+			t.Errorf("pruned cli.go should not contain licensesCmd:\n%s", cliText)
+		}
+		if _, err := os.Stat(filepath.Join(mockDir, "cmd/tailscale/cli/tailnet-lock.go")); err != nil {
+			t.Errorf("expected tailnet-lock.go to be preserved: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(mockDir, "cmd/tailscale/cli/debug.go")); !os.IsNotExist(err) {
+			t.Errorf("expected debug.go to be deleted, stat err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(mockDir, "cmd/tailscale/cli/debug_lite.go")); err != nil {
+			t.Errorf("expected debug_lite.go to exist: %v", err)
+		}
+
+		fset := token.NewFileSet()
+		for _, rel := range []string{
+			"wgengine/netstack/gro/gro_stub.go",
+			"net/tstun/wrap_linux.go",
+			"net/tstun/wrap_noop.go",
+			"util/linuxfw/netfilter_stub.go",
+			"ipn/localapi/debugderp.go",
+			"cmd/tailscale/cli/debug_lite.go",
+		} {
+			full := filepath.Join(mockDir, rel)
+			raw, err := os.ReadFile(full)
+			if err != nil {
+				t.Errorf("read generated %s: %v", rel, err)
+				continue
+			}
+			if _, err := parser.ParseFile(fset, full, raw, parser.ParseComments); err != nil {
+				t.Errorf("generated %s failed go/parser: %v\n%s", rel, err, string(raw))
+			}
+		}
+	})
 
 	emptyDir := t.TempDir()
 	canary := filepath.Join(emptyDir, "canary.txt")
@@ -301,6 +377,8 @@ func TestTailscaleLitePruneScriptAndWorkflowGuards(t *testing.T) {
 		"runtime/pprof",
 		"github.com/google/nftables",
 		"github.com/coreos/go-iptables",
+		"lock --help",
+		"lock status --help",
 		"ELF_BYTES",
 	} {
 		if !strings.Contains(wfText, tok) {
@@ -315,24 +393,35 @@ func TestTailscaleLitePruneScriptAndWorkflowGuards(t *testing.T) {
 		t.Errorf("tailscale-release.yml missing arm64 hard ELF size gate (12897484 bytes)")
 	}
 
-	// Guard against Exit Node PeerAPI /dns-query HTTP 404 regression:
-	// DESIRED_FEATURES must include exact "dns" feature and CI must fail loudly if TAGS ever contains ts_omit_dns.
+	// Guard against Exit Node PeerAPI /dns-query HTTP 404 and missing `tailscale lock` regressions:
+	// DESIRED_FEATURES must include exact "dns" and "tailnetlock" features, and CI must fail loudly if TAGS omits them.
 	desiredMatch := regexp.MustCompile(`DESIRED_FEATURES="([^"]+)"`).FindStringSubmatch(wfText)
 	if len(desiredMatch) != 2 {
 		t.Fatalf("tailscale-release.yml missing DESIRED_FEATURES=\"...\" definition")
 	}
-	hasDNSFeature := false
+	hasDNSFeature, hasTailnetLockFeature := false, false
 	for feat := range strings.SplitSeq(desiredMatch[1], ",") {
-		if strings.TrimSpace(feat) == "dns" {
+		switch strings.TrimSpace(feat) {
+		case "dns":
 			hasDNSFeature = true
-			break
+		case "tailnetlock":
+			hasTailnetLockFeature = true
 		}
 	}
 	if !hasDNSFeature {
 		t.Errorf("tailscale-release.yml DESIRED_FEATURES=%q must include \"dns\" (required for Exit Node PeerAPI /dns-query)", desiredMatch[1])
 	}
+	if !hasTailnetLockFeature {
+		t.Errorf("tailscale-release.yml DESIRED_FEATURES=%q must include \"tailnetlock\" (required for tailscale lock subcommand and TKA)", desiredMatch[1])
+	}
 	if !regexp.MustCompile(`(?s)ts_omit_dns[^\n]*\n.{0,240}exit 1`).MatchString(wfText) {
 		t.Errorf("tailscale-release.yml missing build-tag guard failing loudly (exit 1) when TAGS contains ts_omit_dns")
+	}
+	if !regexp.MustCompile(`(?s)\*,tailnetlock,\*[^\n]*\n.{0,240}exit 1`).MatchString(wfText) {
+		t.Errorf("tailscale-release.yml missing build-tag guard failing loudly (exit 1) when KEEP_FEATURES lacks tailnetlock")
+	}
+	if !regexp.MustCompile(`(?s)ts_omit_tailnetlock[^\n]*\n.{0,240}exit 1`).MatchString(wfText) {
+		t.Errorf("tailscale-release.yml missing build-tag guard failing loudly (exit 1) when TAGS contains ts_omit_tailnetlock")
 	}
 }
 
