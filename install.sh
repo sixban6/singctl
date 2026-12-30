@@ -2349,10 +2349,26 @@ ensure_client_linux_prereqs() {
             for pkg in $missing; do
                 local ok_inst="false"
                 case "$pm" in
-                    apt-get) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$pkg" && ok_inst="true" ;;
-                    dnf)     dnf install -y "$pkg" && ok_inst="true" ;;
-                    yum)     yum install -y "$pkg" && ok_inst="true" ;;
-                    apk)     apk add --no-cache "$pkg" && ok_inst="true" ;;
+                    apt-get)
+                        if DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$pkg"; then
+                            ok_inst="true"
+                        fi
+                        ;;
+                    dnf)
+                        if dnf install -y "$pkg"; then
+                            ok_inst="true"
+                        fi
+                        ;;
+                    yum)
+                        if yum install -y "$pkg"; then
+                            ok_inst="true"
+                        fi
+                        ;;
+                    apk)
+                        if apk add --no-cache "$pkg"; then
+                            ok_inst="true"
+                        fi
+                        ;;
                 esac
                 if [ "$ok_inst" = "true" ]; then
                     installed_list="${installed_list}${installed_list:+ }$pkg"
