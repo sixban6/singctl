@@ -425,6 +425,42 @@ func newCacheCmd(defaultConfigPath string) *cobra.Command {
 	)
 }
 
+// InstallSingboxDeps 封装 `singctl sb install` 的可注入依赖（零值回退生产默认）。
+type InstallSingboxDeps struct {
+	EnsurePrereqs func(ctx context.Context) (singbox.ClientPrereqReport, error)
+	InstallCore   func(cfg *config.Config) error
+	AutoMeasure   func(configPath string)
+}
+
+// RunInstallSingboxWithDeps 先检测并安装 Linux/OpenWrt 客户端前置依赖，再安装 sing-box 核心并自动测速。
+func RunInstallSingboxWithDeps(ctx context.Context, cfg *config.Config, configPath string, deps InstallSingboxDeps) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ensureFn := deps.EnsurePrereqs
+	if ensureFn == nil {
+		ensureFn = func(c context.Context) (singbox.ClientPrereqReport, error) {
+			return singbox.EnsureClientLinuxPrereqs(c, singbox.ClientPrereqDeps{})
+		}
+	}
+	if _, err := ensureFn(ctx); err != nil {
+		logger.Warn("⚠️ 部分客户端前置依赖自动安装未完成（将继续安装 sing-box 核心）: %v", err)
+	}
+	installFn := deps.InstallCore
+	if installFn == nil {
+		installFn = func(c *config.Config) error { return singbox.New(c).Install() }
+	}
+	if err := installFn(cfg); err != nil {
+		return err
+	}
+	measureFn := deps.AutoMeasure
+	if measureFn == nil {
+		measureFn = AutoMeasureAndSaveHy2Bandwidth
+	}
+	measureFn(configPath)
+	return nil
+}
+
 func NewSingboxCommand(configPath string) *cobra.Command {
 	return NewSingboxCommandWithDeps(configPath, StartSingboxDeps{})
 }
@@ -449,11 +485,7 @@ func NewSingboxCommandWithDeps(configPath string, deps StartSingboxDeps) *cobra.
 		newGenCmd(configPath),
 		newGroupsCmd(configPath),
 		newCmd("install", nil, "安装 sing-box / Install sing-box", nil, func(c *cobra.Command, _ []string) error {
-			if err := singbox.New(loadCfgOrEmpty(c, configPath)).Install(); err != nil {
-				return err
-			}
-			AutoMeasureAndSaveHy2Bandwidth(resolveConfigFlag(c, configPath))
-			return nil
+			return RunInstallSingboxWithDeps(c.Context(), loadCfgOrEmpty(c, configPath), resolveConfigFlag(c, configPath), InstallSingboxDeps{})
 		}),
 		newCmd("update", []string{"u"}, "更新 sing-box / Update sing-box", nil, func(c *cobra.Command, _ []string) error {
 			return singbox.New(loadCfgOrEmpty(c, configPath)).Update()

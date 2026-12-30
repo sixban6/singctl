@@ -2190,6 +2190,221 @@ format_client_web_display() {
     printf "%s" "$web_url"
 }
 
+# 判断是否为 OpenWrt/ImmortalWrt 固件环境（支持测试通过 SINGCTL_ROOT_PREFIX 隔离探测）
+is_openwrt_env() {
+    local root_prefix="${SINGCTL_ROOT_PREFIX:-}"
+    if [ "${IS_OPENWRT:-false}" = "true" ] || [ -f "${root_prefix}/etc/openwrt_release" ] || [ -f "${root_prefix}/etc/openwrt_version" ]; then
+        return 0
+    fi
+    return 1
+}
+
+# 检测内核模块是否已内置或已加载（兼容 /sys/module 与 /proc/modules）
+is_linux_kmod_loaded() {
+    local mod="$1"
+    local root_prefix="${SINGCTL_ROOT_PREFIX:-}"
+    [ -n "$mod" ] || return 1
+    [ -d "${root_prefix}/sys/module/${mod}" ] && return 0
+    if [ -r "${root_prefix}/proc/modules" ] && awk -v m="$mod" '$1 == m { found=1; exit } END { exit !found }' "${root_prefix}/proc/modules" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+# 检查单个 OpenWrt 客户端前置包是否已就绪（严禁对 ip-full 使用 command -v ip，避免误判 BusyBox ip）
+is_openwrt_client_pkg_ready() {
+    local pm="$1" pkg="$2"
+    local root_prefix="${SINGCTL_ROOT_PREFIX:-}"
+    if [ "$pm" = "apk" ]; then
+        apk info -e "$pkg" >/dev/null 2>&1 && return 0
+    elif [ "$pm" = "opkg" ]; then
+        if opkg status "$pkg" 2>/dev/null | grep -Eq '^Status:.*[[:space:]]installed([[:space:]]|$)'; then
+            return 0
+        fi
+    fi
+    case "$pkg" in
+        kmod-nft-tproxy) is_linux_kmod_loaded "nft_tproxy" && return 0 ;;
+        kmod-nft-socket) is_linux_kmod_loaded "nft_socket" && return 0 ;;
+        kmod-inet-diag)  is_linux_kmod_loaded "inet_diag" && return 0 ;;
+        ip-full)         [ -e "${root_prefix}/usr/libexec/ip-full" ] && return 0 ;;
+        kmod-tun)
+            if [ -e "${root_prefix}/dev/net/tun" ] || [ -d "${root_prefix}/sys/class/misc/tun" ] || is_linux_kmod_loaded "tun"; then
+                return 0
+            fi
+            ;;
+    esac
+    return 1
+}
+
+# 检查通用 Linux 发行版客户端前置包是否已安装
+is_std_linux_pkg_ready() {
+    local pm="$1" pkg="$2"
+    case "$pm" in
+        apt-get)
+            if command -v dpkg-query >/dev/null 2>&1 && dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+                return 0
+            fi
+            ;;
+        dnf|yum)
+            if command -v rpm >/dev/null 2>&1 && rpm -q "$pkg" >/dev/null 2>&1; then
+                return 0
+            fi
+            ;;
+        apk)
+            apk info -e "$pkg" >/dev/null 2>&1 && return 0
+            ;;
+    esac
+    case "$pkg" in
+        iproute2|iproute) command -v ip >/dev/null 2>&1 && return 0 ;;
+        nftables)         command -v nft >/dev/null 2>&1 && return 0 ;;
+    esac
+    return 1
+}
+
+# Linux/OpenWrt 客户端安装前置依赖预检与优先安装（单项独立安装，防止单个 kmod vermagic 不匹配拖垮其余包）
+ensure_client_linux_prereqs() {
+    CLIENT_PREREQS_INSTALLED=""
+    CLIENT_PREREQS_FAILED=""
+    [ "${OS:-}" = "linux" ] || return 0
+
+    local pm="" pkg="" missing="" failed_list="" installed_list=""
+    if is_openwrt_env; then
+        if command -v apk >/dev/null 2>&1; then
+            pm="apk"
+        elif command -v opkg >/dev/null 2>&1; then
+            pm="opkg"
+        fi
+        local ow_pkgs="kmod-nft-tproxy kmod-nft-socket kmod-inet-diag ip-full kmod-tun"
+        for pkg in $ow_pkgs; do
+            if ! is_openwrt_client_pkg_ready "$pm" "$pkg"; then
+                missing="${missing}${missing:+ }$pkg"
+            fi
+        done
+        if [ -z "$missing" ]; then
+            echo_success "OpenWrt 客户端前置依赖均已就绪"
+            return 0
+        fi
+        if [ -z "$pm" ]; then
+            CLIENT_PREREQS_FAILED="$missing"
+            echo_warning "未检测到 apk/opkg 包管理器，缺少前置依赖: $missing"
+            return 1
+        fi
+        echo_info "正在优先安装 OpenWrt 客户端前置依赖 ($pm): $missing"
+        if [ "$pm" = "apk" ]; then
+            apk update || echo_warning "apk update 失败，将继续尝试安装前置依赖"
+        else
+            opkg update || echo_warning "opkg update 失败，将继续尝试安装前置依赖"
+        fi
+        for pkg in $missing; do
+            if { [ "$pm" = "apk" ] && apk add --no-cache "$pkg"; } || { [ "$pm" = "opkg" ] && opkg install "$pkg"; }; then
+                installed_list="${installed_list}${installed_list:+ }$pkg"
+                if [ "$pkg" = "kmod-tun" ] && command -v modprobe >/dev/null 2>&1; then
+                    modprobe tun >/dev/null 2>&1 || true
+                fi
+            else
+                failed_list="${failed_list}${failed_list:+ }$pkg"
+                echo_warning "安装前置依赖失败: $pkg"
+            fi
+        done
+        CLIENT_PREREQS_INSTALLED="$installed_list"
+        CLIENT_PREREQS_FAILED="$failed_list"
+        if [ -n "$failed_list" ]; then
+            if [ "$pm" = "apk" ]; then
+                echo_warning "部分前置依赖安装失败，请手动执行: apk add --no-cache $failed_list（定制固件请确认 kmod vermagic 与内核一致）"
+            else
+                echo_warning "部分前置依赖安装失败，请手动执行: opkg install $failed_list（定制固件请确认 kmod vermagic 与内核一致）"
+            fi
+            return 1
+        fi
+        echo_success "OpenWrt 客户端前置依赖安装完成: $installed_list"
+        return 0
+    fi
+
+    local std_pkgs=""
+    if command -v apt-get >/dev/null 2>&1; then
+        pm="apt-get"
+        std_pkgs="iproute2 nftables"
+    elif command -v dnf >/dev/null 2>&1; then
+        pm="dnf"
+        std_pkgs="iproute nftables"
+    elif command -v yum >/dev/null 2>&1; then
+        pm="yum"
+        std_pkgs="iproute nftables"
+    elif command -v apk >/dev/null 2>&1; then
+        pm="apk"
+        std_pkgs="iproute2 nftables"
+    fi
+    if [ -n "$pm" ]; then
+        for pkg in $std_pkgs; do
+            if ! is_std_linux_pkg_ready "$pm" "$pkg"; then
+                missing="${missing}${missing:+ }$pkg"
+            fi
+        done
+        if [ -n "$missing" ]; then
+            echo_info "正在优先安装 Linux 客户端前置依赖 ($pm): $missing"
+            case "$pm" in
+                apt-get) DEBIAN_FRONTEND=noninteractive apt-get update -qq || echo_warning "apt-get update 失败，继续尝试安装" ;;
+                apk)     apk update || echo_warning "apk update 失败，继续尝试安装" ;;
+            esac
+            for pkg in $missing; do
+                local ok_inst="false"
+                case "$pm" in
+                    apt-get) DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$pkg" && ok_inst="true" ;;
+                    dnf)     dnf install -y "$pkg" && ok_inst="true" ;;
+                    yum)     yum install -y "$pkg" && ok_inst="true" ;;
+                    apk)     apk add --no-cache "$pkg" && ok_inst="true" ;;
+                esac
+                if [ "$ok_inst" = "true" ]; then
+                    installed_list="${installed_list}${installed_list:+ }$pkg"
+                else
+                    failed_list="${failed_list}${failed_list:+ }$pkg"
+                    echo_warning "安装前置依赖失败: $pkg"
+                fi
+            done
+        fi
+    fi
+    if command -v modprobe >/dev/null 2>&1; then
+        local mod=""
+        for mod in nft_tproxy nft_socket inet_diag tun; do
+            if ! is_linux_kmod_loaded "$mod"; then
+                modprobe "$mod" >/dev/null 2>&1 || true
+            fi
+        done
+    fi
+    CLIENT_PREREQS_INSTALLED="$installed_list"
+    CLIENT_PREREQS_FAILED="$failed_list"
+    [ -z "$failed_list" ]
+}
+
+# 在当前 shell 执行前置依赖步骤（保留 CLIENT_PREREQS_FAILED 供终端告警回显），日志归档至 0600 文件
+run_client_linux_prereqs_step() {
+    local cur="$1" total="$2"
+    local label="检查并安装客户端前置依赖 (TProxy/Socket/InetDiag/ip-full/TUN)"
+    local log_file="${SINGCTL_INSTALL_LOG:-/tmp/singctl-install.log}"
+    local step_tmp="${log_file}.step.$$"
+    touch "$log_file" 2>/dev/null || true
+    chmod 600 "$log_file" 2>/dev/null || true
+    ui_progress "$cur" "$total" "$label"
+    if ensure_client_linux_prereqs > "$step_tmp" 2>&1; then
+        cat "$step_tmp" >> "$log_file" 2>/dev/null || true
+        rm -f "$step_tmp"
+        ui_step_done "$cur" "$total" "$label"
+    else
+        cat "$step_tmp" >> "$log_file" 2>/dev/null || true
+        rm -f "$step_tmp"
+        if [ -t 1 ] && [ "${TERM:-}" != "dumb" ]; then
+            printf "\r\033[2K"
+        fi
+        local warn_msg="部分前置依赖未自动安装 (${CLIENT_PREREQS_FAILED:-详情见日志})，将继续安装流程"
+        if supports_color; then
+            printf "\033[2m│\033[0m  \033[1;93m▲\033[0m [%d/%d] %s\n" "$cur" "$total" "$warn_msg"
+        else
+            printf "│  ▲ [%d/%d] %s\n" "$cur" "$total" "$warn_msg"
+        fi
+    fi
+    return 0
+}
+
 # 客户端安装模式部署与服务编排
 setup_client_mode() {
     ui_step "进入【客户端模式】部署流程"
@@ -2210,9 +2425,12 @@ setup_client_mode() {
 
     local step=0 total=4
     if [ "$has_sub" = "true" ]; then
-        [ "$OS" = "linux" ] && total=5
+        [ "$OS" = "linux" ] && total=6
 
         if [ "$OS" = "linux" ]; then
+            step=$((step + 1))
+            run_client_linux_prereqs_step "$step" "$total"
+
             step=$((step + 1))
             if can_open_tty "$tty_path" && [ "$AUTO_YES" != "true" ]; then
                 ui_progress "$step" "$total" "初始化客户端防劫持 DNS (AdGuard Home)"
@@ -2230,7 +2448,7 @@ setup_client_mode() {
 
         step=$((step + 1))
         if check_singbox_installation; then
-            ui_run_quiet "$step" "$total" "安装/更新 sing-box 核心" "$INSTALL_DIR/singctl" sb install --config "$CONFIG_FILE"
+            ui_run_quiet "$step" "$total" "安装/更新 sing-box 核心" env SINGCTL_CLIENT_PREREQS_CHECKED=1 "$INSTALL_DIR/singctl" sb install --config "$CONFIG_FILE"
         else
             local sb_ver=""
             sb_ver=$(get_singbox_version || true)
@@ -2249,9 +2467,12 @@ setup_client_mode() {
         ui_finish_bar "客户端服务部署完成"
     else
         total=2
-        [ "$OS" = "linux" ] && total=3
+        [ "$OS" = "linux" ] && total=4
 
         if [ "$OS" = "linux" ]; then
+            step=$((step + 1))
+            run_client_linux_prereqs_step "$step" "$total"
+
             step=$((step + 1))
             if can_open_tty "$tty_path" && [ "$AUTO_YES" != "true" ]; then
                 ui_progress "$step" "$total" "初始化客户端防劫持 DNS (AdGuard Home)"
@@ -2271,7 +2492,7 @@ setup_client_mode() {
         if check_singbox_installation; then
             ui_run_quiet_optional "$step" "$total" "预安装 sing-box 核心组件" \
                 "sing-box 预安装未完成 (稍后可运行 singctl sb install)" \
-                "$INSTALL_DIR/singctl" sb install --config "$CONFIG_FILE"
+                env SINGCTL_CLIENT_PREREQS_CHECKED=1 "$INSTALL_DIR/singctl" sb install --config "$CONFIG_FILE"
         else
             local sb_ver=""
             sb_ver=$(get_singbox_version || true)

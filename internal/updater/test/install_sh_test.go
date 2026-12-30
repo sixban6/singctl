@@ -158,3 +158,221 @@ exit 22
 		}
 	}
 }
+
+func makeMockBin(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInstallSh_ClientLinuxPrereqs(t *testing.T) {
+	t.Parallel()
+	shPath := installShPath(t)
+
+	// 1. OpenWrt opkg all 5 missing -> single update, install in exact order, modprobe tun
+	t.Run("openwrt_opkg_all_missing", func(t *testing.T) {
+		t.Parallel()
+		d := t.TempDir()
+		binDir, rootfs, logFile := filepath.Join(d, "bin"), filepath.Join(d, "root"), filepath.Join(d, "calls.log")
+		_ = os.MkdirAll(filepath.Join(rootfs, "etc"), 0755)
+		_ = os.WriteFile(filepath.Join(rootfs, "etc/openwrt_release"), []byte("DISTRIB_ID='OpenWrt'\n"), 0644)
+		makeMockBin(t, binDir, "opkg", fmt.Sprintf(`echo "opkg $*" >> %q
+if [ "${1:-}" = "status" ]; then exit 0; fi
+exit 0`, logFile))
+		makeMockBin(t, binDir, "modprobe", fmt.Sprintf(`echo "modprobe $*" >> %q; exit 0`, logFile))
+		out := runInstallSh(t, fmt.Sprintf("#!/bin/sh\nset -e\nexport PATH=%q:/usr/bin:/bin SINGCTL_INSTALL_LIB_ONLY=1 SINGCTL_ROOT_PREFIX=%q\n. %q\nOS=linux IS_OPENWRT=true\nensure_client_linux_prereqs\nprintf 'INSTALLED=%%s FAILED=%%s\\n' \"$CLIENT_PREREQS_INSTALLED\" \"$CLIENT_PREREQS_FAILED\"\n", binDir, rootfs, shPath))
+		raw, _ := os.ReadFile(logFile)
+		calls := string(raw)
+		if strings.Count(calls, "opkg update\n") != 1 {
+			t.Fatalf("expected 1 opkg update, calls:\n%s", calls)
+		}
+		wantOrder := []string{
+			"opkg install kmod-nft-tproxy",
+			"opkg install kmod-nft-socket",
+			"opkg install kmod-inet-diag",
+			"opkg install ip-full",
+			"opkg install kmod-tun",
+		}
+		lastIdx := -1
+		for _, want := range wantOrder {
+			idx := strings.Index(calls, want)
+			if idx < 0 || idx <= lastIdx {
+				t.Fatalf("order mismatch for %q in:\n%s", want, calls)
+			}
+			lastIdx = idx
+		}
+		if !strings.Contains(calls, "modprobe tun") || !strings.Contains(out, "FAILED=\n") {
+			t.Fatalf("missing modprobe tun or unexpected failed: out=%s\ncalls=%s", out, calls)
+		}
+	})
+
+	// 2. OpenWrt apk partial missing -> only installs missing packages
+	t.Run("openwrt_apk_partial_missing", func(t *testing.T) {
+		t.Parallel()
+		d := t.TempDir()
+		binDir, rootfs, logFile := filepath.Join(d, "bin"), filepath.Join(d, "root"), filepath.Join(d, "calls.log")
+		_ = os.MkdirAll(filepath.Join(rootfs, "etc"), 0755)
+		_ = os.WriteFile(filepath.Join(rootfs, "etc/openwrt_release"), []byte("DISTRIB_ID='OpenWrt'\n"), 0644)
+		makeMockBin(t, binDir, "apk", fmt.Sprintf(`echo "apk $*" >> %q
+if [ "${1:-}" = "info" ] && [ "${2:-}" = "-e" ]; then
+  case "$3" in kmod-nft-tproxy|ip-full) exit 0 ;; *) exit 1 ;; esac
+fi
+exit 0`, logFile))
+		_ = runInstallSh(t, fmt.Sprintf("#!/bin/sh\nset -e\nexport PATH=%q:/usr/bin:/bin SINGCTL_INSTALL_LIB_ONLY=1 SINGCTL_ROOT_PREFIX=%q\n. %q\nOS=linux IS_OPENWRT=true\nensure_client_linux_prereqs\n", binDir, rootfs, shPath))
+		raw, _ := os.ReadFile(logFile)
+		calls := string(raw)
+		for _, want := range []string{"apk update", "apk add --no-cache kmod-nft-socket", "apk add --no-cache kmod-inet-diag", "apk add --no-cache kmod-tun"} {
+			if !strings.Contains(calls, want) {
+				t.Fatalf("missing %q in:\n%s", want, calls)
+			}
+		}
+		for _, forbid := range []string{"apk add --no-cache kmod-nft-tproxy", "apk add --no-cache ip-full"} {
+			if strings.Contains(calls, forbid) {
+				t.Fatalf("should not reinstall %q in:\n%s", forbid, calls)
+			}
+		}
+	})
+
+	// 3. OpenWrt all 5 installed -> zero update/install
+	t.Run("openwrt_all_installed_idempotent", func(t *testing.T) {
+		t.Parallel()
+		d := t.TempDir()
+		binDir, rootfs, logFile := filepath.Join(d, "bin"), filepath.Join(d, "root"), filepath.Join(d, "calls.log")
+		_ = os.MkdirAll(filepath.Join(rootfs, "etc"), 0755)
+		_ = os.WriteFile(filepath.Join(rootfs, "etc/openwrt_release"), []byte("DISTRIB_ID='OpenWrt'\n"), 0644)
+		makeMockBin(t, binDir, "opkg", fmt.Sprintf(`echo "opkg $*" >> %q
+if [ "${1:-}" = "status" ]; then printf 'Package: %%s\nStatus: install user installed\n' "$2"; exit 0; fi
+exit 0`, logFile))
+		_ = runInstallSh(t, fmt.Sprintf("#!/bin/sh\nset -e\nexport PATH=%q:/usr/bin:/bin SINGCTL_INSTALL_LIB_ONLY=1 SINGCTL_ROOT_PREFIX=%q\n. %q\nOS=linux IS_OPENWRT=true\nensure_client_linux_prereqs\n", binDir, rootfs, shPath))
+		raw, _ := os.ReadFile(logFile)
+		calls := string(raw)
+		if strings.Contains(calls, "opkg update") || strings.Contains(calls, "opkg install") {
+			t.Fatalf("must skip update/install when all installed:\n%s", calls)
+		}
+	})
+
+	// 4. OpenWrt BusyBox ip trap -> ip exists, no /usr/libexec/ip-full -> must still install ip-full
+	t.Run("openwrt_busybox_ip_trap", func(t *testing.T) {
+		t.Parallel()
+		d := t.TempDir()
+		binDir, rootfs, logFile := filepath.Join(d, "bin"), filepath.Join(d, "root"), filepath.Join(d, "calls.log")
+		_ = os.MkdirAll(filepath.Join(rootfs, "etc"), 0755)
+		_ = os.WriteFile(filepath.Join(rootfs, "etc/openwrt_release"), []byte("DISTRIB_ID='OpenWrt'\n"), 0644)
+		makeMockBin(t, binDir, "ip", "exit 0")
+		makeMockBin(t, binDir, "opkg", fmt.Sprintf(`echo "opkg $*" >> %q
+if [ "${1:-}" = "status" ]; then
+  if [ "$2" = "ip-full" ]; then exit 0; fi
+  printf 'Package: %%s\nStatus: install ok installed\n' "$2"; exit 0
+fi
+exit 0`, logFile))
+		_ = runInstallSh(t, fmt.Sprintf("#!/bin/sh\nset -e\nexport PATH=%q:/usr/bin:/bin SINGCTL_INSTALL_LIB_ONLY=1 SINGCTL_ROOT_PREFIX=%q\n. %q\nOS=linux IS_OPENWRT=true\nensure_client_linux_prereqs\n", binDir, rootfs, shPath))
+		raw, _ := os.ReadFile(logFile)
+		if !strings.Contains(string(raw), "opkg install ip-full") {
+			t.Fatalf("expected ip-full install despite BusyBox ip:\n%s", string(raw))
+		}
+	})
+
+	// 5. OpenWrt partial failure continues remaining packages and returns non-zero
+	t.Run("openwrt_partial_failure", func(t *testing.T) {
+		t.Parallel()
+		d := t.TempDir()
+		binDir, rootfs, logFile := filepath.Join(d, "bin"), filepath.Join(d, "root"), filepath.Join(d, "calls.log")
+		_ = os.MkdirAll(filepath.Join(rootfs, "etc"), 0755)
+		_ = os.WriteFile(filepath.Join(rootfs, "etc/openwrt_release"), []byte("DISTRIB_ID='OpenWrt'\n"), 0644)
+		makeMockBin(t, binDir, "opkg", fmt.Sprintf(`echo "opkg $*" >> %q
+if [ "${1:-}" = "status" ]; then exit 0; fi
+if [ "${1:-}" = "install" ] && [ "${2:-}" = "kmod-nft-socket" ]; then echo "vermagic mismatch" >&2; exit 255; fi
+exit 0`, logFile))
+		h := filepath.Join(d, "h.sh")
+		_ = os.WriteFile(h, fmt.Appendf(nil, "#!/bin/sh\nexport PATH=%q:/usr/bin:/bin SINGCTL_INSTALL_LIB_ONLY=1 SINGCTL_ROOT_PREFIX=%q\n. %q\nOS=linux IS_OPENWRT=true\nrc=0\nensure_client_linux_prereqs || rc=$?\nprintf 'RC=%%d FAILED=%%s\\n' \"$rc\" \"$CLIENT_PREREQS_FAILED\"\n", binDir, rootfs, shPath), 0755)
+		b, err := exec.CommandContext(t.Context(), "sh", h).CombinedOutput()
+		if err != nil {
+			t.Fatalf("harness failed: %v\n%s", err, string(b))
+		}
+		out := string(b)
+		if !strings.Contains(out, "RC=1") || !strings.Contains(out, "kmod-nft-socket") {
+			t.Fatalf("unexpected partial failure output:\n%s", out)
+		}
+		raw, _ := os.ReadFile(logFile)
+		if !strings.Contains(string(raw), "opkg install kmod-tun") {
+			t.Fatalf("remaining packages should still install:\n%s", string(raw))
+		}
+	})
+
+	// 6. Non-OpenWrt Debian (apt-get) & Alpine (apk)
+	t.Run("non_openwrt_debian_and_alpine", func(t *testing.T) {
+		t.Parallel()
+		// Debian
+		dDeb := t.TempDir()
+		binDeb, rootDeb, logDeb := filepath.Join(dDeb, "bin"), filepath.Join(dDeb, "root"), filepath.Join(dDeb, "calls.log")
+		_ = os.MkdirAll(rootDeb, 0755)
+		makeMockBin(t, binDeb, "dpkg-query", `echo "unknown ok not-installed"; exit 1`)
+		makeMockBin(t, binDeb, "apt-get", fmt.Sprintf(`echo "apt-get $*" >> %q; exit 0`, logDeb))
+		makeMockBin(t, binDeb, "modprobe", fmt.Sprintf(`echo "modprobe $*" >> %q; exit 0`, logDeb))
+		_ = runInstallSh(t, fmt.Sprintf("#!/bin/sh\nset -e\nexport PATH=%q:/usr/bin:/bin SINGCTL_INSTALL_LIB_ONLY=1 SINGCTL_ROOT_PREFIX=%q\n. %q\nOS=linux IS_OPENWRT=false\nensure_client_linux_prereqs\n", binDeb, rootDeb, shPath))
+		rawDeb, _ := os.ReadFile(logDeb)
+		for _, want := range []string{"apt-get update -qq", "apt-get install -y --no-install-recommends iproute2", "apt-get install -y --no-install-recommends nftables", "modprobe nft_tproxy", "modprobe nft_socket", "modprobe inet_diag", "modprobe tun"} {
+			if !strings.Contains(string(rawDeb), want) {
+				t.Fatalf("debian missing %q in:\n%s", want, string(rawDeb))
+			}
+		}
+
+		// Alpine (non-OpenWrt apk)
+		dAlp := t.TempDir()
+		binAlp, rootAlp, logAlp := filepath.Join(dAlp, "bin"), filepath.Join(dAlp, "root"), filepath.Join(dAlp, "calls.log")
+		_ = os.MkdirAll(rootAlp, 0755)
+		makeMockBin(t, binAlp, "apk", fmt.Sprintf(`echo "apk $*" >> %q
+if [ "${1:-}" = "info" ]; then exit 1; fi
+exit 0`, logAlp))
+		_ = runInstallSh(t, fmt.Sprintf("#!/bin/sh\nset -e\nexport PATH=%q:/usr/bin:/bin SINGCTL_INSTALL_LIB_ONLY=1 SINGCTL_ROOT_PREFIX=%q\n. %q\nOS=linux IS_OPENWRT=false\nensure_client_linux_prereqs\n", binAlp, rootAlp, shPath))
+		rawAlp, _ := os.ReadFile(logAlp)
+		if !strings.Contains(string(rawAlp), "apk add --no-cache iproute2") || strings.Contains(string(rawAlp), "kmod-") {
+			t.Fatalf("alpine unexpected calls:\n%s", string(rawAlp))
+		}
+	})
+
+	// 7. macOS skip
+	t.Run("darwin_skip", func(t *testing.T) {
+		t.Parallel()
+		d := t.TempDir()
+		binDir, logFile := filepath.Join(d, "bin"), filepath.Join(d, "calls.log")
+		makeMockBin(t, binDir, "opkg", fmt.Sprintf(`echo "opkg $*" >> %q`, logFile))
+		_ = runInstallSh(t, fmt.Sprintf("#!/bin/sh\nset -e\nexport PATH=%q:/usr/bin:/bin SINGCTL_INSTALL_LIB_ONLY=1\n. %q\nOS=darwin\nensure_client_linux_prereqs\n", binDir, shPath))
+		if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+			t.Fatalf("darwin must not call opkg")
+		}
+	})
+
+	// 8. setup_client_mode orders prerequisites BEFORE dns install and sb install, passing SINGCTL_CLIENT_PREREQS_CHECKED=1
+	t.Run("setup_client_mode_order_and_skip_env", func(t *testing.T) {
+		t.Parallel()
+		d := t.TempDir()
+		binDir, instDir, rootfs, logFile := filepath.Join(d, "bin"), filepath.Join(d, "inst"), filepath.Join(d, "root"), filepath.Join(d, "events.log")
+		cfgFile := filepath.Join(d, "singctl.yaml")
+		_ = os.MkdirAll(filepath.Join(rootfs, "etc"), 0755)
+		_ = os.WriteFile(filepath.Join(rootfs, "etc/openwrt_release"), []byte("DISTRIB_ID='OpenWrt'\n"), 0644)
+		_ = os.WriteFile(cfgFile, []byte("subs:\n  - name: main\n    url: https://sub.example.com/client\n"), 0600)
+		makeMockBin(t, binDir, "opkg", fmt.Sprintf(`echo "opkg $*" >> %q
+if [ "${1:-}" = "status" ]; then exit 0; fi
+exit 0`, logFile))
+		makeMockBin(t, instDir, "singctl", fmt.Sprintf(`echo "singctl:$*:CHECKED=${SINGCTL_CLIENT_PREREQS_CHECKED:-}" >> %q
+if [ "${1:-}" = "web" ] && [ "${2:-}" = "status" ]; then echo "http://192.168.1.1:8090"; fi
+exit 0`, logFile))
+		_ = runInstallSh(t, fmt.Sprintf("#!/bin/sh\nset -e\nexport PATH=%q:/usr/bin:/bin SINGCTL_INSTALL_LIB_ONLY=1 SINGCTL_ROOT_PREFIX=%q SINGCTL_INSTALL_LOG=%q\n. %q\nOS=linux IS_OPENWRT=true AUTO_YES=true INSTALL_DIR=%q CONFIG_FILE=%q\nconfigure_gateway_mode() { SELECTED_GW_MODE=main; }\nconfigure_subscription() { :; }\ninit_singbox_config() { :; }\ncheck_singbox_installation() { return 0; }\nsetup_client_mode --client -y\n", binDir, rootfs, filepath.Join(d, "install.log"), shPath, instDir, cfgFile))
+		raw, _ := os.ReadFile(logFile)
+		ev := string(raw)
+		idxPrereq := strings.Index(ev, "opkg install kmod-nft-tproxy")
+		idxDNS := strings.Index(ev, "singctl:dns install")
+		idxSB := strings.Index(ev, "singctl:sb install")
+		if idxPrereq < 0 || idxDNS < 0 || idxSB < 0 || !(idxPrereq < idxDNS && idxDNS < idxSB) {
+			t.Fatalf("unexpected ordering (prereq=%d dns=%d sb=%d) in:\n%s", idxPrereq, idxDNS, idxSB, ev)
+		}
+		if !strings.Contains(ev, "sb install --config "+cfgFile+":CHECKED=1") {
+			t.Fatalf("expected SINGCTL_CLIENT_PREREQS_CHECKED=1 passed to sb install, got:\n%s", ev)
+		}
+	})
+}

@@ -124,7 +124,9 @@ tailscale:                                    # (可选) Tailscale 组网配置
 
 在当前平台安装 sing-box 核心。
 
-- **Linux/OpenWrt**：从 GitHub Releases 下载对应架构的二进制并安装到系统路径。
+- **Linux/OpenWrt**：优先预检并自动补齐客户端前置依赖，再从 GitHub Releases 下载对应架构的二进制并安装到系统路径（`install.sh` 一键安装也会在客户端模式第一步执行同等前置检查）：
+  - **OpenWrt / ImmortalWrt**：按优先级依次检查并逐个补齐 `kmod-nft-tproxy`、`kmod-nft-socket`、`kmod-inet-diag`、`ip-full`、`kmod-tun`（兼容 `apk` 与 `opkg`；内置内核模块或 `/usr/libexec/ip-full` 已就绪时自动跳过，避免误判 BusyBox `ip`）。
+  - **Debian / Ubuntu / Rocky / RHEL / Alpine**：检查并补齐 `iproute2`（或 `iproute`）、`nftables`，并尽力通过 `modprobe` 加载 `nft_tproxy`、`nft_socket`、`inet_diag`、`tun` 内核模块。
 - **macOS/Windows**：下载并安装官方 GUI 客户端（SFM）。
 
 ```bash
