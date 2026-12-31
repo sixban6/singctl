@@ -197,15 +197,21 @@ export const TailscaleAdvancedDrawer: React.FC<{
 }> = ({ p2pReport, privacyMask, jitWindowSec, cooldownSec, sandboxUjail, downstreamAssist, onJitWindowChange, onCooldownChange, onSandboxUjailChange, onDownstreamAssistChange }) => {
   const [open, setOpen] = useState(false);
   const p2pLiveEnabled = Boolean(p2pReport?.config?.enabled);
+  const downstreamV4Warning = p2pReport?.runtime?.downstreamV4Warning || p2pReport?.warnings?.[0] || '';
+  const downstreamV4Degraded = Boolean(
+    p2pLiveEnabled && !p2pReport?.runtime?.downstreamV4Active && (p2pReport?.runtime?.downstreamV4Reason || downstreamV4Warning),
+  );
+  const listenPort = p2pReport?.config?.listen_port || 41641;
   return (
     <div className="console-card rounded-2xl overflow-hidden">
       <button type="button" onClick={() => setOpen((v) => !v)} className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between gap-2 text-left hover:bg-surface2/60 transition-colors cursor-pointer">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <ShieldCheck className="w-4 h-4 text-[var(--accent)] shrink-0" />
           <span className="text-xs sm:text-sm font-semibold text-primary">P2P 直连防线 · 零常驻暴露 (JIT)</span>
-          <span className="text-[11px] text-secondary hidden lg:inline">闲置与直连期间 UDP :41641 公网零暴露</span>
+          <span className="text-[11px] text-secondary hidden lg:inline">闲置与直连期间 UDP :{listenPort} 公网零暴露</span>
         </div>
         <div className="flex items-center gap-2 shrink-0">
+          {downstreamV4Degraded && <Badge tone="warn">下游 IPv4 已降级</Badge>}
           {p2pReport && <Badge tone={p2pReport.openPinholes > 0 ? 'warn' : p2pLiveEnabled ? 'ok' : 'neutral'} dot>{p2pReport.openPinholes > 0 ? `瞬时放行 ${p2pReport.openPinholes} 个 IP` : p2pLiveEnabled ? '0 开放 · 零暴露' : '未开启'}</Badge>}
           <span className="hidden sm:inline-flex"><Badge tone="neutral">{jitWindowSec}s / {cooldownSec}s</Badge></span>
           {open ? <ChevronUp className="w-4 h-4 text-secondary" /> : <ChevronDown className="w-4 h-4 text-secondary" />}
@@ -213,13 +219,38 @@ export const TailscaleAdvancedDrawer: React.FC<{
       </button>
       {open && (
         <div className="px-3.5 sm:px-4 pb-4 pt-3 border-t border-subtle space-y-4">
-          <p className="text-xs text-secondary leading-relaxed">闲置与直连期间 WAN 侧 UDP :41641 零暴露；仅在授权节点按需直连时瞬时放行 3~10s 并在连上后毫秒级自动关门。</p>
+          <p className="text-xs text-secondary leading-relaxed">闲置与直连期间 WAN 侧 UDP :{listenPort} 零暴露；仅在授权节点按需直连时瞬时放行 3~10s 并在连上后毫秒级自动关门。</p>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 sm:gap-3 text-xs">
             <ToggleRow title="启用防线守护" badge={<Badge tone="accent">必选</Badge>} description={p2pReport?.fw4Available ? (p2pReport.runtime?.applyMode === 'nft_direct' ? 'OpenWrt nftables 原子注入就绪' : 'OpenWrt fw4 原生热重载就绪') : '未检测到 inet fw4 表'} checked disabled onChange={() => {}} />
-            <ToggleRow title="Layer 2 载荷魔法头过滤" badge={<Badge tone="accent">必选</Badge>} description="UDP :41641 仅放行 STUN / DISCO / WireGuard" checked disabled onChange={() => {}} />
+            <ToggleRow title="Layer 2 载荷魔法头过滤" badge={<Badge tone="accent">必选</Badge>} description={`UDP :${listenPort} 仅放行 STUN / DISCO / WireGuard`} checked disabled onChange={() => {}} />
             <ToggleRow title="Layer 3 ujail 沙盒隔离" badge={<Badge tone="neutral">{p2pReport?.ujailAvailable ? '默认开启 · 可取消' : '不可用'}</Badge>} description={p2pReport?.ujailAvailable ? '裁剪 Capabilities 并隔离敏感配置目录' : '当前环境无 /sbin/ujail'} checked={sandboxUjail} disabled={!p2pReport?.ujailAvailable} onChange={onSandboxUjailChange} />
-            <ToggleRow title="下游设备边界微窗" badge={<Badge tone="neutral">{p2pReport?.runtime?.downstreamV4Active ? `协助中 · ${jitWindowSec}s` : p2pReport?.runtime?.downstreamV6Active ? 'IPv6 协助就绪' : '默认开启 · 可取消'}</Badge>} description={p2pReport?.runtime?.downstreamV4Active ? '本机未跑 Tailscale，正零暴露协助下游路由/NAS 直连' : '协助内网二级路由/NAS 穿透对称 NAT（平时 0 包进内网）'} checked={downstreamAssist} onChange={onDownstreamAssistChange} />
+            <ToggleRow
+              title="下游设备边界微窗"
+              badge={
+                downstreamV4Degraded
+                  ? <Badge tone="warn">IPv4 已降级 · 仅 IPv6</Badge>
+                  : p2pReport?.runtime?.downstreamV4Active
+                    ? <Badge tone="ok">{`协助中 · ${jitWindowSec}s`}</Badge>
+                    : p2pReport?.runtime?.downstreamV6Active
+                      ? <Badge tone="neutral">IPv6 协助就绪</Badge>
+                      : <Badge tone="neutral">默认开启 · 可取消</Badge>
+              }
+              description={
+                downstreamV4Degraded
+                  ? `本机 tailscaled 正占用 UDP :${listenPort}，IPv4 下游协助已自动禁用（仅保留 IPv6 协助）`
+                  : p2pReport?.runtime?.downstreamV4Active
+                    ? '本机未跑 Tailscale，正零暴露协助下游路由/NAS 直连'
+                    : '协助内网二级路由/NAS 穿透对称 NAT（平时 0 包进内网）'
+              }
+              checked={downstreamAssist}
+              onChange={onDownstreamAssistChange}
+            />
           </div>
+          {downstreamV4Degraded && downstreamV4Warning && (
+            <InfoBanner tone="warn" icon={<AlertTriangle className="w-4 h-4 text-amber-300" />} title="下游设备 IPv4 P2P 协助已自动降级">
+              {downstreamV4Warning}
+            </InfoBanner>
+          )}
           <div className="grid grid-cols-2 gap-2.5 sm:gap-3 text-xs">
             {[{ label: 'JIT 瞬时窗口（秒）', min: 3, max: 10, val: jitWindowSec, onChange: onJitWindowChange },
               { label: '失败冷却退避（秒）', min: 30, max: 3600, val: cooldownSec, onChange: onCooldownChange }].map((f) => (

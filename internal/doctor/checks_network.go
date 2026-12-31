@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"singctl/internal/config"
 	"singctl/internal/gateway"
+	"singctl/internal/safecommit"
+	"singctl/internal/tailscale"
 	"slices"
 	"strings"
 	"sync"
@@ -61,8 +63,23 @@ func evaluateNFTables(ctx context.Context, env *Env, tablesText string) CheckRes
 	throttleActive := strings.Contains(tablesText, "singctl_audit_throttle")
 	acc.note(fmt.Sprintf("Tailscale-P2P: %s", activeLabel(p2pActive)))
 	acc.note(fmt.Sprintf("Audit-Throttle: %s", activeLabel(throttleActive)))
-	if env.Config != nil && env.Config.Tailscale.P2PAssist.Enabled && !p2pActive {
-		acc.issue(StatusWarn, "", "已开启 Tailscale P2P 防护但未检测到 singctl_ts_jit_guard 链，建议重新同步防护规则")
+	if env.Config != nil && env.Config.Tailscale.P2PAssist.Enabled {
+		if !p2pActive {
+			acc.issue(StatusWarn, "", "已开启 Tailscale P2P 防护但未检测到 singctl_ts_jit_guard 链，建议重新同步防护规则")
+		}
+		if env.Config.Tailscale.P2PAssist.EffectiveDownstreamAssist() && safecommit.InspectTailscaledOOM(env.ProcRoot).Found {
+			dnat4Active := false
+			if p2pActive {
+				if dOut, dErr := env.RunCmd(ctx, "nft", "list", "chain", "inet", "fw4", "singctl_ts_lan_dnat4"); dErr == nil && strings.Contains(string(dOut), "singctl_ts_lan_dnat4") {
+					dnat4Active = true
+				}
+			}
+			if !dnat4Active {
+				if reason, warn := tailscale.EvaluateDownstreamV4Conflict(env.Config.Tailscale.P2PAssist, true); reason != "" {
+					acc.issue(StatusWarn, fmt.Sprintf("Tailscale-P2P 下游 IPv4 协助: 已降级 (本机 tailscaled 占用 UDP %d)", env.Config.Tailscale.P2PAssist.EffectiveListenPort()), warn)
+				}
+			}
+		}
 	}
 	if env.Config != nil && len(env.Config.Audit.Throttles) > 0 && !throttleActive {
 		acc.issue(StatusWarn, "", "已配置设备限速策略但未检测到 singctl_audit_throttle 表，建议同步刷新限速表")

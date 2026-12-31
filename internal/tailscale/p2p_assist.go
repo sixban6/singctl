@@ -37,8 +37,10 @@ type P2PPeerRuntimeState struct {
 type P2PRuntimeSnapshot struct {
 	Enabled            bool                           `json:"enabled"`
 	ApplyMode          string                         `json:"applyMode,omitempty"`
-	DownstreamV4Active bool                           `json:"downstreamV4Active,omitempty"`
-	DownstreamV6Active bool                           `json:"downstreamV6Active,omitempty"`
+	DownstreamV4Active  bool                           `json:"downstreamV4Active,omitempty"`
+	DownstreamV6Active  bool                           `json:"downstreamV6Active,omitempty"`
+	DownstreamV4Reason  string                         `json:"downstreamV4Reason,omitzero"`
+	DownstreamV4Warning string                         `json:"downstreamV4Warning,omitzero"`
 	OpenPinholes       int                            `json:"openPinholes"`
 	OpenPinholeIPs     []string                       `json:"openPinholeIPs,omitempty"`
 	UpdatedAt          string                         `json:"updatedAt,omitempty"`
@@ -81,7 +83,26 @@ type P2PAssistController struct {
 	lastPinholeProbeAt     time.Time
 	lastOpenCount          int
 	lastOpenIPs            []string
+	hasLastRuntime         bool
+	lastRuntime            P2PRuntimeSnapshot
 	wg                     sync.WaitGroup
+}
+
+func (c *P2PAssistController) lastRuntimeSnapshot() (P2PRuntimeSnapshot, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.hasLastRuntime {
+		return P2PRuntimeSnapshot{}, false
+	}
+	snap := c.lastRuntime
+	snap.OpenPinholeIPs = slices.Clone(snap.OpenPinholeIPs)
+	return snap, true
+}
+func (c *P2PAssistController) storeLastRuntimeLocked(snap P2PRuntimeSnapshot) {
+	saved := snap
+	saved.PeerStates = nil
+	saved.OpenPinholeIPs = slices.Clone(snap.OpenPinholeIPs)
+	c.lastRuntime, c.hasLastRuntime = saved, true
 }
 
 func (c *P2PAssistController) effectiveFW4() *FW4Manager {
@@ -229,6 +250,7 @@ func (c *P2PAssistController) Reconcile(ctx context.Context, cfg config.Tailscal
 		}
 		c.nftUnavailableUntil, c.nftUnavailableErr, c.nftUnavailableReported = time.Time{}, "", false
 		c.lastPinholeProbeAt, c.lastOpenCount, c.lastOpenIPs = time.Time{}, 0, nil
+		c.hasLastRuntime, c.lastRuntime = false, P2PRuntimeSnapshot{}
 		c.mu.Unlock()
 		return snapFor(false, errStr(err)), err
 	}
@@ -316,6 +338,10 @@ func (c *P2PAssistController) Reconcile(ctx context.Context, cfg config.Tailscal
 	}
 	snap := snapFor(true, errStr(cmp.Or(applyErr, statusErr)))
 	snap.ApplyMode, snap.DownstreamV4Active, snap.DownstreamV6Active, snap.OpenPinholes, snap.OpenPinholeIPs = applyMode, dropIns.DownstreamV4Active, dropIns.DownstreamV6Active, openCount, openIPs
+	snap.DownstreamV4Reason, snap.DownstreamV4Warning = dropIns.DownstreamV4Reason, dropIns.DownstreamV4Warning
+	c.mu.Lock()
+	c.storeLastRuntimeLocked(snap)
+	c.mu.Unlock()
 	return snap, applyErr
 }
 func (c *P2PAssistController) observePeerTraffic(key string, peer PeerStatus, activeDERP bool) bool {
@@ -723,6 +749,8 @@ func BuildP2PReport(ctx context.Context, opts P2PReportOptions) map[string]any {
 	if opts.DaemonRuntime != nil {
 		maps.Copy(merged, opts.DaemonRuntime.PeerStates)
 		runtimeSummary = *opts.DaemonRuntime
+	} else if last, ok := ctrl.lastRuntimeSnapshot(); ok {
+		runtimeSummary = last
 	}
 	maps.Copy(merged, ctrl.PeerStates())
 	runtimeSummary.Enabled, runtimeSummary.OpenPinholes, runtimeSummary.OpenPinholeIPs, runtimeSummary.PeerStates = p2pCfg.Enabled, openCount, openIPs, merged
@@ -730,7 +758,18 @@ func BuildP2PReport(ctx context.Context, opts P2PReportOptions) map[string]any {
 	var selfID string
 	var tsRunning bool
 	if statusSnap != nil {
-		livePeers, selfID, tsRunning = statusSnap.Peers, statusSnap.Self.ID, strings.EqualFold(statusSnap.BackendState, "Running")
+		livePeers, selfID, tsRunning = statusSnap.Peers, statusSnap.Self.ID, strings.EqualFold(strings.TrimSpace(statusSnap.BackendState), "Running")
+	}
+	var warnings []string
+	if !p2pCfg.Enabled || !p2pCfg.EffectiveDownstreamAssist() {
+		runtimeSummary.DownstreamV4Active, runtimeSummary.DownstreamV6Active = false, false
+		runtimeSummary.DownstreamV4Reason, runtimeSummary.DownstreamV4Warning = "", ""
+	} else if reason, warn := EvaluateDownstreamV4Conflict(p2pCfg, tsRunning); reason != "" {
+		runtimeSummary.DownstreamV4Active = false
+		runtimeSummary.DownstreamV4Reason, runtimeSummary.DownstreamV4Warning = reason, warn
+		warnings = append(warnings, warn)
+	} else {
+		runtimeSummary.DownstreamV4Reason, runtimeSummary.DownstreamV4Warning = "", ""
 	}
 	ruleByPeerID, matchedRuleIdx := make(map[string]config.TailscaleP2PPeerConfig), make(map[int]bool)
 	for i, rule := range p2pCfg.Peers {
@@ -771,11 +810,15 @@ func BuildP2PReport(ctx context.Context, opts P2PReportOptions) map[string]any {
 		applyRuleAndState(&v, &rule, st, hasSt, now)
 		views = append(views, v)
 	}
-	return map[string]any{
+	report := map[string]any{
 		"supported": opts.Supported, "isOpenWrt": opts.IsOpenWrt, "fw4Available": opts.FW4Available,
 		"ujailAvailable": opts.UjailAvailable, "daemonRunning": opts.DaemonRunning, "tailscaleRunning": tsRunning,
 		"defaultLanCidr": opts.DefaultLANCIDR, "openPinholes": openCount, "openPinholeIPs": openIPs, "config": p2pCfg, "runtime": runtimeSummary, "peers": views,
 	}
+	if len(warnings) > 0 {
+		report["warnings"] = warnings
+	}
+	return report
 }
 func applyRuleAndState(v *P2PPeerView, rule *config.TailscaleP2PPeerConfig, st P2PPeerRuntimeState, hasState bool, now time.Time) {
 	if rule != nil {

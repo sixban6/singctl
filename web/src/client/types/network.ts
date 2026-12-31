@@ -91,6 +91,7 @@ export interface TailscaleP2PPeerView {
 }
 export interface TailscaleP2PRuntimeSnapshot {
   enabled: boolean; applyMode?: string; downstreamV4Active?: boolean; downstreamV6Active?: boolean;
+  downstreamV4Reason?: string; downstreamV4Warning?: string;
   openPinholes: number; openPinholeIPs?: string[]; updatedAt?: string; lastError?: string;
 }
 export interface TailscaleP2PReport {
@@ -98,6 +99,7 @@ export interface TailscaleP2PReport {
   webuiFallbackActive?: boolean;
   tailscaleRunning: boolean; defaultLanCidr?: string; openPinholes: number; openPinholeIPs?: string[];
   config: TailscaleP2PAssistConfig; runtime: TailscaleP2PRuntimeSnapshot; peers?: TailscaleP2PPeerView[];
+  warnings?: string[];
   ok?: boolean; appliedLive?: boolean; applyMode?: string; message?: string;
 }
 export interface TailscaleP2PPokeResult { ok: boolean; direct: boolean; curAddr?: string; relay?: string; latencyMs: number; pinholeMs: number; candidateCount: number; message: string; report?: TailscaleP2PReport; }

@@ -155,7 +155,7 @@ singctl ts update --timeout 30 --no-wait
   - 支持对本机各网段（主 LAN / 多 VLAN / 下级静态路由子网）分别设置 `all`（全部设备）、`allowlist`（仅指定设备）或 `denylist`（排除个别设备），在 `nftables` 与 `iptables` 同步强制进出双向隔离；
   - 针对远端纳管网关支持 `outbound_only`（单向·公共网络）、`bidirectional_timed`（限时双向）与 `bidirectional`（互通·家庭网络）；未纳入限制的个人随身终端不受限。
 - **下游设备边界动态微窗 (`downstream_assist`，默认开启)**：
-  - 当主路由自身未运行 Tailscale 时，自动在 OpenWrt `fw4` 外网边界启用基于 `nftables` 动态超时映射表（`TS_LAN_PUNCH4` / `TS_LAN_PUNCH6`，复用 `jit_window_sec` 默认 5 秒、上限 `size 64`、出/入双向 Layer 2 魔法头校验）的零暴露穿透协助，平时外网边界 0 字节进内网；本机启动 Tailscale 时 IPv4 自动互斥卸载不抢端口。
+  - 当主路由自身未运行 Tailscale 时，自动在 OpenWrt `fw4` 外网边界启用基于 `nftables` 动态超时映射表（`TS_LAN_PUNCH4` / `TS_LAN_PUNCH6`，复用 `jit_window_sec` 默认 5 秒、上限 `size 64`、出/入双向 Layer 2 魔法头校验）的零暴露穿透协助，平时外网边界 0 字节进内网；本机启动 Tailscale 时 IPv4 自动互斥卸载不抢端口，并在 WebUI P2P 防线面板、`/api/tailscale/p2p` (`runtime.downstreamV4Reason` / `warnings`) 与 `singctl doctor` 给出明确的 IPv4 降级告警与修复建议（停止本机 Tailscale 释放 UDP `:41641`，或将下游设备切换至独立端口如 `:41642`）。
   - 同时透明代理数据面在 `prerouting` / `SING_BOX` 放行下游设备 `UDP 41641` 直出物理宽带（不破坏浏览器 WebRTC `UDP 3478` 防泄漏）。
 - **内核 TUN 驱动检测与一键修复 (`singctl ts fix-tun`)**：
   - 自动检测系统是否因缺少 `/dev/net/tun`（`kmod-tun`）降级为 `--tun=userspace-networking` 纯用户态模式，并在 WebUI 顶部弹出告警与一键修复入口（支持 `apk` / `opkg` 自动安装并无缝切回内核 TUN 模式；定制固件源缺失时安全中止并输出内核版本指引）。

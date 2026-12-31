@@ -422,7 +422,7 @@ func (d *Daemon) ReconcileTailscaleP2POnce(ctx context.Context, force bool) {
 		ps := res.PeerStates[k]
 		peerParts = append(peerParts, fmt.Sprintf("%s=%s:%d:%s", k, ps.LastResult, ps.ConsecutiveFails, ps.LastUpgradeAt))
 	}
-	summaryKey := fmt.Sprintf("%v|%s|%d|%s|%s", res.Enabled, res.ApplyMode, res.OpenPinholes, res.LastError, strings.Join(peerParts, ","))
+	summaryKey := fmt.Sprintf("%v|%s|%v|%v|%s|%d|%s|%s", res.Enabled, res.ApplyMode, res.DownstreamV4Active, res.DownstreamV6Active, res.DownstreamV4Reason, res.OpenPinholes, res.LastError, strings.Join(peerParts, ","))
 	d.p2pSnapMu.Lock()
 	changed := d.p2pLastSnapSummary != summaryKey || res.OpenPinholes > 0
 	if changed {

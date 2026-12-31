@@ -342,3 +342,58 @@ func TestDaemon_ReconcileTailscaleP2P_MissingNFTLogsOnceAndBackoff(t *testing.T)
 	d.ReconcileTailscaleP2POnce(t.Context(), false)
 	chk(t, got1 == 1 && warnN == 1 && prevErr != "" && daemon.NewStateStore(paths).Load().TailscaleP2P.LastError == "", got1, warnN, prevErr)
 }
+
+type toggleDaemonTSLocalAPI struct{ running atomic.Bool }
+
+func (s *toggleDaemonTSLocalAPI) Status(context.Context) (*tailscale.StatusSnapshot, error) {
+	if s.running.Load() {
+		return &tailscale.StatusSnapshot{BackendState: "Running"}, nil
+	}
+	return &tailscale.StatusSnapshot{BackendState: "Stopped"}, nil
+}
+func (s *toggleDaemonTSLocalAPI) NetMap(context.Context) (*tailscale.NetMapSnapshot, error) {
+	return &tailscale.NetMapSnapshot{PeerEndpoints: map[string][]string{}}, nil
+}
+func (s *toggleDaemonTSLocalAPI) PingDisco(context.Context, string) (*tailscale.PingResult, error) {
+	return &tailscale.PingResult{}, nil
+}
+
+func TestDaemon_ReconcileTailscaleP2P_DownstreamV4TransitionUpdatesSnapshot(t *testing.T) {
+	t.Parallel()
+	api := &toggleDaemonTSLocalAPI{}
+	p2p := &tailscale.P2PAssistController{
+		LookPath: func(file string) (string, error) {
+			if file == "nft" {
+				return "/usr/sbin/nft", nil
+			}
+			return "", &exec.Error{Name: file, Err: exec.ErrNotFound}
+		},
+		FW4: &tailscale.FW4Manager{BaseDir: t.TempDir(), Runner: func(_ context.Context, _ string, name string, args ...string) ([]byte, error) {
+			if name == "nft" && len(args) >= 4 && args[0] == "-j" {
+				return []byte(`{"nftables":[]}`), nil
+			}
+			return nil, nil
+		}},
+		LocalAPI: api,
+	}
+	d, paths := newTestDaemon(t, &config.Config{
+		Tailscale: config.TailscaleConfig{P2PAssist: config.TailscaleP2PAssistConfig{Enabled: true, DownstreamAssist: new(true)}},
+	}, func(o *daemon.DaemonOptions) { o.P2PController = p2p })
+
+	// 1. Local tailscaled stopped -> DownstreamV4Active=true, no warning.
+	d.ReconcileTailscaleP2POnce(t.Context(), true)
+	snap1 := daemon.NewStateStore(paths).Load().TailscaleP2P
+	chk(t, snap1 != nil && snap1.DownstreamV4Active && snap1.DownstreamV4Reason == "", snap1)
+
+	// 2. Local tailscaled starts -> snapshot must update immediately to DownstreamV4Active=false + conflict reason.
+	api.running.Store(true)
+	d.ReconcileTailscaleP2POnce(t.Context(), false)
+	snap2 := daemon.NewStateStore(paths).Load().TailscaleP2P
+	chk(t, snap2 != nil && !snap2.DownstreamV4Active && snap2.DownstreamV4Reason == tailscale.DownstreamV4ReasonLocalTailscaleConflict && strings.Contains(snap2.DownstreamV4Warning, "41641"), snap2)
+
+	// 3. Local tailscaled stops again -> snapshot must flip back to DownstreamV4Active=true + empty reason.
+	api.running.Store(false)
+	d.ReconcileTailscaleP2POnce(t.Context(), false)
+	snap3 := daemon.NewStateStore(paths).Load().TailscaleP2P
+	chk(t, snap3 != nil && snap3.DownstreamV4Active && snap3.DownstreamV4Reason == "" && snap3.DownstreamV4Warning == "", snap3)
+}

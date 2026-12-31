@@ -462,3 +462,98 @@ func TestChecker_SandboxOpenWrtVersionMatrix(t *testing.T) {
 		})
 	}
 }
+
+func TestChecker_FirewallBackend_TailscaleDownstreamV4Degradation(t *testing.T) {
+	t.Parallel()
+	nftLook := func(f string) (string, error) {
+		if f == "nft" {
+			return "/usr/sbin/nft", nil
+		}
+		return "", errors.New("miss")
+	}
+
+	cases := []struct {
+		name             string
+		p2pCfg           config.TailscaleP2PAssistConfig
+		tailscaledAlive  bool
+		lanDNAT4Present  bool
+		wantStatus       doctor.Status
+		wantDetailOrAdv  []string
+	}{
+		{
+			name:            "downstream_true_local_tailscaled_running_no_dnat4_warns",
+			p2pCfg:          config.TailscaleP2PAssistConfig{Enabled: true, DownstreamAssist: new(true)},
+			tailscaledAlive: true,
+			lanDNAT4Present: false,
+			wantStatus:      doctor.StatusWarn,
+			wantDetailOrAdv: []string{"41641", "IPv4", "41642"},
+		},
+		{
+			name:            "downstream_true_local_tailscaled_stopped_passes",
+			p2pCfg:          config.TailscaleP2PAssistConfig{Enabled: true, DownstreamAssist: new(true)},
+			tailscaledAlive: false,
+			lanDNAT4Present: true,
+			wantStatus:      doctor.StatusPass,
+		},
+		{
+			name:            "downstream_false_local_tailscaled_running_passes",
+			p2pCfg:          config.TailscaleP2PAssistConfig{Enabled: true, DownstreamAssist: new(false)},
+			tailscaledAlive: true,
+			lanDNAT4Present: false,
+			wantStatus:      doctor.StatusPass,
+		},
+		{
+			name:            "p2p_disabled_local_tailscaled_running_passes",
+			p2pCfg:          config.TailscaleP2PAssistConfig{Enabled: false, DownstreamAssist: new(true)},
+			tailscaledAlive: true,
+			lanDNAT4Present: false,
+			wantStatus:      doctor.StatusPass,
+		},
+		{
+			name:            "downstream_true_tailscaled_alive_but_dnat4_present_passes",
+			p2pCfg:          config.TailscaleP2PAssistConfig{Enabled: true, DownstreamAssist: new(true)},
+			tailscaledAlive: true,
+			lanDNAT4Present: true,
+			wantStatus:      doctor.StatusPass,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pr := t.TempDir()
+			if tc.tailscaledAlive {
+				makeProc(t, pr, "300", "tailscaled", "tailscaled\x00", "-1000\n")
+			}
+			res := runCheck(t, "firewall_backend", &doctor.Env{
+				Config:   &config.Config{Tailscale: config.TailscaleConfig{P2PAssist: tc.p2pCfg}},
+				ProcRoot: pr,
+				LookPath: nftLook,
+				RunCmd: func(_ context.Context, n string, a ...string) ([]byte, error) {
+					switch n + " " + strings.Join(a, " ") {
+					case "nft list tables":
+						return []byte("table inet fw4\ntable inet sing-box\n"), nil
+					case "nft list table inet sing-box":
+						return []byte("table inet sing-box {\n  chain prerouting {}\n  chain output {}\n}\n"), nil
+					case "nft list chain inet fw4 singctl_ts_jit_guard":
+						return []byte("chain singctl_ts_jit_guard {}\n"), nil
+					case "nft list chain inet fw4 singctl_ts_lan_dnat4":
+						if tc.lanDNAT4Present {
+							return []byte("chain singctl_ts_lan_dnat4 {}\n"), nil
+						}
+						return nil, errors.New("No such file or directory")
+					}
+					return nil, errors.New("unexpected")
+				},
+			})
+			if res.Status != tc.wantStatus {
+				t.Fatalf("status=%s want %s (res=%+v)", res.Status, tc.wantStatus, res)
+			}
+			combined := res.Summary + " " + res.Detail + " " + res.Advice
+			for _, sub := range tc.wantDetailOrAdv {
+				if !strings.Contains(combined, sub) {
+					t.Fatalf("doctor output missing %q: %+v", sub, res)
+				}
+			}
+		})
+	}
+}

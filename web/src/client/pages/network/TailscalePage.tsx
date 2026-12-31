@@ -241,6 +241,12 @@ export const TailscalePage: React.FC<TailscalePageProps> = ({ status, busy, priv
             </InfoBanner>
           )}
 
+          {mesh?.p2p?.config?.enabled && !mesh.p2p.runtime?.downstreamV4Active && mesh.p2p.runtime?.downstreamV4Warning && (mesh.localNetworks || []).some((n) => n.kind === 'downstream_subnet') && (
+            <InfoBanner tone="warn" icon={<AlertTriangle className="w-4 h-4 text-amber-300" />} title="检测到下游子网，但 IPv4 P2P 下游协助已自动降级">
+              {mesh.p2p.runtime.downstreamV4Warning}
+            </InfoBanner>
+          )}
+
           {gatewayRole === 'side' && (
             <InfoBanner tone={openLocalLAN ? (snatSubnetRoutes ? 'accent' : 'warn') : 'accent'} icon={<Info className="w-4 h-4 text-sky-300" />} title="旁路由模式">
               {openLocalLAN

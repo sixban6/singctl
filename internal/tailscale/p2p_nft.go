@@ -27,6 +27,8 @@ const (
 	chainJITGuard, chainInputACL, chainForwardACL               = "singctl_ts_jit_guard", "singctl_ts_input_acl", "singctl_ts_forward_acl"
 	chainEgressACL, chainLanLearn4, chainLanLearn6              = "singctl_ts_egress_acl", "singctl_ts_lan_learn4", "singctl_ts_lan_learn6"
 	chainLanDNAT4, chainLanFwd                                  = "singctl_ts_lan_dnat4", "singctl_ts_lan_fwd"
+	// DownstreamV4ReasonLocalTailscaleConflict 标识因本机 tailscaled 占用同一 UDP 监听端口导致下游 IPv4 P2P 协助自动降级。
+	DownstreamV4ReasonLocalTailscaleConflict = "local_tailscale_port_conflict"
 )
 
 var (
@@ -199,6 +201,7 @@ type FW4DropIns struct {
 	TablePre, InputWANPre, InputTailscalePre, ForwardTailscalePre, ForwardEgressPre  string
 	ForwardLanLearnPre, ForwardLanV6LearnPre, DstnatPre, ForwardWANPre, SrcnatLanPre string
 	DownstreamV4Active, DownstreamV6Active                                           bool
+	DownstreamV4Reason, DownstreamV4Warning                                          string
 	JITGuardRules, InputACLRules, ForwardACLRules, EgressACLRules                    []string
 	LanLearn4Rules, LanLearn6Rules, LanDNAT4Rules, LanFwdRules                       []string
 	ListenPort, JITWindowSec                                                         int
@@ -447,6 +450,22 @@ func RenderFW4DropIns(cfg config.TailscaleP2PAssistConfig, peers []ResolvedPeerA
 
 type FW4RenderOptions struct{ LocalTailscaleRunning bool }
 
+// EvaluateDownstreamV4Conflict 判断在配置了下游设备边界微窗时是否因本机 tailscaled 占用同一 UDP 端口而触发 IPv4 降级冲突。
+func EvaluateDownstreamV4Conflict(cfg config.TailscaleP2PAssistConfig, localTailscaleRunning bool) (reason, warning string) {
+	if !cfg.EffectiveDownstreamAssist() || !localTailscaleRunning {
+		return "", ""
+	}
+	port := cfg.EffectiveListenPort()
+	altPort := port + 1
+	if altPort > 65535 {
+		altPort = port - 1
+	}
+	return DownstreamV4ReasonLocalTailscaleConflict, fmt.Sprintf(
+		"下游设备 IPv4 P2P 边界微窗已自动降级（仅保留 IPv6 协助）：本机 tailscaled 正在运行并占用 UDP %d，为避免端口冲突已禁用 IPv4 下游协助（下游二级路由/NAS 在对端对称 NAT 且无 IPv6 时将无法直连并回退 DERP）。修复建议：停止本机 Tailscale 释放 UDP %d，或将下游设备 Tailscale 切换至独立 UDP 端口（如 %d）并配置放行；若无下游设备协助需求，可关闭 downstream_assist。",
+		port, port, altPort,
+	)
+}
+
 func RenderFW4DropInsWithOptions(cfg config.TailscaleP2PAssistConfig, peers []ResolvedPeerACL, defaultLANCIDR string, now time.Time, opts FW4RenderOptions) (FW4DropIns, error) {
 	base, err := RenderFW4DropIns(cfg, peers, defaultLANCIDR, now)
 	if err != nil || !cfg.EffectiveDownstreamAssist() {
@@ -455,6 +474,7 @@ func RenderFW4DropInsWithOptions(cfg config.TailscaleP2PAssistConfig, peers []Re
 	port, winSec, pf := base.ListenPort, base.JITWindowSec, cfg.EffectivePayloadFilter()
 	v4Active, v6Active := !opts.LocalTailscaleRunning, true
 	base.DownstreamV4Active, base.DownstreamV6Active = v4Active, v6Active
+	base.DownstreamV4Reason, base.DownstreamV4Warning = EvaluateDownstreamV4Conflict(cfg, opts.LocalTailscaleRunning)
 	var extra strings.Builder
 	if v4Active {
 		fmt.Fprintf(&extra, "\nmap %s {\n    type ipv4_addr : ipv4_addr\n    size %d\n    flags dynamic, timeout\n    timeout %ds\n}\n", mapTSLanPunch4, downstreamPunchMapSize, winSec)
