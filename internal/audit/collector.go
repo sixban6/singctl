@@ -51,6 +51,10 @@ type CollectorOptions struct {
 	MaxTrackedFlows                                    int
 	DeviceRefreshMinInterval, IPv6NeighRefreshInterval time.Duration
 	RTNLClient                                         rtnl.Client
+	L2PresenceInterval                                 time.Duration
+	WiFiCmdRunner                                      WiFiCmdRunner
+	WiFiInterfaces                                     []string
+	Statfs                                             func(path string) (sysinfo.DiskSpace, error)
 }
 type CollectOptions struct {
 	DeviceFilter, CallerIP, SortBy string
@@ -65,12 +69,14 @@ type Collector struct {
 	cachedHistoryFp, lastHistoryDate                                   string
 	arpFile, hostsFile, odhcpdHostsFile, tzFile, uciSystemFile         string
 	endpoints, leaseFiles                                              []string
-	customEndpoints, stateDirty, lowMemory, historyDirty               bool
-	clashClient                                                        *clashapi.Client
-	nowFunc                                                            func() time.Time
+	customEndpoints, stateDirty, lowMemory, ultraLowMemory, historyDirty bool
+	clashClient                                                          *clashapi.Client
+	nowFunc                                                              func() time.Time
+	statfsFunc                                                           func(path string) (sysinfo.DiskSpace, error)
 	ipv6NeighCmdFunc                                                   func() ([]byte, error)
 	ptrLookupFunc                                                      func(ctx context.Context, ip string) (string, error)
 	rtnlClient                                                         rtnl.Client
+	l2Presence                                                         l2PresenceState
 	cachedState                                                        *persistedAuditState
 	lastSavedUnix, lastHistorySavedUnix, earliestFlowExpiryUnix        int64
 	lastSavedAt, lastPollAt, selfIPsFetchedAt, lanDevsFetchedAt        time.Time
@@ -85,10 +91,12 @@ type Collector struct {
 	ipv6NeighCache                                                     map[string]string
 	ptrCache                                                           map[string]ptrCacheEntry
 	maxTrackedFlows, maxConnCursors, profileHistoryMaxBytes            int
+	profileHistoryMaxBytesOverride                                     int
 	maxProfileDevices, maxAppsPerDevice, historyDirtyNewMins           int
 	cachedHistoryBytes                                                 int
 	deviceRefreshInterval, ipv6RefreshInterval, selfIPsRefreshInterval time.Duration
 	cachedHistory                                                      *persistedProfileHistory
+	archiveStore                                                       *profileArchiveStore
 	catalogStore                                                       *AppCatalogStore
 	profileSeq                                                         uint64
 	lastProfileEnvStatMono                                             time.Time
@@ -125,7 +133,12 @@ func NewCollectorWithOptions(cfg *config.Config, opts CollectorOptions) *Collect
 		clashClient: clashapi.NewClient(clashapi.Options{RequestTimeout: 2500 * time.Millisecond}),
 		leaseFiles:  []string{"/tmp/dhcp.leases", "/var/lib/misc/dnsmasq.leases", "/tmp/dnsmasq.leases"},
 		arpFile:     "/proc/net/arp", hostsFile: "/etc/hosts", odhcpdHostsFile: "/tmp/hosts/odhcpd",
-		tzFile: "/etc/TZ", uciSystemFile: "/etc/config/system", rtnlClient: opts.RTNLClient,
+		tzFile: "/etc/TZ", uciSystemFile: "/etc/config/system", rtnlClient: opts.RTNLClient, statfsFunc: opts.Statfs,
+		l2Presence: l2PresenceState{
+			interval:      opts.L2PresenceInterval,
+			wifiCmdRunner: opts.WiFiCmdRunner,
+			wifiIfaces:    slices.Clone(opts.WiFiInterfaces),
+		},
 	}
 	c.nowFunc = func() time.Time {
 		if (c.tzFile == "" || c.tzFile == "/etc/TZ") && (c.uciSystemFile == "" || c.uciSystemFile == "/etc/config/system") && time.Local != nil && time.Local.String() != "UTC" {
@@ -152,6 +165,7 @@ type collectorMemTier struct {
 
 func (c *Collector) applyCollectorOptionsLocked(opts CollectorOptions, lowMem, ultraLowMem bool) {
 	c.lowMemory = lowMem
+	c.ultraLowMemory = ultraLowMem && lowMem
 	tier := collectorMemTier{
 		DefaultMaxTrackedFlows, maxTrackedConnDeltas, 64, 24, DefaultProfileHistoryMaxBytes >> 10, 0, 15 * time.Second, 30 * time.Second}
 	if ultraLowMem && lowMem {
@@ -180,8 +194,10 @@ func (c *Collector) SetEndpointsForTest(endpoints []string, secret, statePath st
 		c.stateDirty, c.lastSavedUnix, c.lastSavedAt = false, 0, time.Time{}
 		c.lastPollAt, c.connRateCursors, c.flowLiveRates, c.flowActiveDetails = time.Time{}, nil, nil, nil
 		c.profileHistoryPath, c.cachedHistory, c.cachedHistoryFp, c.cachedHistoryBytes = statePath+".profile-history.json", nil, "", 0
+		c.archiveStore = nil
 		c.historyDirty, c.historyDirtyNewMins, c.lastHistorySavedUnix, c.lastHistoryDate, c.earliestFlowExpiryUnix = false, 0, 0, "", 0
 		c.lastProfileEnvStatMono, c.cachedHistDigest = time.Time{}, nil
+		c.l2Presence.lastProbeAt = time.Time{}
 		c.profileSeq++
 		ResetAICacheForTest(statePath + ".ai-cache.json")
 	}
@@ -260,6 +276,9 @@ func (c *Collector) UpdateConfig(cfg *config.Config) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.cfg = cfg
+	if c.archiveStore != nil {
+		c.archiveStore.invalidateBudget()
+	}
 	c.profileSeq++
 	c.syncClashEndpointsLocked()
 }
@@ -279,7 +298,7 @@ func (c *Collector) SampleActiveConnections(ctx context.Context) bool {
 func (c *Collector) SampleActiveConnectionsDebounced(ctx context.Context, minSaveInterval time.Duration) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, _, _, _, _, _, reachable := c.sampleActiveLocked(ctx, c.currentTimeLocked(), minSaveInterval)
+	_, _, _, _, _, _, reachable := c.sampleActiveLocked(ctx, c.currentTimeLocked(), minSaveInterval, true)
 	return reachable
 }
 
@@ -357,7 +376,7 @@ func purgeBlockedFlows(state *persistedAuditState, selfIPs map[string]bool, devD
 	}
 	return changed
 }
-func (c *Collector) sampleActiveLocked(ctx context.Context, now time.Time, minSaveInterval time.Duration) (
+func (c *Collector) sampleActiveLocked(ctx context.Context, now time.Time, minSaveInterval time.Duration, probeL2 bool) (
 	state *persistedAuditState, activeByKey map[string][]string, devDirectory map[string]lanDeviceInfo,
 	selfIPs map[string]bool, engine *NonlinearEngine, usedAddr string, reachable bool,
 ) {
@@ -396,9 +415,10 @@ func (c *Collector) sampleActiveLocked(ctx context.Context, now time.Time, minSa
 		return state, activeByKey, devDirectory, selfIPs, engine, "", false
 	}
 	ingested := c.ingestConnectionsLocked(state, connsResp.Connections, devDirectory, selfIPs, activeByKey, engine, now)
+	l2Updated := probeL2 && c.probeL2PresenceLocked(ctx, state, devDirectory, selfIPs, now)
 	blockTrimmed := purgeBlockedFlows(state, selfIPs, devDirectory, engine)
 	boundsTrimmed := c.enforceBoundsLocked(state, activeByKey, devDirectory, selfIPs, engine, now.Unix())
-	if ingested || blockTrimmed || boundsTrimmed {
+	if ingested || l2Updated || blockTrimmed || boundsTrimmed {
 		c.stateDirty = true
 		c.profileSeq++
 		c.earliestFlowExpiryUnix = computeEarliestFlowExpiry(state.Flows)
@@ -554,7 +574,7 @@ func (c *Collector) collectLocked(ctx context.Context, opts CollectOptions) *Rep
 		rep.BlockedCount, rep.WhitelistCount = len(rep.BlockRules), len(rep.Whitelist)
 		rep.DirectDevices, rep.PCDNBlockEnabled = slices.Clone(c.cfg.Audit.DirectDevices), c.cfg.Audit.IsPCDNBlockEnabled()
 	}
-	state, activeByKey, devDirectory, selfIPs, engine, usedAddr, reachable := c.sampleActiveLocked(ctx, now, auditReadPathSaveDebounceSec*time.Second)
+	state, activeByKey, devDirectory, selfIPs, engine, usedAddr, reachable := c.sampleActiveLocked(ctx, now, auditReadPathSaveDebounceSec*time.Second, false)
 	if !reachable {
 		if len(state.Flows) == 0 {
 			rep.Message = "未检测到运行中的 sing-box 代理实例 (Clash API 不可达)"

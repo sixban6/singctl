@@ -58,7 +58,7 @@ export const ProfileTimelineCharts: React.FC<{
   const isMultiDay = isMultiDayProfileRange(range);
   const isYesterday = range === 'yesterday';
   const yestBadge = useMemo(() => yesterdayDateBadge(generatedAt), [generatedAt]);
-  const multiDaySpanLabel = range === '7d' ? '7 天' : '14 天';
+  const multiDaySpanLabel = range === '7d' ? '7 天' : range === '30d' ? '30 天' : range === '90d' ? '90 天' : '14 天';
 
   const safeHourly = useMemo(() => hourlyTimeline || [], [hourlyTimeline]);
   const safeSessions = useMemo(() => sessionsTimeline || [], [sessionsTimeline]);
@@ -89,6 +89,11 @@ export const ProfileTimelineCharts: React.FC<{
     if (!selectedDay || !dailyAppBreakdown) return [];
     return dailyAppBreakdown[selectedDay] || [];
   }, [selectedDay, dailyAppBreakdown]);
+
+  const selectedDayStat = useMemo(
+    () => (selectedDay ? safeDaily.find((d) => d.date === selectedDay) || null : null),
+    [selectedDay, safeDaily],
+  );
 
   const nowLeftPct = Math.max(0, Math.min(100, (nowClock.minOfDay / 1440) * 100));
 
@@ -239,32 +244,45 @@ export const ProfileTimelineCharts: React.FC<{
             <span className="text-[11px] text-muted">{safeDaily.length}日活跃均值：{formatDwellMinutes(dailyAvgMins)}/天</span>
           </div>
           <div className={safeDaily.length > 7 ? 'overflow-x-auto -mx-1 px-1 pb-0.5' : ''}>
-            <div className={`relative grid items-end h-28 pt-3 ${
-              safeDaily.length > 7
-                ? 'grid-cols-[repeat(14,minmax(0,1fr))] gap-1 sm:gap-1.5 min-w-[460px]'
-                : 'grid-cols-7 gap-2'
-            }`}>
+            <div
+              className={`relative grid items-end h-28 pt-3 ${
+                safeDaily.length > 45
+                  ? 'gap-[2px] min-w-[680px]'
+                  : safeDaily.length > 14
+                    ? 'gap-[3px] min-w-[540px]'
+                    : safeDaily.length > 7
+                      ? 'gap-1 sm:gap-1.5 min-w-[460px]'
+                      : 'gap-2'
+              }`}
+              style={{ gridTemplateColumns: `repeat(${safeDaily.length}, minmax(0, 1fr))` }}>
               {dailyAvgMins > 0 && (
                 <div className="absolute left-0 right-0 border-t border-dashed border-amber-400/50 pointer-events-none"
                   style={{ bottom: `${Math.min(90, Math.max(14, Math.round((dailyAvgMins / dailyMaxMins) * 78)))}px` }} />
               )}
-              {safeDaily.map((d) => {
+              {safeDaily.map((d, idx) => {
                 const pct = Math.max(6, Math.round((d.foregroundMinutes / dailyMaxMins) * 100));
                 const isSel = selectedDay === d.date;
                 const isCompact = safeDaily.length > 7;
+                const isDense = safeDaily.length > 14;
+                const labelStep = safeDaily.length > 45 ? 15 : safeDaily.length > 14 ? 5 : 1;
+                const showDateLabel = !isDense || idx === 0 || idx === safeDaily.length - 1 || idx % labelStep === 0;
                 return (
                   <button key={d.date} type="button"
                     onClick={() => setSelectedDay(isSel ? null : d.date)}
                     title={`${d.date} · 前台 ${formatDwellMinutes(d.foregroundMinutes)} · 流量 ${fmtBytes(d.uploadBytes + d.downloadBytes)}${d.topApp ? ` · 最常用: ${d.topApp} (${d.topAppMinutes || 0}m)` : ''}`}
                     className={`flex flex-col items-center justify-end h-full gap-1 group cursor-pointer rounded-lg ${isCompact ? 'px-0' : 'px-0.5'} ${isSel ? 'bg-accent/12 ring-1 ring-accent/40' : ''}`}>
-                    <span className={`${isCompact ? 'text-[9px] sm:text-[10px]' : 'text-[10px]'} font-mono tnum text-muted group-hover:text-primary whitespace-nowrap`}>
-                      {d.foregroundMinutes > 0 ? `${d.foregroundMinutes}m` : '-'}
-                    </span>
-                    <div className={`w-full ${isCompact ? 'max-w-[20px]' : 'max-w-[30px]'} flex-1 flex items-end`}>
+                    {!isDense && (
+                      <span className={`${isCompact ? 'text-[9px] sm:text-[10px]' : 'text-[10px]'} font-mono tnum text-muted group-hover:text-primary whitespace-nowrap`}>
+                        {d.foregroundMinutes > 0 ? `${d.foregroundMinutes}m` : '-'}
+                      </span>
+                    )}
+                    <div className={`w-full ${isDense ? 'max-w-[14px]' : isCompact ? 'max-w-[20px]' : 'max-w-[30px]'} flex-1 flex items-end`}>
                       <div className={`w-full rounded-t-md transition-all ${d.foregroundMinutes > 0 ? (isSel ? 'bg-accent' : 'bg-accent/75 group-hover:bg-accent') : 'bg-surface2'}`}
                         style={{ height: d.foregroundMinutes > 0 ? `${pct}%` : '4px' }} />
                     </div>
-                    <span className={`${isCompact ? 'text-[9px] sm:text-[10px]' : 'text-[10px]'} font-mono tnum text-muted whitespace-nowrap`}>{d.date.slice(5)}</span>
+                    <span className={`${isCompact ? 'text-[9px] sm:text-[10px]' : 'text-[10px]'} font-mono tnum text-muted whitespace-nowrap h-3.5 leading-3.5`}>
+                      {showDateLabel ? d.date.slice(5) : ''}
+                    </span>
                   </button>
                 );
               })}
@@ -272,8 +290,15 @@ export const ProfileTimelineCharts: React.FC<{
           </div>
           {selectedDay && (
             <div className="rounded-lg bg-surface1/80 border border-subtle p-2.5 space-y-1.5">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="font-semibold text-primary">{selectedDay} 当日应用明细</span>
+              <div className="flex items-center justify-between gap-2 text-[11px] flex-wrap">
+                <span className="font-semibold text-primary">
+                  {selectedDay} 当日应用明细
+                  {selectedDayStat && (
+                    <span className="font-mono tnum font-normal text-muted ml-2">
+                      前台 {formatDwellMinutes(selectedDayStat.foregroundMinutes)} · 流量 {fmtBytes(selectedDayStat.uploadBytes + selectedDayStat.downloadBytes)}
+                    </span>
+                  )}
+                </span>
                 <button type="button" onClick={() => setSelectedDay(null)} className="text-muted hover:text-primary cursor-pointer">收起</button>
               </div>
               {!activeDayDetailApps.length ? (

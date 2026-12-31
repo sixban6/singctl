@@ -529,9 +529,9 @@ func computeCircadianAndDrift(rep *DeviceProfileReport, env *profileBuildEnv, de
 		// 非自然人终端/下级路由不输出睡眠时刻
 	default:
 		wakeTime = fallbackWakeTime
-		sleepTime = fallbackSleepTime
+		sleepTime = cmp.Or(sleepRes.sleepTime, fallbackSleepTime)
 		wakeApp = fallbackWakeApp
-		bedtimeApp = fallbackBedtimeApp
+		bedtimeApp = cmp.Or(sleepRes.bedtimeApp, fallbackBedtimeApp)
 	}
 
 	routineLabel := "作息平稳"
@@ -543,7 +543,11 @@ func computeCircadianAndDrift(rep *DeviceProfileReport, env *profileBuildEnv, de
 		routineLabel = "作息波动较大"
 	}
 
-	awayRes := computeDeviceAwayProfile(rep, env, devProf, digest, sleepRes.wakeSlots, ip, mac)
+	awayRes := computeDeviceAwayProfile(rep, env, devProf, digest, sleepRes, ip, mac)
+	if sleepRes.hasOvernightBedtime && (sleepRes.status == "pending" || sleepRes.status == "insufficient") &&
+		(awayRes.awayStatus == "away" || awayRes.awayStatus == "returned") {
+		sleepRes.status = "away_before_wake"
+	}
 	cFacts := computeCircadianFacts(rep, env, devProf, digest, awayRes, ip, mac)
 
 	rep.Circadian = DeviceCircadianProfile{

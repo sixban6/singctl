@@ -9,7 +9,7 @@ export type AuditAppCategory =
   | 'system'
   | 'other';
 
-export type AuditDeviceProfileRange = 'today' | 'yesterday' | '24h' | '7d' | '14d';
+export type AuditDeviceProfileRange = 'today' | 'yesterday' | '24h' | '7d' | '14d' | '30d' | '90d';
 
 export interface AuditDeviceTargetStat {
   target: string;
@@ -64,7 +64,7 @@ export interface AuditDeviceCircadianProfile {
   wakeTime?: string;
   sleepTime?: string;
   estSleepHours?: number;
-  sleepStatus?: 'completed' | 'pending' | 'insufficient' | 'not_applicable' | string;
+  sleepStatus?: 'completed' | 'pending' | 'away_before_wake' | 'insufficient' | 'not_applicable' | string;
   sleepDate?: string;
   bedtimeNextDay?: boolean;
   avgSleepHours?: number;
@@ -305,6 +305,11 @@ export interface AuditDeviceProfileStorage {
   historyBytes: number;
   maxHistoryBytes: number;
   autoCleanup: boolean;
+  hotDays?: number;
+  archiveDays?: number;
+  archiveBytes?: number;
+  archiveMaxBytes?: number;
+  tierMode?: 'hot_only' | 'standard' | 'spacious' | 'custom' | string;
 }
 
 export interface AuditDeviceMergedPeer {

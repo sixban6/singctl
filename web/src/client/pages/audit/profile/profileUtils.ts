@@ -1,5 +1,5 @@
 import {
-  AuditDeviceCircadianProfile, AuditDeviceProfile, AuditDeviceProfileAISummary, AuditDeviceProfileRange,
+  AuditDeviceCircadianProfile, AuditDeviceProfile, AuditDeviceProfileAISummary, AuditDeviceProfileRange, AuditDeviceProfileStorage,
 } from '../../../types';
 import { formatBytes } from '../../../../ui';
 
@@ -57,7 +57,37 @@ export const fmtLiveBps = (bps?: number): string => {
 const PROFILE_CACHE_TTL_MS = 12_000;
 const profileMemCache = new Map<string, { ts: number; data: AuditDeviceProfile }>();
 
-export const isMultiDayProfileRange = (range: string): boolean => range === '7d' || range === '14d';
+export const isMultiDayProfileRange = (range: string): boolean =>
+  range === '7d' || range === '14d' || range === '30d' || range === '90d';
+
+export function formatProfileStorageSummary(storage?: AuditDeviceProfileStorage): { text: string; title?: string } {
+  if (!storage) return { text: '基于 1 分钟前景位图聚合' };
+  const tierLabel = storage.tierMode === 'spacious'
+    ? '空间充裕'
+    : storage.tierMode === 'standard'
+      ? '标准分级'
+      : storage.tierMode === 'custom'
+        ? '自定义'
+        : '纯热存';
+  const archiveMax = storage.archiveMaxBytes || 0;
+  const archiveBytes = storage.archiveBytes || 0;
+  const archiveDays = storage.archiveDays || 0;
+  const hotDays = storage.hotDays ?? storage.historyDays;
+  if (archiveMax > 0) {
+    const totalBytes = storage.historyBytes + archiveBytes;
+    const totalMax = storage.maxHistoryBytes + archiveMax;
+    const splitHint = archiveDays > 0 ? ` (热${hotDays}+档${archiveDays})` : '';
+    return {
+      text: `分层历史：${storage.historyDays}/${storage.retentionDays}天${splitHint} · ${formatBytes(totalBytes)} / ${formatBytes(totalMax)}`,
+      title: `策略：${tierLabel}（上限 ${storage.retentionDays} 天）｜热存 ${hotDays} 天 (${formatBytes(storage.historyBytes)} / ${formatBytes(storage.maxHistoryBytes)})｜月度压缩归档 ${archiveDays} 天 (${formatBytes(archiveBytes)} / ${formatBytes(archiveMax)})，空间不足时按月自动淘汰`,
+    };
+  }
+  const pct = Math.min(100, Math.round((storage.historyBytes / Math.max(1, storage.maxHistoryBytes)) * 100));
+  return {
+    text: `${storage.retentionDays}天历史：${storage.historyDays}/${storage.retentionDays}天 · ${formatBytes(storage.historyBytes)} / ${formatBytes(storage.maxHistoryBytes)} (${pct}%)`,
+    title: `策略：${tierLabel}（上限 ${storage.retentionDays} 天），已使用 ${pct}% 历史配额，超限时按天自动淘汰`,
+  };
+}
 
 export function yesterdayDateBadge(generatedAt?: string): string {
   if (generatedAt && generatedAt.length >= 10) {
@@ -120,7 +150,7 @@ export function invalidateDeviceProfileCache(ip?: string): void {
     if (k.startsWith(`${ip}|`)) profileMemCache.delete(k);
   }
   try {
-    for (const rng of ['today', 'yesterday', '24h', '7d', '14d']) sessionStorage.removeItem(`sc_prof_${ip}|${rng}`);
+    for (const rng of ['today', 'yesterday', '24h', '7d', '14d', '30d', '90d']) sessionStorage.removeItem(`sc_prof_${ip}|${rng}`);
   } catch { /* ignore */ }
 }
 
@@ -183,24 +213,30 @@ export function formatLastInteractionLabel(
 
 export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditDeviceProfileAISummary | null): string {
   const isMultiDay = isMultiDayProfileRange(prof.range);
-  const retentionDays = prof.storage?.retentionDays || 14;
   const rangeName = prof.range === 'today'
     ? '今日'
     : prof.range === 'yesterday'
       ? '昨日'
-      : prof.range === '14d'
-        ? '近 14 天'
-        : prof.range === '7d'
-          ? '近 7 天'
-          : '近 24 小时';
+      : prof.range === '90d'
+        ? '近 90 天'
+        : prof.range === '30d'
+          ? '近 30 天'
+          : prof.range === '14d'
+            ? '近 14 天'
+            : prof.range === '7d'
+              ? '近 7 天'
+              : '近 24 小时';
   const circ = prof.circadian;
   const sleepStatus = circ?.sleepStatus;
   const hasCompletedSleep = sleepStatus === 'completed' || (!sleepStatus && (circ?.estSleepHours ?? 0) > 0);
   const sleepSpan = hasCompletedSleep ? formatCircadianSleepSpan(circ, prof.range) : '';
   const hasAvgSleep = (circ?.avgSleepHours ?? 0) > 0 && (circ?.sleepSampleNights ?? 0) > 0;
   let sleepSummary = '跨夜样本积累中';
+  const awayStatus = circ?.awayStatus;
   if (hasCompletedSleep && (circ?.estSleepHours ?? 0) > 0) {
     sleepSummary = `${Number(circ!.estSleepHours).toFixed(1)} 小时${sleepSpan ? `（${sleepSpan}）` : ''}${hasAvgSleep ? ` · 近 ${circ!.sleepSampleNights} 晚均值 ${Number(circ!.avgSleepHours).toFixed(1)}h` : ''}`;
+  } else if (sleepStatus === 'away_before_wake' || (sleepStatus === 'insufficient' && awayStatus === 'away' && Boolean(circ?.sleepTime))) {
+    sleepSummary = `出门前无用机记录${hasAvgSleep ? `（近 ${circ!.sleepSampleNights} 晚均值 ${Number(circ!.avgSleepHours).toFixed(1)}h）` : ''}`;
   } else if (sleepStatus === 'pending') {
     sleepSummary = `待今晨醒来后统计${hasAvgSleep ? `（近 ${circ!.sleepSampleNights} 晚均值 ${Number(circ!.avgSleepHours).toFixed(1)}h）` : ''}`;
   } else if (sleepStatus === 'not_applicable') {
@@ -209,7 +245,6 @@ export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditD
   const bedtimeText = circ?.sleepTime
     ? `${circ.bedtimeNextDay && !circ.sleepTime.startsWith('次日') ? '次日 ' : ''}${circ.sleepTime}`
     : '—';
-  const awayStatus = circ?.awayStatus;
   const awayHoursVal = circ?.awayHours ?? 0;
   let awaySummary = '暂无离家/回家记录';
   if (awayStatus === 'returned' && circ?.leaveHomeTime && circ?.returnHomeTime) {
@@ -217,8 +252,12 @@ export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditD
       ? `（近 ${circ.awaySampleDays} 天中位${awayHoursVal > 0 ? `，日均外出 ${Number(awayHoursVal).toFixed(1)}h` : ''}）`
       : (awayHoursVal > 0 ? `（外出约 ${Number(awayHoursVal).toFixed(1)}h）` : '');
     awaySummary = `离家 ${circ.leaveHomeTime} → 回家 ${circ.returnHomeTime}${sampleNote}`;
+  } else if (awayStatus === 'returned' && circ?.returnHomeTime) {
+    awaySummary = `今晨外出（出门前无流量）→ 回家 ${circ.returnHomeTime}`;
   } else if (awayStatus === 'away' && circ?.leaveHomeTime) {
     awaySummary = `离家 ${circ.leaveHomeTime} · 尚未回家${awayHoursVal > 0 ? `（已离家 ${Number(awayHoursVal).toFixed(1)}h）` : ''}`;
+  } else if (awayStatus === 'away') {
+    awaySummary = '已外出 · 今晨离线（出门前无流量）';
   } else if (awayStatus === 'at_home') {
     awaySummary = '全天在家';
   } else if (awayStatus === 'not_applicable') {
@@ -276,7 +315,7 @@ export function buildProfileMarkdownReport(prof: AuditDeviceProfile, ai?: AuditD
       lines.push('- **高频后台 / 夜间唤醒**：', ...fm.backgroundWakeups.slice(0, 5).map((w) => `  - **${w.appName || '后台服务'}** \`${w.target}\` — ${w.connCount} 次建连 · ${formatBytes(w.bytes)}${w.isNight ? ' [夜间]' : ''}`));
     }
     if (fm.firstSeenDirectIps?.length) {
-      lines.push(`- **近 ${retentionDays} 日首次现身异常直连 IP**：`, ...fm.firstSeenDirectIps.map((ip) => `  - \`${ip.target}\` [${ip.outbound}] — ${ip.connCount} 连 · ${formatBytes(ip.bytes)}${ip.riskScore > 0 ? ` · 风险 ${ip.riskScore}` : ''}`));
+      lines.push('- **近 14 日首次现身异常直连 IP**：', ...fm.firstSeenDirectIps.map((ip) => `  - \`${ip.target}\` [${ip.outbound}] — ${ip.connCount} 连 · ${formatBytes(ip.bytes)}${ip.riskScore > 0 ? ` · 风险 ${ip.riskScore}` : ''}`));
     }
   }
   if (prof.deepPersona) {

@@ -184,6 +184,8 @@ watchdog:                                      # (可选) 看门狗守护进程�
 #     - id: "p_member1"
 #       name: "成员 1"
 #       device_ips: ["192.168.1.20", "192.168.1.21"]
+#   history_max_mb: 0                           # (可选) 画像月度压缩归档磁盘配额上限 (MB, 1~64; 0=按宿主机剩余空间与内存自动分级)
+#   history_retention_days: 0                   # (可选) 画像历史最大保留天数 (14~365; 0=按宿主机空间自动: 紧缺14天/标准90天/充裕365天)
 #   whitelist:                                  # 信任放行域名后缀或 IP/CIDR 白名单 (singctl sb whitelist 自动维护)
 #     - "sync.example.com"
 #   throttles:                                  # 单目标上行限速防爆列表 (不断网封顶，由 WebUI 或 nftables 自动维护)

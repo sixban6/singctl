@@ -178,7 +178,7 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 	defer c.mu.Unlock()
 	now := c.currentTimeLocked()
 	rng = normalizeProfileRange(rng)
-	env := c.prepareProfileBuildEnvLocked(cfg, now)
+	env := c.prepareProfileBuildEnvForRangeLocked(cfg, now, rng)
 	if c.houseOverviewCache != nil {
 		if cached := c.houseOverviewCache[rng]; cached != nil {
 			return cached
@@ -211,6 +211,7 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 		simHours [24]int
 	}
 	pairs := make([]builtPair, 0, len(candIPs))
+	var extraAwayPresInputs []housePresenceDeviceInput
 	appAgg := make(map[string]*HouseAppDistribution)
 	unkAgg := make(map[string]*struct {
 		domain    string
@@ -228,6 +229,9 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 		}
 		totBytes := rep.UploadBytes + rep.DownloadBytes
 		if rep.TotalForegroundMinutes == 0 && totBytes == 0 && (rng == ProfileRangeYesterday || len(rep.LiveNow) == 0) && rep.TotalBackgroundMinutes == 0 {
+			if rng != ProfileRangeYesterday && rep.Circadian.AwayStatus == "away" {
+				extraAwayPresInputs = append(extraAwayPresInputs, housePresenceDeviceInput{rep: rep})
+			}
 			continue
 		}
 		ov.TotalForegroundMinutes += rep.TotalForegroundMinutes
@@ -395,6 +399,7 @@ func (c *Collector) BuildHouseProfileOverview(_ context.Context, cfg *config.Con
 			})
 		}
 	}
+	presInputs = append(presInputs, extraAwayPresInputs...)
 	ov.Presence = computeHousePresenceSummary(env, rng, presInputs)
 	ov.Persons = buildHousePersonProfiles(env, rng, personPairs, ov.Presence)
 

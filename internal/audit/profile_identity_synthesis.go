@@ -369,7 +369,11 @@ func mergeDailyRollupsForCluster(dayDevices map[string]*dailyDeviceRollup, cl *i
 }
 
 func (env *profileBuildEnv) lookupClusterHistDigest(cl *identityCluster) *deviceHistDigest {
-	if env == nil || env.hist == nil || env.histDigest == nil || cl == nil {
+	if env == nil || env.histDigest == nil || cl == nil {
+		return nil
+	}
+	baseHist := cmp.Or(env.histDigest.histPtr, env.hist)
+	if baseHist == nil {
 		return nil
 	}
 	var out deviceHistDigest
@@ -377,13 +381,13 @@ func (env *profileBuildEnv) lookupClusterHistDigest(cl *identityCluster) *device
 	var pastSum, wdMins, wdCnt, weMins, weCnt int
 	appMap := make(map[string]*histAppAgg, 12)
 	targetSet := make(map[string]struct{}, 16)
-	dayKeys := make([]string, 0, len(env.hist.Days))
-	for dStr := range env.hist.Days {
+	dayKeys := make([]string, 0, len(baseHist.Days))
+	for dStr := range baseHist.Days {
 		dayKeys = append(dayKeys, dStr)
 	}
 	slices.Sort(dayKeys)
 	for _, dStr := range dayKeys {
-		snap := env.hist.Days[dStr]
+		snap := baseHist.Days[dStr]
 		if snap == nil {
 			continue
 		}

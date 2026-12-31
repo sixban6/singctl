@@ -35,12 +35,16 @@ export const ProfileOverviewTab: React.FC<{
     ? '今日累计'
     : profile.range === 'yesterday'
       ? '昨日全天'
-      : profile.range === '14d'
-        ? '过去 14 天合计'
-        : profile.range === '7d'
-          ? '过去 7 天合计'
-          : '过去 24h 去重';
-  const baselineLabel = profile.storage?.retentionDays ? `较${profile.storage.retentionDays}日均` : '较历史日均';
+      : profile.range === '90d'
+        ? '过去 90 天合计'
+        : profile.range === '30d'
+          ? '过去 30 天合计'
+          : profile.range === '14d'
+            ? '过去 14 天合计'
+            : profile.range === '7d'
+              ? '过去 7 天合计'
+              : '过去 24h 去重';
+  const baselineLabel = '较14日均';
   const deltaStr = baselineDrift?.trend !== 'insufficient' && baselineDrift?.baselineAvgMinutes > 0
     ? `${baselineLabel} ${baselineDrift.deltaPct >= 0 ? '+' : ''}${baselineDrift.deltaPct.toFixed(0)}%`
     : '已自动剥离底座/心跳';
@@ -177,6 +181,16 @@ export const ProfileOverviewTab: React.FC<{
                           : '已离开局域网'}
                   </div>
                 </>
+              ) : awayStatus === 'away' ? (
+                <>
+                  <div className="font-semibold text-amber-300 mt-0.5">已外出</div>
+                  <div className="text-[10.5px] text-amber-200/85 truncate">今晨离线（出门前无流量）</div>
+                </>
+              ) : awayStatus === 'returned' ? (
+                <>
+                  <div className="font-semibold text-secondary mt-0.5">今晨外出</div>
+                  <div className="text-[10.5px] text-muted truncate">出门前无流量记录</div>
+                </>
               ) : awayStatus === 'at_home' ? (
                 <>
                   <div className="font-semibold text-emerald-300 mt-0.5">全天在家</div>
@@ -211,7 +225,7 @@ export const ProfileOverviewTab: React.FC<{
                 <>
                   <div className="font-semibold text-amber-300 mt-0.5">尚未回家</div>
                   <div className="text-[10.5px] text-amber-200/85 truncate">
-                    已离家 {awayHoursVal > 0 ? `${Number(awayHoursVal).toFixed(1)}h` : '—'}
+                    {awayHoursVal > 0 ? `已离家 ${Number(awayHoursVal).toFixed(1)}h` : '出门前无流量记录'}
                   </div>
                 </>
               ) : awayStatus === 'at_home' ? (
@@ -254,6 +268,16 @@ export const ProfileOverviewTab: React.FC<{
                       ? `均 ${Number(circadian!.avgSleepHours).toFixed(1)}h(${circadian!.sleepSampleNights}晚) · 零点后 ${postMidnightMins}m`
                       : `零点后 ${postMidnightMins}m`}
                   </div>
+                </>
+              ) : sleepStatus === 'away_before_wake' || (sleepStatus === 'insufficient' && awayStatus === 'away' && Boolean(circadian?.sleepTime)) ? (
+                <>
+                  <div className="font-semibold text-secondary text-[11.5px] mt-0.5">出门前无用机记录</div>
+                  {hasAvgSleep && (
+                    <div className="text-[10px] text-secondary truncate font-mono tnum">
+                      近 {circadian!.sleepSampleNights} 晚均值 {Number(circadian!.avgSleepHours).toFixed(1)}h
+                    </div>
+                  )}
+                  <div className="text-[10px] text-muted truncate font-mono tnum">零点后 {postMidnightMins}m</div>
                 </>
               ) : sleepStatus === 'pending' ? (
                 <>

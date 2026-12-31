@@ -121,6 +121,10 @@ const (
 	DefaultProfilePolicyThreshold = 90
 	MinProfilePolicyThreshold     = 85
 	MaxProfilePolicyThreshold     = 98
+	MinAuditHistoryMaxMB          = 1
+	MaxAuditHistoryMaxMB          = 64
+	MinAuditHistoryRetentionDays  = 14
+	MaxAuditHistoryRetentionDays  = 365
 )
 
 type AuditProfileMergeConfig struct {
@@ -161,13 +165,28 @@ type AuditPersonGroup struct {
 }
 
 type AuditConfig struct {
-	Whitelist     []string                `yaml:"whitelist,omitempty" json:"whitelist,omitempty"`
-	PCDNBlock     *bool                   `yaml:"pcdn_block,omitempty" json:"pcdn_block,omitempty"`
-	DirectDevices []string                `yaml:"direct_devices,omitempty" json:"direct_devices,omitempty"`
-	Throttles     []AuditThrottleRule     `yaml:"throttles,omitempty" json:"throttles,omitempty"`
-	ProfileMerge  AuditProfileMergeConfig `yaml:"profile_merge,omitempty" json:"profileMerge,omitzero"`
-	Persons       []AuditPersonGroup      `yaml:"persons,omitempty" json:"persons,omitempty"`
-	AI            AuditAIConfig           `yaml:"ai,omitempty" json:"ai,omitempty"`
+	Whitelist            []string                `yaml:"whitelist,omitempty" json:"whitelist,omitempty"`
+	PCDNBlock            *bool                   `yaml:"pcdn_block,omitempty" json:"pcdn_block,omitempty"`
+	DirectDevices        []string                `yaml:"direct_devices,omitempty" json:"direct_devices,omitempty"`
+	Throttles            []AuditThrottleRule     `yaml:"throttles,omitempty" json:"throttles,omitempty"`
+	ProfileMerge         AuditProfileMergeConfig `yaml:"profile_merge,omitempty" json:"profileMerge,omitzero"`
+	Persons              []AuditPersonGroup      `yaml:"persons,omitempty" json:"persons,omitempty"`
+	HistoryMaxMB         int                     `yaml:"history_max_mb,omitempty" json:"historyMaxMb,omitempty"`
+	HistoryRetentionDays int                     `yaml:"history_retention_days,omitempty" json:"historyRetentionDays,omitempty"`
+	AI                   AuditAIConfig           `yaml:"ai,omitempty" json:"ai,omitempty"`
+}
+
+func (a AuditConfig) EffectiveHistoryMaxMB() int {
+	if a.HistoryMaxMB <= 0 {
+		return 0
+	}
+	return min(MaxAuditHistoryMaxMB, max(MinAuditHistoryMaxMB, a.HistoryMaxMB))
+}
+func (a AuditConfig) EffectiveHistoryRetentionDays() int {
+	if a.HistoryRetentionDays <= 0 {
+		return 0
+	}
+	return min(MaxAuditHistoryRetentionDays, max(MinAuditHistoryRetentionDays, a.HistoryRetentionDays))
 }
 
 func normalizeAuditDirectDeviceIP(raw string) string {
@@ -218,7 +237,8 @@ func (a AuditConfig) IsPCDNBlockEnabled() bool   { return boolPtrOrTrue(a.PCDNBl
 func (a *AuditConfig) SetPCDNBlock(enabled bool) { setDefaultTrueBoolPtr(&a.PCDNBlock, enabled) }
 func (a AuditConfig) IsEmpty() bool {
 	return len(a.Whitelist) == 0 && a.PCDNBlock == nil && len(a.DirectDevices) == 0 && len(a.Throttles) == 0 &&
-		a.ProfileMerge.IsEmpty() && len(a.Persons) == 0 && !a.AI.Enabled && allBlankStrings(a.AI.Endpoint, a.AI.APIKey, a.AI.Model)
+		a.ProfileMerge.IsEmpty() && len(a.Persons) == 0 && a.HistoryMaxMB == 0 && a.HistoryRetentionDays == 0 &&
+		!a.AI.Enabled && allBlankStrings(a.AI.Endpoint, a.AI.APIKey, a.AI.Model)
 }
 
 type AuditAIConfig struct {

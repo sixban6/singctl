@@ -37,10 +37,11 @@ func (c *Collector) SetProfileHistoryPathForTest(path string, maxBytes int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.profileHistoryPath = path
+	c.profileHistoryMaxBytesOverride = max(0, maxBytes)
 	if maxBytes > 0 {
 		c.profileHistoryMaxBytes = maxBytes
 	}
-	c.cachedHistory, c.cachedHistoryFp, c.cachedHistoryBytes, c.historyDirty = nil, "", 0, false
+	c.cachedHistory, c.cachedHistoryFp, c.cachedHistoryBytes, c.historyDirty, c.archiveStore = nil, "", 0, false, nil
 	c.historyDirtyNewMins, c.lastHistorySavedUnix, c.lastHistoryDate = 0, 0, ""
 	c.lastProfileEnvStatMono, c.cachedHistDigest = time.Time{}, nil
 	c.profileSeq++
@@ -167,7 +168,7 @@ func (c *Collector) loadProfileHistoryLocked(now time.Time) *persistedProfileHis
 		fp, sz = auditFileFingerprintWithSize(path)
 		if c.cachedHistory != nil && c.cachedHistoryFp == fp {
 			c.cachedHistoryBytes = sz
-			if pruneExpiredProfileDays(c.cachedHistory, now) {
+			if c.pruneAndArchiveProfileDaysLocked(c.cachedHistory, now) {
 				c.historyDirty = true
 				c.profileSeq++
 			}
@@ -193,24 +194,13 @@ func (c *Collector) loadProfileHistoryLocked(now time.Time) *persistedProfileHis
 			snap.Devices = make(map[string]*dailyDeviceRollup)
 		}
 	}
-	pruneExpiredProfileDays(hist, now)
+	c.pruneAndArchiveProfileDaysLocked(hist, now)
 	if path != "" {
 		fp, sz = auditFileFingerprintWithSize(path)
 	}
 	c.cachedHistory, c.cachedHistoryFp, c.cachedHistoryBytes = hist, fp, sz
 	c.profileSeq++
 	return hist
-}
-
-func pruneExpiredProfileDays(hist *persistedProfileHistory, now time.Time) bool {
-	if hist == nil || len(hist.Days) == 0 {
-		return false
-	}
-	cutoff, before := now.AddDate(0, 0, -(profileRetentionDays-1)).Format("2006-01-02"), len(hist.Days)
-	maps.DeleteFunc(hist.Days, func(dateKey string, snap *dailyProfileSnapshot) bool {
-		return snap == nil || dateKey == "" || dateKey < cutoff
-	})
-	return len(hist.Days) != before
 }
 
 func profileDeviceKey(ip, mac string) string {
@@ -466,11 +456,13 @@ func (c *Collector) recordProfileSamplesLocked(state *persistedAuditState, sampl
 
 		totalDelta := s.DeltaUp + s.DeltaDown
 		directOB := isDirectOutbound(s.Outbound)
-		if totalDelta > 0 || s.IsNewConn {
+		if s.DeltaUp > 0 || s.IsNewConn {
 			if recordOnlineQtrOnRollup(histDev, int(minOfDay), histDev.UploadBytes+histDev.DownloadBytes, histDev.FgMins) {
 				c.historyDirty = true
 			}
 			recordDeviceOnlineBit(devProf, curMin)
+		} else if totalDelta > 0 && len(histDev.OnlineQtrMask) == 0 && histDev.UploadBytes+histDev.DownloadBytes == 0 && histDev.FgMins == 0 {
+			histDev.OnlineQtrMask = emptyOnlineQtrMask
 		}
 		if totalDelta > 0 {
 			mutated = true
@@ -700,12 +692,14 @@ func (c *Collector) flushProfileHistoryLocked(now time.Time) {
 	}
 	hist := c.loadProfileHistoryLocked(now)
 	hist.SchemaVersion, hist.UpdatedUnix = profileHistorySchemaVersion, now.Unix()
-	pruneExpiredProfileDays(hist, now)
+	c.pruneAndArchiveProfileDaysLocked(hist, now)
+	c.enforceArchiveLimitsLocked(now, false)
 	maxDevs, maxApps := cmp.Or(c.maxProfileDevices, 64), cmp.Or(c.maxAppsPerDevice, 24)
 	for _, snap := range hist.Days {
 		trimDailySnapshot(snap, maxDevs, maxApps)
 	}
-	payload := marshalCappedProfileHistory(hist, now.Format("2006-01-02"), cmp.Or(c.profileHistoryMaxBytes, DefaultProfileHistoryMaxBytes))
+	hotMaxBytes := c.resolveStorageBudgetLocked(c.cfg, false).HotMaxBytes
+	payload := marshalCappedProfileHistory(hist, now.Format("2006-01-02"), cmp.Or(hotMaxBytes, DefaultProfileHistoryMaxBytes))
 	if len(payload) == 0 {
 		return
 	}
@@ -987,6 +981,11 @@ func (c *Collector) ClearDeviceProfile(deviceIP string) bool {
 			c.profileSeq++
 			c.flushProfileHistoryLocked(now)
 		}
+	}
+	if c.clearDeviceFromArchivesLocked(normIP, mac) {
+		removed = true
+		c.lastProfileEnvStatMono = time.Time{}
+		c.profileSeq++
 	}
 	return removed
 }

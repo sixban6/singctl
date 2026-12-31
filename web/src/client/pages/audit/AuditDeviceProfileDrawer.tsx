@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import {
   Badge, Button, CardSkeleton, ConfirmDialog, ErrorRetryBanner, InfoBanner,
-  SegmentedTabs, SlideDrawer, formatBytes as fmtBytes, useToast,
+  SegmentedTabs, SlideDrawer, useToast,
 } from '../../../ui';
 import { auditApi } from '../../api';
 import {
@@ -23,7 +23,7 @@ import { ProfilePsycheTab } from './profile/ProfilePsycheTab';
 import { ProfileShadowTab } from './profile/ProfileShadowTab';
 import { ProfileTimelineCharts } from './profile/ProfileTimelineCharts';
 import {
-  buildProfileMarkdownReport, getCachedDeviceProfile, invalidateDeviceProfileCache, localDateKey, setCachedDeviceProfile,
+  buildProfileMarkdownReport, formatProfileStorageSummary, getCachedDeviceProfile, invalidateDeviceProfileCache, localDateKey, setCachedDeviceProfile,
 } from './profile/profileUtils';
 
 type ProfileTabKey = 'overview' | 'psyche' | 'timeline' | 'apps' | 'shadow';
@@ -275,6 +275,8 @@ export const AuditDeviceProfileDrawer: React.FC<{
     finally { setClearing(false); }
   };
 
+  const storageSummary = useMemo(() => formatProfileStorageSummary(profile?.storage), [profile?.storage]);
+
   return (
     <>
       <SlideDrawer open={Boolean(device)} onClose={onClose} size="lg"
@@ -322,6 +324,8 @@ export const AuditDeviceProfileDrawer: React.FC<{
                 { key: 'yesterday', label: '昨日' },
                 { key: '24h', label: '24h' },
                 { key: '14d', label: '14天' },
+                { key: '30d', label: '30天' },
+                { key: '90d', label: '90天' },
               ]} />
             <Button size="xs" variant="secondary" loading={loading} icon={<RefreshCw className="w-3 h-3" />} onClick={() => void loadProfile(device.deviceIp, effectiveRange, undefined, true)} title="刷新设备画像" className="shrink-0">
               <span className="hidden sm:inline">刷新</span>
@@ -330,10 +334,10 @@ export const AuditDeviceProfileDrawer: React.FC<{
         ) : undefined}
         footer={device && selectedPayload ? (
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 w-full">
-            <span className="hidden sm:flex text-[11px] text-muted items-center gap-1.5"
-              title={profile?.storage ? `已使用 ${Math.min(100, Math.round((profile.storage.historyBytes / Math.max(1, profile.storage.maxHistoryBytes)) * 100))}% 历史配额，超限时按天自动淘汰` : undefined}>
+            <span className="hidden sm:flex text-[11px] text-muted items-center gap-1.5 min-w-0 truncate whitespace-nowrap"
+              title={storageSummary.title}>
               <HardDrive className="w-3.5 h-3.5 shrink-0" />
-              {profile?.storage ? `${profile.storage.retentionDays}天历史：${profile.storage.historyDays}/${profile.storage.retentionDays}天 · ${fmtBytes(profile.storage.historyBytes)} / ${fmtBytes(profile.storage.maxHistoryBytes)} (${Math.min(100, Math.round((profile.storage.historyBytes / Math.max(1, profile.storage.maxHistoryBytes)) * 100))}%)` : '基于 1 分钟前景位图聚合'}
+              <span className="truncate">{storageSummary.text}</span>
             </span>
             <div className="grid grid-cols-4 sm:flex sm:items-center gap-1.5 sm:gap-2 w-full sm:w-auto">
               {profile && (
@@ -447,16 +451,17 @@ export const AuditDeviceProfileDrawer: React.FC<{
               />
             )}
 
-            <div className="sm:hidden text-[11px] text-muted flex items-center gap-1.5 pt-1 border-t border-subtle/40">
+            <div className="sm:hidden text-[11px] text-muted flex items-center gap-1.5 pt-1 border-t border-subtle/40 min-w-0"
+              title={storageSummary.title}>
               <HardDrive className="w-3.5 h-3.5 shrink-0" />
-              <span>{profile?.storage ? `${profile.storage.retentionDays}天历史：${profile.storage.historyDays}/${profile.storage.retentionDays}天 · ${fmtBytes(profile.storage.historyBytes)} / ${fmtBytes(profile.storage.maxHistoryBytes)} (${Math.min(100, Math.round((profile.storage.historyBytes / Math.max(1, profile.storage.maxHistoryBytes)) * 100))}%)` : '基于 1 分钟前景位图聚合'}</span>
+              <span className="truncate">{storageSummary.text}</span>
             </div>
           </div>
         )}
       </SlideDrawer>
 
       <ConfirmDialog open={clearConfirmOpen} title={`清除 ${profile?.deviceName || device?.deviceIp || ''} 的行为画像`}
-        description={`将清空该设备在内存中的 24h 活跃位图及过去 ${profile?.storage?.retentionDays || 14} 天的画像历史汇总（不影响现有分流、黑名单规则或实时连接审计）。`}
+        description={`将清空该设备在内存中的 24h 活跃位图及全部已保留历史归档（热存 + 月度压缩归档，上限 ${profile?.storage?.retentionDays || 14} 天；不影响现有分流、黑名单规则或实时连接审计）。`}
         confirmText="确认清除" loading={clearing}
         onConfirm={() => void handleClearHistory()} onCancel={() => setClearConfirmOpen(false)} />
     </>

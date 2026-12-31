@@ -38,15 +38,16 @@ func formatClockHMSFast(unixSec int64, tzOffMin int, useFastTZ bool, loc *time.L
 }
 
 type profileCacheStamp struct {
-	stateSeq     uint64
-	catalogVer   uint64
-	engineFp     string
-	cfgProfileFp string
-	leaseFp      string
-	arpFp        string
-	curMin       int64
-	liveWindow   bool
-	lastPollNano int64
+	stateSeq       uint64
+	catalogVer     uint64
+	engineFp       string
+	cfgProfileFp   string
+	leaseFp        string
+	arpFp          string
+	curMin         int64
+	liveWindow     bool
+	lastPollNano   int64
+	storageSummary DeviceProfileStorage
 }
 
 type profileCacheKey struct {
@@ -86,6 +87,7 @@ type profileBuildEnv struct {
 	devDir              map[string]lanDeviceInfo
 	hist                *persistedProfileHistory
 	histBytes           int
+	storage             DeviceProfileStorage
 	histDigest          *profileHistDigest
 	identityPlan        *identityResolutionPlan
 	engine              *NonlinearEngine
@@ -631,7 +633,7 @@ func (c *Collector) prepareProfileBuildEnvLocked(cfg *config.Config, now time.Ti
 		}
 		devDir = c.cachedMergedLANDevs
 		hist = c.cachedHistory
-		if hist != nil && pruneExpiredProfileDays(hist, now) {
+		if hist != nil && c.pruneAndArchiveProfileDaysLocked(hist, now) {
 			c.historyDirty = true
 			c.profileSeq++
 		}
@@ -673,17 +675,19 @@ func (c *Collector) prepareProfileBuildEnvLocked(cfg *config.Config, now time.Ti
 	todayStr := now.Format("2006-01-02")
 	yesterdayStr := yesterdayStart.Format("2006-01-02")
 	histDigest := c.ensureHistDigestLocked(hist, todayStr, loc)
+	storageSummary := c.buildProfileStorageLocked(cfg, hist, c.cachedHistoryBytes)
 
 	stamp := profileCacheStamp{
-		stateSeq:     c.profileSeq,
-		catalogVer:   catalogVer,
-		engineFp:     engineFp,
-		cfgProfileFp: cfgProfileFp,
-		leaseFp:      c.cachedLeaseFp,
-		arpFp:        c.cachedArpFp,
-		curMin:       curMin,
-		liveWindow:   isLiveWindow,
-		lastPollNano: c.lastPollAt.UnixNano(),
+		stateSeq:       c.profileSeq,
+		catalogVer:     catalogVer,
+		engineFp:       engineFp,
+		cfgProfileFp:   cfgProfileFp,
+		leaseFp:        c.cachedLeaseFp,
+		arpFp:          c.cachedArpFp,
+		curMin:         curMin,
+		liveWindow:     isLiveWindow,
+		lastPollNano:   c.lastPollAt.UnixNano(),
+		storageSummary: storageSummary,
 	}
 	if c.profileCacheStamp != stamp {
 		c.profileCacheStamp = stamp
@@ -702,6 +706,7 @@ func (c *Collector) prepareProfileBuildEnvLocked(cfg *config.Config, now time.Ti
 		devDir:              devDir,
 		hist:                hist,
 		histBytes:           c.cachedHistoryBytes,
+		storage:             storageSummary,
 		histDigest:          histDigest,
 		engine:              engine,
 		store:               store,
@@ -725,6 +730,18 @@ func (c *Collector) prepareProfileBuildEnvLocked(cfg *config.Config, now time.Ti
 		stamp:               stamp,
 	}
 	env.identityPlan = c.resolveIdentityClustersLocked(env)
+	return env
+}
+
+func (c *Collector) prepareProfileBuildEnvForRangeLocked(cfg *config.Config, now time.Time, rng DeviceProfileRange) *profileBuildEnv {
+	env := c.prepareProfileBuildEnvLocked(cfg, now)
+	if span := rng.multiDaySpan(); span > profileHotRetentionDays {
+		if merged := c.buildMergedHistoryForRangeLocked(env.hist, now, span); merged != env.hist {
+			cp := *env
+			cp.hist = merged
+			return &cp
+		}
+	}
 	return env
 }
 

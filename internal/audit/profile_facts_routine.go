@@ -144,10 +144,11 @@ func computePostMidnightAndStreak(
 	ip, mac string,
 ) (postMin int, streak int) {
 	todayLive := livePostMidnightMinsRange(devProf, env.todayStartMin+30, min(env.curMin, env.todayStartMin+299), env)
-	var dayMins [profileRetentionDays]int
-	var dayActive [profileRetentionDays]bool
+	winDays := max(profileRetentionDays, rep.Range.multiDaySpan())
+	dayMins := make([]int, winDays)
+	dayActive := make([]bool, winDays)
 
-	for offset := 0; offset < profileRetentionDays; offset++ {
+	for offset := 0; offset < winDays; offset++ {
 		dStr := env.now.AddDate(0, 0, -offset).Format("2006-01-02")
 		dr := resolveRollupForDate(env, cl, dStr, ip, mac)
 		mins := rollupPostMidnightMins(dr)
@@ -174,7 +175,7 @@ func computePostMidnightAndStreak(
 	}
 
 	switch rep.Range {
-	case ProfileRange7d, ProfileRange14d:
+	case ProfileRange7d, ProfileRange14d, ProfileRange30d, ProfileRange90d:
 		sum, cnt := 0, 0
 		span := rep.Range.multiDaySpan()
 		for i := range span {
@@ -208,7 +209,7 @@ func computePostMidnightAndStreak(
 			startOff = 1
 		}
 	}
-	for off := startOff; off < profileRetentionDays; off++ {
+	for off := startOff; off < len(dayMins); off++ {
 		if dayMins[off] >= 10 {
 			streak++
 		} else {
@@ -670,18 +671,22 @@ func computeHousePresenceSummary(env *profileBuildEnv, rng DeviceProfileRange, i
 					todayWakeSlot = wm / 15
 				}
 			}
-			todayAway := evaluateAwayDay(drTarget, true, env.now, todayWakeSlot, &lp, len(rep.LiveNow) > 0)
+			todayAway := evaluateAwayDay(drTarget, true, env.now, todayWakeSlot, &lp, hasActiveLiveTraffic(rep.LiveNow), overnightHintFromRollup(resolveRollupForDate(env, cl, env.yesterdayStr, rep.DeviceIP, rep.DeviceMAC)))
 			as = todayAway.status
 			leaveTime, returnTime, awayHours = "", "", 0
 			switch todayAway.status {
 			case "returned":
-				leaveTime = clockHHMM[min(profileDayMinutes-1, max(0, todayAway.leaveMin))]
-				returnTime = clockHHMM[min(profileDayMinutes-1, max(0, todayAway.returnMin))]
+				leaveTime = formatAwayClock(todayAway.leaveMin)
+				returnTime = formatAwayClock(todayAway.returnMin)
 				awayHours = todayAway.awayHours
 			case "away":
-				leaveTime = clockHHMM[min(profileDayMinutes-1, max(0, todayAway.leaveMin))]
+				leaveTime = formatAwayClock(todayAway.leaveMin)
 				awayHours = todayAway.awayHours
 			}
+		}
+
+		if !isYesterday && as == "insufficient" && rep.Circadian.SleepStatus != "pending" && !lp.hasAny && !hasActiveLiveTraffic(rep.LiveNow) && drTarget == nil {
+			continue
 		}
 
 		status := "at_home"
@@ -689,12 +694,12 @@ func computeHousePresenceSummary(env *profileBuildEnv, rng DeviceProfileRange, i
 		case !isYesterday && as == "away":
 			status = "away"
 			away++
-		case !isYesterday && rep.Circadian.SleepStatus == "pending":
-			status = "sleeping"
-			sleeping++
 		case as == "returned":
 			status = "returned"
 			atHome++
+		case !isYesterday && rep.Circadian.SleepStatus == "pending":
+			status = "sleeping"
+			sleeping++
 		default:
 			status = "at_home"
 			atHome++

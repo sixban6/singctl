@@ -45,6 +45,8 @@ func TestProfileRanges_AllRangesAndYesterdayAnd14dSemantics(t *testing.T) {
 		audit.ProfileRange24h,
 		audit.ProfileRange7d,
 		audit.ProfileRange14d,
+		audit.ProfileRange30d,
+		audit.ProfileRange90d,
 	}
 	chk(t, slices.Equal(all, wantAll), "AllProfileRanges mismatch", all)
 
@@ -153,7 +155,7 @@ func TestProfileRanges_AllRangesAndYesterdayAnd14dSemantics(t *testing.T) {
 		// 1. 昨日单设备画像：严格只包含昨日数据，不含今日 GitHub，睡眠/离家/连屏/熬夜均对应昨日
 		pYest := c.BuildDeviceProfile(t.Context(), &config.Config{}, "192.168.1.201", audit.ProfileRangeYesterday)
 		chk(t, pYest.Range == audit.ProfileRangeYesterday, "range must be yesterday", pYest.Range)
-		chk(t, pYest.Storage.RetentionDays == 14, "retentionDays must be 14", pYest.Storage)
+		chk(t, pYest.Storage.RetentionDays >= 14 && pYest.Storage.HotDays <= 14, "retentionDays must be >= 14", pYest.Storage)
 		chk(t, pYest.TotalForegroundMinutes == 140, "yesterday fg must be 140 (no today leak)", pYest.TotalForegroundMinutes)
 		chk(t, pYest.UploadBytes == 80000 && pYest.DownloadBytes == 4000000, "yesterday bytes", pYest.UploadBytes, pYest.DownloadBytes)
 		chk(t, pYest.Shadow.OffScreenUploadBytes == 4096 && pYest.Shadow.OffScreenDownloadBytes == 8192, "yesterday shadow", pYest.Shadow)
@@ -269,8 +271,8 @@ func TestProfileRanges_AllRangesAndYesterdayAnd14dSemantics(t *testing.T) {
 		p7d := c.BuildDeviceProfile(t.Context(), cfg, "192.168.1.221", audit.ProfileRange7d)
 		p14d := c.BuildDeviceProfile(t.Context(), cfg, "192.168.1.221", audit.ProfileRange14d)
 
-		// 淘汰门禁：17 天被裁剪为 14 天（包含今天共 14 天）
-		chk(t, p14d.Storage.RetentionDays == 14 && p14d.Storage.HistoryDays == 14, "14d retention & pruned historyDays", p14d.Storage)
+		// 淘汰门禁：热文件裁剪为 14 天（包含今天共 14 天），超龄 4 天在充裕磁盘上自动归档至月度压缩库
+		chk(t, p14d.Storage.RetentionDays >= 14 && p14d.Storage.HotDays == 14 && p14d.Storage.HistoryDays >= 14, "14d hot window & adaptive retention", p14d.Storage)
 		// 7d 向后兼容：仅汇总最近 7 天 (6*40 + 5 = 245m), DailyTrend == 7
 		chk(t, len(p7d.DailyTrend) == 7 && p7d.TotalForegroundMinutes == 245, "7d backward compat (6*40+5=245)", len(p7d.DailyTrend), p7d.TotalForegroundMinutes)
 		// 14d：汇总全部 14 天 (13*40 + 5 = 525m), DailyTrend == 14
@@ -345,7 +347,7 @@ func TestProfileRanges_AllRangesAndYesterdayAnd14dSemantics(t *testing.T) {
 		for _, rng := range []audit.DeviceProfileRange{audit.ProfileRangeYesterday, audit.ProfileRange14d} {
 			prof, err := cli.BuildDeviceProfile(t.Context(), "192.168.1.50", rng)
 			testkit.AssertNoErr(t, err)
-			chk(t, prof != nil && prof.Range == rng && prof.Storage.RetentionDays == 14, "IPC BuildDeviceProfile range", rng, prof)
+			chk(t, prof != nil && prof.Range == rng && prof.Storage.RetentionDays >= 14, "IPC BuildDeviceProfile range", rng, prof)
 
 			ov, err := cli.BuildHouseProfileOverview(t.Context(), rng)
 			testkit.AssertNoErr(t, err)

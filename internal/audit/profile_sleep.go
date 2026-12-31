@@ -290,17 +290,19 @@ func findLiveAppInPosRange(devProf *persistedDeviceProfile, ov *liveOvernightOve
 }
 
 type sleepNightResult struct {
-	status         string // completed | pending | insufficient
-	wakeDate       string
-	bedOff         int // signed minutes relative to T+1 00:00
-	wakeOff        int // minutes on T+1
-	sleepMins      int
-	estHours       float64
-	bedtimeNextDay bool
-	sleepTime      string
-	wakeTime       string
-	bedtimeApp     string
-	wakeApp        string
+	status              string // completed | pending | insufficient
+	wakeDate            string
+	bedOff              int // signed minutes relative to T+1 00:00
+	wakeOff             int // minutes on T+1
+	sleepMins           int
+	estHours            float64
+	bedtimeNextDay      bool
+	sleepTime           string
+	wakeTime            string
+	bedtimeApp          string
+	wakeApp             string
+	hasOvernightBedtime bool
+	overnightBedOff     int
 }
 
 func evaluateOvernightPair(
@@ -464,6 +466,9 @@ func evaluateOvernightPair(
 	hasPending := false
 	pendingBedOff := 0
 	pendingBedSlot := -1
+	hasUnclosedBed := false
+	unclosedBedOff := 0
+	unclosedBedSlot := -1
 
 	hasEveningActBefore := func(s int) bool {
 		for q := sleepBedMinSlot; q < s && q <= maxSlot; q++ {
@@ -492,10 +497,16 @@ func evaluateOvernightPair(
 
 		// 若仍处于静默中（未右闭）
 		if e > maxSlot {
-			if isToday && now.Hour() < 14 {
-				hasPending = true
-				pendingBedOff = refineBed(s)
-				pendingBedSlot = s
+			if isToday {
+				bedOff := refineBed(s)
+				hasUnclosedBed = true
+				unclosedBedOff = bedOff
+				unclosedBedSlot = s
+				if now.Hour() < 14 {
+					hasPending = true
+					pendingBedOff = bedOff
+					pendingBedSlot = s
+				}
 			}
 			continue
 		}
@@ -543,15 +554,17 @@ func evaluateOvernightPair(
 			bestOverlap = overlap
 			bedClock := ((bedOff % profileDayMinutes) + profileDayMinutes) % profileDayMinutes
 			res := sleepNightResult{
-				status:         "completed",
-				wakeDate:       dateT1,
-				bedOff:         bedOff,
-				wakeOff:        wakeOff,
-				sleepMins:      sleepMins,
-				estHours:       math.Round((float64(sleepMins)/60.0)*10) / 10,
-				bedtimeNextDay: bedOff >= 0,
-				sleepTime:      clockHHMM[bedClock],
-				wakeTime:       clockHHMM[wakeOff],
+				status:              "completed",
+				wakeDate:            dateT1,
+				bedOff:              bedOff,
+				wakeOff:             wakeOff,
+				sleepMins:           sleepMins,
+				estHours:            math.Round((float64(sleepMins)/60.0)*10) / 10,
+				bedtimeNextDay:      bedOff >= 0,
+				sleepTime:           clockHHMM[bedClock],
+				wakeTime:            clockHHMM[wakeOff],
+				hasOvernightBedtime: true,
+				overnightBedOff:     bedOff,
 			}
 			if needApps {
 				bedPos := profileDayMinutes + bedOff - 1
@@ -574,18 +587,24 @@ func evaluateOvernightPair(
 	if best.status == "completed" {
 		return best
 	}
-	if hasPending {
-		bedClock := ((pendingBedOff % profileDayMinutes) + profileDayMinutes) % profileDayMinutes
-		res := sleepNightResult{
-			status:         "pending",
-			wakeDate:       dateT1,
-			bedOff:         pendingBedOff,
-			bedtimeNextDay: pendingBedOff >= 0,
-			sleepTime:      clockHHMM[bedClock],
+	if hasPending || hasUnclosedBed {
+		bedOff, bedSlot, status := unclosedBedOff, unclosedBedSlot, "insufficient"
+		if hasPending {
+			bedOff, bedSlot, status = pendingBedOff, pendingBedSlot, "pending"
 		}
-		if needApps && pendingBedSlot > 0 {
+		bedClock := ((bedOff % profileDayMinutes) + profileDayMinutes) % profileDayMinutes
+		res := sleepNightResult{
+			status:              status,
+			wakeDate:            dateT1,
+			bedOff:              bedOff,
+			bedtimeNextDay:      bedOff >= 0,
+			sleepTime:           clockHHMM[bedClock],
+			hasOvernightBedtime: true,
+			overnightBedOff:     bedOff,
+		}
+		if needApps && bedSlot > 0 {
 			if live != nil && live.hasAny {
-				bedPos := profileDayMinutes + pendingBedOff - 1
+				bedPos := profileDayMinutes + bedOff - 1
 				res.bedtimeApp = findLiveAppInPosRange(devProf, live, bedPos-15, bedPos, true)
 			}
 			if res.bedtimeApp == "" && !res.bedtimeNextDay && drT != nil {
@@ -612,6 +631,8 @@ type deviceSleepSummary struct {
 	personaCompletedNights int
 	personaMedWakeMin      int
 	personaMedBedOff       int
+	hasOvernightBedtime    bool
+	overnightBedOff        int
 }
 
 func isSleepNotApplicable(rep *DeviceProfileReport, digest *deviceHistDigest) bool {
@@ -758,30 +779,43 @@ func computeDeviceSleepProfile(
 			medBedClock := ((medBed % profileDayMinutes) + profileDayMinutes) % profileDayMinutes
 			lastNight := completedInWindow[len(completedInWindow)-1]
 			return withPersona(deviceSleepSummary{
-				status:         "completed",
-				sleepDate:      lastNight.wakeDate,
-				sleepTime:      clockHHMM[medBedClock],
-				wakeTime:       clockHHMM[min(profileDayMinutes-1, max(0, medWake))],
-				estSleepHours:  avgWin,
-				bedtimeNextDay: medBed >= 0,
-				avgSleepHours:  avgWin,
-				sampleNights:   len(completedInWindow),
-				wakeApp:        lastNight.wakeApp,
-				bedtimeApp:     lastNight.bedtimeApp,
-				wakeSlots:      wakeSlots,
+				status:              "completed",
+				sleepDate:           lastNight.wakeDate,
+				sleepTime:           clockHHMM[medBedClock],
+				wakeTime:            clockHHMM[min(profileDayMinutes-1, max(0, medWake))],
+				estSleepHours:       avgWin,
+				bedtimeNextDay:      medBed >= 0,
+				avgSleepHours:       avgWin,
+				sampleNights:        len(completedInWindow),
+				wakeApp:             lastNight.wakeApp,
+				bedtimeApp:          lastNight.bedtimeApp,
+				wakeSlots:           wakeSlots,
+				hasOvernightBedtime: latestPair.hasOvernightBedtime,
+				overnightBedOff:     latestPair.overnightBedOff,
 			})
 		}
 		if latestPair.status == "pending" {
 			return withPersona(deviceSleepSummary{
-				status:         "pending",
-				sleepDate:      latestPair.wakeDate,
-				sleepTime:      latestPair.sleepTime,
-				bedtimeNextDay: latestPair.bedtimeNextDay,
-				bedtimeApp:     latestPair.bedtimeApp,
-				wakeSlots:      wakeSlots,
+				status:              "pending",
+				sleepDate:           latestPair.wakeDate,
+				sleepTime:           latestPair.sleepTime,
+				bedtimeNextDay:      latestPair.bedtimeNextDay,
+				bedtimeApp:          latestPair.bedtimeApp,
+				wakeSlots:           wakeSlots,
+				hasOvernightBedtime: latestPair.hasOvernightBedtime,
+				overnightBedOff:     latestPair.overnightBedOff,
 			})
 		}
-		return withPersona(deviceSleepSummary{status: "insufficient", wakeSlots: wakeSlots})
+		return withPersona(deviceSleepSummary{
+			status:              "insufficient",
+			sleepDate:           latestPair.wakeDate,
+			sleepTime:           latestPair.sleepTime,
+			bedtimeNextDay:      latestPair.bedtimeNextDay,
+			bedtimeApp:          latestPair.bedtimeApp,
+			wakeSlots:           wakeSlots,
+			hasOvernightBedtime: latestPair.hasOvernightBedtime,
+			overnightBedOff:     latestPair.overnightBedOff,
+		})
 	}
 
 	if rep.Range == ProfileRangeYesterday {
@@ -812,35 +846,45 @@ func computeDeviceSleepProfile(
 	switch latestPair.status {
 	case "completed":
 		return withPersona(deviceSleepSummary{
-			status:         "completed",
-			sleepDate:      latestPair.wakeDate,
-			sleepTime:      latestPair.sleepTime,
-			wakeTime:       latestPair.wakeTime,
-			estSleepHours:  latestPair.estHours,
-			bedtimeNextDay: latestPair.bedtimeNextDay,
-			avgSleepHours:  avgHours,
-			sampleNights:   len(completed),
-			wakeApp:        latestPair.wakeApp,
-			bedtimeApp:     latestPair.bedtimeApp,
-			wakeSlots:      wakeSlots,
+			status:              "completed",
+			sleepDate:           latestPair.wakeDate,
+			sleepTime:           latestPair.sleepTime,
+			wakeTime:            latestPair.wakeTime,
+			estSleepHours:       latestPair.estHours,
+			bedtimeNextDay:      latestPair.bedtimeNextDay,
+			avgSleepHours:       avgHours,
+			sampleNights:        len(completed),
+			wakeApp:             latestPair.wakeApp,
+			bedtimeApp:          latestPair.bedtimeApp,
+			wakeSlots:           wakeSlots,
+			hasOvernightBedtime: latestPair.hasOvernightBedtime,
+			overnightBedOff:     latestPair.overnightBedOff,
 		})
 	case "pending":
 		return withPersona(deviceSleepSummary{
-			status:         "pending",
-			sleepDate:      latestPair.wakeDate,
-			sleepTime:      latestPair.sleepTime,
-			bedtimeNextDay: latestPair.bedtimeNextDay,
-			avgSleepHours:  avgHours,
-			sampleNights:   len(completed),
-			bedtimeApp:     latestPair.bedtimeApp,
-			wakeSlots:      wakeSlots,
+			status:              "pending",
+			sleepDate:           latestPair.wakeDate,
+			sleepTime:           latestPair.sleepTime,
+			bedtimeNextDay:      latestPair.bedtimeNextDay,
+			avgSleepHours:       avgHours,
+			sampleNights:        len(completed),
+			bedtimeApp:          latestPair.bedtimeApp,
+			wakeSlots:           wakeSlots,
+			hasOvernightBedtime: latestPair.hasOvernightBedtime,
+			overnightBedOff:     latestPair.overnightBedOff,
 		})
 	default:
 		return withPersona(deviceSleepSummary{
-			status:        "insufficient",
-			avgSleepHours: avgHours,
-			sampleNights:  len(completed),
-			wakeSlots:     wakeSlots,
+			status:              "insufficient",
+			sleepDate:           latestPair.wakeDate,
+			sleepTime:           latestPair.sleepTime,
+			bedtimeNextDay:      latestPair.bedtimeNextDay,
+			avgSleepHours:       avgHours,
+			sampleNights:        len(completed),
+			bedtimeApp:          latestPair.bedtimeApp,
+			wakeSlots:           wakeSlots,
+			hasOvernightBedtime: latestPair.hasOvernightBedtime,
+			overnightBedOff:     latestPair.overnightBedOff,
 		})
 	}
 }

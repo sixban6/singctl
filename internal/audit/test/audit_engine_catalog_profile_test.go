@@ -314,7 +314,7 @@ func TestDeviceProfile_Denoising7dCapRaceAndAdvisor(t *testing.T) {
 	colCap.FlushProfileHistory()
 	testkit.AssertPerm0600(t, capPath)
 	fi, err := os.Stat(capPath)
-	chk(t, p7d.Storage.RetentionDays == 14 && p7d.Storage.HistoryDays <= 14 && p7d.TotalForegroundMinutes == 93 && p14d.TotalForegroundMinutes == 138 && err == nil && fi.Size() <= 2048, p7d, p14d, err)
+	chk(t, p7d.Storage.RetentionDays >= 14 && p7d.Storage.HotDays <= 14 && p7d.Storage.HistoryDays <= p7d.Storage.RetentionDays && p7d.TotalForegroundMinutes == 93 && p14d.TotalForegroundMinutes == 138 && err == nil && fi.Size() <= 2048, p7d, p14d, err)
 	setConns([]mockConn{sMC("c1", "192.168.1.88", "203.0.113.10", "www.youtube.com", 10000, 250000, time.Now())})
 	colRace, tmpR := newTestCollector(t, &config.Config{}, []string{srv.URL}, "")
 	colRace.SetProfileHistoryPathForTest(filepath.Join(tmpR, "race.json"), 64<<10)

@@ -54,7 +54,7 @@ export const HouseProfileView: React.FC<{
   const [clockInfo, setClockInfo] = useState(() => parseOverviewHour(overview?.generatedAt));
   const isMultiDay = isMultiDayProfileRange(range);
   const isYesterday = range === 'yesterday';
-  const multiDayLabel = range === '7d' ? '7 天' : '14 天';
+  const multiDayLabel = range === '7d' ? '7 天' : range === '30d' ? '30 天' : range === '90d' ? '90 天' : '14 天';
   const yestBadge = useMemo(() => yesterdayDateBadge(overview?.generatedAt), [overview?.generatedAt]);
 
   useEffect(() => {
@@ -120,8 +120,10 @@ export const HouseProfileView: React.FC<{
             items={[
               { key: 'today', label: '今日' },
               { key: 'yesterday', label: '昨日' },
-              { key: '24h', label: '近 24h' },
-              { key: '14d', label: '近 14 天' },
+              { key: '24h', label: '24h' },
+              { key: '14d', label: '14天' },
+              { key: '30d', label: '30天' },
+              { key: '90d', label: '90天' },
             ]} />
           <Button size="xs" variant="secondary" icon={<Tag className="w-3 h-3 text-accent" />} onClick={onOpenCatalog}>
             词典管理
@@ -186,10 +188,7 @@ export const HouseProfileView: React.FC<{
                     <button
                       key={dev.deviceIp}
                       type="button"
-                      onClick={() => {
-                        const card = findCardByIP(dev.deviceIp);
-                        if (card) onOpenDevice(card);
-                      }}
+                      onClick={() => openDeviceByIp(dev.deviceIp, dev.deviceName, 'mobile')}
                       title={`${dev.deviceName} (${dev.deviceIp}) · 点击查看设备画像`}
                       className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface1/80 hover:bg-surface2 border border-subtle/70 hover:border-accent/50 text-[11px] transition-colors cursor-pointer"
                     >

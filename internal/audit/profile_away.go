@@ -9,6 +9,7 @@ import (
 
 const (
 	onlineQtrMaskLen   = 24 // 24 hex chars * 4 bits = 96 quarter-hour slots (1 nibble per hour)
+	emptyOnlineQtrMask = "000000000000000000000000"
 	awayMinStartSlot   = 24 // 06:00
 	awayMaxLeaveSlot   = 84 // 21:00（21:00 后离线视为睡前熄屏，非离家）
 	awayMinGapMinutes  = 120
@@ -204,8 +205,8 @@ func buildLiveTodayPresence(devProf *persistedDeviceProfile, env *profileBuildEn
 		endMin := min(env.curMin, app.EpochMinute)
 		forEachActiveBitInRange(&app.Bits, env.todayStartMin, endMin, markMin)
 	}
-	// 兜底：若某小时有裸 IP / 代理直连字节但无 1 分钟位图，将该小时内已过刻钟槽标记为在线
-	if devProf.HourEpoch > 0 {
+	// 兜底：仅对升级前尚未写入 OnlineBits 的旧内存态回填小时级字节，避免离家后纯下行半开僵尸字节反污在线掩码
+	if devProf.OnlineEpochMin == 0 && devProf.HourEpoch > 0 {
 		sumValidHours(devProf.HourEpoch, env.todayStartLocalHour, env.curLocalHour, func(h int) {
 			if devProf.HourlyProxyBytes[h]+devProf.HourlyDirectBytes[h]+devProf.HourlyShadowUpBytes[h]+devProf.HourlyShadowDownBytes[h] <= 0 && devProf.HourlyKB[h] == 0 {
 				return
@@ -249,6 +250,70 @@ type awayDayResult struct {
 	awayHours float64
 }
 
+type awayOvernightHint struct {
+	hasBedtime bool
+	bedOff     int // signed minutes relative to today 00:00
+}
+
+// hasActiveLiveTraffic 判断设备当前是否存在真实实时速率（排除 0 B/s 的 APNs/微信半开僵尸 TCP 连接）。
+func hasActiveLiveTraffic(liveNow []DeviceLiveApp) bool {
+	for _, app := range liveNow {
+		if app.UploadBps > 0 || app.DownloadBps > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func overnightHintFromRollup(drYest *dailyDeviceRollup) awayOvernightHint {
+	if drYest == nil {
+		return awayOvernightHint{}
+	}
+	if drYest.LastFgMinOfDay >= 19*60+1 {
+		return awayOvernightHint{hasBedtime: true, bedOff: int(drYest.LastFgMinOfDay) - profileDayMinutes}
+	}
+	for h := 19; h < 24; h++ {
+		if drYest.HourlyActiveMins[h] > 0 {
+			return awayOvernightHint{hasBedtime: true, bedOff: (h+1)*60 - profileDayMinutes}
+		}
+	}
+	if mask, ok := decodeOnlineQtrMask(drYest.OnlineQtrMask); ok {
+		for q := qtrSlotsPerDay - 1; q >= sleepBedMinSlot; q-- {
+			if mask[q] {
+				return awayOvernightHint{hasBedtime: true, bedOff: (q+1)*15 - profileDayMinutes}
+			}
+		}
+	}
+	return awayOvernightHint{}
+}
+
+func overnightHintForToday(sleepRes deviceSleepSummary, drYest *dailyDeviceRollup) awayOvernightHint {
+	if sleepRes.hasOvernightBedtime {
+		return awayOvernightHint{hasBedtime: true, bedOff: sleepRes.overnightBedOff}
+	}
+	return overnightHintFromRollup(drYest)
+}
+
+// hasConfirmedMorningDepartureBeforeWake 判断在 wakeSlot 之前是否存在连续早间在场（>=2 刻钟槽，排除单次睡中推送）后离线 >=120m 的真实外出。
+func hasConfirmedMorningDepartureBeforeWake(
+	mask [qtrSlotsPerDay]bool,
+	startSlot, wakeSlot int,
+	snapLeaveMin, snapReturnMin func(int) int,
+) bool {
+	presentSlots := 0
+	lastPresent := -1
+	for q := startSlot; q < wakeSlot; q++ {
+		if mask[q] {
+			presentSlots++
+			lastPresent = q
+		}
+	}
+	if presentSlots < 2 || lastPresent < 0 {
+		return false
+	}
+	return snapReturnMin(wakeSlot)-snapLeaveMin(lastPresent+1) >= awayMinGapMinutes
+}
+
 func evaluateAwayDay(
 	dr *dailyDeviceRollup,
 	isToday bool,
@@ -256,6 +321,7 @@ func evaluateAwayDay(
 	wakeSlot int,
 	live *liveTodayPresence,
 	hasLiveNow bool,
+	overnight awayOvernightHint,
 ) awayDayResult {
 	var mask [qtrSlotsPerDay]bool
 	if dr != nil {
@@ -276,25 +342,6 @@ func evaluateAwayDay(
 		for q := endSlot + 1; q < qtrSlotsPerDay; q++ {
 			mask[q] = false
 		}
-	}
-
-	startSlot := awayMinStartSlot
-	if wakeSlot > startSlot {
-		startSlot = min(awayWakeSlotMaxCap, wakeSlot)
-	}
-	if endSlot < startSlot {
-		return awayDayResult{status: "insufficient"}
-	}
-
-	firstPresent := -1
-	for q := startSlot; q <= endSlot; q++ {
-		if mask[q] {
-			firstPresent = q
-			break
-		}
-	}
-	if firstPresent < 0 {
-		return awayDayResult{status: "insufficient"}
 	}
 
 	snapLeaveMin := func(s int) int {
@@ -321,10 +368,86 @@ func evaluateAwayDay(
 		return min(profileDayMinutes-1, e*15)
 	}
 
+	startSlot := awayMinStartSlot
+	effectiveWakeSlot := 0
+	if wakeSlot > startSlot {
+		clampedWake := min(awayWakeSlotMaxCap, wakeSlot)
+		if !hasConfirmedMorningDepartureBeforeWake(mask, startSlot, min(endSlot, clampedWake), snapLeaveMin, snapReturnMin) {
+			startSlot = clampedWake
+			effectiveWakeSlot = clampedWake
+		}
+	}
+	if endSlot < startSlot {
+		return awayDayResult{status: "insufficient", leaveMin: -1, returnMin: -1}
+	}
+
+	findOvernightPresence := func() (leaveMin int, hasTodayBit bool, confirmed bool) {
+		for q := awayMinStartSlot - 1; q >= 0; q-- {
+			if mask[q] {
+				return snapLeaveMin(q + 1), true, true
+			}
+		}
+		if overnight.hasBedtime {
+			if overnight.bedOff >= 0 && overnight.bedOff < awayMinStartSlot*15 {
+				return overnight.bedOff, true, true
+			}
+			return -1, false, true
+		}
+		return -1, false, false
+	}
+
+	firstPresent := -1
+	for q := startSlot; q <= endSlot; q++ {
+		if mask[q] {
+			firstPresent = q
+			break
+		}
+	}
+	if firstPresent < 0 {
+		if isToday && !hasLiveNow && now.Hour() >= awayAtHomeMinHour {
+			if leaveMin, hasTodayBit, confirmed := findOvernightPresence(); confirmed {
+				if hasTodayBit && leaveMin >= 0 {
+					if dur := nowMin - leaveMin; dur >= awayMinGapMinutes {
+						return awayDayResult{
+							status:    "away",
+							leaveMin:  leaveMin,
+							returnMin: -1,
+							awayHours: math.Round((float64(dur)/60.0)*10) / 10,
+						}
+					}
+				} else {
+					// 昨夜确认在家且今日全天无任何流量/二层在场位：确认外出但不伪造虚假离家时刻
+					return awayDayResult{status: "away", leaveMin: -1, returnMin: -1, awayHours: 0}
+				}
+			}
+		}
+		return awayDayResult{status: "insufficient", leaveMin: -1, returnMin: -1}
+	}
+
 	bestStatus := ""
 	bestDur := 0
-	bestLeave := 0
-	bestReturn := 0
+	bestLeave := -1
+	bestReturn := -1
+
+	// 夜间确认在家、06:00 起持续静默并在 >=10:00 后重返局域网（仅限今日且未被睡眠醒来槽钳位，避免历史日无 wakeSlot 时把睡懒觉误判为外出）
+	if isToday && effectiveWakeSlot == 0 && firstPresent >= awayAtHomeMinHour*4 {
+		if leaveMin, hasTodayBit, confirmed := findOvernightPresence(); confirmed {
+			returnMin := snapReturnMin(firstPresent)
+			if hasTodayBit && leaveMin >= 0 {
+				if dur := returnMin - leaveMin; dur >= awayMinGapMinutes {
+					bestStatus = "returned"
+					bestDur = dur
+					bestLeave = leaveMin
+					bestReturn = returnMin
+				}
+			} else {
+				bestStatus = "returned"
+				bestDur = 1 // 仅作保底，若日间另有明确 >=120m 完整离返行程则由后者胜出
+				bestLeave = -1
+				bestReturn = returnMin
+			}
+		}
+	}
 
 	q := firstPresent
 	for q <= endSlot {
@@ -364,23 +487,27 @@ func evaluateAwayDay(
 				bestStatus = "away"
 				bestDur = dur
 				bestLeave = leaveMin
-				bestReturn = 0
+				bestReturn = -1
 			}
 		}
 	}
 
 	if bestStatus != "" {
+		var hrs float64
+		if bestLeave >= 0 {
+			hrs = math.Round((float64(bestDur)/60.0)*10) / 10
+		}
 		return awayDayResult{
 			status:    bestStatus,
 			leaveMin:  bestLeave,
 			returnMin: bestReturn,
-			awayHours: math.Round((float64(bestDur)/60.0)*10) / 10,
+			awayHours: hrs,
 		}
 	}
 	if !isToday || now.Hour() >= awayAtHomeMinHour {
-		return awayDayResult{status: "at_home"}
+		return awayDayResult{status: "at_home", leaveMin: -1, returnMin: -1}
 	}
-	return awayDayResult{status: "insufficient"}
+	return awayDayResult{status: "insufficient", leaveMin: -1, returnMin: -1}
 }
 
 type deviceAwaySummary struct {
@@ -391,12 +518,19 @@ type deviceAwaySummary struct {
 	awaySampleDays int
 }
 
+func formatAwayClock(minOfDay int) string {
+	if minOfDay < 0 {
+		return ""
+	}
+	return clockHHMM[min(profileDayMinutes-1, minOfDay)]
+}
+
 func computeDeviceAwayProfile(
 	rep *DeviceProfileReport,
 	env *profileBuildEnv,
 	devProf *persistedDeviceProfile,
 	digest *deviceHistDigest,
-	wakeSlots map[string]int,
+	sleepRes deviceSleepSummary,
 	ip, mac string,
 ) deviceAwaySummary {
 	if isAwayNotApplicable(rep, digest) {
@@ -407,18 +541,20 @@ func computeDeviceAwayProfile(
 	}
 	cl := env.identityPlan.clusterForIP(ip)
 	live := buildLiveTodayPresence(devProf, env)
-	hasLiveNow := len(rep.LiveNow) > 0
+	hasLiveNow := hasActiveLiveTraffic(rep.LiveNow)
+	wakeSlots := sleepRes.wakeSlots
+	drYest := resolveRollupForDate(env, cl, env.yesterdayStr, ip, mac)
+	todayOvernight := overnightHintForToday(sleepRes, drYest)
 
 	if rep.Range == ProfileRangeYesterday {
-		drYest := resolveRollupForDate(env, cl, env.yesterdayStr, ip, mac)
 		if drYest == nil {
 			return deviceAwaySummary{awayStatus: "insufficient"}
 		}
-		res := evaluateAwayDay(drYest, false, env.now, wakeSlots[env.yesterdayStr], nil, false)
+		res := evaluateAwayDay(drYest, false, env.now, wakeSlots[env.yesterdayStr], nil, false, awayOvernightHint{})
 		out := deviceAwaySummary{awayStatus: res.status}
 		if res.status == "returned" {
-			out.leaveHomeTime = clockHHMM[min(profileDayMinutes-1, max(0, res.leaveMin))]
-			out.returnHomeTime = clockHHMM[min(profileDayMinutes-1, max(0, res.returnMin))]
+			out.leaveHomeTime = formatAwayClock(res.leaveMin)
+			out.returnHomeTime = formatAwayClock(res.returnMin)
 			out.awayHours = res.awayHours
 		}
 		return out
@@ -426,39 +562,51 @@ func computeDeviceAwayProfile(
 
 	if !rep.Range.isMultiDay() {
 		drToday := resolveRollupForDate(env, cl, env.todayStr, ip, mac)
-		res := evaluateAwayDay(drToday, true, env.now, wakeSlots[env.todayStr], &live, hasLiveNow)
+		res := evaluateAwayDay(drToday, true, env.now, wakeSlots[env.todayStr], &live, hasLiveNow, todayOvernight)
 		out := deviceAwaySummary{awayStatus: res.status}
 		switch res.status {
 		case "returned":
-			out.leaveHomeTime = clockHHMM[min(profileDayMinutes-1, max(0, res.leaveMin))]
-			out.returnHomeTime = clockHHMM[min(profileDayMinutes-1, max(0, res.returnMin))]
+			out.leaveHomeTime = formatAwayClock(res.leaveMin)
+			out.returnHomeTime = formatAwayClock(res.returnMin)
 			out.awayHours = res.awayHours
 		case "away":
-			out.leaveHomeTime = clockHHMM[min(profileDayMinutes-1, max(0, res.leaveMin))]
+			out.leaveHomeTime = formatAwayClock(res.leaveMin)
 			out.awayHours = res.awayHours
 		}
 		return out
 	}
 
-	// 多日模式（7d / 14d）：汇总已完成的过往日与今日已返家外出记录
+	// 多日模式（7d / 14d）：汇总已完成的过往日与今日已返家外出记录；若无已完成外出且今日正在外出，直出今日外出状态
 	var trips []awayDayResult
+	var todayAway *awayDayResult
+	var todayReturnOnly *awayDayResult
 	activeDays := 0
 	span := rep.Range.multiDaySpan()
 	for offset := span - 1; offset >= 0; offset-- {
 		dateStr := env.now.AddDate(0, 0, -offset).Format("2006-01-02")
 		isToday := offset == 0
 		dr := resolveRollupForDate(env, cl, dateStr, ip, mac)
-		if dr == nil && (!isToday || !live.hasAny) {
+		if dr == nil && (!isToday || (!live.hasAny && !todayOvernight.hasBedtime)) {
 			continue
 		}
 		var livePtr *liveTodayPresence
+		var hint awayOvernightHint
 		if isToday {
 			livePtr = &live
+			hint = todayOvernight
 		}
-		res := evaluateAwayDay(dr, isToday, env.now, wakeSlots[dateStr], livePtr, hasLiveNow)
+		res := evaluateAwayDay(dr, isToday, env.now, wakeSlots[dateStr], livePtr, hasLiveNow, hint)
 		if res.status == "returned" {
-			trips = append(trips, res)
+			if res.leaveMin >= 0 && res.returnMin >= 0 {
+				trips = append(trips, res)
+			} else if isToday {
+				cp := res
+				todayReturnOnly = &cp
+			}
 			activeDays++
+		} else if isToday && res.status == "away" {
+			cp := res
+			todayAway = &cp
 		} else if res.status == "at_home" {
 			activeDays++
 		}
@@ -480,6 +628,19 @@ func computeDeviceAwayProfile(
 			returnHomeTime: clockHHMM[medReturn],
 			awayHours:      math.Round((sumHours/float64(len(trips)))*10) / 10,
 			awaySampleDays: len(trips),
+		}
+	}
+	if todayAway != nil {
+		return deviceAwaySummary{
+			awayStatus:    "away",
+			leaveHomeTime: formatAwayClock(todayAway.leaveMin),
+			awayHours:     todayAway.awayHours,
+		}
+	}
+	if todayReturnOnly != nil {
+		return deviceAwaySummary{
+			awayStatus:     "returned",
+			returnHomeTime: formatAwayClock(todayReturnOnly.returnMin),
 		}
 	}
 	if activeDays > 0 {

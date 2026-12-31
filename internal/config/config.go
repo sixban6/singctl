@@ -262,7 +262,7 @@ var (
 		"bypass_guard", "layers", "dot_doq", "public_doh", "sdk_httpdns", "app_httpdns", "app_groups", "exempt_source_ips",
 		"bilibili", "bytedance", "jd", "netease", "meituan", "ctrip", "oem", "wechat",
 		"gateway", "work_mode", "main_router_ip", "side_router_ip", "side_router_failover", "singbox_enabled", "modem_ip", "lan_iface", "ipv6_mode",
-		"audit", "whitelist", "pcdn_block", "direct_devices", "throttles", "rate_kbps", "comment", "profile_merge", "auto_threshold", "policy_follow", "policy_threshold", "persons", "device_ips", "ai", "endpoint", "api_key", "model",
+		"audit", "whitelist", "pcdn_block", "direct_devices", "throttles", "rate_kbps", "comment", "profile_merge", "auto_threshold", "policy_follow", "policy_threshold", "persons", "device_ips", "history_max_mb", "history_retention_days", "ai", "endpoint", "api_key", "model",
 		"firewall", "ban_timeout_days", "ping_limit_per_sec", "ssh_rate_limit", "ssh_rate_per_hour", "ssh_rate_burst", "ssh_daily_limit", "fail2ban_mode", "fail2ban_findtime", "fail2ban_maxretry", "fail2ban_bantime", "fail2ban_increment", "fail2ban_recidive", "fail2ban_recidive_all_ports", "extra_forever_ban", "protected_ports", "traffic_routing", "outbound", "rules", "match_type",
 		"home_domain", "suffix", "tailscale_dns", "follow_dhcp", "devices", "alias", "display_name", "ip", "mac", "source", "wildcard", "services", "label", "scheme", "note",
 		"notify", "cooldown_minutes", "daily_limit", "quiet_hours", "events", "watchdog_heal", "safe_commit_rollback", "resource_guard", "audit_high_risk", "new_device", "sub_or_node_fail", "server_quota_or_ban",

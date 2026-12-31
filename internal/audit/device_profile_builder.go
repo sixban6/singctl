@@ -20,6 +20,8 @@ const (
 	ProfileRange24h        DeviceProfileRange = "24h"
 	ProfileRange7d         DeviceProfileRange = "7d"
 	ProfileRange14d        DeviceProfileRange = "14d"
+	ProfileRange30d        DeviceProfileRange = "30d"
+	ProfileRange90d        DeviceProfileRange = "90d"
 	profileRetentionDays                      = 14
 	profileBitsetWords                        = 23 // ceil(1440 / 64)
 	profileDayMinutes                         = 1440
@@ -27,7 +29,7 @@ const (
 )
 
 func (r DeviceProfileRange) isMultiDay() bool {
-	return r == ProfileRange7d || r == ProfileRange14d
+	return r == ProfileRange7d || r == ProfileRange14d || r == ProfileRange30d || r == ProfileRange90d
 }
 
 func (r DeviceProfileRange) multiDaySpan() int {
@@ -36,6 +38,10 @@ func (r DeviceProfileRange) multiDaySpan() int {
 		return 7
 	case ProfileRange14d:
 		return profileRetentionDays
+	case ProfileRange30d:
+		return 30
+	case ProfileRange90d:
+		return 90
 	default:
 		return 1
 	}
@@ -48,6 +54,8 @@ func AllProfileRanges() []DeviceProfileRange {
 		ProfileRange24h,
 		ProfileRange7d,
 		ProfileRange14d,
+		ProfileRange30d,
+		ProfileRange90d,
 	}
 }
 
@@ -109,11 +117,16 @@ type DevicePersonaTag struct {
 }
 
 type DeviceProfileStorage struct {
-	RetentionDays   int  `json:"retentionDays"`
-	HistoryDays     int  `json:"historyDays"`
-	HistoryBytes    int  `json:"historyBytes"`
-	MaxHistoryBytes int  `json:"maxHistoryBytes"`
-	AutoCleanup     bool `json:"autoCleanup"`
+	RetentionDays   int    `json:"retentionDays"`
+	HistoryDays     int    `json:"historyDays"`
+	HistoryBytes    int    `json:"historyBytes"`
+	MaxHistoryBytes int    `json:"maxHistoryBytes"`
+	AutoCleanup     bool   `json:"autoCleanup"`
+	HotDays         int    `json:"hotDays,omitempty"`
+	ArchiveDays     int    `json:"archiveDays,omitempty"`
+	ArchiveBytes    int64  `json:"archiveBytes,omitempty"`
+	ArchiveMaxBytes int64  `json:"archiveMaxBytes,omitempty"`
+	TierMode        string `json:"tierMode,omitempty"`
 }
 
 type DeviceProfileReport struct {
@@ -271,7 +284,7 @@ type persistedProfileHistory struct {
 
 func normalizeProfileRange(rng DeviceProfileRange) DeviceProfileRange {
 	switch rng {
-	case ProfileRangeToday, ProfileRangeYesterday, ProfileRange7d, ProfileRange14d:
+	case ProfileRangeToday, ProfileRangeYesterday, ProfileRange7d, ProfileRange14d, ProfileRange30d, ProfileRange90d:
 		return rng
 	default:
 		return ProfileRange24h
@@ -282,8 +295,9 @@ func (c *Collector) BuildDeviceProfile(_ context.Context, cfg *config.Config, de
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.currentTimeLocked()
-	env := c.prepareProfileBuildEnvLocked(cfg, now)
-	return c.buildDeviceProfileInternalLocked(env, deviceIP, normalizeProfileRange(rng), false)
+	normRng := normalizeProfileRange(rng)
+	env := c.prepareProfileBuildEnvForRangeLocked(cfg, now, normRng)
+	return c.buildDeviceProfileInternalLocked(env, deviceIP, normRng, false)
 }
 
 func (c *Collector) buildDeviceProfileInternalLocked(env *profileBuildEnv, deviceIP string, rng DeviceProfileRange, summaryOnly bool) *DeviceProfileReport {
@@ -295,14 +309,10 @@ func (c *Collector) buildDeviceProfileInternalLocked(env *profileBuildEnv, devic
 	if cached := c.lookupCachedDeviceProfileLocked(normIP, rng); cached != nil {
 		return cached
 	}
-	cfg, hist := env.cfg, env.hist
+	cfg := env.cfg
 	hourly := make([]DeviceHourStat, 24)
 	for h := range 24 {
 		hourly[h].Hour = h
-	}
-	histDays := 0
-	if hist != nil {
-		histDays = len(hist.Days)
 	}
 	allowOverseas := cfg == nil || cfg.Audit.IsDeviceOverseasAllowed(normIP)
 	rep := &DeviceProfileReport{
@@ -313,7 +323,7 @@ func (c *Collector) buildDeviceProfileInternalLocked(env *profileBuildEnv, devic
 		SessionsTimeline: []DeviceSessionBlock{}, HabitTransitions: []DeviceHabitTransition{},
 		BaselineDrift: DeviceBaselineDrift{Anomalies: []DeviceBehaviorAnomaly{}},
 		Shadow:        DeviceShadowProfile{TopShadowTargets: []DeviceTargetStat{}},
-		Storage:       DeviceProfileStorage{RetentionDays: profileRetentionDays, HistoryDays: histDays, HistoryBytes: env.histBytes, MaxHistoryBytes: cmp.Or(c.profileHistoryMaxBytes, DefaultProfileHistoryMaxBytes), AutoCleanup: true},
+		Storage:       env.storage,
 	}
 	name, mac, role, devProf, assoc, peers := resolveDeviceProfileState(env, cluster, normIP)
 	rep.DeviceName, rep.DeviceMAC, rep.DeviceRole = name, mac, role

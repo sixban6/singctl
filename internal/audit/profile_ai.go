@@ -100,6 +100,8 @@ func buildOfflineDeviceProfileInsights(prof *DeviceProfileReport) (summary strin
 		ProfileRange24h:       "过去 24 小时",
 		ProfileRange7d:        "过去 7 天",
 		ProfileRange14d:       "过去 14 天",
+		ProfileRange30d:       "过去 30 天",
+		ProfileRange90d:       "过去 90 天",
 	}[normalizeProfileRange(prof.Range)]
 	roleLabel := cmp.Or(map[string]string{"desktop": "桌面主机", "mobile": "移动设备", "iot": "智能家居终端", "router": "下级路由器"}[prof.DeviceRole], "局域网终端")
 

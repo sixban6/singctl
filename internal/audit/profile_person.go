@@ -302,7 +302,7 @@ func computePersonUnionActivity(env *profileBuildEnv, rng DeviceProfileRange, me
 		return total, spark
 	}
 
-	// 多日模式（7d / 14d）：逐日按小时并集（单小时上限 60 分钟，今日优先采用精确分钟位图并集）
+	// 多日模式（7d / 14d / 30d / 90d）：逐日按小时并集（单小时上限 60 分钟，今日优先采用精确分钟位图并集）
 	totalMulti := 0
 	span := rng.multiDaySpan()
 	for offset := span - 1; offset >= 0; offset-- {
@@ -457,6 +457,9 @@ func buildHousePersonProfiles(env *profileBuildEnv, rng DeviceProfileRange, pair
 			} else {
 				cl := env.identityPlan.clusterForIP(ip)
 				name, _, role, _, _, _ := resolveDeviceProfileState(env, cl, ip)
+				if st := presenceByIP[ip]; st != "" {
+					presenceStatuses = append(presenceStatuses, st)
+				}
 				devices = append(devices, DevicePersonPeer{
 					DeviceIP:   ip,
 					DeviceName: cmp.Or(name, ip),
